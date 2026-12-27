@@ -606,6 +606,52 @@ class TestAIFeedbackFixes(unittest.TestCase):
             rep2 = json.loads(buf2.getvalue())
             self.assertNotIn("efficiency_warnings", rep2)
 
+    def test_mcp_tools_record_savings_to_ledger(self) -> None:
+        from frostbyte.config import Config
+        from frostbyte.ledger import SavingsLedger
+        from frostbyte.mcp_server import handle_mcp_request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "app"
+            src.mkdir()
+            mod = src / "service.py"
+            body = "\n".join(
+                f"def worker_{i:02d}(value: int) -> int:\n"
+                + ("    value += 1\n" * 12)
+                + "    return value\n"
+                for i in range(12)
+            )
+            mod.write_text(body, encoding="utf-8")
+            (src / "caller.py").write_text(
+                "from service import worker_00\n" + ("# padding line\n" * 60) + "res = worker_00(1)\n",
+                encoding="utf-8",
+            )
+            cfg = Config(data_dir=root / "data")
+
+            for req_id, tool_name, arguments in (
+                (1, "fb_map", {"root": str(src)}),
+                (2, "fb_refs", {"symbol": "worker_00", "root": str(src)}),
+                (3, "fb_read_slices", {"requests": [{"path": str(mod), "symbol": "worker_00"}]}),
+            ):
+                resp = handle_mcp_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments},
+                    },
+                    cfg,
+                )
+                self.assertNotIn("isError", resp["result"])
+
+            events = SavingsLedger(cfg.ledger_path).read_events()
+            strategies = {e["strategy"] for e in events}
+            self.assertTrue(any(s.startswith("repo_map_") for s in strategies))
+            self.assertIn("refs_scan", strategies)
+            self.assertIn("mcp_read_slices", strategies)
+            self.assertTrue(all(e["est_tokens_saved"] > 0 for e in events))
+
 
 if __name__ == "__main__":
     unittest.main()

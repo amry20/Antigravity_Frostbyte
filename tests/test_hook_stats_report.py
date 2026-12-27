@@ -193,3 +193,15 @@ def test_hook_stats_cli_json_and_invalid_limit(tmp_path: Path, capsys) -> None:
     assert parsed["status"] == "empty"
     assert parsed["limit"] == 5
     assert set(("routes", "gates", "advisories", "condensation")).issubset(parsed.keys())
+
+
+def test_hook_stats_default_limit_5_and_recent_alias(tmp_path: Path, capsys) -> None:
+    rc_def = cli.main(["hook-stats", "--data-dir", str(tmp_path), "--json"])
+    assert rc_def == 0
+    parsed_def = json.loads(capsys.readouterr().out)
+    assert parsed_def["limit"] == 5
+
+    rc_recent = cli.main(["hook-stats", "--data-dir", str(tmp_path), "--json", "--recent", "3"])
+    assert rc_recent == 0
+    parsed_recent = json.loads(capsys.readouterr().out)
+    assert parsed_recent["limit"] == 3

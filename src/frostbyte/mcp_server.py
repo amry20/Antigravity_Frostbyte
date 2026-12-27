@@ -23,9 +23,41 @@ from frostbyte.composite_tools import (
 )
 from frostbyte.context_store import ContextStore, fetch_and_index
 from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_command
+from frostbyte.ledger import SavingsLedger
 from frostbyte.refs import find_references
 from frostbyte.repo_map import build_repo_map, default_map_path
 from frostbyte.sandbox import execute_batch, execute_code
+
+
+def _record_mcp_savings(
+    cfg: Config,
+    *,
+    cmd: str,
+    cwd: str,
+    raw_bytes: int,
+    out_bytes: int,
+    strategy: str,
+    cached: bool = False,
+    exit_code: int = 0,
+) -> None:
+    """Best-effort ledger recording for MCP tool token savings."""
+    raw_b = max(0, int(raw_bytes))
+    out_b = max(0, int(out_bytes))
+    if raw_b <= out_b:
+        return
+    try:
+        SavingsLedger(cfg.ledger_path).record(
+            cmd=cmd,
+            cwd=cwd,
+            raw_bytes=raw_b,
+            out_bytes=out_b,
+            est_tokens_saved=max(0, (raw_b - out_b) // 4),
+            exit_code=int(exit_code),
+            cached=bool(cached),
+            strategy=strategy,
+        )
+    except Exception:
+        pass
 
 
 _TOOLS = [
@@ -534,6 +566,15 @@ def handle_mcp_request(
                     store=_get_store(),
                     intent=str(args.get("intent") or ""),
                 )
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_execute --lang {args['language']}",
+                    cwd=str(Path.cwd()),
+                    raw_bytes=res.raw_bytes,
+                    out_bytes=res.returned_bytes,
+                    strategy="ctx_sandbox",
+                    exit_code=res.exit_code,
+                )
                 header = f"exit {res.exit_code} · {res.returned_bytes} B (raw {res.raw_bytes} B, {res.elapsed_ms}ms)"
                 result = _tool_text(f"{header}\n{res.output}")
             elif name == "fb_batch":
@@ -548,6 +589,14 @@ def handle_mcp_request(
                     [str(q) for q in (raw_qs or [])][:20],
                     timeout_ms=_opt_int(args, "timeout_ms", 30_000, minimum=500, maximum=300_000),
                     store=_get_store(),
+                )
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_batch ({len(raw_cmds or [])} cmds)",
+                    cwd=str(Path.cwd()),
+                    raw_bytes=int(out.get("raw_bytes") or 0),
+                    out_bytes=int(out.get("returned_bytes") or 0),
+                    strategy="ctx_batch",
                 )
                 result = _tool_text(out["rendered"])
             elif name == "fb_index":
@@ -615,7 +664,16 @@ def handle_mcp_request(
                 lines.append(
                     f"\nSearch further with fb_search(source_id={res['source_id']}, queries=[...])."
                 )
-                result = _tool_text("\n".join(lines))
+                rendered_fetch = "\n".join(lines)
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_fetch {str(res['url'])[:80]}",
+                    cwd=str(Path.cwd()),
+                    raw_bytes=int(res.get("raw_bytes") or 0),
+                    out_bytes=len(rendered_fetch.encode("utf-8", errors="replace")),
+                    strategy="ctx_fetch",
+                )
+                result = _tool_text(rendered_fetch)
             elif name == "fb_read_slices":
                 raw_reqs = args.get("requests")
                 if raw_reqs is not None and not isinstance(raw_reqs, list):
@@ -630,11 +688,22 @@ def handle_mcp_request(
                     else 7500
                 )
                 req_max_bytes = _opt_int(args, "max_bytes", default_slice_bytes, minimum=256, maximum=32768)
+                slice_telemetry: dict[str, int] = {}
                 text = read_slices(
                     list(raw_reqs or []),
                     max_bytes=req_max_bytes,
                     context_store=_get_store() if needs_store else None,
                     index_dir=cfg.data_dir / "symbol_index",
+                    telemetry=slice_telemetry,
+                )
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_read_slices ({len(raw_reqs or [])} reqs)",
+                    cwd=str(Path.cwd()),
+                    raw_bytes=slice_telemetry.get("raw_bytes", 0),
+                    out_bytes=slice_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace"))),
+                    strategy="mcp_read_slices",
+                    cached=bool(slice_telemetry.get("cache_hits")),
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_apply_edits":
@@ -718,7 +787,7 @@ def handle_mcp_request(
             elif name == "fb_refs":
                 root_p = Path(str(args.get("root") or ".")).resolve()
                 req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)
-                _, ref_out, _, _, _ = find_references(
+                ref_rc, ref_out, ref_raw_b, ref_out_b, _ = find_references(
                     str(args["symbol"]),
                     root_p,
                     limit=_opt_int(args, "limit", 20, minimum=1, maximum=100),
@@ -727,12 +796,21 @@ def handle_mcp_request(
                     code_only=bool(args.get("code_only", False)),
                     truncation_hint="use fb_refs(symbol=..., limit=..., code_only=true) for full list",
                 )
+                if ref_rc == 0:
+                    _record_mcp_savings(
+                        cfg,
+                        cmd=f"fb_refs {args['symbol']}",
+                        cwd=str(root_p if root_p.is_dir() else root_p.parent),
+                        raw_bytes=ref_raw_b,
+                        out_bytes=ref_out_b,
+                        strategy="refs_scan",
+                    )
                 result = _tool_text(ref_out, max_bytes=req_max_bytes)
             elif name == "fb_map":
                 root_p = Path(str(args.get("root") or ".")).resolve()
                 map_p = default_map_path(cfg.data_dir / "repo_maps", root_p)
                 req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)
-                _, map_out, _, _, _ = build_repo_map(
+                map_rc, map_out, map_raw_b, map_out_b, cache_status = build_repo_map(
                     root_p,
                     map_path=map_p,
                     index_dir=cfg.symbol_index_dir,
@@ -741,6 +819,16 @@ def handle_mcp_request(
                     max_bytes=req_max_bytes,
                     hint_style="mcp",
                 )
+                if map_rc == 0:
+                    _record_mcp_savings(
+                        cfg,
+                        cmd=f"fb_map {root_p.name}",
+                        cwd=str(root_p),
+                        raw_bytes=map_raw_b,
+                        out_bytes=map_out_b,
+                        strategy=f"repo_map_{cache_status}",
+                        cached=(cache_status == "hit"),
+                    )
                 result = _tool_text(map_out, max_bytes=req_max_bytes)
             else:
                 return {

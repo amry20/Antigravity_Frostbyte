@@ -13,7 +13,7 @@ from typing import Any
 from .collab_blackboard import DEBATE_ACTIVE_STATUSES, is_plan_approved
 from .config import Config
 
-DEFAULT_LIMIT = 20
+DEFAULT_LIMIT = 5
 
 _TOOLS_ROUTES = frozenset({"tools"})
 _DEBATE_ROUTES = frozenset({"hybrid_pack", "mid_task_check"})

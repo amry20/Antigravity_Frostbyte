@@ -325,6 +325,26 @@ class TestSymbolReader(unittest.TestCase):
             self.assertFalse(hit_re)
             self.assertIn("method|ADSendNativeService.SendAsync|", out_re)
 
+    def test_outline_drops_byte_offsets_and_trims_long_sigs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            py_file = Path(tmp) / "long_sig.py"
+            long_sig = (
+                "def process_telemetry_payload(alpha_channel: int, beta_channel: str, "
+                "gamma_threshold: float = 0.5, delta_enabled: bool = True) -> dict[str, int]:"
+            )
+            py_file.write_text(f"{long_sig}\n    return {{}}\n", encoding="utf-8")
+
+            rc, out_default, _, _, _ = format_outline(py_file)
+            self.assertEqual(rc, 0)
+            self.assertIn("kind|qualname|lines|sig", out_default)
+            self.assertNotIn("kind|qualname|lines|bytes|sig", out_default)
+            self.assertIn("…", out_default)
+            self.assertNotIn("delta_enabled: bool = True", out_default)
+
+            rc_sig, out_sigs, _, _, _ = format_outline(py_file, signatures_only=True)
+            self.assertEqual(rc_sig, 0)
+            self.assertIn("delta_enabled: bool = True", out_sigs)
+
 
 if __name__ == "__main__":
     unittest.main()

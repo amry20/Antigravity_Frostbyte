@@ -1161,18 +1161,21 @@ def format_outline(
     window_syms = index.symbols[start_idx:end_cap]
 
     # Choose the richest row format that fits all symbols in the window within budget:
-    # 1) full (kind|qualname|lines|bytes|sig) or signatures_only (kind|qualname|lines|sig)
-    # 2) compact (kind|qualname|lines|sig with trimmed sig, dropping byte offsets)
-    # 3) ultra-compact (kind|qualname|lines) for large files (>100 symbols) so 1 call suffices.
-    mode = "sigs" if signatures_only else "full"
-    sig_trim = 0
+    # 1) sigs (signatures_only=True): kind|qualname|lines|sig (full untruncated signature)
+    # 2) compact (default outline): kind|qualname|lines|sig (concise sig<=64 chars, no byte-offset noise)
+    # 3) minimal: kind|qualname|lines when compact exceeds budget so 1 call suffices.
+    mode = "sigs" if signatures_only else "compact"
+    sig_trim = 0 if signatures_only else 64
     if not signatures_only and window_syms:
-        full_est = sum(
-            len(f"{s.kind}|{s.qualname}|{s.start_line}-{s.end_line}|{s.start_byte}:{s.end_byte}|{s.sig}\n".encode("utf-8"))
+        compact_default_est = sum(
+            len(
+                f"{s.kind}|{s.qualname}|{s.start_line}-{s.end_line}|"
+                f"{s.sig if len(s.sig) <= sig_trim else (s.sig[: max(12, sig_trim - 1)] + '…')}\n".encode("utf-8")
+            )
             for s in window_syms
         )
-        avail_rows = budget - len((header + "\nkind|qualname|lines|bytes|sig\n").encode("utf-8")) - footer_reserve
-        if full_est > avail_rows:
+        avail_rows = budget - len((header + "\nkind|qualname|lines|sig\n").encode("utf-8")) - footer_reserve
+        if compact_default_est > avail_rows:
             compact_min_est = sum(
                 len(f"{s.kind}|{s.qualname}|{s.start_line}-{s.end_line}|\n".encode("utf-8"))
                 for s in window_syms
@@ -1180,20 +1183,16 @@ def format_outline(
             per_sig = (avail_rows - compact_min_est) // max(1, len(window_syms))
             if per_sig >= 24:
                 mode = "compact"
-                sig_trim = min(80, per_sig - 1)
+                sig_trim = min(64, per_sig - 1)
             else:
                 mode = "minimal"
 
-    if mode == "full":
-        col_header = "kind|qualname|lines|bytes|sig"
-    elif mode in {"sigs", "compact"}:
+    if mode in {"sigs", "compact"}:
         col_header = "kind|qualname|lines|sig"
     else:
         col_header = "kind|qualname|lines"
 
     def _render_row(sym: SymbolEntry) -> str:
-        if mode == "full":
-            return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.start_byte}:{sym.end_byte}|{sym.sig}"
         if mode == "sigs":
             return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.sig}"
         if mode == "compact":

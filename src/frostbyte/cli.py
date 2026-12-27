@@ -444,9 +444,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_hstats.add_argument(
         "--limit",
+        "--recent",
         type=int,
-        default=20,
-        help="Maximum recent route entries and issues to display (default: 20)",
+        default=5,
+        help="Maximum recent route entries and issues to display (default: 5)",
     )
     p_hstats.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 

@@ -376,6 +376,7 @@ def read_slices(
     context_store: Any = None,
     index_dir: Path | None = None,
     hint_style: str = "mcp",
+    telemetry: dict[str, int] | None = None,
 ) -> str:
     """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
     if not requests:
@@ -470,7 +471,7 @@ def read_slices(
                 block = f"### {raw_path}\n[error: file not found]\n"
             elif symbol_query:
                 hdr_overhead = len(f"### {raw_path}::{symbol_query}\n\n".encode("utf-8", errors="replace")) + 16
-                code, sym_out, _, _, _ = extract_symbol(
+                code, sym_out, sym_raw_b, _, sym_hit = extract_symbol(
                     path,
                     symbol_query,
                     index_dir=index_dir,
@@ -479,12 +480,16 @@ def read_slices(
                     hint_style=hint_style,
                     display_path=raw_path,
                 )
+                if telemetry is not None and code == 0:
+                    telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(sym_raw_b or 0)
+                    if sym_hit:
+                        telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
                 alt_note = f"\n[other definitions: {', '.join(alt_matches)}]" if alt_matches else ""
                 block = f"### {raw_path}::{symbol_query}\n{sym_out}{alt_note}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
             elif want_outline or signatures_only:
                 label = "signatures" if signatures_only and not want_outline else "outline"
                 hdr_overhead = len(f"### {raw_path} ({label})\n\n".encode("utf-8", errors="replace")) + 16
-                code, out_out, _, _, _ = format_outline(
+                code, out_out, out_raw_b, _, out_hit = format_outline(
                     path,
                     index_dir=index_dir,
                     max_bytes=max(512, code_budget - hdr_overhead),
@@ -494,10 +499,16 @@ def read_slices(
                     hint_style=hint_style,
                     display_path=raw_path,
                 )
+                if telemetry is not None and code == 0:
+                    telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(out_raw_b or 0)
+                    if out_hit:
+                        telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
                 block = f"### {raw_path} ({label})\n{out_out}\n" if code == 0 else f"### {raw_path} ({label})\n[error: {out_out}]\n"
             else:
                 try:
                     file_size = path.stat().st_size
+                    if telemetry is not None:
+                        telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(file_size)
                     if path not in file_cache and file_size > 2_000_000:
                         # Stream large files line-by-line so huge logs never stall/OOM MCP.
                         numbered: list[str] = []
@@ -600,7 +611,10 @@ def read_slices(
 
     if not parts:
         return "[frostbyte: no valid slices requested]"
-    return cap_utf8_bytes("\n".join(parts).strip(), max_bytes=max_bytes)
+    rendered = cap_utf8_bytes("\n".join(parts).strip(), max_bytes=max_bytes)
+    if telemetry is not None:
+        telemetry["out_bytes"] = len(rendered.encode("utf-8", errors="replace"))
+    return rendered
 
 
 def _normalize_newlines(text: str, nl: str) -> str:
