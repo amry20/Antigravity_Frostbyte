@@ -560,7 +560,7 @@ def _install_codex_local_plugin(
     manifest_dir.mkdir(parents=True, exist_ok=True)
 
     meta_src = json.loads((plugin_src / "plugin.json").read_text(encoding="utf-8"))
-    version = str(meta_src.get("version") or "0.1.0")
+    version = str(meta_src.get("version") or "1.0.0")
     desc = str(meta_src.get("description") or "Token-saving CLI/MCP compressor and MITM prompt cache optimizer.")
     codex_manifest = {
         "name": "frostbyte",

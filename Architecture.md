@@ -1,10 +1,11 @@
-# Architecture — AntigravityFrostByte (`frostbyte`)
+# Architecture — AntigravityFrostByte (`frostbyte` v1.0.0)
 
-**AntigravityFrostByte** (internal CLI/package: `frostbyte`) is a multi-layer token-reduction, prompt-cache protection, and telemetry system for **Antigravity IDE** and **Gemini CLI** (no web relay):
+**AntigravityFrostByte** (internal CLI/package: `frostbyte`, `v1.0.0`) is a multi-layer token-reduction, prompt-cache protection, BYOM gateway, and telemetry system for **Antigravity IDE**, **Gemini CLI**, and **OpenAI Codex** (fully native — no web relay):
 
-1. **Layer 1 — CLI Hook Condenser & ContextStore (`PreToolUse` / `PreInvocation`)**: condenses verbose shell/command output *before* it enters the conversation context, archives oversized outputs into SQLite FTS5 (`context.db`) with `safe_mode` secret guards, and serves composite MCP tools (`frostbyte mcp`).
-2. **Layer 2 — MITM Pipeline & Prefix Stabilizer (`streamGenerateContent`)**: intercepts outgoing LLM payloads (`mitm_pipeline.py`), stabilizes `systemInstruction`/`tools` via `PinnedSystemStore` & `ToolDescCache`, preserves server-side **prompt caching**, runs model-TTL expiry/restart pruning, and provides optional `[FROSTBYTE_PROMPT_IMPROVE]`.
-3. **Layer 3 — Native Verifier (Architecture C)**: evidence-first plan verified by native `gemini-3-flash` (`debate_engine.py`) with `gemini-3.5-flash-lite` as lightweight router/evidence-packer (`smart_router.py`), gated by `frostbyte accept`.
+1. **Layer 1 — Hooks, Deterministic Condenser & ContextStore/MCP (`PreToolUse` / `PreInvocation` / `PostInvocation`)**: condenses verbose shell/command output before it enters context, enforces read & subagent guardrails, archives oversized outputs into SQLite FTS5 (`context.db`) with `safe_mode` secret guards, and serves composite/dev MCP tools (`frostbyte mcp`).
+2. **Layer 2 — MITM Pipeline, Prefix Stabilizer & Zero-Drop Persistence (`streamGenerateContent`)**: intercepts outgoing LLM payloads (`src/frostbyte/mitm_pipeline.py`), stabilizes `systemInstruction`/`tools` via `PinnedSystemStore` & `ToolDescCache`, preserves server-side **prompt caching** across turns and restarts (`frozen_prefixes.json`, `tail_frozen.json`, `pin_to_fb_sid.json`, `native_cp_pins.json`), runs model-TTL expiry/restart pruning and Auto-Compact V2, and provides optional append-only `[FROSTBYTE_PROMPT_IMPROVE]`.
+3. **BYOM Gateway & Optimizer (`src/frostbyte/byom/`)**: injects BYOM model catalogs, routes/fails over across OpenAI Chat / Ollama, OpenAI Responses / ChatGPT Codex, and Anthropic Messages with shared local token-saving optimization and **Gemini Orchestrator + BYOM Executor** interoperability.
+4. **Layer 3 — Native Quality Mode & Verifier (Architecture C)**: evidence-first plan verified by native `gemini-3-flash` (`src/frostbyte/debate_engine.py`) with `gemini-3.5-flash-lite` as lightweight router/outline-packer (`src/frostbyte/smart_router.py`), gated by `frostbyte accept`.
 
 ---
 
@@ -12,17 +13,23 @@
 
 ```mermaid
 flowchart LR
-    IDE["Antigravity IDE / Gemini CLI"] -->|PreToolUse stdin JSON| HOOK["frostbyte hook (hook.py)"]
+    IDE["Antigravity IDE / Gemini CLI / Codex"] -->|PreToolUse / PreInvocation| HOOK["frostbyte hook (hook.py)"]
     HOOK -->|overwrite CommandLine| EXEC["frostbyte exec (runner.py)"]
     EXEC -->|hit| CACHE["CommandCache (cache.py, TTL 300s)"]
     EXEC -->|miss| COND["Level 1 Condenser (condenser.py)"]
     COND --> LEDGER["SavingsLedger (ledger.jsonl)"]
     CACHE --> LEDGER
 
+    IDE <-->|stdio MCP| MCP["frostbyte mcp (mcp_server.py)"]
+    MCP <--> CTX["ContextStore (SQLite FTS5) + symbol_reader"]
+    MCP --> LEDGER
+
     IDE -->|HTTPS_PROXY :8082| MITM["mitmdump + FrostByteMitmAddon (frostbyte_mitm_addon.py)"]
     MITM --> PIPE["MitmPipeline (mitm_pipeline.py)"]
-    PIPE <--> STORE["PinnedSystemStore + FrozenPrefixStore"]
-    PIPE -->|cache-stable payload| LLM["Upstream Gemini / CloudCode API"]
+    PIPE <--> STORE["PinnedSystem + FrozenPrefix + tail_frozen + native_cp_pins + pin_to_fb_sid"]
+    PIPE -->|native CloudCode| LLM["Upstream Gemini / CloudCode API"]
+    PIPE -->|BYOM route| BYOM["ByomGateway + ByomOptimizer (src/frostbyte/byom/)"]
+    BYOM --> EXT["OpenAI Chat / Codex Responses / Anthropic / Ollama"]
     MITM --> LEDGER
 
     SUP["Single-Window Supervisor (supervisor.py / frostbyte serve)"] -->|Job Object KILL_ON_JOB_CLOSE| MITM
@@ -32,54 +39,58 @@ flowchart LR
 
 ---
 
-## Layer 1: CLI Hook & Deterministic Condenser
+## Layer 1: Hooks, Deterministic Condenser, Guardrails & MCP
 
 | Component | File | Responsibility |
 |---|---|---|
-| Hook handler | `src/frostbyte/hook.py` | Reads `PreToolUse` JSON on `stdin`. Rewrites `run_command` arguments (`overwrite.CommandLine`) to `frostbyte exec --b64 ...`. Optionally guards oversized `view_file` (`FROSTBYTE_GUARD_READS=1`) and `read_url_content` (`FROSTBYTE_GUARD_URLS=1`). |
-| Command runner | `src/frostbyte/runner.py` | Decodes the wrapped command, checks `CommandCache`, executes the shell command if missed, condenses output, and appends a CLI event to `ledger.jsonl`. |
-| Level 1 condenser | `src/frostbyte/condenser.py` | Deterministic compression (`FROSTBYTE_MAX_BYTES=4096`): strips ANSI/carriage-return spinners, deduplicates consecutive lines, summarizes JSON/JSONL while preserving errors, and applies head+tail truncation keeping exit codes, errors, and test summaries. Optional Level 2 (`FROSTBYTE_LLM=1`) with 3s timeout and fail-open fallback. |
-| TTL cache | `src/frostbyte/cache.py` | `CommandCache` caches read-only single commands (`is_idempotent_command`, key = SHA-256 of `cmd + cwd`, default TTL `300s`). `_strip_safe_quoted()` permits regex operators like `|` inside quotes (e.g. `rg -n "a\|b"`) while still rejecting unquoted chaining, pipes, redirects, and double-quoted `$` / backticks. |
-| Ledger & stats | `src/frostbyte/ledger.py` | `SavingsLedger` persists per-command byte/token savings in `ledger.jsonl` and powers `frostbyte stats`. |
+| Hook handler | `src/frostbyte/hook.py` | Handles `SessionStart`, `PreInvocation`, `PreToolUse`, and `PostInvocation` JSON protocols. Rewrites `run_command` to `frostbyte exec --b64 ...` (skipping lightweight read-only commands), guards oversized un-ranged reads (`FROSTBYTE_GUARD_READ_MAX_LINES=240`, `24 KB` cumulative per-turn budget), keeps `[FrostByte Tool Policy]` compact (`<700 B`), and skips redundant pre-packs on short-ack follow-ups. |
+| Subagent lock | `src/frostbyte/subagent_lock.py` | Locks `invoke_subagent`/`define_subagent` by default in `PreToolUse`, requiring explicit user authorization markers in `transcript.jsonl` with quota/TTL and tamper checks. |
+| Command runner | `src/frostbyte/runner.py` | Decodes wrapped commands (spilling `>6000`-char Windows commands to temp `.ps1`/`.cmd`), wraps PowerShell 5.1 with `6>&1` & UTF-8/200-col settings, checks `CommandCache`, condenses output, and records to `ledger.jsonl`. |
+| Level 1 condenser | `src/frostbyte/condenser.py` | Deterministic compression (`FROSTBYTE_MAX_BYTES=8192`): strips ANSI/spinners/CLIXML noise, deduplicates lines, summarizes JSON/JSONL preserving errors, compacts `.NET/MSBuild`, `pytest`, C/C++/CMake/ESP-IDF logs, and preserves tabular reports (`24 KB` cap). Optional Level 2 (`src/frostbyte/llm_condenser.py`, `FROSTBYTE_LLM=1`, 3s timeout, fail-open). |
+| TTL cache | `src/frostbyte/cache.py` | `CommandCache` caches single read-only commands by `SHA-256(cmd + cwd)` (`300s` TTL), allowing quoted regex alternation while rejecting unquoted chaining, pipes, redirects, and double-quoted `$` / backticks. |
+| ContextStore & MCP | `src/frostbyte/context_store.py`, `src/frostbyte/mcp_server.py`, `src/frostbyte/composite_tools.py`, `src/frostbyte/dev_tools.py`, `src/frostbyte/symbol_reader.py` | SQLite FTS5 archive (`context.db`, prunable via `frostbyte ctx-prune`) with `detect_safe_mode()` secret guards; strict MCP arg validation; 2-level cached symbol indexer (Python, C#, C/C++, PowerShell, `_INDEX_PARSER_VERSION=10`); composite & dev tools (`fb_map`, `fb_doc_drift`, `fb_read_slices`, `fb_batch_search`, `fb_refs`, `fb_impact`, `fb_diagnose` with `head_lines`/`tail_lines`, `fb_apply_edits`, `fb_execute`, `fb_batch`, `fb_fetch`, `fb_index`, `fb_search`, `fb_stats`) all logged to `ledger.jsonl` with session correlation. |
+| Ledger & stats | `src/frostbyte/ledger.py` | `SavingsLedger` persists per-command and per-MCP-tool byte/token savings in `ledger.jsonl` and powers `frostbyte stats`. |
 
 ---
 
-## Layer 2: MITM Prefix Summarizer (V1)
+## Layer 2: MITM Pipeline, Prefix Stabilizer & Zero-Drop Cache Persistence
 
-`tools/mitm/frostbyte_mitm_addon.py` (`FrostByteMitmAddon`) runs inside `mitmdump` on port `8082`, delegating request/response handling to `MitmPipeline` (`src/frostbyte/mitm_pipeline.py`), and intercepts `:generateContent` / `:streamGenerateContent` requests to `generativelanguage.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, and `cloudcode-pa.googleapis.com`.
+`tools/mitm/frostbyte_mitm_addon.py` (`FrostByteMitmAddon`) runs inside `mitmdump` on port `8082`, delegating request/response handling to `MitmPipeline` (`src/frostbyte/mitm_pipeline.py`) across `generativelanguage.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`, and Codex endpoints.
 
-### Protocol Safety Rules (`src/frostbyte/mitm_summarizer.py`)
-- **`functionCall` parts**: passed through **verbatim** (preserves tool call IDs and `thoughtSignature`).
-- **`thought` / `thoughtSignature` parts**: passed through **verbatim**.
-- **`functionResponse` parts**: keep `name` intact; only payloads exceeding budget are condensed (`DEFAULT_RESPONSE_BUDGET = 400`, or `DEFAULT_READ_RESPONSE_BUDGET = 900` for `read_file`, `view_file`, `sqz_read_file`, `get_code_snippet` to prevent re-read loops).
-- **Plain `text` parts**: condensed only when above `DEFAULT_TEXT_THRESHOLD = 600` and compression saves at least 15%.
-- **Recent tail**: the newest `tail_keep = 12` messages stay outside the frozen prefix. The latest tool response stays raw for one model turn. Older oversized `run_command`, `exec_command`, and `shell_command` responses are condensed deterministically; file-read responses stay raw while in the tail. Delayed condensation changes the tail once, while the frozen prefix remains byte-identical.
+### Prefix Stability & Cross-Restart Persistence
+- **System & tool pinning (`src/frostbyte/prompt_inspector.py`)**: `PinnedSystemStore` (`pinned_system.json`) and `ToolDescCache` (`strip_pins.json`) defer mid-session `user_rules`/`skills`/`subagents` and `shaping_config.json` drift while a session cache is warm so `sys_hash` and `tools_hash` stay constant.
+- **Post-`/compact` Epoch Memory pinning (`src/frostbyte/epoch_memory.py`, `src/frostbyte/mitm_pipeline.py`)**: Extracts `[FROSTBYTE_EPOCH_MEMORY]` before checkpoint preslim and pins it into `native_cp_pins.json` (`max_entries=64`) under both scope key and scope-agnostic `text_pin_id` (`orig_text` hash), backed by persisted `pin_to_fb_sid.json` (`conv:<uuid>` fallback). Across proxy restarts, `contents[0]` stays byte-identical with zero `ct=0` restart cache drops.
+- **Append-only tail freeze (`src/frostbyte/mitm_summarizer.py`)**: `tail_frozen.json` (`tail_store_max_entries=4096`) persists per-turn tail decisions (`u` unchanged / `v` rewritten) so historical tail rewrites (including stripped old `thoughtSignature`s) replay identically after restart.
+- **Model-aware TTL & breakeven pruning (`src/frostbyte/mitm_pipeline.py`, `src/frostbyte/epoch_compactor.py`)**: Uses empirical per-model TTL thresholds (`helium=105s`, `hydrogen=1800s`, overridable via `model_cache_ttl.json`). Warm caches skip deep pruning (`RESTART-DEEP-PRUNE-SKIP`); cold caches past TTL/breakeven run `EXPIRY-COMPACT`, `RESTART-DEEP-PRUNE`, or Auto-Compact V2 (`DEFAULT_COMPACT_MIN_MESSAGES=96`, `DEFAULT_COMPACT_MIN_CHARS=420,000`).
+- **Generation shaping & prompt improve (`src/frostbyte/generation_shaper.py`, `src/frostbyte/prompt_improve.py`)**: Keeps `adaptive_thinking=0` by default to prevent cache misses, caps `max_output_tokens=16384` and `thinking_budget_cap=4096`, and appends `[FROSTBYTE_PROMPT_IMPROVE]` strictly at `idx > last_model_idx` (never mutating cached prefixes).
 
-### V1 Summarization Pipeline (`select_key_lines`)
-Pure Python, deterministic, `O(n·K)` (`< 50ms` even on 2,000-line inputs):
-1. **ANSI strip & line split** (with sentence/clause fallback for long single-line blocks; compact JSON delegates to `condenser.condense()`).
-2. **Template deduplication (`_TEMPLATE_NORM_RE`)**: normalizes timestamps, UUIDs, long hex, and numbers into `<N>` so repetitive lines differing only by numbers/IDs collapse into a single representative line annotated with `[×N]`.
-3. **TF-IDF + Signal Scoring**: scores unique lines using rare-term IDF plus boosts for errors/tracebacks/assertions (`+3.2`), test/diff/file-line summaries (`+1.6`), and head/tail anchors (`+1.5` / `+1.4`).
-4. **MMR Selection (`λ = 0.7`)**: picks non-redundant high-signal lines from the top-48 candidates within `budget`, then restores original **chronological order**.
-
-### Frozen Prefix & Prompt Cache Stability (`FrozenPrefixStore` + `PrefixRewriter`)
-- **Content-anchored hashing (`prefix_hashes`)**: SHA-256 chain hash over `contents[0..k-1]`.
-- **Batched boundary extension (`extend_min = 12`, `extend_min_chars = 36,000`, `extend_force_chars = 64,000`)**:
-  - While the message count or raw delta remains below its threshold, serves the exact frozen prefix and records `prefix_saved_chars`.
-  - Once both thresholds are met, or the force threshold is met, summarizes only the delta `contents[k:target]` (`extended`) and locks the new frozen prefix.
-- **Single/two-message large payloads (`n < 3`, `>= 24,000` chars)**: `_apply_parts_frozen()` freezes `parts[:cutoff]` using seeded part hashes (`seed=b"parts\x00"`), keeping `n=1`/`n=2` subagent or giant-turn prefixes byte-stable across growth.
-- **Persistence**: `FrozenPrefixStore` (`frozen_prefixes.json`, `max_entries = 64`) caches per-entry JSON strings (`_entry_json`) to avoid re-serializing older histories on disk writes, and `FrostByteMitmAddon` serializes outgoing requests with compact `separators=(",", ":")`.
+### Protocol Safety Rules & V1 Summarizer (`src/frostbyte/mitm_summarizer.py`)
+- **`functionCall` & active `thoughtSignature` parts**: passed through verbatim. Old non-FC tail thoughts are stripped append-only (`THOUGHTS-DROPPED`) exclusively at the uncached tail (`safe_tail_start`) so cached prefixes remain untouched.
+- **`functionResponse` parts**: keep `name` intact; oversized responses (`>= 20 KB`) can be externalized to `ContextStore` (preserving latest turn raw via part-level pinning in `prune_epochs.json`); condensed budgets default to `DEFAULT_RESPONSE_BUDGET = 250` (`DEFAULT_READ_RESPONSE_BUDGET = 600` for file-read tools).
+- **`select_key_lines()` pipeline (`O(n·K)`)**: ANSI strip → template normalization (`_TEMPLATE_NORM_RE` folding repetitive lines into `[×N]`) → TF-IDF + error/summary/anchor scoring → MMR selection (`λ = 0.7`) in chronological order.
+- **Frozen prefix boundaries (`FrozenPrefixStore`, `frozen_prefixes.json`)**: Chain-hashed over `contents[0..k-1]` (`tail_keep=8`, `min_messages=14`, `min_chars=14,000`, `extend_min=20`, `extend_min_chars=56,000`, `extend_force_chars=140,000`, `rewrite_bust_ratio=2.5`). Single/two-message large payloads (`n < 3`) use seeded part-level freezing (`_apply_parts_frozen()`).
 
 ---
 
-## Single-Window Supervisor & Live Web Monitor
+## BYOM Gateway & Orchestrator/Executor Interoperability (`src/frostbyte/byom/`)
 
-- **Supervisor (`src/frostbyte/supervisor.py`, `frostbyte serve`)**: launched by `Start-FrostByte.bat` in a single console window. Runs the Web Monitor UI in-process, spawns `mitmdump` hidden (`CREATE_NO_WINDOW`) attached to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `SetConsoleCtrlHandler`, so closing the console window (`X` or `Ctrl+C`) terminates all background child processes cleanly. Optionally launches Antigravity IDE detached with `HTTP_PROXY`/`HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`.
-- **Dashboard (`src/frostbyte/dashboard.py`, `127.0.0.1:8787`)**: zero-dependency `ThreadingHTTPServer` serving the dark observability UI and `/api/metrics` (combined CLI + MITM token savings, `frozen_chars_saved`, CLI filterable table, savings pulse chart, and MITM live debug tail).
+- **Catalog & IDE sync (`catalog.py`, `ide_sync.py`)**: Injects BYOM models into `fetchAvailableModels` / `fetchConfig` with offline SVG `iconDetails`, `CASCADE_USE_EXPERIMENT_CHECKPOINTER` aligned with `shaping_config.json`, and explicit `orchestrator`/`executor` role separation.
+- **Routing & resilience (`router.py`, `gateway.py`, `transport.py`)**: Supports tier/default/orchestrator-placeholder routing, subagent mode detection, per-target circuit breakers (`classify_upstream_error`: context-overflow only fails over to larger `context_window`, moderation/cancel errors are breaker-neutral, payload fallback capped at 1 hop), and loopback-safe proxy transport.
+- **Shared optimizer & translators (`optimizer.py`, `sessions.py`, `translators/`)**: Runs shared local token optimization before translating to `openai_chat.py`, `openai_responses.py` (including ChatGPT Codex), `anthropic.py`, and `tool_args.py` (JSON-object coercion & `ArtifactMetadata` strip).
+- **Gemini Orchestrator + BYOM Executor**: `sanitize_cloudcode_doc` strips synthetic `thoughtSignature` placeholders on native CloudCode calls so Gemini Orchestrator + BYOM Executor sessions interoperate cleanly. Upstream SSE `200 OK` streams returning all-zero usage are handled via `provider_zero` fallback estimation in `gateway.py` and `translators/anthropic.py` so cache-hit metrics stay accurate.
 
 ---
 
-## Plugin Bundle, Diagnostics & Offline Benchmark
+## Layer 3: Native Quality Mode & Verifier (Architecture C)
 
-- **Plugin installer (`src/frostbyte/plugin_installer.py`)**: `frostbyte install-plugin` and `frostbyte doctor` deploy and verify the self-contained hook/rule bundle in `~/.gemini/config/plugins/frostbyte/`.
-- **Offline replay benchmark (`tools/bench_mitm.py`)**: replays Antigravity `transcript.jsonl` (+ `transcript_full.jsonl`) step-by-step through `PrefixRewriter.apply()` to compare baseline vs V1 per-category reduction (`read_tools`, `log_and_cli`, `model_text`) and `p50`/`p95`/`max` latency.
+- **Default Architecture C (`src/frostbyte/debate_engine.py`, `src/frostbyte/smart_router.py`, `src/frostbyte/collab_blackboard.py`)**: Main IDE (executor) builds an evidence-first plan verified by native `gemini-3-flash`; `gemini-3.5-flash-lite` acts as a lightweight router and outline-only gather packer (bypassing short-ack follow-ups). Multi-party collaboration/blind pre-analysis is opt-in only (`FROSTBYTE_ARCHITECTURE=collaboration`).
+- **Quality Mode (ON by default, `FROSTBYTE_QUALITY_MODE=0` opts out)**: Deterministic `file:line` citation checks, non-blocking advisory hooks, and `frostbyte accept` as the definition-of-done gate (approved plan + verified tests).
+
+---
+
+## Single-Window Supervisor, Telemetry & Plugin Packaging
+
+- **Supervisor (`src/frostbyte/supervisor.py`, `frostbyte serve`, `Start-FrostByte.bat`)**: Runs the Web Monitor UI in-process and spawns `mitmdump` hidden (`CREATE_NO_WINDOW`) bound to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `SetConsoleCtrlHandler` for clean zero-orphan shutdown.
+- **Dashboard (`src/frostbyte/dashboard.py`, `127.0.0.1:8787`)**: Zero-dependency `ThreadingHTTPServer` serving live CLI + MITM + BYOM token savings, cache resilience (`/api/cache-resilience`), `cache_drop_reason` diagnostics, Prompt Improve composer/history, and live debug tail.
+- **Plugin installer (`src/frostbyte/plugin_installer.py`)**: `frostbyte install-plugin` (Antigravity/Gemini CLI, `--codex`, `--all`) and `frostbyte doctor` deploy and verify the self-contained `v1.0.0` hook/rule bundle in `~/.gemini/config/plugins/frostbyte/` (and Codex plugin dir).
+- **Offline replay benchmark (`tools/bench_mitm.py`)**: Replays Antigravity `transcript.jsonl` step-by-step through `PrefixRewriter.apply()` to compare baseline vs V1 reduction and `p50`/`p95`/`max` latency.
