@@ -190,6 +190,52 @@ class TestAIFeedbackFixes(unittest.TestCase):
             self.assertIn("[FROSTBYTE_EPOCH_MEMORY", alpha_post[0]["parts"][0]["text"])
             self.assertIn("hook.py", alpha_post[0]["parts"][0]["text"])
 
+            # 4) Across proxy restart: persisted pin_to_fb_sid & conv:<uuid> fallback must preserve
+            #    exact pin_id lookup so contents[0] stays byte-identical (zero restart cache drop)
+            pipe._pin_to_fb_sid["conv:sid-alpha"] = "sid-alpha"
+            pipe._save_pin_to_fb_sid()
+            pipe2 = MitmPipeline(mitm_dir=Path(tmp))
+            self.assertEqual(pipe2._pin_to_fb_sid.get("conv:sid-alpha"), "sid-alpha")
+            alpha_after_restart = [
+                {
+                    "role": "user",
+                    "parts": [{"text": "# Resuming from a compaction\nSuper RTK session."}],
+                }
+            ]
+            injected_after_restart = pipe2._apply_native_compact_epoch_memory(
+                alpha_after_restart,
+                fb_sid=pipe2._pin_to_fb_sid.get("conv:sid-alpha", ""),
+                truth_key="tk-alpha",
+                request_cwd=r"D:\National Seismic Instrument\AI\Super RTK",
+                method="POST",
+                host="example.test",
+                path="/v1/gen",
+            )
+            self.assertTrue(injected_after_restart)
+            self.assertEqual(alpha_after_restart[0]["parts"][0]["text"], alpha_post[0]["parts"][0]["text"])
+
+            # 5) Even if fb_sid disappears or changes after restart (e.g. legacy pin saved under
+            #    scope='default'/ws/fb_sid), text_pin_id & fallback scopes must still return the exact
+            #    same pinned Epoch Memory block so contents[0] never mutates on restart.
+            alpha_scope_drift = [
+                {
+                    "role": "user",
+                    "parts": [{"text": "# Resuming from a compaction\nSuper RTK session."}],
+                }
+            ]
+            injected_scope_drift = pipe2._apply_native_compact_epoch_memory(
+                alpha_scope_drift,
+                fb_sid="",
+                truth_key="different-truth-key",
+                request_cwd=r"D:\National Seismic Instrument\AI\Super RTK",
+                method="POST",
+                host="example.test",
+                path="/v1/gen",
+            )
+            self.assertTrue(injected_scope_drift)
+            self.assertEqual(alpha_scope_drift[0]["parts"][0]["text"], alpha_post[0]["parts"][0]["text"])
+            self.assertGreaterEqual(pipe2.rewriter.tail_store_max_entries, 4096)
+
     def test_context_store_prune_db_and_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)

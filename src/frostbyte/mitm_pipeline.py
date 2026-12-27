@@ -380,7 +380,8 @@ class MitmPipeline:
         self._session_cache_tracks: dict[str, OrderedDict[str, dict[str, Any]]] = self._load_session_cache_tracks()
         self._session_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
         self._session_codex_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
-        self._pin_to_fb_sid: OrderedDict[str, str] = OrderedDict()
+        self._pin_to_fb_sid_path = d / "pin_to_fb_sid.json"
+        self._pin_to_fb_sid: OrderedDict[str, str] = self._load_pin_to_fb_sid()
         self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
         self._compact_disabled_reason = ""
@@ -509,19 +510,43 @@ class MitmPipeline:
             return {}
         return {
             str(k): str(v)
-            for k, v in list(raw.items())[-32:]
+            for k, v in list(raw.items())[-64:]
             if isinstance(k, str) and isinstance(v, str) and v.strip()
         }
 
     def _save_native_cp_pins(self) -> None:
         try:
-            if len(self._native_cp_pins) > 32:
-                keys = list(self._native_cp_pins.keys())[-32:]
+            if len(self._native_cp_pins) > 64:
+                keys = list(self._native_cp_pins.keys())[-64:]
                 self._native_cp_pins = {k: self._native_cp_pins[k] for k in keys}
             self._native_cp_pins_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._native_cp_pins_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(self._native_cp_pins, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._native_cp_pins_path)
+        except Exception:
+            pass
+
+    def _load_pin_to_fb_sid(self) -> OrderedDict[str, str]:
+        try:
+            raw = json.loads(self._pin_to_fb_sid_path.read_text(encoding="utf-8"))
+        except Exception:
+            return OrderedDict()
+        if not isinstance(raw, dict):
+            return OrderedDict()
+        out: OrderedDict[str, str] = OrderedDict()
+        for k, v in list(raw.items())[-128:]:
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                out[k] = v
+        return out
+
+    def _save_pin_to_fb_sid(self) -> None:
+        try:
+            while len(self._pin_to_fb_sid) > 128:
+                self._pin_to_fb_sid.popitem(last=False)
+            self._pin_to_fb_sid_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._pin_to_fb_sid_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(dict(self._pin_to_fb_sid), ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._pin_to_fb_sid_path)
         except Exception:
             pass
 
@@ -678,14 +703,34 @@ class MitmPipeline:
 
             orig_text = target_part["text"]
             cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-            scope = fb_sid or truth_key or (
+            ws_scope = (
                 f"ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
                 if cur_cwd
-                else "default"
+                else ""
             )
+            scope = fb_sid or truth_key or ws_scope or "default"
             pin_seed = f"{scope}|{cur_cwd}|{orig_text}" if cur_cwd else f"{scope}|{orig_text}"
             pin_id = hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
-            pinned = self._native_cp_pins.get(pin_id)
+            text_pin_seed = f"orig|{cur_cwd}|{orig_text}" if cur_cwd else f"orig|{orig_text}"
+            text_pin_id = hashlib.sha256(text_pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+            pinned = self._native_cp_pins.get(pin_id) or self._native_cp_pins.get(text_pin_id)
+            if not pinned:
+                fallback_seeds: list[str] = []
+                for alt_scope in (truth_key, ws_scope, "default"):
+                    if not alt_scope:
+                        continue
+                    if cur_cwd:
+                        fallback_seeds.append(f"{alt_scope}|{cur_cwd}|{orig_text}")
+                    fallback_seeds.append(f"{alt_scope}|{orig_text}")
+                if cur_cwd:
+                    fallback_seeds.append(f"orig|{orig_text}")
+                for alt_seed in fallback_seeds:
+                    alt_id = hashlib.sha256(alt_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+                    if alt_id == pin_id:
+                        continue
+                    pinned = self._native_cp_pins.get(alt_id)
+                    if pinned:
+                        break
             if pinned:
                 target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
                 return True
@@ -763,6 +808,7 @@ class MitmPipeline:
                 return False
 
             self._native_cp_pins[pin_id] = block
+            self._native_cp_pins[text_pin_id] = block
             self._save_native_cp_pins()
             if fallback_key and matched_key == fallback_key:
                 self._last_native_cp_mem_key = None
@@ -2904,12 +2950,17 @@ class MitmPipeline:
             else ""
         )
         if fb_sid and session_pin_key:
+            prev_mapped = self._pin_to_fb_sid.get(session_pin_key)
             self._pin_to_fb_sid.pop(session_pin_key, None)
             self._pin_to_fb_sid[session_pin_key] = fb_sid
             if len(self._pin_to_fb_sid) > 128:
                 self._pin_to_fb_sid.popitem(last=False)
+            if prev_mapped != fb_sid:
+                self._save_pin_to_fb_sid()
         elif not fb_sid and session_pin_key:
             fb_sid = self._pin_to_fb_sid.get(session_pin_key, "")
+            if not fb_sid and session_pin_key.startswith("conv:"):
+                fb_sid = session_pin_key[5:].strip()
         collab_session_id = fb_sid or session_id
         ctx_msg0_tag = ""
         if contents:

@@ -246,7 +246,7 @@ class PrefixRewriter:
         archive_tool_args_min_chars: int = 1500,
         archive_tool_args_keep_tail_msgs: int = 32,
         tail_store_path: Path | None = None,
-        tail_store_max_entries: int = 512,
+        tail_store_max_entries: int = 4096,
     ) -> None:
         self.store = store
         self.compact_store = compact_store
