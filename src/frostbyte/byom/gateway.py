@@ -383,6 +383,27 @@ def _append_byom_usage(
 ) -> None:
     try:
         mitm_dir.mkdir(parents=True, exist_ok=True)
+        pt = int(usage.get("prompt_tokens", 0)) if usage else 0
+        cached_tok = int(usage.get("cached_tokens", 0)) if usage else 0
+        cand_tok = int(usage.get("candidates_tokens", 0)) if usage else 0
+        thoughts_tok = int(usage.get("thoughts_tokens", 0)) if usage else 0
+        cache_create_tok = int(usage.get("cache_creation_tokens", 0)) if usage else 0
+        has_nonzero_usage = bool(
+            usage and (pt > 0 or cand_tok > 0 or cached_tok > 0 or thoughts_tok > 0 or cache_create_tok > 0)
+        )
+        is_provider_zero = bool(
+            usage
+            and not has_nonzero_usage
+            and status_code == 200
+            and (upstream_bytes > 0 or output_chars > 0)
+        )
+        if has_nonzero_usage:
+            usage_source = "provider_reported"
+        elif is_provider_zero:
+            usage_source = "provider_zero"
+        else:
+            usage_source = "unavailable"
+        need_est = not has_nonzero_usage
         rec: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "host": f"byom:{target.provider.id}",
@@ -418,17 +439,17 @@ def _append_byom_usage(
             "request_id": request_id,
             "attempt_id": attempt_id,
             "measurement_kind": "upstream_result",
-            "usage_source": "provider_reported" if usage else "unavailable",
+            "usage_source": usage_source,
             "upstream_req_bytes": upstream_bytes,
-            "estimated_prompt_tokens": max(1, upstream_bytes // 4) if upstream_bytes and not usage else None,
-            "estimated_output_tokens": max(1, output_chars // 4) if output_chars and not usage else None,
-            "cache_creation_tokens": int(usage.get("cache_creation_tokens", 0)),
-            "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-            "cached_tokens": int(usage.get("cached_tokens", 0)),
-            "candidates_tokens": int(usage.get("candidates_tokens", 0)),
-            "thoughts_tokens": int(usage.get("thoughts_tokens", 0)),
-            "output_tokens": int(usage.get("candidates_tokens", 0)),
-            "total_tokens": int(usage.get("prompt_tokens", 0)) + int(usage.get("candidates_tokens", 0)),
+            "estimated_prompt_tokens": max(1, upstream_bytes // 4) if upstream_bytes and need_est else None,
+            "estimated_output_tokens": max(1, output_chars // 4) if output_chars and need_est else None,
+            "cache_creation_tokens": cache_create_tok,
+            "prompt_tokens": pt,
+            "cached_tokens": cached_tok,
+            "candidates_tokens": cand_tok,
+            "thoughts_tokens": thoughts_tok,
+            "output_tokens": cand_tok,
+            "total_tokens": pt + cand_tok,
             "routing_reason": target.reason,
         }
         if error:

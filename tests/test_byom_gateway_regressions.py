@@ -65,12 +65,44 @@ def test_missing_usage_never_fabricated_as_provider_tokens(tmp_path):
     assert attempt["attempt_id"] == record["attempt_id"]
 
 
-def test_explicit_zero_usage_stays_provider_reported(tmp_path):
+def test_placeholder_zero_usage_marked_provider_zero_with_estimates(tmp_path):
     data = {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}], "usage": {"input_tokens": 0, "output_tokens": 0}}
     invoke(tmp_path, response=Response(json.dumps(data).encode()))
     record = json.loads((tmp_path / "usage.jsonl").read_text().splitlines()[-1])
-    assert record["usage_source"] == "provider_reported" and record["prompt_tokens"] == 0
-    assert record["estimated_prompt_tokens"] is None
+    assert record["usage_source"] == "provider_zero" and record["prompt_tokens"] == 0
+    assert record["estimated_prompt_tokens"] > 0 and record["estimated_output_tokens"] > 0
+
+
+def test_openai_chat_sse_all_zero_usage_marked_provider_zero(tmp_path):
+    events = [
+        {"id": "c1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hello world"}, "finish_reason": None}]},
+        {"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"id": "c1", "choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}},
+    ]
+    wire = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n"
+    invoke(tmp_path, dialect="openai-compatible", stream=True, response=Response(wire, "text/event-stream"))
+    record = json.loads((tmp_path / "usage.jsonl").read_text().splitlines()[-1])
+    assert record["status_code"] == 200
+    assert record["usage_source"] == "provider_zero"
+    assert record["prompt_tokens"] == 0 and record["cached_tokens"] == 0 and record["output_tokens"] == 0
+    assert record["estimated_prompt_tokens"] > 0 and record["estimated_output_tokens"] > 0
+
+
+def test_anthropic_sse_without_usage_marked_unavailable(tmp_path):
+    events = [
+        {"type": "message_start", "message": {"id": "m1", "role": "assistant"}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+    ]
+    wire = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
+    invoke(tmp_path, dialect="anthropic-messages", stream=True, response=Response(wire, "text/event-stream"))
+    record = json.loads((tmp_path / "usage.jsonl").read_text().splitlines()[-1])
+    assert record["status_code"] == 200
+    assert record["usage_source"] == "unavailable"
+    assert record["prompt_tokens"] == 0 and record["estimated_prompt_tokens"] > 0
 
 
 def test_single_target_open_circuit_never_calls_provider(tmp_path):

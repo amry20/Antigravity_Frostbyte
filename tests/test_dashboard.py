@@ -1567,6 +1567,118 @@ class TestDashboard(unittest.TestCase):
             self.assertIn("panel-cache-resilience", html)
             self.assertIn("/api/cache-resilience", html)
 
+    def test_zero_token_unreported_rows_do_not_corrupt_cache_metrics_or_resilience(self) -> None:
+        from frostbyte.config import Config
+        from frostbyte.dashboard import (
+            _collect_office_state,
+            build_cache_resilience_report,
+            collect_metrics,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            cfg = Config(data_dir=tpath / "data")
+            mitm_dir = tpath / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {
+                    "ts": "2026-12-27T16:00:00Z",
+                    "host": "cloudcode-pa.googleapis.com",
+                    "model": "gemini-4-neon",
+                    "session_id": "s_mix",
+                    "status_code": 200,
+                    "prompt_tokens": 100_000,
+                    "cached_tokens": 80_000,
+                    "candidates_tokens": 500,
+                    "output_tokens": 500,
+                },
+                {
+                    "ts": "2026-12-27T16:00:20Z",
+                    "host": "byom:Bariska",
+                    "model": "byom/Bariska/deepseek-v4-1-flash-uncensored",
+                    "session_id": "s_mix",
+                    "transport": "byom",
+                    "status_code": 200,
+                    "usage_source": "provider_zero",
+                    "upstream_req_bytes": 120_000,
+                    "estimated_prompt_tokens": 30_000,
+                    "estimated_output_tokens": 250,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "candidates_tokens": 0,
+                    "output_tokens": 0,
+                },
+                {
+                    "ts": "2026-12-27T16:00:35Z",
+                    "host": "byom:Bariska",
+                    "model": "byom/Bariska/deepseek-v4.1-flash",
+                    "session_id": "s_mix",
+                    "transport": "byom",
+                    "status_code": 502,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "candidates_tokens": 0,
+                    "output_tokens": 0,
+                },
+                {
+                    "ts": "2026-12-27T16:00:50Z",
+                    "host": "cloudcode-pa.googleapis.com",
+                    "model": "gemini-4-neon",
+                    "session_id": "s_mix",
+                    "status_code": 200,
+                    "prompt_tokens": 100_000,
+                    "cached_tokens": 90_000,
+                    "candidates_tokens": 700,
+                    "output_tokens": 700,
+                },
+                {
+                    "ts": "2026-12-27T16:01:05Z",
+                    "host": "byom:Bariska",
+                    "model": "byom/Bariska/deepseek-v4-1-flash-uncensored",
+                    "session_id": "byom:s2",
+                    "transport": "byom",
+                    "status_code": 200,
+                    "usage_source": "provider_zero",
+                    "upstream_req_bytes": 80_000,
+                    "estimated_prompt_tokens": 20_000,
+                    "estimated_output_tokens": 100,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "candidates_tokens": 0,
+                    "output_tokens": 0,
+                },
+            ]
+            usage_p = mitm_dir / "usage.jsonl"
+            usage_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            m = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            out_u = m["mitm"]["output_usage"]
+            # Cache hit % uses only real reported tokens: (80k + 90k) / (100k + 100k) = 85.0%
+            self.assertEqual(out_u["cache_hit_pct"], 85.0)
+            self.assertEqual(out_u["main"]["cache_hit_pct"], 85.0)
+            # avg_output_per_turn divides by 2 reported turns -> (500 + 700) // 2 = 600 (not diluted by 0/0/0 or 502)
+            self.assertEqual(out_u["reported_turns"], 2)
+            self.assertEqual(out_u["unreported_turns"], 2)
+            self.assertEqual(out_u["avg_output_per_turn"], 600)
+            self.assertEqual(out_u["main"]["avg_output_per_turn"], 600)
+            self.assertEqual(out_u["cache_drops"], 0)
+            recent_unrep = [r for r in out_u["recent"] if r.get("usage_unreported")]
+            self.assertEqual(len(recent_unrep), 2)
+            self.assertEqual(recent_unrep[0]["est_prompt_tokens"], 20_000)
+
+            # Cache resilience report skips 0/0/0 rows instead of flagging them as fake cache drops
+            rep = build_cache_resilience_report(usage_p, max_days=14)
+            self.assertEqual(rep["total_events"], 1)
+            self.assertEqual(rep["drops_by_day"], [])
+
+            # Live office telemetry preserves last reported cache_ratio instead of collapsing to 0.0
+            office = _collect_office_state(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            main_ide = office["agents"]["main_ide"]
+            self.assertTrue(main_ide["usage_unreported"])
+            self.assertEqual(main_ide["est_tokens_total"], 20_100)
+            self.assertEqual(main_ide["cache_ratio"], 0.9)
+            self.assertEqual(office["telemetry"]["cache_ratio"], 0.9)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -454,6 +454,7 @@ def iter_anthropic_sse_to_gemini(
     """Stream-translate Anthropic SSE events into Gemini SSE response chunks."""
     cache = replay_cache or default_replay_cache
     usage: dict[str, int] = {"prompt_tokens": 0, "candidates_tokens": 0, "cached_tokens": 0, "thoughts_tokens": 0}
+    saw_usage = False
     finish_reason = "STOP"
     blocks: dict[int, dict[str, Any]] = {}
     last_thinking = ""
@@ -474,6 +475,7 @@ def iter_anthropic_sse_to_gemini(
             u = _extract_anthropic_usage(msg.get("usage"))
             if u:
                 usage.update(u)
+                saw_usage = True
         elif etype == "content_block_start":
             idx = int(ev.get("index", 0))
             cb = ev.get("content_block") or {}
@@ -521,6 +523,7 @@ def iter_anthropic_sse_to_gemini(
             u = ev.get("usage")
             if isinstance(u, dict) and u.get("output_tokens") is not None:
                 usage["candidates_tokens"] = int(u["output_tokens"])
+                saw_usage = True
         elif etype == "message_stop":
             terminal = True
             break
@@ -529,9 +532,10 @@ def iter_anthropic_sse_to_gemini(
         raise UpstreamProtocolError("Anthropic stream ended without complete terminal events")
     if pending_tools and finish_reason != "STOP":
         raise UpstreamProtocolError("Anthropic tool call response incomplete")
+    final_usage = usage if saw_usage else {}
     yield make_gemini_chunk(
         parts=pending_tools or [{"text": ""}],
         finish_reason=finish_reason,
-        usage=usage,
+        usage=final_usage or None,
         model_version=model_version,
-    ), usage
+    ), final_usage

@@ -320,6 +320,35 @@ def _detect_active_fat_sessions(
     return fat
 
 
+def _is_usage_unreported(ev: dict[str, Any], pt: int, out_tok: int, status_code: int) -> bool:
+    """Return True for successful turns whose upstream provider reported 0/0/0 or omitted usage."""
+    if status_code != 200 or pt > 0 or out_tok > 0:
+        return False
+    if ev.get("is_challenger") or str(ev.get("model") or "") == "frostbyte-web-relay":
+        return False
+    src = str(ev.get("usage_source") or "").strip().lower()
+    if src in ("unavailable", "provider_zero"):
+        return True
+    return bool(
+        ev.get("estimated_prompt_tokens")
+        or ev.get("upstream_req_bytes")
+        or ev.get("wire_req_bytes")
+        or ev.get("req_bytes")
+        or str(ev.get("transport") or "") == "byom"
+    )
+
+
+def _est_tokens_from_ev(ev: dict[str, Any]) -> tuple[int, int]:
+    """Return best-effort (estimated_prompt_tokens, estimated_output_tokens) for display only."""
+    est_pt = int(ev.get("estimated_prompt_tokens") or 0)
+    if est_pt <= 0:
+        req_b = int(ev.get("upstream_req_bytes") or ev.get("wire_req_bytes") or ev.get("req_bytes") or 0)
+        if req_b > 0:
+            est_pt = max(1, req_b // 4)
+    est_out = int(ev.get("estimated_output_tokens") or 0)
+    return est_pt, est_out
+
+
 def _empty_provider_bucket() -> dict[str, Any]:
     return {
         "requests": 0,
@@ -335,6 +364,8 @@ def _empty_provider_bucket() -> dict[str, Any]:
         "frozen_chars_saved": 0,
         "est_tokens_saved": 0,
         "turns": 0,
+        "reported_turns": 0,
+        "unreported_turns": 0,
         "main_turns": 0,
         "helper_turns": 0,
         "prompt_tokens": 0,
@@ -520,6 +551,8 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
     if state is None:
         state = {
             "u_turns": 0,
+            "u_reported_turns": 0,
+            "unreported_turns": 0,
             "u_prompt": 0,
             "u_cached": 0,
             "u_uncached": 0,
@@ -530,6 +563,7 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             "u_shaped": 0,
             "compacted_turns": 0,
             "m_turns": 0,
+            "m_reported_turns": 0,
             "m_prompt": 0,
             "m_cached": 0,
             "m_uncached": 0,
@@ -697,6 +731,14 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
         )
         pb = by_prov[prov]
         pb["turns"] += 1
+        has_reported_usage = (status_code == 200) and (pt > 0 or out_tok > 0)
+        usage_unreported = _is_usage_unreported(ev, pt, out_tok, status_code)
+        if has_reported_usage:
+            state["u_reported_turns"] += 1
+            pb["reported_turns"] += 1
+        if usage_unreported:
+            state["unreported_turns"] += 1
+            pb["unreported_turns"] += 1
         pb["prompt_tokens"] += pt
         pb["cached_tokens"] += ct
         pb["uncached_tokens"] += uncached
@@ -720,6 +762,8 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             pb["helper_turns"] += 1
         else:
             state["m_turns"] += 1
+            if has_reported_usage:
+                state["m_reported_turns"] += 1
             pb["main_turns"] += 1
             pb["main_prompt_tokens"] += pt
             pb["main_cached_tokens"] += ct
@@ -730,32 +774,38 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             state["m_candidates"] += cand
             state["m_thoughts"] += th
             state["m_output"] += out_tok
-            if cb > 0:
-                prev_main_cb_by_sess[sess_id] = cb
-            if baseline_reset or ttl_expired or (cache_drop and not is_upstream_drop):
-                prev_main_cached_by_sess[sess_id] = ct
-                prev_main_peak_cached_by_sess[sess_id] = ct
-            elif cache_drop and is_upstream_drop:
-                if ct > 0:
+            # Only advance session cache baseline/timestamps on successful turns with reported prompt tokens;
+            # 0/0/0 (unreported usage) or HTTP error rows must never reset cached baselines or idle clocks.
+            if status_code == 200 and pt > 0:
+                if cb > 0:
+                    prev_main_cb_by_sess[sess_id] = cb
+                if baseline_reset or ttl_expired or (cache_drop and not is_upstream_drop):
                     prev_main_cached_by_sess[sess_id] = ct
-            else:
-                prev_main_cached_by_sess[sess_id] = ct
-                prev_main_peak_cached_by_sess[sess_id] = max(prev_main_peak_cached, ct)
-            if pt > 0:
+                    prev_main_peak_cached_by_sess[sess_id] = ct
+                elif cache_drop and is_upstream_drop:
+                    if ct > 0:
+                        prev_main_cached_by_sess[sess_id] = ct
+                else:
+                    prev_main_cached_by_sess[sess_id] = ct
+                    prev_main_peak_cached_by_sess[sess_id] = max(prev_main_peak_cached, ct)
                 pts_q = seen_main_pts_by_sess.get(sess_id)
                 if pts_q is None:
                     pts_q = deque(maxlen=16)
                     seen_main_pts_by_sess[sess_id] = pts_q
                 if not pts_q or pts_q[-1] != pt:
                     pts_q.append(pt)
-            if ev_ts is not None:
-                prev_main_ts_by_sess[sess_id] = ev_ts
+                if ev_ts is not None:
+                    prev_main_ts_by_sess[sess_id] = ev_ts
 
         if idx >= recent_start:
+            est_pt, est_out = _est_tokens_from_ev(ev) if usage_unreported else (0, 0)
             recent_q.append({
                 **ev,
                 "provider": prov,
                 "uncached_tokens": uncached,
+                "usage_unreported": usage_unreported,
+                "est_prompt_tokens": est_pt if usage_unreported else None,
+                "est_output_tokens": est_out if (usage_unreported and est_out > 0) else None,
                 "is_helper": helper,
                 "is_checkpoint": is_checkpoint,
                 "cache_drop": cache_drop,
@@ -828,6 +878,8 @@ def collect_metrics(
 
     usage_agg = _collect_usage_agg(m_dir / "usage.jsonl")
     u_turns = usage_agg["u_turns"]
+    u_reported_turns = usage_agg["u_reported_turns"]
+    unreported_turns = usage_agg["unreported_turns"]
     u_prompt = usage_agg["u_prompt"]
     u_cached = usage_agg["u_cached"]
     u_uncached = usage_agg["u_uncached"]
@@ -838,6 +890,7 @@ def collect_metrics(
     u_shaped = usage_agg["u_shaped"]
     compacted_turns = usage_agg["compacted_turns"]
     m_turns = usage_agg["m_turns"]
+    m_reported_turns = usage_agg["m_reported_turns"]
     m_prompt = usage_agg["m_prompt"]
     m_cached = usage_agg["m_cached"]
     m_uncached = usage_agg["m_uncached"]
@@ -864,6 +917,8 @@ def collect_metrics(
         merged_b = dict(mb)
         for fld in (
             "turns",
+            "reported_turns",
+            "unreported_turns",
             "main_turns",
             "helper_turns",
             "prompt_tokens",
@@ -989,6 +1044,8 @@ def collect_metrics(
             },
             "output_usage": {
                 "turns": u_turns,
+                "reported_turns": u_reported_turns,
+                "unreported_turns": unreported_turns,
                 "prompt_tokens": u_prompt,
                 "cached_tokens": u_cached,
                 "uncached_tokens": u_uncached,
@@ -996,8 +1053,8 @@ def collect_metrics(
                 "thoughts_tokens": u_thoughts,
                 "output_tokens": u_output,
                 "total_tokens": u_total,
-                "avg_output_per_turn": (u_output // u_turns) if u_turns else 0,
-                "avg_thoughts_per_turn": (u_thoughts // u_turns) if u_turns else 0,
+                "avg_output_per_turn": (u_output // u_reported_turns) if u_reported_turns else 0,
+                "avg_thoughts_per_turn": (u_thoughts // u_reported_turns) if u_reported_turns else 0,
                 "thoughts_share_pct": round((u_thoughts / u_output) * 100.0, 1) if u_output > 0 else 0.0,
                 "cache_hit_pct": round((u_cached / u_prompt) * 100.0, 1) if u_prompt > 0 else 0.0,
                 "budget_shaped_turns": u_shaped,
@@ -1016,13 +1073,14 @@ def collect_metrics(
                 ),
                 "main": {
                     "turns": m_turns,
+                    "reported_turns": m_reported_turns,
                     "prompt_tokens": m_prompt,
                     "cached_tokens": m_cached,
                     "uncached_tokens": m_uncached,
                     "candidates_tokens": m_candidates,
                     "thoughts_tokens": m_thoughts,
                     "output_tokens": m_output,
-                    "avg_output_per_turn": (m_output // m_turns) if m_turns else 0,
+                    "avg_output_per_turn": (m_output // m_reported_turns) if m_reported_turns else 0,
                     "thoughts_share_pct": round((m_thoughts / m_output) * 100.0, 1) if m_output > 0 else 0.0,
                     "cache_hit_pct": round((m_cached / m_prompt) * 100.0, 1) if m_prompt > 0 else 0.0,
                 },
@@ -1135,6 +1193,8 @@ def build_cache_resilience_report(
                 if not sid or ts is None:
                     continue
                 pt = int(ev.get("prompt_tokens") or 0)
+                if pt <= 0:
+                    continue
                 ct = int(ev.get("cached_tokens") or 0)
                 model = str(ev.get("model") or "unknown").strip() or "unknown"
                 reason = str(ev.get("cache_drop_reason") or "").strip()
@@ -1317,6 +1377,7 @@ def _collect_office_state(
         except Exception:
             continue
     latest_main_turn: dict[str, Any] = {}
+    latest_reported_main_turn: dict[str, Any] = {}
     latest_helper_turn: dict[str, Any] = {}
     for ev in reversed(usage_tail):
         t_kind = str(ev.get("turn_kind") or "")
@@ -1333,9 +1394,12 @@ def _collect_office_state(
         )
         if not latest_helper_turn and is_hlp:
             latest_helper_turn = ev
-        if not latest_main_turn and not is_hlp and t_kind != "checkpoint":
-            latest_main_turn = ev
-        if latest_main_turn and latest_helper_turn:
+        if not is_hlp and t_kind != "checkpoint":
+            if not latest_main_turn:
+                latest_main_turn = ev
+            if not latest_reported_main_turn and int(ev.get("status_code") if ev.get("status_code") is not None else 200) == 200 and int(ev.get("prompt_tokens") or 0) > 0:
+                latest_reported_main_turn = ev
+        if latest_main_turn and latest_reported_main_turn and latest_helper_turn:
             break
 
     now = time.time()
@@ -1361,8 +1425,19 @@ def _collect_office_state(
     main_prompt_tok = int(latest_main_turn.get("prompt_tokens") or 0)
     main_cached_tok = int(latest_main_turn.get("cached_tokens") or 0)
     main_out_tok = int(latest_main_turn.get("output_tokens") or latest_main_turn.get("candidates_tokens") or 0)
+    main_status = int(latest_main_turn.get("status_code") if latest_main_turn.get("status_code") is not None else 200)
+    main_usage_unreported = _is_usage_unreported(latest_main_turn, main_prompt_tok, main_out_tok, main_status)
+    main_est_pt, main_est_out = _est_tokens_from_ev(latest_main_turn) if main_usage_unreported else (0, 0)
     main_tokens = main_prompt_tok + main_out_tok
-    main_cache_ratio = round(main_cached_tok / main_prompt_tok, 3) if main_prompt_tok > 0 else 0.0
+    main_est_tokens = (main_est_pt + main_est_out) if main_usage_unreported else 0
+    if main_prompt_tok > 0:
+        main_cache_ratio: float | None = round(main_cached_tok / main_prompt_tok, 3)
+    elif latest_reported_main_turn:
+        rep_pt = int(latest_reported_main_turn.get("prompt_tokens") or 0)
+        rep_ct = int(latest_reported_main_turn.get("cached_tokens") or 0)
+        main_cache_ratio = round(rep_ct / rep_pt, 3) if rep_pt > 0 else None
+    else:
+        main_cache_ratio = None
     main_elapsed_ms = int(latest_main_turn.get("elapsed_ms") or 0)
     main_turn_ts = _ts_epoch(str(latest_main_turn.get("ts") or "")) if latest_main_turn.get("ts") else 0.0
     main_turn_age = max(0.0, now - main_turn_ts) if main_turn_ts else 9999.0
@@ -1593,6 +1668,8 @@ def _collect_office_state(
                 "model": main_model,
                 "provider": main_provider,
                 "tokens_total": main_tokens,
+                "est_tokens_total": main_est_tokens,
+                "usage_unreported": main_usage_unreported,
                 "cache_ratio": main_cache_ratio,
                 "elapsed_ms": main_elapsed_ms,
                 "active_files": mod_files[:8],

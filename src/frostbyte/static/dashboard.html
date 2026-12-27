@@ -4637,7 +4637,7 @@ function renderOutputUsage(d) {
   let stat = useAll ? outU : mainU;
   if (usageProviderFilter !== 'all' && byProv[usageProviderFilter]) {
     const pb = byProv[usageProviderFilter];
-    const pTurns = Number(pb.turns || 0);
+    const pTurns = Number(pb.reported_turns || pb.turns || 0);
     const pOut = Number(pb.output_tokens || 0);
     const pTh = Number(pb.thoughts_tokens || 0);
     stat = {
@@ -4667,8 +4667,10 @@ function renderOutputUsage(d) {
     : '';
   const subLock = (d && d.subagent_lock) || {};
   const subDenied = Number(subLock.denied_count || 0);
+  const unreportedTurns = Number(outU.unreported_turns || 0);
   document.getElementById('usage-count').textContent =
     `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper` +
+    (unreportedTurns > 0 ? ` · ${fmtNum(unreportedTurns)} no-usage` : '') +
     (wrTurns > 0 ? ` · ${fmtNum(wrTurns)} challenger` : '') +
     ` · ${usageProviderFilter} · ${usageScopeFilter}` +
     (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts${dropBreakdown}` : '') +
@@ -4727,6 +4729,12 @@ function renderOutputUsage(d) {
         }
       }
       if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
+      const stCode = r.status_code != null ? Number(r.status_code) : 200;
+      if (stCode === 0 || stCode >= 400) {
+        turnPill += ` <span class="pill red" title="${esc(r.error || 'Upstream error')}">HTTP ${esc(stCode || 'ERR')}</span>`;
+      } else if (r.usage_unreported) {
+        turnPill += ' <span class="pill muted" title="Provider reported 0/0/0 or omitted token usage; excluded from cache-hit %">no usage</span>';
+      }
     }
     const provPill = rProv === 'challenger'
       ? '<span class="pill purple" style="padding:1px 5px;font-size:10px;margin-right:4px;">challenger</span>'
@@ -4741,12 +4749,29 @@ function renderOutputUsage(d) {
       if (eff) mdl = `${mdl} [${eff}]`;
     }
     const mdlTitle = isWr && r.prompt_preview ? `${mdl} · ${r.prompt_preview}` : mdl;
+    const stCode = r.status_code != null ? Number(r.status_code) : 200;
+    const isErrZero = !isWr && (stCode === 0 || stCode >= 400) && Number(r.prompt_tokens || 0) === 0;
+    const isUnrep = !isWr && Boolean(r.usage_unreported);
+    const estPt = Number(r.est_prompt_tokens || r.estimated_prompt_tokens || 0);
+    const estOut = Number(r.est_output_tokens || r.estimated_output_tokens || 0);
     const promptCell = isWr
       ? `${fmtNum(r.prompt_chars || 0)} <span class="muted">chars (web)</span>`
-      : `<span class="bytes-flow">${fmtNum(r.prompt_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.cached_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.uncached_tokens)}</span>`;
+      : (isErrZero
+        ? '<span class="muted">&mdash;</span>'
+        : (isUnrep
+          ? (estPt > 0
+            ? `<span class="muted" title="Estimated from request size; provider did not report usage (excluded from cache-hit %)">~${fmtNum(estPt)} est (usage n/a)</span>`
+            : '<span class="muted" title="Provider did not report usage (excluded from cache-hit %)">usage n/a</span>')
+          : `<span class="bytes-flow">${fmtNum(r.prompt_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.cached_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.uncached_tokens)}</span>`));
     const outCell = isWr
       ? `${fmtNum(r.output_chars || 0)} <span class="muted">chars</span>`
-      : `${fmtNum(r.output_tokens)} <span class="muted">(${fmtNum(r.candidates_tokens)}+${fmtNum(r.thoughts_tokens)})</span>`;
+      : (isErrZero
+        ? '<span class="muted">&mdash;</span>'
+        : (isUnrep
+          ? (estOut > 0
+            ? `<span class="muted" title="Estimated from output chars">~${fmtNum(estOut)} est</span>`
+            : '<span class="muted">n/a</span>')
+          : `${fmtNum(r.output_tokens)} <span class="muted">(${fmtNum(r.candidates_tokens)}+${fmtNum(r.thoughts_tokens)})</span>`));
     return `<tr>
       <td class="mono">${esc(shortTime(r.ts))}</td>
       <td>${turnPill}</td>
@@ -7048,9 +7073,14 @@ function _applyOffice3dState(d) {
     if (detEl) detEl.textContent = detail || info.bubble || '';
   };
   setCard('boss', b, b.prompt_age_s != null ? `${b.bubble} (${b.prompt_age_s}s ago)` : b.bubble);
+  const mTokSummary = m.tokens_total
+    ? `${m.tokens_total} tok${m.cache_ratio != null ? ` (${Math.round(m.cache_ratio * 100)}% cached)` : ''}`
+    : (m.usage_unreported && m.est_tokens_total
+      ? `~${m.est_tokens_total} est tok (usage n/a)`
+      : '');
   const mExtra = [
     m.bubble,
-    m.tokens_total ? `${m.tokens_total} tok (${Math.round((m.cache_ratio || 0) * 100)}% cached)` : '',
+    mTokSummary,
     (m.active_files || []).length ? `Files: ${m.active_files.join(', ')}` : '',
   ].filter(Boolean).join(' · ');
   setCard('main_ide', m, mExtra);
