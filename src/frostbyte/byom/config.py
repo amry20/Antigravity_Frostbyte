@@ -101,6 +101,106 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "default_context_window": 200000,
         "default_max_tokens": 65536,
     },
+    "vllm": {
+        "id": "vllm",
+        "name": "vLLM (Local)",
+        "dialect": "openai-compatible",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "api_key_optional": True,
+        "local": True,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
+    "llamacpp": {
+        "id": "llamacpp",
+        "name": "llama.cpp Server (Local)",
+        "dialect": "openai-compatible",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "api_key_optional": True,
+        "local": True,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
+    "litellm": {
+        "id": "litellm",
+        "name": "LiteLLM Proxy (Local)",
+        "dialect": "openai-compatible",
+        "base_url": "http://127.0.0.1:4000/v1",
+        "api_key_optional": True,
+        "local": True,
+        "default_context_window": 200000,
+        "default_max_tokens": 32768,
+    },
+    "together": {
+        "id": "together",
+        "name": "Together AI",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.together.xyz/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
+    "fireworks": {
+        "id": "fireworks",
+        "name": "Fireworks AI",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.fireworks.ai/inference/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
+    "mistral": {
+        "id": "mistral",
+        "name": "Mistral AI",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.mistral.ai/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 128000,
+        "default_max_tokens": 16384,
+    },
+    "xai": {
+        "id": "xai",
+        "name": "xAI (Grok)",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.x.ai/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 256000,
+        "default_max_tokens": 32768,
+    },
+    "zhipu": {
+        "id": "zhipu",
+        "name": "Z.ai / Zhipu GLM",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.z.ai/api/paas/v4",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 200000,
+        "default_max_tokens": 16384,
+    },
+    "moonshot": {
+        "id": "moonshot",
+        "name": "Moonshot / Kimi",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.moonshot.ai/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 256000,
+        "default_max_tokens": 16384,
+    },
+    "qwen": {
+        "id": "qwen",
+        "name": "Qwen / DashScope",
+        "dialect": "openai-compatible",
+        "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
 }
 
 
@@ -179,6 +279,40 @@ def is_official_anthropic_url(base_url: str) -> bool:
     return host == "api.anthropic.com" or host.endswith(".anthropic.com")
 
 
+def validate_proxy_url(url: str) -> str:
+    """Validate optional outbound HTTP/HTTPS proxy URL (empty string disables)."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+        raise ValueError("Invalid control character or backslash in proxy_url")
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").strip().lower()
+    if scheme not in {"http", "https"} or not hostname:
+        raise ValueError(f"proxy_url must use http:// or https:// with a valid host (got {url!r})")
+    _ = parsed.port
+    try:
+        ip = ipaddress.ip_address(hostname)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError(f"Blocked link-local/metadata IP in proxy_url: {url!r}")
+    except ValueError as exc:
+        if "Blocked link-local" in str(exc):
+            raise
+    return raw
+
+
+def _mask_proxy_url(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.username is not None or parsed.password is not None:
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://{MASKED_SECRET}@{host}{port}{parsed.path}"
+    return url
+
+
 @dataclass
 class BYOMModelConfig:
     id: str
@@ -195,6 +329,8 @@ class BYOMModelConfig:
     supports_video: bool = False
     roles: list[str] = field(default_factory=list)  # e.g. ["orchestrator", "executor"]
     preserve_reasoning: bool = False
+    system_prompt: str = ""
+    compaction_effort: str = ""
 
     def display_name(self) -> str:
         return (self.name or "").strip() or self.id
@@ -204,7 +340,7 @@ class BYOMModelConfig:
         return raw.lower().replace(" ", "-")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "alias": self.alias,
@@ -220,6 +356,11 @@ class BYOMModelConfig:
             "roles": list(self.roles),
             "preserve_reasoning": self.preserve_reasoning,
         }
+        if self.system_prompt:
+            out["system_prompt"] = self.system_prompt
+        if self.compaction_effort:
+            out["compaction_effort"] = self.compaction_effort
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "BYOMModelConfig":
@@ -238,6 +379,8 @@ class BYOMModelConfig:
             supports_video=bool(raw.get("supports_video", False)),
             roles=[str(x).strip().lower() for x in (raw.get("roles") or []) if str(x).strip()],
             preserve_reasoning=bool(raw.get("preserve_reasoning", False)),
+            system_prompt=str(raw.get("system_prompt") or "").strip(),
+            compaction_effort=str(raw.get("compaction_effort") or "").strip().lower(),
         )
 
 
@@ -310,13 +453,31 @@ class BYOMProviderConfig:
         )
 
 
+def _parse_fallback_status_rules(raw: Any) -> list[int | str]:
+    out: list[int | str] = []
+    for item in (raw or []):
+        s = str(item).strip().lower()
+        if not s:
+            continue
+        if s in {"4xx", "5xx", "any"}:
+            out.append(s)
+        elif s.isdigit():
+            code = int(s)
+            if 100 <= code <= 599:
+                out.append(code)
+    return out
+
+
 @dataclass
 class BYOMRoutingConfig:
     background_model: str = ""
     multimodal_model: str = ""
     multimodal_auto_route: bool = False
+    default_model: str = ""
+    tier_map: dict[str, str] = field(default_factory=dict)
+    compaction_effort: str = ""
     fallback_order: list[str] = field(default_factory=list)
-    fallback_on_statuses: list[int] = field(default_factory=list)
+    fallback_on_statuses: list[int | str] = field(default_factory=list)
     subagent_routing_enabled: bool = False
     subagent_routes: dict[str, str] = field(default_factory=dict)
     prompt_cache_control: bool = True
@@ -328,8 +489,11 @@ class BYOMRoutingConfig:
             "background_model": self.background_model,
             "multimodal_model": self.multimodal_model,
             "multimodal_auto_route": self.multimodal_auto_route,
+            "default_model": self.default_model,
+            "tier_map": dict(self.tier_map),
+            "compaction_effort": self.compaction_effort,
             "fallback_order": list(self.fallback_order),
-            "fallback_on_statuses": [int(s) for s in self.fallback_on_statuses],
+            "fallback_on_statuses": [s if isinstance(s, str) else int(s) for s in self.fallback_on_statuses],
             "subagent_routing_enabled": self.subagent_routing_enabled,
             "subagent_routes": dict(self.subagent_routes),
             "prompt_cache_control": self.prompt_cache_control,
@@ -343,12 +507,17 @@ class BYOMRoutingConfig:
             return cls()
         sub_raw = raw.get("subagent_routes")
         sub_routes = {str(k).strip().lower(): str(v).strip() for k, v in sub_raw.items() if str(v).strip()} if isinstance(sub_raw, dict) else {}
+        tier_raw = raw.get("tier_map")
+        tier_map = {str(k).strip().lower(): str(v).strip() for k, v in tier_raw.items() if str(v).strip()} if isinstance(tier_raw, dict) else {}
         return cls(
             background_model=str(raw.get("background_model") or "").strip(),
             multimodal_model=str(raw.get("multimodal_model") or "").strip(),
             multimodal_auto_route=bool(raw.get("multimodal_auto_route", False)),
+            default_model=str(raw.get("default_model") or "").strip(),
+            tier_map=tier_map,
+            compaction_effort=str(raw.get("compaction_effort") or "").strip().lower(),
             fallback_order=[str(x).strip() for x in (raw.get("fallback_order") or []) if str(x).strip()],
-            fallback_on_statuses=[int(s) for s in (raw.get("fallback_on_statuses") or []) if str(s).isdigit()],
+            fallback_on_statuses=_parse_fallback_status_rules(raw.get("fallback_on_statuses")),
             subagent_routing_enabled=bool(raw.get("subagent_routing_enabled", False)),
             subagent_routes=sub_routes,
             prompt_cache_control=bool(raw.get("prompt_cache_control", True)),
@@ -363,6 +532,7 @@ class BYOMConfig:
     host: str = "127.0.0.1"
     port: int = 8788
     unlock_orchestrator: bool = False
+    proxy_url: str = ""
     providers: list[BYOMProviderConfig] = field(default_factory=list)
     routing: BYOMRoutingConfig = field(default_factory=BYOMRoutingConfig)
 
@@ -372,7 +542,7 @@ class BYOMConfig:
         return any(p.enabled and any(m.enabled for m in p.models) for p in self.providers)
 
     def to_dict(self, *, mask_secrets: bool = False) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "enabled": self.enabled,
             "host": self.host,
             "port": int(self.port),
@@ -380,6 +550,9 @@ class BYOMConfig:
             "providers": [p.to_dict(mask_secrets=mask_secrets) for p in self.providers],
             "routing": self.routing.to_dict(),
         }
+        if self.proxy_url:
+            out["proxy_url"] = _mask_proxy_url(self.proxy_url) if mask_secrets else self.proxy_url
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "BYOMConfig":
@@ -393,6 +566,12 @@ class BYOMConfig:
         port = int(raw.get("port") or 8788)
         if port < 1024 or port > 65535:
             port = 8788
+        proxy_url = str(raw.get("proxy_url") or "").strip()
+        if proxy_url:
+            try:
+                proxy_url = validate_proxy_url(proxy_url)
+            except ValueError:
+                proxy_url = ""
         providers = [
             BYOMProviderConfig.from_dict(p)
             for p in (raw.get("providers") or [])
@@ -403,6 +582,7 @@ class BYOMConfig:
             host=host,
             port=port,
             unlock_orchestrator=bool(raw.get("unlock_orchestrator", False)),
+            proxy_url=proxy_url,
             providers=providers,
             routing=BYOMRoutingConfig.from_dict(raw.get("routing") or {}),
         )
@@ -428,6 +608,8 @@ def load_byom_config(mitm_dir: Path | None = None) -> BYOMConfig:
 
 def save_byom_config(cfg: BYOMConfig, mitm_dir: Path | None = None) -> Path:
     validate_bind_host(cfg.host)
+    if cfg.proxy_url:
+        validate_proxy_url(cfg.proxy_url)
     for provider in cfg.providers:
         if is_chatgpt_codex_provider(provider):
             validate_codex_base_url(provider.base_url)

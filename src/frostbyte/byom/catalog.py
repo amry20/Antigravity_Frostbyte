@@ -13,6 +13,7 @@ Mirrors agy-byom's ``internal/server/cloudcode.go`` wire schema:
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 from urllib.parse import quote
@@ -26,6 +27,142 @@ BYOM_SLOT_LOW_END = 399
 BYOM_SLOT_HIGH_START = 738
 BYOM_SLOT_HIGH_END = 1650
 HOST_OUTPUT_RESERVE = 40000
+CASCADE_CHECKPOINTER_KEY = "CASCADE_USE_EXPERIMENT_CHECKPOINTER"
+
+# Offline self-contained SVG badge icons per model family (zero network requests).
+_MODEL_ICON_SPECS: dict[str, tuple[str, str]] = {
+    "openai": ("#10A37F", "OA"),
+    "anthropic": ("#D97757", "CL"),
+    "google": ("#4285F4", "GM"),
+    "deepseek": ("#4D6BFE", "DS"),
+    "qwen": ("#615CED", "QW"),
+    "meta": ("#0668E1", "LL"),
+    "mistral": ("#FF7000", "MS"),
+    "xai": ("#111827", "GK"),
+    "zai": ("#2563EB", "GL"),
+    "kimi": ("#0EA5E9", "KM"),
+    "minimax": ("#EC4899", "MM"),
+    "nvidia": ("#76B900", "NV"),
+    "cohere": ("#39594D", "CO"),
+    "perplexity": ("#20808D", "PX"),
+    "byom": ("#38BDF8", "BY"),
+}
+
+
+def _make_svg_data_uri(bg: str, label: str) -> str:
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">'
+        f'<rect width="24" height="24" rx="6" fill="{bg}"/>'
+        f'<text x="12" y="16" text-anchor="middle" font-family="system-ui,sans-serif" '
+        f'font-size="9.5" font-weight="700" fill="#FFFFFF">{label}</text></svg>'
+    )
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
+_MODEL_ICON_URIS: dict[str, str] = {
+    slug: _make_svg_data_uri(bg, label) for slug, (bg, label) in _MODEL_ICON_SPECS.items()
+}
+
+
+def _has_word_or_prefix(text: str, needle: str) -> bool:
+    idx = 0
+    while True:
+        pos = text.find(needle, idx)
+        if pos < 0:
+            return False
+        if pos == 0 or not text[pos - 1].isalnum():
+            return True
+        idx = pos + 1
+
+
+def resolve_model_icon_slug(provider: BYOMProviderConfig, model: BYOMModelConfig) -> str:
+    """Infer model brand icon slug; model identity takes precedence over provider."""
+    for candidate in (model.id, model.alias, model.name):
+        s = (candidate or "").strip().lower()
+        if not s:
+            continue
+        base = s.rsplit("/", 1)[-1]
+        if _has_word_or_prefix(base, "claude") or "anthropic/" in s:
+            return "anthropic"
+        if _has_word_or_prefix(base, "gemini") or _has_word_or_prefix(base, "gemma") or "google/" in s:
+            return "google"
+        if _has_word_or_prefix(base, "deepseek") or "deepseek/" in s:
+            return "deepseek"
+        if any(_has_word_or_prefix(base, k) for k in ("qwen", "qwq", "qvq")) or "qwen/" in s:
+            return "qwen"
+        if any(_has_word_or_prefix(base, k) for k in ("glm", "chatglm")) or "zhipu" in s or "z-ai/" in s:
+            return "zai"
+        if any(_has_word_or_prefix(base, k) for k in ("kimi", "moonshot")):
+            return "kimi"
+        if (
+            any(_has_word_or_prefix(base, k) for k in ("gpt", "chatgpt", "codex"))
+            or any(base == p or base.startswith((f"{p}-", f"{p}_", f"{p}.")) for p in ("o1", "o3", "o4"))
+            or "openai/" in s
+        ):
+            return "openai"
+        if _has_word_or_prefix(base, "llama") or "meta-llama/" in s or "meta/" in s:
+            return "meta"
+        if any(_has_word_or_prefix(base, k) for k in ("mistral", "mixtral", "codestral", "devstral", "pixtral", "ministral")):
+            return "mistral"
+        if _has_word_or_prefix(base, "grok") or "x-ai/" in s or "xai/" in s:
+            return "xai"
+        if any(_has_word_or_prefix(base, k) for k in ("minimax", "abab")):
+            return "minimax"
+        if _has_word_or_prefix(base, "nemotron") or "nvidia/" in s:
+            return "nvidia"
+        if any(_has_word_or_prefix(base, k) for k in ("command", "cohere")) or "cohere/" in s:
+            return "cohere"
+        if any(_has_word_or_prefix(base, k) for k in ("sonar", "perplexity")) or "perplexity/" in s:
+            return "perplexity"
+
+    pid = (provider.id or "").strip().lower()
+    if pid in _MODEL_ICON_URIS:
+        return pid
+    if pid == "chatgpt":
+        return "openai"
+    if pid in {"zhipu", "zai"}:
+        return "zai"
+    if pid == "moonshot":
+        return "kimi"
+    return "byom"
+
+
+def model_icon_details(provider: BYOMProviderConfig, model: BYOMModelConfig) -> dict[str, str]:
+    slug = resolve_model_icon_slug(provider, model)
+    return {"uri": _MODEL_ICON_URIS.get(slug, _MODEL_ICON_URIS["byom"])}
+
+
+def _build_model_experiments(
+    *,
+    slot: str,
+    max_tok: int,
+    max_out: int,
+    native_checkpoint_max_tokens: int = 0,
+) -> dict[str, Any]:
+    """Build cache-safe checkpointer experiment config aligned with FrostByte's threshold."""
+    # Never trigger premature IDE compaction below FrostByte's configured threshold
+    # when the model's context window accommodates it.
+    if native_checkpoint_max_tokens > 0:
+        token_limit = min(max_tok, max(8192, native_checkpoint_max_tokens))
+    else:
+        token_limit = max_tok
+    token_threshold = min(token_limit - 1, max(4096, token_limit // 2)) if token_limit > 1 else 1
+    cp_max_out = min(32768, max_out, max(256, max_tok // 2))
+    cfg = {
+        "maxTokenLimit": token_limit,
+        "tokenThreshold": token_threshold,
+        "maxOutputTokens": cp_max_out,
+        "checkpointModel": slot,
+        "useLastPlannerModel": True,
+        "useModelReportedTokenCount": True,
+    }
+    return {
+        "experiments": {
+            CASCADE_CHECKPOINTER_KEY: {
+                "jsonValue": json.dumps(cfg, ensure_ascii=False, separators=(",", ":")),
+            }
+        }
+    }
 
 _THINKING_SPECS: list[tuple[str, str, int]] = [
     ("low", "Low", 1),
@@ -85,11 +222,13 @@ def _build_catalog_entry(
     *,
     slot: str,
     model_url: str,
+    provider: BYOMProviderConfig,
     model: BYOMModelConfig,
     cfg: BYOMConfig,
     display_name: str,
     thinking_level: int,
     quota_info: dict[str, Any] | None = None,
+    native_checkpoint_max_tokens: int = 0,
 ) -> dict[str, Any]:
     supports_img = model.supports_images or cfg.routing.multimodal_auto_route
     supports_vid = model.supports_video or cfg.routing.multimodal_auto_route
@@ -125,6 +264,13 @@ def _build_catalog_entry(
         "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
         "modelProvider": "MODEL_PROVIDER_GOOGLE",
         "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
+        "iconDetails": model_icon_details(provider, model),
+        "modelExperiments": _build_model_experiments(
+            slot=slot,
+            max_tok=ctx,
+            max_out=max_out,
+            native_checkpoint_max_tokens=native_checkpoint_max_tokens,
+        ),
         "quotaInfo": dict(quota_info) if quota_info else {"remainingFraction": 1.0},
     }
     if model.reasoning:
@@ -182,6 +328,7 @@ def inject_byom_models_into_catalog(
     cfg: BYOMConfig,
     *,
     chatgpt_quota: dict[str, Any] | None = None,
+    native_checkpoint_max_tokens: int = 0,
 ) -> int:
     """Inject enabled, non-hidden BYOM models into ``fetchAvailableModels`` JSON in place.
 
@@ -251,11 +398,13 @@ def inject_byom_models_into_catalog(
                     models_map[vkey] = _build_catalog_entry(
                         slot=slot,
                         model_url=_safe_wire_ref(provider, model, suffix),
+                        provider=provider,
                         model=model,
                         cfg=cfg,
                         display_name=f"{display_name} ({lvl_display})",
                         thinking_level=lvl_num,
                         quota_info=prov_quota_info,
+                        native_checkpoint_max_tokens=native_checkpoint_max_tokens,
                     )
                     if suffix == want_default:
                         default_idx = len(variant_keys)
@@ -283,11 +432,13 @@ def inject_byom_models_into_catalog(
                 models_map[base_key] = _build_catalog_entry(
                     slot=slot,
                     model_url=_safe_wire_ref(provider, model, def_suffix),
+                    provider=provider,
                     model=model,
                     cfg=cfg,
                     display_name=display_name,
                     thinking_level=_LEVEL_NUM_BY_SUFFIX.get(def_suffix, 3),
                     quota_info=prov_quota_info,
+                    native_checkpoint_max_tokens=native_checkpoint_max_tokens,
                 )
                 added_keys.append(base_key)
 
@@ -299,10 +450,12 @@ def inject_byom_models_into_catalog(
             entry = _build_catalog_entry(
                 slot=slot,
                 model_url=_safe_wire_ref(orch_p, orch_m, def_suffix),
+                provider=orch_p,
                 model=orch_m,
                 cfg=cfg,
                 display_name="Orchestrator",
                 thinking_level=_LEVEL_NUM_BY_SUFFIX.get(def_suffix, 3),
+                native_checkpoint_max_tokens=native_checkpoint_max_tokens,
             )
             entry["recommended"] = False
             models_map["gemini-pro-orchestrator"] = entry
@@ -344,12 +497,23 @@ def inject_orchestrator_roles(doc: dict[str, Any], cfg: BYOMConfig) -> bool:
     if not orch_keys and not exec_keys:
         return False
 
-    # Support both listExperiments (`flags`) and fetchConfig (`experimentFlags` / `flags`).
-    flags = doc.get("flags")
+    # Support listExperiments (`flags`), AICode fetchConfig (`experimentConfig.experimentFlags`),
+    # and flat `experimentFlags`.
+    container: dict[str, Any] = doc
     container_key = "flags"
+    flags = doc.get("flags")
     if not isinstance(flags, list):
-        flags = doc.get("experimentFlags")
-        container_key = "experimentFlags"
+        exp_cfg = doc.get("experimentConfig")
+        if isinstance(exp_cfg, dict):
+            container = exp_cfg
+            container_key = "experimentFlags"
+            flags = exp_cfg.get("experimentFlags")
+            if not isinstance(flags, list):
+                flags = []
+                exp_cfg["experimentFlags"] = flags
+        else:
+            flags = doc.get("experimentFlags")
+            container_key = "experimentFlags"
     if not isinstance(flags, list):
         return False
 
@@ -384,7 +548,7 @@ def inject_orchestrator_roles(doc: dict[str, Any], cfg: BYOMConfig) -> bool:
         target_flag["stringValue"] = encoded
     else:
         flags.append({"name": "orchestrator-model-roles", "stringValue": encoded})
-        doc[container_key] = flags
+        container[container_key] = flags
     return True
 
 

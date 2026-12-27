@@ -33,8 +33,21 @@ from .optimizer import BYOMOptimizationResult, BYOMRequestOptimizer
 from .transport import open_provider_request
 from .replay_cache import ReplayCache, default_replay_cache
 from .sessions import conversation_key
-from .router import CircuitBreaker, ModelRouter, ResolvedTarget, SlidingRateLimiter, should_fallback_status
+from .router import (
+    CircuitBreaker,
+    ERR_CONTEXT,
+    ModelRouter,
+    ResolvedTarget,
+    SlidingRateLimiter,
+    classify_upstream_error,
+    detect_subagent_mode,
+    is_breaker_neutral_error,
+    is_payload_error,
+    parse_upstream_error_message,
+    should_fallback_status,
+)
 from .translators import UpstreamProtocolError, format_sse_data
+from .translators.tool_args import ToolResponseContext
 from .translators.anthropic import (
     ANTHROPIC_VERSION,
     anthropic_to_gemini_unary,
@@ -273,11 +286,15 @@ def _build_upstream_request(
             model=target.model,
             stream=True if is_codex else stream,
             effort=eff,
+            prompt_cache_control=cfg.routing.prompt_cache_control,
+            skip_cache=target.skip_cache,
             replay_cache=replay_cache,
             codex_backend=is_codex,
         )
         if is_codex and payload.get("prompt_cache_key"):
-            headers.setdefault("session_id", str(payload["prompt_cache_key"]))
+            pck = str(payload["prompt_cache_key"])
+            headers.setdefault("session-id", pck)
+            headers.setdefault("session_id", pck)
     else:
         url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
         if api_key:
@@ -657,18 +674,29 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
             try:
                 router = ModelRouter(cfg, breaker=state.breaker)
                 is_compaction = is_native_checkpoint_request(gemini_req.get("contents") or [])
-                targets = router.plan_targets(model_ref, gemini_req, is_compaction=is_compaction)
+                subagent_mode = detect_subagent_mode(gemini_req)
+                targets = router.plan_targets(
+                    model_ref,
+                    gemini_req,
+                    subagent_mode=subagent_mode,
+                    is_compaction=is_compaction,
+                )
                 if not targets:
                     self._send_json(404, {"error": {"code": 404, "message": f"BYOM model not found: {model_ref}"}})
                     return
 
+                tool_ctx = ToolResponseContext.from_gemini_request(gemini_req)
                 stream = action == "streamGenerateContent"
                 last_err_status = 503
                 last_err_msg = "No BYOM upstream available (circuit open or no successful target)"
                 request_id = uuid.uuid4().hex
+                min_context_window = 0
+                payload_fallbacks = 0
 
                 for target in targets:
-                    allowed, _ = state.breaker.allow(target.ref)
+                    if min_context_window > 0 and target.model.context_window <= min_context_window:
+                        continue
+                    allowed, is_probe = state.breaker.allow(target.ref)
                     if not allowed:
                         continue
                     t0 = time.monotonic()
@@ -728,7 +756,10 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             attempt_id = uuid.uuid4().hex
                             attempt_t0 = time.monotonic()
                             try:
-                                response = open_provider_request(req, timeout=180.0)
+                                if cfg.proxy_url:
+                                    response = open_provider_request(req, timeout=180.0, proxy_url=cfg.proxy_url)
+                                else:
+                                    response = open_provider_request(req, timeout=180.0)
                             except Exception as open_error:
                                 _append_byom_attempt(state.mitm_dir, request_id=request_id, attempt_id=attempt_id,
                                     target=target, upstream_bytes=len(payload_bytes),
@@ -774,15 +805,15 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 streamed_chars = 0
                                 if target.provider.dialect == "anthropic-messages":
                                     iterator = iter_anthropic_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=replay_cache
+                                        resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
                                     )
                                 elif target.provider.dialect == "openai-responses":
                                     iterator = iter_openai_responses_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=replay_cache
+                                        resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
                                     )
                                 else:
                                     iterator = iter_openai_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=replay_cache
+                                        resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
                                     )
                                 for chunk, usage in iterator:
                                     if not headers_sent:
@@ -815,7 +846,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 content_type = str(resp.headers.get("Content-Type", "")).lower()
                                 if target.provider.dialect == "openai-responses" and (is_codex or "text/event-stream" in content_type):
                                     gem_resp, final_usage = openai_responses_sse_to_gemini_unary(
-                                        resp, model_version=target.ref, replay_cache=replay_cache
+                                        resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
                                     )
                                 else:
                                     try:
@@ -826,15 +857,15 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                         raise UpstreamProtocolError("Upstream JSON response must be an object")
                                     if target.provider.dialect == "openai-responses":
                                         gem_resp, final_usage = openai_responses_to_gemini_unary(
-                                            resp_obj, model_version=target.ref, replay_cache=replay_cache
+                                            resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
                                         )
                                     elif target.provider.dialect == "anthropic-messages":
                                         gem_resp, final_usage = anthropic_to_gemini_unary(
-                                            resp_obj, model_version=target.ref, replay_cache=replay_cache
+                                            resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
                                         )
                                     else:
                                         gem_resp, final_usage = openai_chat_to_gemini_unary(
-                                            resp_obj, model_version=target.ref, replay_cache=replay_cache
+                                            resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
                                         )
                                 state.breaker.record_success(target.ref)
                                 _append_byom_usage(
@@ -860,8 +891,14 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             except Exception:
                                 err_body = ""
                         transient_400 = raw_code == 400 and _is_transient_http_error(raw_code, err_body)
+                        err_class = classify_upstream_error(raw_code, err_body)
+                        clean_detail = parse_upstream_error_message(err_body)
                         last_err_status = 503 if transient_400 else raw_code
-                        last_err_msg = f"Upstream {target.ref} HTTP {raw_code}"
+                        last_err_msg = (
+                            f"Upstream {target.ref} HTTP {raw_code} [{err_class}]: {clean_detail}"
+                            if clean_detail
+                            else f"Upstream {target.ref} HTTP {raw_code} [{err_class}]"
+                        )
                         _append_byom_error(
                             state.mitm_dir,
                             target=target,
@@ -873,14 +910,39 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             request_id=request_id, attempt_id=attempt_id, upstream_bytes=len(last_payload_bytes),
                         )
                         if headers_sent:
-                            state.breaker.record_failure(target.ref)
+                            if not is_breaker_neutral_error(err_class):
+                                state.breaker.record_failure(target.ref)
+                            elif is_probe:
+                                state.breaker.record_success(target.ref)
                             self._send_stream_error(last_err_status, "Upstream HTTP error")
                             return
-                        if transient_400 or should_fallback_status(last_err_status, cfg.routing.fallback_on_statuses):
-                            state.breaker.record_failure(target.ref)
+
+                        # Context overflow: only try fallback models with strictly larger context_window.
+                        if err_class == ERR_CONTEXT:
+                            min_context_window = max(min_context_window, target.model.context_window)
+                            if is_probe:
+                                state.breaker.record_success(target.ref)
                             continue
-                        # Clear a possible half-open probe even for non-retryable errors.
-                        state.breaker.record_success(target.ref)
+
+                        can_fallback = transient_400 or should_fallback_status(
+                            last_err_status, cfg.routing.fallback_on_statuses
+                        )
+                        # Payload Error Fallback Cap (ADR-0003): at most 1 fallback hop on payload errors.
+                        if can_fallback and is_payload_error(err_class) and not transient_400:
+                            if payload_fallbacks >= 1:
+                                can_fallback = False
+                            else:
+                                payload_fallbacks += 1
+
+                        if can_fallback:
+                            if not is_breaker_neutral_error(err_class):
+                                state.breaker.record_failure(target.ref)
+                            elif is_probe:
+                                state.breaker.record_success(target.ref)
+                            continue
+                        # Clear a possible half-open probe for non-retryable or breaker-neutral errors.
+                        if is_probe or not is_breaker_neutral_error(err_class):
+                            state.breaker.record_success(target.ref)
                         self._send_json(last_err_status, {"error": {"code": last_err_status, "message": last_err_msg}})
                         return
                     except (BrokenPipeError, ConnectionResetError):

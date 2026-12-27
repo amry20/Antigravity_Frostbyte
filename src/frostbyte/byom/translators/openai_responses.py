@@ -5,16 +5,30 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import uuid
 from typing import Any, Iterator
 
 from .. import PLACEHOLDER_THOUGHT_SIGNATURE
 from ..config import BYOMModelConfig, BYOMProviderConfig
-from ..replay_cache import ReplayCache
+from ..replay_cache import ReplayCache, default_replay_cache
 from ._request import prepare_media, tool_controls, structured_output, generation_limits
 from . import (extract_function_response_text, extract_gemini_tools, extract_system_text,
                UpstreamProtocolError, iter_sse_events, parse_json_args, make_gemini_chunk,
                make_gemini_function_call_part, make_gemini_thought_part)
+from .tool_args import ToolResponseContext, normalize_outgoing_tool_call
+
+_GPT_NUMERIC_RE = re.compile(r"^gpt-(\d+)\.(\d+)(?:$|[-\s_.])", re.I)
+
+
+def uses_developer_prefix(model_id: str) -> bool:
+    """Return True for numeric GPT >= 6.2 models where leading ``developer`` messages cache cleanly."""
+    clean = (model_id or "").strip().lower().rsplit("/", 1)[-1]
+    m = _GPT_NUMERIC_RE.match(clean)
+    if not m:
+        return False
+    major, minor = int(m.group(1)), int(m.group(2))
+    return (major, minor) >= (6, 2)
 
 
 def _make_call_id(raw_id: str | None, *, seed: str = "") -> str:
@@ -44,16 +58,31 @@ def gemini_to_openai_responses(
     model: BYOMModelConfig,
     stream: bool,
     effort: str = "",
+    prompt_cache_control: bool = True,
+    skip_cache: bool = False,
     replay_cache: ReplayCache | None = None,
     codex_backend: bool = False,
 ) -> dict[str, Any]:
     """Translate a Gemini ``generateContent`` request to OpenAI Responses API payload."""
     gemini_req = prepare_media(gemini_req, model=model, dialect="responses")
+    cache = replay_cache or default_replay_cache
     instructions = extract_system_text(gemini_req)
-    if codex_backend and not instructions:
+    if model.system_prompt:
+        instructions = f"{instructions}\n\n{model.system_prompt}" if instructions else model.system_prompt
+    developer_prefix = ""
+    if codex_backend and prompt_cache_control and not skip_cache and instructions and uses_developer_prefix(model.id):
+        developer_prefix = instructions
+        instructions = "You are a helpful coding assistant."
+    elif codex_backend and not instructions:
         instructions = "You are a helpful coding assistant."
 
     input_items: list[dict[str, Any]] = []
+    if developer_prefix:
+        input_items.append({
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": developer_prefix}],
+        })
     # Track pending call IDs by function name so functionResponse without matching id can pair.
     pending_calls: dict[str, list[str]] = {}
     emitted_call_ids: set[str] = set()
@@ -113,6 +142,17 @@ def gemini_to_openai_responses(
                     })
                 elif isinstance(p.get("text"), str) and p["text"]:
                     out_parts.append({"type": "output_text", "text": p["text"]})
+            replayed_reasoning: list[dict[str, Any]] = []
+            if model.preserve_reasoning and func_calls:
+                first_fc = func_calls[0]
+                cached_items = cache.lookup_responses_reasoning(
+                    first_fc["call_id"],
+                    first_fc["name"],
+                    parse_json_args(first_fc["arguments"]),
+                )
+                if cached_items:
+                    replayed_reasoning.extend(cached_items)
+            input_items.extend(replayed_reasoning)
             if out_parts:
                 input_items.append({
                     "type": "message",
@@ -250,10 +290,14 @@ def gemini_to_openai_responses(
 
     # Reasoning effort
     gen_cfg, max_out, eff, _ = generation_limits(gemini_req, model, effort)
-    if model.reasoning and eff and eff not in {"none", "off"}:
-        if eff == "max":
+    if model.reasoning and eff and eff != "off":
+        if eff == "none":
+            eff = "low" if codex_backend else "none"
+        elif eff == "max":
             eff = "xhigh" if "xhigh" in model.thinking_efforts else "high"
         payload["reasoning"] = {"effort": eff, "summary": "auto"}
+        if model.preserve_reasoning:
+            payload["include"] = ["reasoning.encrypted_content"]
 
     # The ChatGPT Codex backend rejects max_output_tokens; keep this explicit
     # rather than pretending the cap is enforced there.
@@ -299,7 +343,13 @@ def _gemini_usage_metadata(usage: dict[str, int]) -> dict[str, int]:
     return meta
 
 
-def iter_openai_responses_sse_to_gemini(resp: Any, *, model_version: str, replay_cache: ReplayCache | None = None) -> Iterator[tuple[dict[str, Any], dict[str, int]]]:
+def iter_openai_responses_sse_to_gemini(
+    resp: Any,
+    *,
+    model_version: str,
+    replay_cache: ReplayCache | None = None,
+    tool_ctx: ToolResponseContext | None = None,
+) -> Iterator[tuple[dict[str, Any], dict[str, int]]]:
     """Translate streams, requiring a valid terminal event before releasing tools."""
     pending: dict[str, dict[str, Any]] = {}
     saw_text = False
@@ -334,14 +384,17 @@ def iter_openai_responses_sse_to_gemini(resp: Any, *, model_version: str, replay
                 pending[cid] = item
         elif etype in {"response.completed", "response.done", "response.incomplete"}:
             obj = evt.get("response")
-            converted, usage = openai_responses_to_gemini_unary(obj, model_version=model_version, replay_cache=replay_cache)
+            converted, usage = openai_responses_to_gemini_unary(
+                obj, model_version=model_version, replay_cache=replay_cache, tool_ctx=tool_ctx
+            )
             candidate = converted["candidates"][0]
             parts = candidate["content"]["parts"]
             parts = [p for p in parts if not (saw_text and "text" in p and not p.get("thought")) and not (saw_thought and p.get("thought"))]
             calls = {p["functionCall"]["id"]: p for p in parts if "functionCall" in p}
             if candidate["finishReason"] == "STOP":
                 for cid, item in pending.items():
-                    part = make_gemini_function_call_part(item["name"], parse_json_args(item["arguments"]), cid)
+                    fn_args = normalize_outgoing_tool_call(item["name"], parse_json_args(item["arguments"]), tool_ctx)
+                    part = make_gemini_function_call_part(item["name"], fn_args, cid)
                     if cid in calls and calls[cid] != part:
                         raise UpstreamProtocolError("Conflicting completed function call")
                     if cid not in calls:
@@ -351,7 +404,13 @@ def iter_openai_responses_sse_to_gemini(resp: Any, *, model_version: str, replay
     raise UpstreamProtocolError("Responses stream ended without a terminal response")
 
 
-def openai_responses_to_gemini_unary(resp_obj: dict[str, Any], *, model_version: str = "", replay_cache: ReplayCache | None = None) -> tuple[dict[str, Any], dict[str, int]]:
+def openai_responses_to_gemini_unary(
+    resp_obj: dict[str, Any],
+    *,
+    model_version: str = "",
+    replay_cache: ReplayCache | None = None,
+    tool_ctx: ToolResponseContext | None = None,
+) -> tuple[dict[str, Any], dict[str, int]]:
     """Convert a native JSON response, rejecting errors and nonterminal objects."""
     if not isinstance(resp_obj, dict) or resp_obj.get("error"):
         raise UpstreamProtocolError("Invalid or failed Responses response")
@@ -365,8 +424,10 @@ def openai_responses_to_gemini_unary(resp_obj: dict[str, Any], *, model_version:
     output = resp_obj.get("output")
     if not isinstance(output, list):
         raise UpstreamProtocolError("Responses output must be a list")
+    cache = replay_cache or default_replay_cache
     parts: list[dict[str, Any]] = []
     ids: set[str] = set()
+    encrypted_reasoning: list[dict[str, Any]] = []
     for item in output:
         if not isinstance(item, dict):
             raise UpstreamProtocolError("Invalid Responses output item")
@@ -385,8 +446,19 @@ def openai_responses_to_gemini_unary(resp_obj: dict[str, Any], *, model_version:
             if not isinstance(cid, str) or not cid or cid in ids or not item.get("name"):
                 raise UpstreamProtocolError("Invalid or duplicate tool call identity")
             ids.add(cid)
-            parts.append(make_gemini_function_call_part(item["name"], parse_json_args(item.get("arguments")), cid))
+            fn_args = normalize_outgoing_tool_call(item["name"], parse_json_args(item.get("arguments")), tool_ctx)
+            if encrypted_reasoning:
+                cache.store_responses_reasoning(cid, item["name"], fn_args, encrypted_reasoning)
+            parts.append(make_gemini_function_call_part(item["name"], fn_args, cid))
         elif kind == "reasoning":
+            if item.get("encrypted_content"):
+                r_item: dict[str, Any] = {
+                    "type": "reasoning",
+                    "encrypted_content": item["encrypted_content"],
+                }
+                if isinstance(item.get("summary"), list):
+                    r_item["summary"] = item["summary"]
+                encrypted_reasoning.append(r_item)
             for block in item.get("summary") or []:
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     parts.append(make_gemini_thought_part(block["text"]))
@@ -399,6 +471,7 @@ def openai_responses_sse_to_gemini_unary(
     *,
     model_version: str,
     replay_cache: ReplayCache | None = None,
+    tool_ctx: ToolResponseContext | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Collect an OpenAI Responses SSE stream into a single unary Gemini response."""
     text_buf: list[str] = []
@@ -408,7 +481,7 @@ def openai_responses_sse_to_gemini_unary(
     finish_reason = "STOP"
 
     for chunk, usage in iter_openai_responses_sse_to_gemini(
-        resp, model_version=model_version, replay_cache=replay_cache
+        resp, model_version=model_version, replay_cache=replay_cache, tool_ctx=tool_ctx
     ):
         if usage:
             final_usage = usage

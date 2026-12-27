@@ -516,8 +516,12 @@ def test_ide_and_cli_sync_jsonc_and_rollback(tmp_path: Path) -> None:
 
     res = apply_sync(cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings, cli_settings_path=cli_settings)
     assert res["ok"] is True
+    assert res["settings_changed"] is True
     assert Path(str(ide_settings) + ".frostbyte-byom.bak").is_file()
-    ide_doc = json.loads(ide_settings.read_text(encoding="utf-8"))
+    raw_ide_after = ide_settings.read_text(encoding="utf-8")
+    assert "// user comment" in raw_ide_after
+    from frostbyte.byom.ide_sync import _strip_jsonc
+    ide_doc = json.loads(_strip_jsonc(raw_ide_after))
     # User-owned GEMINI_API_KEY is preserved!
     assert ide_doc["codeiumDev.languageServerEnv"]["GEMINI_API_KEY"] == "user-real-key"
     assert ide_doc["codeiumDev.languageServerEnv"]["GOOGLE_GEMINI_BASE_URL"] == "http://127.0.0.1:8788"
@@ -530,9 +534,11 @@ def test_ide_and_cli_sync_jsonc_and_rollback(tmp_path: Path) -> None:
     assert st["ide"]["in_sync"] is True
     assert st["cli"]["synced_models"] == 1
 
-    # Rollback removes only owned keys and preserves user-owned key & unrelated settings
+    # Rollback removes only owned keys and preserves user-owned key, comments & unrelated settings
     remove_sync(cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings, cli_settings_path=cli_settings)
-    ide_after = json.loads(ide_settings.read_text(encoding="utf-8"))
+    raw_ide_removed = ide_settings.read_text(encoding="utf-8")
+    assert "// user comment" in raw_ide_removed
+    ide_after = json.loads(_strip_jsonc(raw_ide_removed))
     assert ide_after["editor.fontSize"] == 14
     assert ide_after["codeiumDev.languageServerEnv"]["GEMINI_API_KEY"] == "user-real-key"
     assert "GOOGLE_GEMINI_BASE_URL" not in ide_after["codeiumDev.languageServerEnv"]

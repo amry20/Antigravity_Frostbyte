@@ -635,7 +635,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pb_add = byom_sub.add_parser("add-provider", help="Add or update a BYOM provider")
     pb_add.add_argument("--preset", default="", help="Preset ID (ollama, lmstudio, openrouter, deepseek, groq, openai, anthropic)")
     pb_add.add_argument("--id", default="", help="Provider ID (defaults to preset)")
-    pb_add.add_argument("--dialect", default="", choices=["", "openai-compatible", "anthropic-messages"], help="API dialect")
+    pb_add.add_argument("--dialect", default="", choices=["", "openai-compatible", "anthropic-messages", "openai-responses"], help="API dialect")
     pb_add.add_argument("--base-url", default="", help="Upstream base URL")
     pb_add.add_argument("--api-key-env", default="", help="Environment variable holding the API key")
     pb_add.add_argument("--model", action="append", default=[], help="Model ID to register (repeatable)")
@@ -658,6 +658,15 @@ def _build_parser() -> argparse.ArgumentParser:
     pb_unsync = byom_sub.add_parser("unsync", help="Remove FrostByte BYOM entries from Antigravity IDE & CLI")
     pb_unsync.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
     pb_unsync.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_export = byom_sub.add_parser("export-config", help="Export redacted BYOM config JSON (secrets masked)")
+    pb_export.add_argument("--output", "-o", default="", help="Optional output file path (stdout if omitted)")
+    pb_export.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+
+    pb_import = byom_sub.add_parser("import-config", help="Import BYOM config JSON while preserving existing secrets")
+    pb_import.add_argument("file", help="Path to BYOM config JSON file")
+    pb_import.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_import.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
 
     return parser
 
@@ -2552,6 +2561,43 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(res, indent=2) + "\n")
             else:
                 sys.stdout.write(f"Removed FrostByte BYOM entries from {len(res['changed_files'])} file(s).\n")
+            return 0
+
+        if bcmd == "export-config":
+            text = json.dumps(cfg_b.to_dict(mask_secrets=True), indent=2, ensure_ascii=False) + "\n"
+            if args.output:
+                Path(args.output).expanduser().write_text(text, encoding="utf-8")
+                sys.stdout.write(f"Exported redacted BYOM config to {args.output}\n")
+            else:
+                sys.stdout.write(text)
+            return 0
+
+        if bcmd == "import-config":
+            from .byom.config import BYOMConfig, MASKED_SECRET
+
+            src = Path(args.file).expanduser()
+            raw_in = json.loads(src.read_text(encoding="utf-8"))
+            if not isinstance(raw_in, dict):
+                sys.stderr.write("error: imported BYOM config must be a JSON object\n")
+                return 2
+            imported = BYOMConfig.from_dict(raw_in)
+            existing_by_id = {p.id: p for p in cfg_b.providers}
+            for p in imported.providers:
+                prev = existing_by_id.get(p.id)
+                if prev is not None:
+                    if p.api_key == MASKED_SECRET or (not p.api_key and prev.api_key):
+                        p.api_key = prev.api_key
+                    if p.custom_headers:
+                        for hk, hv in list(p.custom_headers.items()):
+                            if hv == MASKED_SECRET and hk in prev.custom_headers:
+                                p.custom_headers[hk] = prev.custom_headers[hk]
+            if MASKED_SECRET in (imported.proxy_url or "") and cfg_b.proxy_url:
+                imported.proxy_url = cfg_b.proxy_url
+            save_byom_config(imported, m_dir)
+            if as_json:
+                sys.stdout.write(json.dumps({"ok": True, "providers": len(imported.providers)}, indent=2) + "\n")
+            else:
+                sys.stdout.write(f"Imported BYOM config ({len(imported.providers)} provider(s)).\n")
             return 0
 
     if args.subcommand == "versions":

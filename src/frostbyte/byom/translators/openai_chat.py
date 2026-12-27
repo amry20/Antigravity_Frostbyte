@@ -10,6 +10,7 @@ from typing import Any, Iterable, Iterator
 from ..config import BYOMModelConfig, BYOMProviderConfig
 from ..replay_cache import ReplayCache, default_replay_cache
 from ._request import prepare_media, tool_controls, structured_output, generation_limits
+from .tool_args import ToolResponseContext, normalize_outgoing_tool_call
 from . import (
     UpstreamProtocolError,
     iter_sse_events,
@@ -129,6 +130,8 @@ def gemini_to_openai_chat(
     messages: list[dict[str, Any]] = []
 
     sys_text = extract_system_text(gemini_req)
+    if model.system_prompt:
+        sys_text = f"{sys_text}\n\n{model.system_prompt}" if sys_text else model.system_prompt
     if sys_text:
         messages.append({"role": "system", "content": sys_text})
 
@@ -356,6 +359,7 @@ def openai_chat_to_gemini_unary(
     *,
     model_version: str = "",
     replay_cache: ReplayCache | None = None,
+    tool_ctx: ToolResponseContext | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Translate a unary OpenAI ``chat.completion`` JSON object into Gemini format."""
     cache = replay_cache or default_replay_cache
@@ -382,7 +386,7 @@ def openai_chat_to_gemini_unary(
                 continue
             fn = tc.get("function") or {}
             fn_name = str(fn.get("name") or "")
-            fn_args = parse_json_args(fn.get("arguments"))
+            fn_args = normalize_outgoing_tool_call(fn_name, parse_json_args(fn.get("arguments")), tool_ctx)
             call_id = str(tc.get("id") or new_call_id("call"))
             if reasoning:
                 cache.store_openai_reasoning(call_id, fn_name, fn_args, reasoning)
@@ -402,6 +406,7 @@ def iter_openai_sse_to_gemini(
     *,
     model_version: str = "",
     replay_cache: ReplayCache | None = None,
+    tool_ctx: ToolResponseContext | None = None,
 ) -> Iterator[tuple[dict[str, Any], dict[str, int]]]:
     """Stream-translate OpenAI SSE lines into Gemini SSE response chunks."""
     cache = replay_cache or default_replay_cache
@@ -465,7 +470,7 @@ def iter_openai_sse_to_gemini(
         if not fn_name:
             continue
         call_id = slot["id"] or new_call_id("call")
-        fn_args = parse_json_args(slot["arguments"])
+        fn_args = normalize_outgoing_tool_call(fn_name, parse_json_args(slot["arguments"]), tool_ctx)
         if full_reasoning:
             cache.store_openai_reasoning(call_id, fn_name, fn_args, full_reasoning)
         final_parts.append(make_gemini_function_call_part(fn_name, fn_args, call_id))

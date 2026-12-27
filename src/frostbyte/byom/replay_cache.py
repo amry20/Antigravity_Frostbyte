@@ -117,6 +117,25 @@ class ReplayCache:
             return None
         return raw.decode("utf-8", errors="replace")
 
+    def store_responses_reasoning(self, call_id: str, name: str, args: Any, items: list[dict[str, Any]]) -> None:
+        clean = [it for it in (items or []) if isinstance(it, dict) and it.get("encrypted_content")]
+        if not clean:
+            return
+        blob = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.put(_tool_key("responses", call_id, name, args), blob)
+
+    def lookup_responses_reasoning(self, call_id: str, name: str, args: Any) -> list[dict[str, Any]]:
+        raw = self.get(_tool_key("responses", call_id, name, args))
+        if not raw:
+            return []
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            if isinstance(obj, list):
+                return [it for it in obj if isinstance(it, dict) and it.get("encrypted_content")]
+        except Exception:
+            pass
+        return []
+
     def scoped(self, scope: str) -> ReplayCache:
         """Share one global byte/TTL budget while isolating provider/session keys."""
         return _ScopedReplayCache(self, scope)

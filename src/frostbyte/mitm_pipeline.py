@@ -2433,6 +2433,20 @@ class MitmPipeline:
                     outcome.metadata["frostbyte_cfg_endpoint"] = ep_clean
             return outcome
         if not any(hint in path_lower for hint in CONTENT_PATH_HINTS):
+            # Fail-open sanitization for native countTokens carrying legacy BYOM synthetic signatures.
+            if (
+                "counttokens" in path_lower
+                and ("thoughtSignature" in raw_text or "thought_signature" in raw_text)
+            ):
+                try:
+                    from frostbyte.byom.catalog import sanitize_cloudcode_doc
+
+                    ct_doc = json.loads(raw_text)
+                    if isinstance(ct_doc, dict) and sanitize_cloudcode_doc(ct_doc):
+                        outcome.rewritten_text = json.dumps(ct_doc, ensure_ascii=False, separators=(",", ":"))
+                        self._debug_req(method, host, path, "BYOM-SANITIZE stripped synthetic thoughtSignature (countTokens)")
+                except Exception:
+                    pass
             return outcome
         codex_rules: set[str] = set()
         if host in CODEX_TARGET_HOSTS:
@@ -2463,6 +2477,19 @@ class MitmPipeline:
         if not isinstance(body, dict):
             self._debug_req(method, host, path, f"body not dict: {type(body)}")
             return outcome
+        byom_sanitized = False
+        if (
+            host not in CODEX_TARGET_HOSTS
+            and ("thoughtSignature" in raw_text or "thought_signature" in raw_text)
+        ):
+            try:
+                from frostbyte.byom.catalog import sanitize_cloudcode_doc
+
+                if sanitize_cloudcode_doc(body):
+                    byom_sanitized = True
+                    self._debug_req(method, host, path, "BYOM-SANITIZE stripped synthetic thoughtSignature")
+            except Exception:
+                pass
         self._debug_req(method, host, path, f"body keys: {sorted(body.keys())[:15]}")
         # Antigravity/CloudCode wraps the payload under `request` (per 9router
         # src/mitm: format detection via body.request.contents); Gemini API
@@ -2484,6 +2511,8 @@ class MitmPipeline:
         )
         if not isinstance(contents, list) or not contents:
             if codex_meta is not None and codex_rules and strip_codex_payload(body, codex_rules):
+                outcome.rewritten_text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            elif byom_sanitized:
                 outcome.rewritten_text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
             return outcome
 
@@ -4014,6 +4043,7 @@ class MitmPipeline:
             or system_pinned_restored
             or codex_chain_reset
             or codex_cache_key_rotated
+            or byom_sanitized
         ):
             if out_body_override is not None:
                 out_body = out_body_override
@@ -4369,7 +4399,10 @@ class MitmPipeline:
                                 except Exception:
                                     cgpt_quota = None
                                 injected = inject_byom_models_into_catalog(
-                                    data, byom_cfg, chatgpt_quota=cgpt_quota
+                                    data,
+                                    byom_cfg,
+                                    chatgpt_quota=cgpt_quota,
+                                    native_checkpoint_max_tokens=self.native_checkpoint_max_tokens,
                                 )
                                 if injected > 0:
                                     byom_changed = True

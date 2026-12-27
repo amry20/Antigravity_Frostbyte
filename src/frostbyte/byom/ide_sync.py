@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -68,13 +69,20 @@ def _strip_jsonc(raw: str) -> str:
     return re.sub(r",(\s*[}\]])", r"\1", no_comments)
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write_text(path: Path, text: str) -> bool:
+    """Atomically write *text* only if on-disk bytes actually differ. Returns True if written."""
+    new_bytes = text.encode("utf-8")
+    if path.is_file():
+        try:
+            if path.read_bytes() == new_bytes:
+                return False
+        except OSError:
+            pass
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".fb_sync_", suffix=".tmp", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(new_bytes)
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
@@ -82,6 +90,228 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
                 os.unlink(tmp_name)
             except OSError:
                 pass
+    return True
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> bool:
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    return _atomic_write_text(path, text)
+
+
+def _has_jsonc_comments(raw: str) -> bool:
+    in_str = False
+    escaped = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] in {"/", "*"}:
+            return True
+        i += 1
+    return False
+
+
+def _find_top_level_key_span(raw: str, key: str) -> tuple[int, int, int, int] | None:
+    """Locate ``(key_start, val_start, val_end, entry_end)`` for a top-level JSONC object key."""
+    n = len(raw)
+    i = 0
+    depth = 0
+    in_str = False
+    escaped = False
+
+    def skip_ws_and_comments(pos: int) -> int:
+        while pos < n:
+            if raw[pos].isspace():
+                pos += 1
+            elif raw[pos] == "/" and pos + 1 < n and raw[pos + 1] == "/":
+                pos += 2
+                while pos < n and raw[pos] != "\n":
+                    pos += 1
+            elif raw[pos] == "/" and pos + 1 < n and raw[pos + 1] == "*":
+                pos += 2
+                while pos + 1 < n and not (raw[pos] == "*" and raw[pos + 1] == "/"):
+                    pos += 1
+                pos += 2
+            else:
+                break
+        return pos
+
+    def skip_string(pos: int) -> int:
+        pos += 1
+        esc = False
+        while pos < n:
+            c = raw[pos]
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                return pos + 1
+            pos += 1
+        return n
+
+    def skip_value(pos: int) -> int:
+        pos = skip_ws_and_comments(pos)
+        if pos >= n:
+            return n
+        ch = raw[pos]
+        if ch == '"':
+            return skip_string(pos)
+        if ch in "{[":
+            close_ch = "}" if ch == "{" else "]"
+            d = 1
+            pos += 1
+            while pos < n and d > 0:
+                pos = skip_ws_and_comments(pos)
+                if pos >= n:
+                    break
+                c = raw[pos]
+                if c == '"':
+                    pos = skip_string(pos)
+                    continue
+                if c == ch:
+                    d += 1
+                elif c == close_ch:
+                    d -= 1
+                pos += 1
+            return pos
+        while pos < n and raw[pos] not in ",}\r\n":
+            if raw[pos] == "/" and pos + 1 < n and raw[pos + 1] in {"/", "*"}:
+                break
+            pos += 1
+        return pos
+
+    while i < n:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif raw[i] == "\\":
+                escaped = True
+            elif raw[i] == '"':
+                in_str = False
+            i += 1
+            continue
+        if raw[i] == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if raw[i] == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        ch = raw[i]
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            i += 1
+            continue
+        if ch == '"' and depth == 1:
+            k_start = i
+            k_end = skip_string(i)
+            try:
+                decoded_key = json.loads(raw[k_start:k_end])
+            except Exception:
+                decoded_key = ""
+            colon = skip_ws_and_comments(k_end)
+            if colon < n and raw[colon] == ":":
+                v_start = skip_ws_and_comments(colon + 1)
+                v_end = skip_value(v_start)
+                if decoded_key == key:
+                    after = skip_ws_and_comments(v_end)
+                    entry_end = after + 1 if (after < n and raw[after] == ",") else v_end
+                    return (k_start, v_start, v_end, entry_end)
+                i = v_end
+                continue
+            i = k_end
+            continue
+        if ch == '"':
+            in_str = True
+        i += 1
+    return None
+
+
+def _patch_jsonc_top_level(raw: str, updates: dict[str, Any], removals: set[str] | None = None) -> str | None:
+    """Edit top-level keys in a JSONC object in place while preserving user comments."""
+    text = raw
+    for rem_key in removals or ():
+        span = _find_top_level_key_span(text, rem_key)
+        if span is None:
+            continue
+        k_start, _, _, entry_end = span
+        # Expand to leading spaces on the same line and trailing newline if clean.
+        line_start = text.rfind("\n", 0, k_start)
+        start = line_start + 1 if (line_start >= 0 and text[line_start + 1:k_start].strip() == "") else k_start
+        end = entry_end
+        if end < len(text) and text[end] == "\r":
+            end += 1
+        if end < len(text) and text[end] == "\n":
+            end += 1
+        text = text[:start] + text[end:]
+
+    for key, val in updates.items():
+        val_json = json.dumps(val, indent=2, ensure_ascii=False)
+        indented_val = val_json.replace("\n", "\n  ")
+        span = _find_top_level_key_span(text, key)
+        if span is not None:
+            _, v_start, v_end, _ = span
+            text = text[:v_start] + indented_val + text[v_end:]
+        else:
+            close_idx = text.rfind("}")
+            if close_idx < 0:
+                return None
+            before = text[:close_idx].rstrip()
+            needs_comma = bool(before) and not before.endswith(("{", ","))
+            sep = "," if needs_comma else ""
+            entry = f'{sep}\n  {json.dumps(key)}: {indented_val}\n'
+            text = before + entry + text[close_idx:]
+
+    # Validate result parses cleanly as JSONC.
+    try:
+        parsed = json.loads(_strip_jsonc(text))
+        if not isinstance(parsed, dict):
+            return None
+    except Exception:
+        return None
+    return text
+
+
+def _probe_agy_cli_prefers_object() -> bool:
+    """Return True if installed ``agy`` CLI is >= 1.5.30 (label-keyed object format) or unknown."""
+    try:
+        proc = subprocess.run(
+            ["agy", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        out = (proc.stdout or "") + " " + (proc.stderr or "")
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return ver >= (1, 5, 30)
+    except Exception:
+        pass
+    return True
 
 
 def default_ide_settings_path() -> Path | None:
@@ -246,8 +476,24 @@ def apply_sync(
                 ide_owned.add(IDE_DISABLE_ONE_LS_KEY)
             doc[IDE_DISABLE_ONE_LS_KEY] = True
 
-            _atomic_write_json(ide_path, doc)
-            changed_files.append(str(ide_path))
+            wrote = False
+            if ide_path.is_file():
+                raw_ide = ide_path.read_text(encoding="utf-8", errors="replace")
+                if _has_jsonc_comments(raw_ide):
+                    patched = _patch_jsonc_top_level(
+                        raw_ide,
+                        {IDE_LS_ENV_KEY: ls_env, IDE_DISABLE_ONE_LS_KEY: True},
+                    )
+                    if patched is not None:
+                        wrote = _atomic_write_text(ide_path, patched)
+                    else:
+                        wrote = _atomic_write_json(ide_path, doc)
+                else:
+                    wrote = _atomic_write_json(ide_path, doc)
+            else:
+                wrote = _atomic_write_json(ide_path, doc)
+            if wrote:
+                changed_files.append(str(ide_path))
 
     # 2. Antigravity CLI settings.json (only if CLI dir exists or path explicitly given)
     if cli_settings_path is not None or cli_path.parent.exists():
@@ -265,8 +511,10 @@ def apply_sync(
                 cmc = {}
                 cli_doc["customModelsConfig"] = cmc
             existing_cm = cmc.get("customModels")
-            if isinstance(existing_cm, list):
-                kept = [v for v in existing_cm if not (isinstance(v, dict) and v.get("_managedBy") == "frostbyte-byom")]
+            use_list = isinstance(existing_cm, list) or (existing_cm is None and not _probe_agy_cli_prefers_object())
+            if use_list:
+                base_list = existing_cm if isinstance(existing_cm, list) else []
+                kept = [v for v in base_list if not (isinstance(v, dict) and v.get("_managedBy") == "frostbyte-byom")]
                 for p in cfg.providers:
                     if not p.enabled:
                         continue
@@ -299,8 +547,8 @@ def apply_sync(
                         }
                 cmc["customModels"] = cm_map
 
-            _atomic_write_json(cli_path, cli_doc)
-            changed_files.append(str(cli_path))
+            if _atomic_write_json(cli_path, cli_doc):
+                changed_files.append(str(cli_path))
 
     state["ide_owned_keys"] = sorted(ide_owned)
     _save_sync_state(mitm_dir, state)
@@ -308,6 +556,7 @@ def apply_sync(
     return {
         "ok": True,
         "changed_files": changed_files,
+        "settings_changed": bool(changed_files),
         "warnings": warnings,
         "status": get_sync_status(
             cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings_path, cli_settings_path=cli_settings_path
@@ -333,16 +582,28 @@ def remove_sync(
         doc, _ = _read_settings_dict(ide_path)
         if doc is not None:
             ls_env = doc.get(IDE_LS_ENV_KEY)
+            updates: dict[str, Any] = {}
+            removals: set[str] = set()
             if isinstance(ls_env, dict):
                 for k in ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL", "GEMINI_API_KEY"):
                     if k in ide_owned:
                         ls_env.pop(k, None)
                 if not ls_env:
                     doc.pop(IDE_LS_ENV_KEY, None)
+                    removals.add(IDE_LS_ENV_KEY)
+                else:
+                    updates[IDE_LS_ENV_KEY] = ls_env
             if IDE_DISABLE_ONE_LS_KEY in ide_owned:
                 doc.pop(IDE_DISABLE_ONE_LS_KEY, None)
-            _atomic_write_json(ide_path, doc)
-            changed_files.append(str(ide_path))
+                removals.add(IDE_DISABLE_ONE_LS_KEY)
+            raw_ide = ide_path.read_text(encoding="utf-8", errors="replace")
+            if _has_jsonc_comments(raw_ide):
+                patched = _patch_jsonc_top_level(raw_ide, updates, removals)
+                wrote = _atomic_write_text(ide_path, patched) if patched is not None else _atomic_write_json(ide_path, doc)
+            else:
+                wrote = _atomic_write_json(ide_path, doc)
+            if wrote:
+                changed_files.append(str(ide_path))
 
     if cli_path.is_file():
         cli_doc, _ = _read_settings_dict(cli_path)
@@ -356,14 +617,15 @@ def remove_sync(
                     for k in list(cm.keys()):
                         if isinstance(cm[k], dict) and cm[k].get("_managedBy") == "frostbyte-byom":
                             del cm[k]
-                _atomic_write_json(cli_path, cli_doc)
-                changed_files.append(str(cli_path))
+                if _atomic_write_json(cli_path, cli_doc):
+                    changed_files.append(str(cli_path))
 
     state["ide_owned_keys"] = []
     _save_sync_state(mitm_dir, state)
     return {
         "ok": True,
         "changed_files": changed_files,
+        "settings_changed": bool(changed_files),
         "status": get_sync_status(
             cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings_path, cli_settings_path=cli_settings_path
         ),
