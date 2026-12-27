@@ -364,7 +364,7 @@ class MitmPipeline:
         self.usage_path = d / "usage.jsonl"
         self._shaping_defaults = default_shaping_config()
         self._shaping_cfg_path = d / SHAPING_CONFIG_FILENAME
-        self._shaping_cfg_mtime: float = -1.0
+        self._shaping_cfg_mtime: tuple[int, int, int] | float = -1.0
         self.prompt_catalog = PromptCatalogStore(d / PROMPT_CATALOG_FILENAME)
         self.codex_prompt_catalog = PromptCatalogStore(d / CODEX_PROMPT_CATALOG_FILENAME)
         self.pinned_system_store = PinnedSystemStore(d / PINNED_SYSTEM_FILENAME, max_entries=64)
@@ -963,7 +963,8 @@ class MitmPipeline:
 
     def _refresh_shaping_config(self, *, force: bool = False) -> None:
         try:
-            mtime = self._shaping_cfg_path.stat().st_mtime
+            st = self._shaping_cfg_path.stat()
+            mtime: tuple[int, int, int] | float = (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             mtime = -1.0
         if not force and mtime == self._shaping_cfg_mtime:

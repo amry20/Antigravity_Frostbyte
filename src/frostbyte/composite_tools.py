@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .symbol_reader import extract_symbol, format_outline, get_or_build_index, resolve_symbol
+from .skeleton import filter_by_query, format_skeleton
 from .collab_blackboard import file_flock
 from .sandbox import run_bounded_subprocess
 
@@ -100,18 +101,24 @@ def _resolve_path(raw_path: str, root: Path | None) -> Path:
     return p.resolve()
 
 
-SAFE_INLINE_OUTLINE_MAX_BYTES = 7500
+SAFE_INLINE_OUTLINE_MAX_BYTES = 5200
+DEFAULT_SLICE_MAX_BYTES = 5200
 
 
 def _is_outline_only_requests(requests: list[Any]) -> bool:
-    """Return True when every slice request asks for a file outline or signatures view."""
+    """Return True when every slice request asks for a compact outline/signatures/skeleton view."""
     items = [r for r in requests if isinstance(r, dict)]
     if not items:
         return False
     for r in items:
         if str(r.get("symbol") or "").strip() or bool(r.get("bundle", False)):
             return False
-        if not (bool(r.get("outline", False)) or bool(r.get("signatures_only", False))):
+        if not (
+            bool(r.get("outline", False))
+            or bool(r.get("signatures_only", False))
+            or bool(r.get("skeleton", False))
+            or bool(str(r.get("query") or "").strip())
+        ):
             return False
     return True
 
@@ -384,7 +391,7 @@ def read_slices(
 
     reqs = requests[:25]
     if max_bytes is None:
-        default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(7500)
+        default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(DEFAULT_SLICE_MAX_BYTES)
         max_bytes = max(256, int(default_cap))
     else:
         max_bytes = max(256, int(max_bytes))
@@ -403,6 +410,10 @@ def read_slices(
             continue
         want_outline = bool(item.get("outline", False))
         signatures_only = bool(item.get("signatures_only", False))
+        want_skeleton = bool(item.get("skeleton", False))
+        slice_query = str(item.get("query") or "").strip()
+        has_explicit_start = item.get("start_line") is not None
+        has_explicit_end = item.get("end_line") is not None
         try:
             sym_offset = max(0, int(item.get("offset") or 0))
         except (TypeError, ValueError):
@@ -486,6 +497,29 @@ def read_slices(
                         telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
                 alt_note = f"\n[other definitions: {', '.join(alt_matches)}]" if alt_matches else ""
                 block = f"### {raw_path}::{symbol_query}\n{sym_out}{alt_note}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
+            elif slice_query:
+                hdr_overhead = len(f"### {raw_path} (query)\n\n".encode("utf-8", errors="replace")) + 16
+                code, q_out, q_raw_b, _ = filter_by_query(
+                    path,
+                    slice_query,
+                    max_bytes=max(512, code_budget - hdr_overhead),
+                    display_path=raw_path,
+                )
+                if telemetry is not None and code == 0:
+                    telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(q_raw_b or 0)
+                block = f"### {raw_path} (query)\n{q_out}\n" if code == 0 else f"### {raw_path} (query)\n[error: {q_out}]\n"
+            elif want_skeleton:
+                hdr_overhead = len(f"### {raw_path} (skeleton)\n\n".encode("utf-8", errors="replace")) + 16
+                code, sk_out, sk_raw_b, _ = format_skeleton(
+                    path,
+                    start_line=start_line if has_explicit_start else None,
+                    end_line=end_line if has_explicit_end else None,
+                    max_bytes=max(512, code_budget - hdr_overhead),
+                    display_path=raw_path,
+                )
+                if telemetry is not None and code == 0:
+                    telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(sk_raw_b or 0)
+                block = f"### {raw_path} (skeleton)\n{sk_out}\n" if code == 0 else f"### {raw_path} (skeleton)\n[error: {sk_out}]\n"
             elif want_outline or signatures_only:
                 label = "signatures" if signatures_only and not want_outline else "outline"
                 hdr_overhead = len(f"### {raw_path} ({label})\n\n".encode("utf-8", errors="replace")) + 16
@@ -597,10 +631,15 @@ def read_slices(
             numbered = re.findall(r"(?m)^(\d+):", shown)
             next_line = int(numbered[-1]) + 1 if numbered else start_line
             source = f"source_id={raw_sid}" if raw_sid is not None else raw_path
+            skel_tip = (
+                ' Use skeleton=true for 3-4x denser logic digest or query="..." to filter sections.'
+                if (raw_sid is None and not want_skeleton and not slice_query and not want_outline and not signatures_only)
+                else ""
+            )
             notice = (
                 f"\n[PARTIAL: capped at {max_bytes:,} B; not the full requested evidence. "
                 f"Continue {source} start_line={next_line}, end_line={next_line + 40}; "
-                "or request a narrower symbol/outline page. For an oversized single line use "
+                f"or request a narrower symbol/outline page.{skel_tip} For an oversized single line use "
                 "targeted search or native ByteOffset pagination. "
                 "Read omitted evidence before editing or exhaustive claims.]"
             )

@@ -14,6 +14,7 @@ from frostbyte.codex_strip import MCP_TOOL_DENIED, mcp_tool_rule
 from frostbyte.generation_shaper import load_shaping_config
 from frostbyte.state_store import append_jsonl
 from frostbyte.composite_tools import (
+    DEFAULT_SLICE_MAX_BYTES,
     SAFE_INLINE_OUTLINE_MAX_BYTES,
     _is_outline_only_requests,
     apply_edits,
@@ -194,12 +195,14 @@ _TOOLS = [
                             "bundle": {"type": "boolean", "description": "Set true for 1-turn context bundle: code + local helper/type signatures + top callers + related tests"},
                             "outline": {"type": "boolean", "description": "Set true to return file symbol outline"},
                             "signatures_only": {"type": "boolean"},
+                            "skeleton": {"type": "boolean", "description": "Set true for 60-80% denser AST/logic digest (preserves signatures, control flow, constants, guards, and exact line numbers)"},
+                            "query": {"type": "string", "description": "Optional topic/keyword filter returning only matching sections/entries with exact line numbers (ideal for MEMORY.md / docs / large configs)"},
                             "offset": {"type": "integer", "description": "Optional 0-based symbol offset for outline/signatures pagination"},
                             "limit": {"type": "integer", "description": "Optional max symbol count for outline/signatures pagination"},
                         },
                     },
                 },
-                "max_bytes": {"type": "integer", "description": "Total response byte budget (default 7500, max 32768). Prefer targeted ranges/symbols; large overrides may spill to disk."},
+                "max_bytes": {"type": "integer", "description": "Total response byte budget (default 5200, max 32768). Prefer skeleton=true, query, or targeted ranges/symbols; large overrides may spill to disk."},
             },
             "required": ["requests"],
         },
@@ -268,7 +271,7 @@ _TOOLS = [
                 "head_lines": {"type": "integer", "default": 0, "minimum": 0, "maximum": 100, "description": "Leading lines to keep on large PASS output before the omitted marker (default 0, max 100)"},
                 "tail_lines": {"type": "integer", "default": 12, "minimum": 1, "maximum": 200, "description": "Trailing lines to keep on large PASS output (default 12, max 200)"},
                 "timeout_ms": {"type": "integer", "default": 120000, "description": "Timeout in ms (default 120000, max 300000)"},
-                "max_bytes": {"type": "integer", "default": 12000},
+                "max_bytes": {"type": "integer", "default": 8000},
             },
             "required": ["command"],
         },
@@ -286,7 +289,7 @@ _TOOLS = [
                 "symbols": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit symbols instead of git diff"},
                 "include_tests": {"type": "boolean", "default": True},
                 "depth": {"type": "integer", "default": 2, "minimum": 1, "maximum": 3, "description": "Transitive caller hop depth (1=direct, 2=callers-of-callers, max 3)"},
-                "max_bytes": {"type": "integer", "default": 12000},
+                "max_bytes": {"type": "integer", "default": 6000},
             },
         },
     },
@@ -738,7 +741,7 @@ def handle_mcp_request(
                 default_slice_bytes = (
                     SAFE_INLINE_OUTLINE_MAX_BYTES
                     if _is_outline_only_requests(raw_reqs or [])
-                    else 7500
+                    else DEFAULT_SLICE_MAX_BYTES
                 )
                 req_max_bytes = _opt_int(args, "max_bytes", default_slice_bytes, minimum=256, maximum=32768)
                 slice_telemetry: dict[str, int] = {}
@@ -827,7 +830,7 @@ def handle_mcp_request(
                 if raw_qs is not None and not isinstance(raw_qs, list):
                     raise ValueError("queries must be a list")
                 ctx_lines = _opt_int(args, "context_lines", 0, minimum=0, maximum=12)
-                default_search_bytes = 7500
+                default_search_bytes = 4800
                 req_max_bytes = _opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=24576)
                 search_telemetry: dict[str, int] = {}
                 text = batch_search(
@@ -849,7 +852,7 @@ def handle_mcp_request(
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_diagnose":
-                req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 8000, minimum=512, maximum=24576)
                 diag_cwd = str(Path(str(args["cwd"])).resolve()) if args.get("cwd") else str(Path.cwd())
                 diag_sid = _resolve_mcp_session_id(cfg, diag_cwd)
                 diag_telemetry: dict[str, Any] = {}
@@ -879,7 +882,7 @@ def handle_mcp_request(
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_impact":
                 raw_syms = args.get("symbols")
-                req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 6000, minimum=512, maximum=24576)
                 impact_root = Path(str(args.get("root") or ".")).resolve()
                 impact_telemetry: dict[str, int] = {}
                 text = analyze_impact(
@@ -902,7 +905,7 @@ def handle_mcp_request(
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_doc_drift":
-                req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 6000, minimum=512, maximum=24576)
                 drift_root = Path(str(args.get("root") or ".")).resolve()
                 rep = detect_doc_drift(
                     root=str(args.get("root") or "."),

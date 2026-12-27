@@ -3188,8 +3188,9 @@ def _build_session_tool_reminder(cfg: Config) -> str:
         "[FrostByte Tool Policy] Orient/Learn: reuse snapshot + core docs (soft budget: 3 discovery calls, 2-3 key symbols; "
         "expand only for a concrete unanswered question). Stop at purpose/entry points/main flow/key modules; "
         "No tests/collection or full inventory unless needed (new session is not a re-audit; correctness takes priority). "
-        f"Audit/Review: {discover}; >200L: fb_read_slices(outline/signatures_only) or frostbyte read --outline; "
-        "search: fb_batch_search. Edit/Verify: fb_read_slices(symbol, bundle=true), fb_impact, fb_apply_edits / frostbyte edit, fb_diagnose."
+        f"Audit/Review: {discover}; >200L: fb_read_slices(skeleton/outline) or frostbyte read --outline; "
+        "docs/MEMORY: fb_read_slices(query=...); search: fb_batch_search. "
+        "Edit/Verify: fb_read_slices(symbol, bundle=true), fb_impact, fb_apply_edits / frostbyte edit, fb_diagnose."
     )
 
 

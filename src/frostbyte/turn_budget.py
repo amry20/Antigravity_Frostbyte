@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
@@ -11,14 +12,25 @@ from .safe_mode import detect_safe_mode
 _DISCOVERY = {"fb_batch_search", "fb_search", "fb_map", "fb_refs", "fb_impact", "search_code", "search_graph"}
 
 
+def _default_turn_budget_bytes() -> int:
+    raw = os.environ.get("FROSTBYTE_TURN_BUDGET_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            return max(2048, int(raw))
+        except ValueError:
+            pass
+    return 10000
+
+
 def budget_new_tool_batch(contents: list[Any], *, start: int, store: Any,
-                          max_bytes: int = 16000) -> tuple[list[Any], bool, int, int]:
+                          max_bytes: int | None = None) -> tuple[list[Any], bool, int, int]:
     """Archive largest eligible responses; protected evidence may exceed the soft cap.
 
     Only the final contiguous tool-response batch is eligible. Callers must replay
     and persist already-sent messages, and pass the first never-sent index.
     """
-    if store is None or max_bytes <= 0:
+    eff_max = _default_turn_budget_bytes() if max_bytes is None else max_bytes
+    if store is None or eff_max <= 0:
         return contents, False, 0, 0
     calls: dict[str, str] = {}
     latest_calls: dict[str, list[str]] = {}
@@ -77,7 +89,7 @@ def budget_new_tool_batch(contents: list[Any], *, start: int, store: Any,
     out = contents
     raw_chars = out_chars = 0
     for size, idx, pi, raw, name in sorted(candidates, reverse=True):
-        if total <= max_bytes:
+        if total <= eff_max:
             break
         try:
             # source_type=text prevents JSON/HTML normalization: archive is exact.

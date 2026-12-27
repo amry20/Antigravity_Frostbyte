@@ -571,7 +571,7 @@ class TestAIFeedbackFixes(unittest.TestCase):
             self.assertGreater(len(out_explicit.encode("utf-8")), SAFE_INLINE_OUTLINE_MAX_BYTES)
 
     def test_read_slices_evidence_default_cap_7500(self) -> None:
-        from frostbyte.composite_tools import read_slices
+        from frostbyte.composite_tools import DEFAULT_SLICE_MAX_BYTES, read_slices
         from frostbyte.mcp_server import handle_mcp_request
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -580,8 +580,8 @@ class TestAIFeedbackFixes(unittest.TestCase):
             big_txt.write_text("\n".join(f"line_{i:04d} " + ("x" * 70) for i in range(450)), encoding="utf-8")
 
             out_default = read_slices([{"path": str(big_txt), "start_line": 1, "end_line": 450}])
-            self.assertLessEqual(len(out_default.encode("utf-8")), 7500)
-            self.assertGreater(len(out_default.encode("utf-8")), 5000)
+            self.assertLessEqual(len(out_default.encode("utf-8")), DEFAULT_SLICE_MAX_BYTES)
+            self.assertGreater(len(out_default.encode("utf-8")), 3800)
             self.assertIn("PARTIAL", out_default)
             self.assertIn("start_line=", out_default)
 
@@ -599,7 +599,7 @@ class TestAIFeedbackFixes(unittest.TestCase):
                 cfg,
             )
             mcp_text = resp["result"]["content"][0]["text"]
-            self.assertLessEqual(len(mcp_text.encode("utf-8")), 7500)
+            self.assertLessEqual(len(mcp_text.encode("utf-8")), DEFAULT_SLICE_MAX_BYTES)
 
             # Explicit max_bytes override up to 32768 still works
             out_explicit = read_slices([{"path": str(big_txt), "start_line": 1, "end_line": 450}], max_bytes=28000)
