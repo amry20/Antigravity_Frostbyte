@@ -2170,7 +2170,31 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         return
                     if path == "/api/byom/chatgpt/logout":
                         cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
-                        cgpt.logout()
+                        acc_id = str((body or {}).get("account_id") or "").strip() if isinstance(body, dict) else ""
+                        cgpt.logout(account_id=acc_id)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "chatgpt_auth": cgpt.status()})
+                        return
+                    if path == "/api/byom/chatgpt/pool":
+                        cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
+                        b = body if isinstance(body, dict) else {}
+                        action = str(b.get("action") or "").strip().lower()
+                        if action == "set_mode":
+                            cgpt.set_pool_mode(str(b.get("pool_mode") or "priority"))
+                        elif action == "set_enabled":
+                            if not cgpt.set_account_enabled(str(b.get("account_id") or ""), bool(b.get("enabled", True))):
+                                raise ValueError("Account not found")
+                        elif action == "reorder":
+                            ids = b.get("account_ids")
+                            if not isinstance(ids, list):
+                                raise ValueError("account_ids must be a list")
+                            cgpt.reorder_accounts([str(x) for x in ids])
+                        elif action == "reset_cooldown":
+                            cgpt.reset_account_cooldown(str(b.get("account_id") or ""))
+                        elif action == "remove":
+                            if not cgpt.remove_account(str(b.get("account_id") or "")):
+                                raise ValueError("Account not found")
+                        else:
+                            raise ValueError(f"Unsupported pool action: {action!r}")
                         self._send_json(HTTPStatus.OK, {"ok": True, "chatgpt_auth": cgpt.status()})
                         return
                     if path == "/api/byom/sync":

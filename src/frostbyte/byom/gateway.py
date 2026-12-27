@@ -8,6 +8,8 @@ import uuid
 import time
 import urllib.error
 import urllib.request
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +26,8 @@ from .config import (
     BYOMConfig,
     BYOMModelConfig,
     BYOMProviderConfig,
+    apply_opencode_go_headers,
+    estimate_model_cost_usd,
     load_byom_config,
     is_chatgpt_codex_provider,
     validate_codex_base_url,
@@ -139,6 +143,84 @@ def detect_local_runtimes(*, timeout: float = 1.5) -> list[dict[str, Any]]:
     return found
 
 
+def _parse_price_per_m(val: Any) -> float:
+    """Normalize per-token string/float (e.g. OpenRouter '0.000003') or per-million float to USD/1M."""
+    if val is None or val == "":
+        return 0.0
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if num <= 0:
+        return 0.0
+    # OpenRouter / LiteLLM report per-token prices (< 0.01 USD/token); convert to per-1M.
+    if num < 0.01:
+        return round(num * 1_000_000.0, 6)
+    return round(num, 6)
+
+
+def _extract_model_metadata(item: dict[str, Any]) -> dict[str, Any]:
+    """Parse enrichment metadata from a /v1/models item (OpenRouter, Anthropic, OpenAI, etc.)."""
+    mid = str(item.get("id") or item.get("name") or "").strip()
+    meta: dict[str, Any] = {"id": mid}
+    if item.get("name") and str(item["name"]).strip() != mid:
+        meta["name"] = str(item["name"]).strip()
+
+    # Context window
+    ctx = item.get("context_length") or item.get("context_window") or item.get("input_token_limit")
+    if isinstance(ctx, (int, float)) and int(ctx) >= 1024:
+        meta["context_window"] = int(ctx)
+
+    # Max output tokens
+    top_provider = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+    max_out = (
+        item.get("max_output_tokens")
+        or item.get("max_completion_tokens")
+        or item.get("output_token_limit")
+        or top_provider.get("max_completion_tokens")
+    )
+    if isinstance(max_out, (int, float)) and int(max_out) >= 256:
+        meta["max_output_tokens"] = int(max_out)
+
+    # Supported parameters (tools / reasoning)
+    supported_params = item.get("supported_parameters")
+    if isinstance(supported_params, list):
+        norm_params = {str(p).strip().lower() for p in supported_params if str(p).strip()}
+        meta["supported_parameters"] = sorted(norm_params)
+        meta["supports_tools"] = bool(norm_params & {"tools", "tool_choice", "functions"})
+        if norm_params & {"reasoning", "include_reasoning", "reasoning_effort"}:
+            meta["reasoning"] = True
+
+    # Multimodal hints
+    arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
+    modality = str(arch.get("modality") or item.get("modality") or "").lower()
+    in_mods = arch.get("input_modalities") if isinstance(arch.get("input_modalities"), list) else []
+    in_mods_low = {str(m).lower() for m in in_mods}
+    if "image" in modality or "image" in in_mods_low:
+        meta["supports_images"] = True
+    if "video" in modality or "video" in in_mods_low:
+        meta["supports_video"] = True
+
+    # Pricing enrichment
+    pricing_raw = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+    pricing: dict[str, float] = {}
+    in_p = _parse_price_per_m(pricing_raw.get("prompt") or pricing_raw.get("input") or pricing_raw.get("input_per_m"))
+    out_p = _parse_price_per_m(pricing_raw.get("completion") or pricing_raw.get("output") or pricing_raw.get("output_per_m"))
+    cr_p = _parse_price_per_m(pricing_raw.get("input_cache_read") or pricing_raw.get("cache_read_per_m"))
+    cw_p = _parse_price_per_m(pricing_raw.get("input_cache_write") or pricing_raw.get("cache_create_per_m"))
+    if in_p > 0:
+        pricing["input_per_m"] = in_p
+    if out_p > 0:
+        pricing["output_per_m"] = out_p
+    if cr_p > 0:
+        pricing["cache_read_per_m"] = cr_p
+    if cw_p > 0:
+        pricing["cache_create_per_m"] = cw_p
+    if pricing:
+        meta["pricing"] = pricing
+    return meta
+
+
 def fetch_provider_models(
     *,
     base_url: str,
@@ -146,16 +228,17 @@ def fetch_provider_models(
     api_key: str = "",
     api_key_env: str = "",
     custom_headers: dict[str, str] | None = None,
+    proxy_url: str = "",
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Fetch available model IDs from an OpenAI-compatible or Anthropic provider."""
+    """Fetch available model IDs and enrichment metadata from an OpenAI-compatible or Anthropic provider."""
     import os
 
     t0 = time.monotonic()
     try:
         base = validate_provider_base_url(base_url)
     except ValueError as exc:
-        return {"ok": False, "error": str(exc), "models": [], "elapsed_ms": 0}
+        return {"ok": False, "error": str(exc), "models": [], "model_metadata": {}, "elapsed_ms": 0}
 
     key = (api_key or "").strip()
     if not key and api_key_env:
@@ -177,26 +260,26 @@ def fetch_provider_models(
 
     try:
         req = urllib.request.Request(url, headers=headers, method="GET")
-        with open_provider_request(req, timeout=timeout) as resp:
+        with open_provider_request(req, timeout=timeout, proxy_url=proxy_url) as resp:
             raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
             data = json.loads(raw)
         models: list[str] = []
+        model_metadata: dict[str, dict[str, Any]] = {}
+        items: list[Any] = []
         if isinstance(data, dict):
-            items = data.get("data") or data.get("models") or []
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, str) and item.strip():
-                        models.append(item.strip())
-                    elif isinstance(item, dict):
-                        mid = str(item.get("id") or item.get("name") or "").strip()
-                        if mid:
-                            models.append(mid)
+            raw_items = data.get("data") or data.get("models") or []
+            if isinstance(raw_items, list):
+                items = raw_items
         elif isinstance(data, list):
-            for item in data:
-                if isinstance(item, str) and item.strip():
-                    models.append(item.strip())
-                elif isinstance(item, dict) and item.get("id"):
-                    models.append(str(item["id"]).strip())
+            items = data
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                models.append(item.strip())
+            elif isinstance(item, dict):
+                mid = str(item.get("id") or item.get("name") or "").strip()
+                if mid:
+                    models.append(mid)
+                    model_metadata[mid] = _extract_model_metadata(item)
         # Deduplicate preserving order
         seen: set[str] = set()
         unique_models = []
@@ -208,6 +291,7 @@ def fetch_provider_models(
             "ok": True,
             "url": url,
             "models": unique_models,
+            "model_metadata": model_metadata,
             "count": len(unique_models),
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
@@ -217,6 +301,7 @@ def fetch_provider_models(
             "status": int(exc.code),
             "error": f"HTTP {exc.code} from {url}",
             "models": [],
+            "model_metadata": {},
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
     except Exception as exc:
@@ -224,6 +309,7 @@ def fetch_provider_models(
             "ok": False,
             "error": str(exc)[:200],
             "models": [],
+            "model_metadata": {},
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -242,6 +328,10 @@ def _build_upstream_request(
     mitm_dir: Path | None = None,
     force_refresh_auth: bool = False,
     effort_override: str | None = None,
+    session_key: str = "",
+    account_id: str = "",
+    exclude_account_ids: set[str] | None = None,
+    out_meta: dict[str, str] | None = None,
 ) -> tuple[str, dict[str, str], bytes]:
     provider = target.provider
     base = validate_provider_base_url(provider.base_url)
@@ -274,9 +364,16 @@ def _build_upstream_request(
         if is_codex:
             base = validate_codex_base_url(base)
             url = f"{base}/responses"
-            tok, acc_id = ChatGPTAuthManager(mitm_dir).get_valid_token(force_refresh=force_refresh_auth)
+            tok, cgpt_acc_id, pool_acc_id = ChatGPTAuthManager(mitm_dir).get_valid_token_with_account(
+                force_refresh=force_refresh_auth,
+                account_id=account_id,
+                session_key=session_key,
+                exclude_ids=exclude_account_ids,
+            )
+            if out_meta is not None:
+                out_meta["account_id"] = pool_acc_id
             headers["Authorization"] = f"Bearer {tok}"
-            apply_codex_headers(headers, acc_id)
+            apply_codex_headers(headers, cgpt_acc_id)
         else:
             url = f"{base}/responses" if base.endswith("/v1") else f"{base}/v1/responses"
             if api_key:
@@ -309,6 +406,7 @@ def _build_upstream_request(
             replay_cache=replay_cache,
         )
 
+    headers = apply_opencode_go_headers(provider, headers, session_id=session_key)
     return url, headers, json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
@@ -368,11 +466,43 @@ def _append_byom_attempt(mitm_dir: Path, *, request_id: str, attempt_id: str,
         pass
 
 
+@dataclass
+class FallbackAttempt:
+    """Structured telemetry record for one target/account hop in a BYOM request chain."""
+    target: str
+    status_code: int = 0
+    error_class: str = ""
+    skipped_breaker: bool = False
+    skipped_context: bool = False
+    skipped_payload_endpoint: bool = False
+    account_id: str = ""
+    service_tier: str = ""
+    elapsed_ms: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"target": self.target, "status_code": int(self.status_code)}
+        if self.error_class:
+            out["error_class"] = self.error_class
+        if self.skipped_breaker:
+            out["skipped_breaker"] = True
+        if self.skipped_context:
+            out["skipped_context"] = True
+        if self.skipped_payload_endpoint:
+            out["skipped_payload_endpoint"] = True
+        if self.account_id:
+            out["account_id"] = self.account_id
+        if self.service_tier:
+            out["service_tier"] = self.service_tier
+        if self.elapsed_ms:
+            out["elapsed_ms"] = int(self.elapsed_ms)
+        return out
+
+
 def _append_byom_usage(
     mitm_dir: Path,
     *,
     target: ResolvedTarget,
-    usage: dict[str, int],
+    usage: dict[str, Any],
     elapsed_ms: int,
     status_code: int,
     opt: BYOMOptimizationResult | None = None,
@@ -381,6 +511,11 @@ def _append_byom_usage(
     attempt_id: str = "",
     upstream_bytes: int = 0,
     output_chars: int = 0,
+    fallback_chain: list[dict[str, Any]] | None = None,
+    root_class: str = "",
+    subagent_mode: str = "",
+    account_id: str = "",
+    service_tier: str = "",
 ) -> None:
     try:
         mitm_dir.mkdir(parents=True, exist_ok=True)
@@ -389,6 +524,15 @@ def _append_byom_usage(
         cand_tok = int(usage.get("candidates_tokens", 0)) if usage else 0
         thoughts_tok = int(usage.get("thoughts_tokens", 0)) if usage else 0
         cache_create_tok = int(usage.get("cache_creation_tokens", 0)) if usage else 0
+        resolved_tier = str((usage.get("service_tier") if usage else "") or service_tier or "").strip()
+        costs = estimate_model_cost_usd(
+            target.model,
+            model_id=target.model.id,
+            prompt_tokens=pt,
+            output_tokens=cand_tok,
+            cached_tokens=cached_tok,
+            cache_create_tokens=cache_create_tok,
+        )
         has_nonzero_usage = bool(
             usage and (pt > 0 or cand_tok > 0 or cached_tok > 0 or thoughts_tok > 0 or cache_create_tok > 0)
         )
@@ -453,6 +597,20 @@ def _append_byom_usage(
             "total_tokens": pt + cand_tok,
             "routing_reason": target.reason,
         }
+        if costs["estimated_cost_usd"] is not None:
+            rec["estimated_cost_usd"] = costs["estimated_cost_usd"]
+        if costs["reference_cost_usd"] is not None:
+            rec["reference_cost_usd"] = costs["reference_cost_usd"]
+        if resolved_tier:
+            rec["service_tier"] = resolved_tier
+        if account_id:
+            rec["account_id"] = account_id
+        if subagent_mode:
+            rec["subagent_mode"] = subagent_mode
+        if root_class:
+            rec["root_class"] = root_class
+        if fallback_chain:
+            rec["fallback_chain"] = fallback_chain
         if error:
             rec["error"] = error[:400]
         with (mitm_dir / "usage.jsonl").open("a", encoding="utf-8") as fh:
@@ -574,6 +732,26 @@ class BYOMGatewayState:
         self.optimizer = BYOMRequestOptimizer(self.mitm_dir)
         self.started_at = time.time()
         self._limiter = SlidingRateLimiter()
+        self._catalog_fetches: deque[dict[str, Any]] = deque(maxlen=100)
+
+    def record_catalog_fetch(
+        self,
+        *,
+        path: str,
+        user_agent: str,
+        model_count: int,
+        remote_addr: str = "",
+    ) -> None:
+        self._catalog_fetches.append({
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "path": path,
+            "user_agent": (user_agent or "")[:160],
+            "model_count": int(model_count),
+            "remote_addr": remote_addr,
+        })
+
+    def get_catalog_fetches(self) -> list[dict[str, Any]]:
+        return list(self._catalog_fetches)
 
     def current_config(self) -> BYOMConfig:
         cfg = load_byom_config(self.mitm_dir)
@@ -622,6 +800,15 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                 })
                 return
 
+            if path == "/api/v1/catalog/fetches":
+                fetches = state.get_catalog_fetches()
+                self._send_json(200, {
+                    "ok": True,
+                    "count": len(fetches),
+                    "fetches": fetches,
+                })
+                return
+
             if path in {"/models", "/v1beta/models", "/v1/models"}:
                 cfg = state.current_config()
                 models_out = []
@@ -638,6 +825,13 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             "outputTokenLimit": m.max_tokens,
                             "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
                         })
+                client_ip = str(self.client_address[0]) if getattr(self, "client_address", None) else ""
+                state.record_catalog_fetch(
+                    path=path,
+                    user_agent=str(self.headers.get("User-Agent") or ""),
+                    model_count=len(models_out),
+                    remote_addr=client_ip,
+                )
                 self._send_json(200, {"models": models_out})
                 return
 
@@ -729,26 +923,33 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                 min_context_window = 0
                 payload_fallbacks = 0
                 failed_payload_endpoints: set[tuple[str, str]] = set()
+                fallback_chain: list[dict[str, Any]] = []
+                root_class = ""
 
                 for target in targets:
                     if min_context_window > 0 and target.model.context_window <= min_context_window:
+                        fallback_chain.append(FallbackAttempt(target=target.ref, skipped_context=True).to_dict())
                         continue
                     endpoint_key = (
                         target.provider.dialect.strip().lower(),
                         (urlsplit(target.provider.base_url).hostname or "").strip().lower(),
                     )
                     if endpoint_key in failed_payload_endpoints:
+                        fallback_chain.append(FallbackAttempt(target=target.ref, skipped_payload_endpoint=True).to_dict())
                         continue
                     allowed, is_probe = state.breaker.allow(target.ref)
                     if not allowed:
+                        fallback_chain.append(FallbackAttempt(target=target.ref, skipped_breaker=True).to_dict())
                         continue
                     t0 = time.monotonic()
                     is_codex = _is_chatgpt_codex_provider(target.provider)
                     opt = None
                     headers_sent = False
                     last_payload_bytes = b""
-                    final_usage: dict[str, int] = {}
+                    final_usage: dict[str, Any] = {}
                     attempt_id = ""
+                    active_account_id = ""
+                    tried_accounts: set[str] = set()
                     try:
                         opt = state.optimizer.optimize(gemini_req, target=target)
                         # Share the bounded memory budget, never reasoning across sessions/providers.
@@ -756,8 +957,9 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                         replay_cache = state.replay_cache.scoped(
                             f"{target.provider.base_url}|{target.ref}|{replay_scope}"
                         )
-                        def _open_upstream(*, force_refresh: bool = False):
-                            nonlocal last_payload_bytes, attempt_id
+                        def _open_upstream(*, force_refresh: bool = False, exclude_accounts: set[str] | None = None):
+                            nonlocal last_payload_bytes, attempt_id, active_account_id
+                            req_meta: dict[str, str] = {}
                             url, headers, payload_bytes = _build_upstream_request(
                                 target,
                                 opt.request,
@@ -767,7 +969,12 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 mitm_dir=state.mitm_dir,
                                 force_refresh_auth=force_refresh,
                                 effort_override=opt.effective_effort,
+                                session_key=replay_scope,
+                                exclude_account_ids=exclude_accounts,
+                                out_meta=req_meta,
                             )
+                            if req_meta.get("account_id"):
+                                active_account_id = req_meta["account_id"]
                             last_payload_bytes = payload_bytes
                             if opt.messages >= 4 and opt.wire_bytes > 10000 and len(payload_bytes) < opt.wire_bytes * 0.45:
                                 try:
@@ -816,13 +1023,22 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
 
                         resp_ctx = None
                         retry_delays = (1.2, 2.5)
-                        for attempt in range(len(retry_delays) + 1):
+                        max_pool_hops = 8 if is_codex else 1
+                        pool_hops = 0
+                        attempt = 0
+                        while True:
                             try:
-                                resp_ctx = _open_upstream(force_refresh=False)
+                                resp_ctx = _open_upstream(
+                                    force_refresh=False,
+                                    exclude_accounts=tried_accounts if tried_accounts else None,
+                                )
                                 break
                             except urllib.error.HTTPError as exc_open:
                                 if exc_open.code == 401 and is_codex and attempt == 0:
-                                    resp_ctx = _open_upstream(force_refresh=True)
+                                    resp_ctx = _open_upstream(
+                                        force_refresh=True,
+                                        exclude_accounts=tried_accounts if tried_accounts else None,
+                                    )
                                     break
                                 try:
                                     probe_err = exc_open.read(512).decode("utf-8", errors="replace")
@@ -830,10 +1046,40 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                     probe_err = ""
                                 # Re-attach body for outer handler if we stop retrying
                                 exc_open._fb_err_body = probe_err  # type: ignore[attr-defined]
+                                # Multi-account ChatGPT/Codex pool failover on 429/quota without tripping circuit breaker
+                                if is_codex and int(exc_open.code) in {429, 402} and active_account_id:
+                                    auth_mgr = ChatGPTAuthManager(state.mitm_dir)
+                                    retry_after_s = 60.0
+                                    try:
+                                        hdrs = getattr(exc_open, "headers", None)
+                                        ra = hdrs.get("Retry-After") if hdrs else None
+                                        if ra and str(ra).strip().isdigit():
+                                            retry_after_s = max(5.0, min(3600.0, float(int(str(ra).strip()))))
+                                    except Exception:
+                                        pass
+                                    auth_mgr.mark_account_cooldown(
+                                        active_account_id,
+                                        duration_sec=retry_after_s,
+                                        reason=f"http_{int(exc_open.code)}",
+                                    )
+                                    tried_accounts.add(active_account_id)
+                                    fallback_chain.append(
+                                        FallbackAttempt(
+                                            target=target.ref,
+                                            status_code=int(exc_open.code),
+                                            error_class=classify_upstream_error(int(exc_open.code), probe_err),
+                                            account_id=active_account_id,
+                                            elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                        ).to_dict()
+                                    )
+                                    if pool_hops + 1 < max_pool_hops and auth_mgr.is_account_pool_cooldown(exclude_ids=tried_accounts):
+                                        pool_hops += 1
+                                        continue
                                 if attempt < len(retry_delays) and _is_transient_http_error(int(exc_open.code), probe_err):
                                     # Only retry same target if no fallback or on transient-400/5xx busy spikes
                                     if int(exc_open.code) == 400 or len(targets) == 1:
                                         time.sleep(retry_delays[attempt])
+                                        attempt += 1
                                         continue
                                 raise
 
@@ -872,17 +1118,33 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                     if usage:
                                         final_usage = usage
                                 state.breaker.record_success(target.ref)
+                                req_tier = str(final_usage.get("service_tier") or "") if isinstance(final_usage, dict) else ""
+                                elapsed_now = int((time.monotonic() - t0) * 1000)
+                                fallback_chain.append(
+                                    FallbackAttempt(
+                                        target=target.ref,
+                                        status_code=200,
+                                        account_id=active_account_id,
+                                        service_tier=req_tier,
+                                        elapsed_ms=elapsed_now,
+                                    ).to_dict()
+                                )
                                 _append_byom_usage(
                                     state.mitm_dir,
                                     target=target,
                                     usage=final_usage,
-                                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                    elapsed_ms=elapsed_now,
                                     status_code=200,
                                     opt=opt,
                                     request_id=request_id,
                                     attempt_id=attempt_id,
                                     upstream_bytes=len(last_payload_bytes),
                                     output_chars=streamed_chars,
+                                    fallback_chain=fallback_chain,
+                                    root_class=root_class,
+                                    subagent_mode=subagent_mode,
+                                    account_id=active_account_id,
+                                    service_tier=req_tier,
                                 )
                                 return
                             else:
@@ -911,17 +1173,33 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                             resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
                                         )
                                 state.breaker.record_success(target.ref)
+                                req_tier = str(final_usage.get("service_tier") or "") if isinstance(final_usage, dict) else ""
+                                elapsed_now = int((time.monotonic() - t0) * 1000)
+                                fallback_chain.append(
+                                    FallbackAttempt(
+                                        target=target.ref,
+                                        status_code=200,
+                                        account_id=active_account_id,
+                                        service_tier=req_tier,
+                                        elapsed_ms=elapsed_now,
+                                    ).to_dict()
+                                )
                                 _append_byom_usage(
                                     state.mitm_dir,
                                     target=target,
                                     usage=final_usage,
-                                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                    elapsed_ms=elapsed_now,
                                     status_code=200,
                                     opt=opt,
                                     request_id=request_id,
                                     attempt_id=attempt_id,
                                     upstream_bytes=len(last_payload_bytes),
                                     output_chars=_chunk_output_chars(gem_resp),
+                                    fallback_chain=fallback_chain,
+                                    root_class=root_class,
+                                    subagent_mode=subagent_mode,
+                                    account_id=active_account_id,
+                                    service_tier=req_tier,
                                 )
                                 self._send_json(200, gem_resp)
                                 return
@@ -935,6 +1213,17 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 err_body = ""
                         transient_400 = raw_code == 400 and _is_transient_http_error(raw_code, err_body)
                         err_class = classify_upstream_error(raw_code, err_body)
+                        if not root_class:
+                            root_class = err_class
+                        fallback_chain.append(
+                            FallbackAttempt(
+                                target=target.ref,
+                                status_code=raw_code,
+                                error_class=err_class,
+                                account_id=active_account_id,
+                                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                            ).to_dict()
+                        )
                         clean_detail = parse_upstream_error_message(err_body)
                         last_err_status = 503 if transient_400 else raw_code
                         last_err_msg = (

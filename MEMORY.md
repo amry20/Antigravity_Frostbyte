@@ -1,6 +1,6 @@
 ﻿# AntigravityFrostByte (`frostbyte`) - Project Memory
 
-Diperbarui: 2026-12-28 (v1.1.0). Status: aktif & teruji (`python -m pytest -q`).
+Diperbarui: 2026-12-28 (v1.2.0). Status: aktif & teruji (`python -m pytest -q`).
 Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_read_slices(requests=[{"path": "MEMORY.md", "query": "<topik>"}])` untuk pembacaan terfokus.
 
 ## Prinsip & Aturan Wajib
@@ -33,7 +33,7 @@ Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_r
   - **4 Mechanical Hard Gates (`src/frostbyte/edit_guards.py`)**: (1) `ReadTracker` Read-Before-Edit gate (`FROSTBYTE_READ_GATE=1` default di MCP; tolak edit setelah `skeleton`/`outline` atau lewat batas `[PARTIAL]`, izinkan raw read dari `fb_read_slices`/`fb_batch_search`/`fb_diagnose`/write sebelumnya + invalidasi mtime), (2) AST local-import guard di `fb_apply_edits` (validasi simbol baru termasuk multi-file staged, skip modul `__getattr__`/wildcard, beri saran simbol mirip), (3) `snap_end_line_to_function` (`+3072 B` slack maks) di `fb_read_slices`, (4) banner `NAVIGATION ONLY` pada `SKELETON`/`OUTLINE`.
 - **Subagent Lock Default Terkunci**: `subagent_lock.py` + `hook.py` memblokir subagent tanpa izin eksplisit dan melarang mutasi shell atas transcript/lock/`hooks.json`.
 - **Cache Persistence & Compaction-on-Expiry**: `mitm_pipeline.py` menyimpan cache lintas restart; `prune_expired_tool_outputs` aktif saat expiry; `FROSTBYTE_RESTART_DEEP_PRUNE=1` (rollback `=0`).
-- **BYOM P0 Parity (2026-12-28)**: selesai untuk boundary Claude-via-proxy + backfill thinking non-Claude + media `tool_result`, sanitasi degraded tool call & leaked markup (`byom/translators/sanitize.py`), strip `\p{...}` + effort ladder + replay ID sanitizer (`openai_responses.py`), browser CSRF/DNS-rebinding guard (`byom/browser_guard.py` di `gateway.py` & `dashboard.py`), skip `(dialect, host)` saat payload fallback (`gateway.py`), serta `extra_content.google.thought_signature` (`openai_chat.py`); Anthropic adaptive thinking sengaja dilewati agar prefix cache aman.
+- **BYOM P0/P1/P2 Parity (2026-12-28, v1.2.0)**: P0 selesai (`sanitize.py`, `browser_guard.py`, Claude-via-proxy + backfill + `tool_result` media, `\p{...}` + effort ladder + replay sanitizer, `failed_payload_endpoints`, `google.thought_signature`; adaptive thinking sengaja dilewati). P1 selesai: multi-account ChatGPT/Codex pool (`chatgpt_auth.py` + `gateway.py` failover 429 tanpa trip breaker + `/api/byom/chatgpt/pool`), opt-in `Fast` (`service_tier: "priority"`), pure-stdlib `socks5`/`socks5h` + `NO_PROXY` (`transport.py`), per-model pricing + `FallbackAttempt` telemetry, 9 preset baru + `opencode-go` headers + `/v1/models` metadata enrichment. P2 selesai: 4 read-only MCP tools (`byom_status`/`byom_stats`/`byom_routes`/`byom_models`), Catalog Fetch Tracker (`/api/v1/catalog/fetches`), CLI `byom verify|fix|env|settings|report` + flags `add-provider`, serta IDE sync file-lock + opt-in VS Code ext (`google.google-antigravity`) + `--omit-gemini-api-key`.
 
 ## Pitfall & Catatan Operasional
 - **Path berspasi**: `D:\National Seismic Instrument\AI\Super RTK` â€” selalu quote path di perintah shell.
@@ -41,6 +41,7 @@ Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_r
 - **PowerShell 5.1**: hindari `&&`/`||` di shell command; periksa `$LASTEXITCODE`.
 - **Prefix cache**: jangan ubah `system_instruction`, `tools`, `thinkingConfig`, atau mutasi message prefix yang sudah terkirim; pisahkan task panjang ke sesi baru sebelum TTL cache kadaluarsa.
 - **Windows early-403 `WinError 10053`**: `BaseHTTPRequestHandler.do_POST` mengirim TCP RST jika langsung balas 403 sebelum menguras body `Content-Length` -> selalu drain body (`<= 64 KB`) sebelum kirim respons early-403.
+- **urllib SOCKS5 + env `HTTP_PROXY`**: `urllib.request.build_opener` selalu memasang `ProxyHandler()` default dari env -> pasang `ProxyHandler({})` sebelum `_Socks5HTTPHandler` dan saat bypass `NO_PROXY`/loopback agar `HTTP_PROXY` MITM tidak membajak tunnel SOCKS5.
 
 ## Perintah Terverifikasi
 - Test suite: `python -m pytest -q`

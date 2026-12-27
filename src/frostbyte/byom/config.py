@@ -201,7 +201,222 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "default_context_window": 131072,
         "default_max_tokens": 16384,
     },
+    "openai-responses": {
+        "id": "openai-responses",
+        "name": "OpenAI Responses API",
+        "dialect": "openai-responses",
+        "base_url": "https://api.openai.com/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 272000,
+        "default_max_tokens": 32768,
+    },
+    "gemini": {
+        "id": "gemini",
+        "name": "Google Gemini (OpenAI-compat)",
+        "dialect": "openai-compatible",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 1000000,
+        "default_max_tokens": 65536,
+    },
+    "aimlapi": {
+        "id": "aimlapi",
+        "name": "AI/ML API",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.aimlapi.com/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
+    "undersky": {
+        "id": "undersky",
+        "name": "UnderSky",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.undersky.ai/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
+    "nvidia": {
+        "id": "nvidia",
+        "name": "NVIDIA NIM",
+        "dialect": "openai-compatible",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
+    "codestral": {
+        "id": "codestral",
+        "name": "Mistral Codestral",
+        "dialect": "openai-compatible",
+        "base_url": "https://codestral.mistral.ai/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 256000,
+        "default_max_tokens": 16384,
+    },
+    "cerebras": {
+        "id": "cerebras",
+        "name": "Cerebras Inference",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.cerebras.ai/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 131072,
+        "default_max_tokens": 16384,
+    },
+    "workers-ai": {
+        "id": "workers-ai",
+        "name": "Cloudflare Workers AI",
+        "dialect": "openai-compatible",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 128000,
+        "default_max_tokens": 8192,
+    },
+    "opencode-go": {
+        "id": "opencode-go",
+        "name": "OpenCode Go",
+        "dialect": "openai-compatible",
+        "base_url": "https://opencode.ai/zen/v1",
+        "api_key_optional": False,
+        "local": False,
+        "default_context_window": 200000,
+        "default_max_tokens": 16384,
+    },
 }
+
+
+# Reference API pricing (USD per 1M tokens) for Reference API Equivalent reporting.
+REFERENCE_MODEL_PRICING: list[tuple[str, dict[str, float]]] = [
+    ("gpt-5.4", {"input_per_m": 2.50, "output_per_m": 15.00, "cache_read_per_m": 0.25}),
+    ("gpt-5.3", {"input_per_m": 1.75, "output_per_m": 14.00, "cache_read_per_m": 0.175}),
+    ("gpt-5.2", {"input_per_m": 1.75, "output_per_m": 14.00, "cache_read_per_m": 0.175}),
+    ("gpt-5-mini", {"input_per_m": 0.25, "output_per_m": 2.00, "cache_read_per_m": 0.025}),
+    ("gpt-5", {"input_per_m": 1.25, "output_per_m": 10.00, "cache_read_per_m": 0.125}),
+    ("gpt-4o-mini", {"input_per_m": 0.15, "output_per_m": 0.60, "cache_read_per_m": 0.075}),
+    ("gpt-4o", {"input_per_m": 2.50, "output_per_m": 10.00, "cache_read_per_m": 1.25}),
+    ("claude-opus-4", {"input_per_m": 15.00, "output_per_m": 75.00, "cache_read_per_m": 1.50, "cache_create_per_m": 18.75}),
+    ("claude-sonnet-4", {"input_per_m": 3.00, "output_per_m": 15.00, "cache_read_per_m": 0.30, "cache_create_per_m": 3.75}),
+    ("claude-haiku-4", {"input_per_m": 0.80, "output_per_m": 4.00, "cache_read_per_m": 0.08, "cache_create_per_m": 1.00}),
+    ("gemini-2.5-pro", {"input_per_m": 1.25, "output_per_m": 10.00, "cache_read_per_m": 0.31}),
+    ("gemini-2.5-flash", {"input_per_m": 0.15, "output_per_m": 0.60, "cache_read_per_m": 0.0375}),
+    ("deepseek-reasoner", {"input_per_m": 0.55, "output_per_m": 2.19, "cache_read_per_m": 0.14}),
+    ("deepseek-chat", {"input_per_m": 0.27, "output_per_m": 1.10, "cache_read_per_m": 0.07}),
+]
+
+
+def is_opencode_go_provider(provider: "BYOMProviderConfig") -> bool:
+    """Return True if *provider* targets OpenCode Go (opencode.ai or id/preset opencode-go)."""
+    if (provider.id or "").strip().lower() == "opencode-go":
+        return True
+    if str(getattr(provider, "preset", "") or "").strip().lower() == "opencode-go":
+        return True
+    host = (urlparse(provider.base_url or "").hostname or "").strip().lower()
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
+
+
+def apply_opencode_go_headers(
+    provider: "BYOMProviderConfig",
+    headers: dict[str, str],
+    *,
+    session_id: str = "",
+) -> dict[str, str]:
+    """Attach OpenCode Go session/client headers when routing to opencode.ai."""
+    if not is_opencode_go_provider(provider):
+        return headers
+    out = dict(headers)
+    if session_id:
+        out.setdefault("x-opencode-session", session_id)
+        out.setdefault("x-session-id", session_id)
+    out.setdefault("x-opencode-client", "frostbyte-byom")
+    return out
+
+
+def lookup_reference_pricing(model_id: str) -> dict[str, float] | None:
+    """Return reference API pricing dict (USD per 1M tokens) for well-known model IDs."""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return None
+    # Strip optional provider prefix like "openai/gpt-5" or "anthropic/claude-sonnet-4"
+    tail = low.rsplit("/", 1)[-1]
+    for prefix, prices in REFERENCE_MODEL_PRICING:
+        if tail.startswith(prefix) or prefix in tail:
+            return dict(prices)
+    return None
+
+
+def _compute_cost_usd(
+    prices: dict[str, float],
+    *,
+    prompt_tokens: int,
+    output_tokens: int,
+    cached_tokens: int = 0,
+    cache_create_tokens: int = 0,
+) -> float:
+    in_per_m = max(0.0, float(prices.get("input_per_m") or 0.0))
+    out_per_m = max(0.0, float(prices.get("output_per_m") or 0.0))
+    cache_read_per_m = max(0.0, float(prices.get("cache_read_per_m") or 0.0))
+    cache_create_per_m = max(0.0, float(prices.get("cache_create_per_m") or 0.0))
+    uncached_in = max(0, int(prompt_tokens) - max(0, int(cached_tokens)) - max(0, int(cache_create_tokens)))
+    cost = (
+        uncached_in * in_per_m
+        + max(0, int(cached_tokens)) * (cache_read_per_m if cache_read_per_m > 0 else in_per_m)
+        + max(0, int(cache_create_tokens)) * (cache_create_per_m if cache_create_per_m > 0 else in_per_m)
+        + max(0, int(output_tokens)) * out_per_m
+    ) / 1_000_000.0
+    return round(cost, 6)
+
+
+def estimate_model_cost_usd(
+    model: "BYOMModelConfig | None",
+    *,
+    model_id: str = "",
+    prompt_tokens: int = 0,
+    output_tokens: int = 0,
+    cached_tokens: int = 0,
+    cache_create_tokens: int = 0,
+) -> dict[str, float | None]:
+    """Compute configured estimated cost and reference API equivalent cost (USD)."""
+    configured_cost: float | None = None
+    if model is not None and (
+        model.input_per_m > 0 or model.output_per_m > 0
+        or model.cache_read_per_m > 0 or model.cache_create_per_m > 0
+    ):
+        configured_cost = _compute_cost_usd(
+            {
+                "input_per_m": model.input_per_m,
+                "output_per_m": model.output_per_m,
+                "cache_read_per_m": model.cache_read_per_m,
+                "cache_create_per_m": model.cache_create_per_m,
+            },
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            cache_create_tokens=cache_create_tokens,
+        )
+    mid = (model.id if model is not None else "") or model_id
+    ref_prices = lookup_reference_pricing(mid)
+    reference_cost: float | None = None
+    if ref_prices is not None:
+        reference_cost = _compute_cost_usd(
+            ref_prices,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            cache_create_tokens=cache_create_tokens,
+        )
+    return {
+        "estimated_cost_usd": configured_cost,
+        "reference_cost_usd": reference_cost,
+    }
 
 
 def validate_bind_host(host: str) -> str:
@@ -280,7 +495,7 @@ def is_official_anthropic_url(base_url: str) -> bool:
 
 
 def validate_proxy_url(url: str) -> str:
-    """Validate optional outbound HTTP/HTTPS proxy URL (empty string disables)."""
+    """Validate optional outbound HTTP/HTTPS/SOCKS5/SOCKS5H proxy URL (empty string disables)."""
     raw = (url or "").strip()
     if not raw:
         return ""
@@ -289,8 +504,10 @@ def validate_proxy_url(url: str) -> str:
     parsed = urlparse(raw)
     scheme = (parsed.scheme or "").lower()
     hostname = (parsed.hostname or "").strip().lower()
-    if scheme not in {"http", "https"} or not hostname:
-        raise ValueError(f"proxy_url must use http:// or https:// with a valid host (got {url!r})")
+    if scheme not in {"http", "https", "socks5", "socks5h"} or not hostname:
+        raise ValueError(
+            f"proxy_url must use http://, https://, socks5://, or socks5h:// with a valid host (got {url!r})"
+        )
     _ = parsed.port
     try:
         ip = ipaddress.ip_address(hostname)
@@ -331,6 +548,11 @@ class BYOMModelConfig:
     preserve_reasoning: bool = False
     system_prompt: str = ""
     compaction_effort: str = ""
+    fast: bool = False
+    input_per_m: float = 0.0
+    output_per_m: float = 0.0
+    cache_read_per_m: float = 0.0
+    cache_create_per_m: float = 0.0
 
     def display_name(self) -> str:
         return (self.name or "").strip() or self.id
@@ -360,10 +582,27 @@ class BYOMModelConfig:
             out["system_prompt"] = self.system_prompt
         if self.compaction_effort:
             out["compaction_effort"] = self.compaction_effort
+        if self.fast:
+            out["fast"] = True
+        if self.input_per_m > 0:
+            out["input_per_m"] = float(self.input_per_m)
+        if self.output_per_m > 0:
+            out["output_per_m"] = float(self.output_per_m)
+        if self.cache_read_per_m > 0:
+            out["cache_read_per_m"] = float(self.cache_read_per_m)
+        if self.cache_create_per_m > 0:
+            out["cache_create_per_m"] = float(self.cache_create_per_m)
         return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "BYOMModelConfig":
+        def _nonneg_float(val: Any) -> float:
+            try:
+                f = float(val or 0.0)
+                return f if f > 0 else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
         return cls(
             id=str(raw.get("id") or "").strip(),
             name=str(raw.get("name") or "").strip(),
@@ -381,6 +620,11 @@ class BYOMModelConfig:
             preserve_reasoning=bool(raw.get("preserve_reasoning", False)),
             system_prompt=str(raw.get("system_prompt") or "").strip(),
             compaction_effort=str(raw.get("compaction_effort") or "").strip().lower(),
+            fast=bool(raw.get("fast", False)),
+            input_per_m=_nonneg_float(raw.get("input_per_m")),
+            output_per_m=_nonneg_float(raw.get("output_per_m")),
+            cache_read_per_m=_nonneg_float(raw.get("cache_read_per_m")),
+            cache_create_per_m=_nonneg_float(raw.get("cache_create_per_m")),
         )
 
 

@@ -351,6 +351,10 @@ def gemini_to_openai_responses(
         if model.preserve_reasoning:
             payload["include"] = ["reasoning.encrypted_content"]
 
+    # Opt-in Fast switch (service_tier: "priority") for gpt-* models on OpenAI Responses / ChatGPT Codex
+    if getattr(model, "fast", False) and (model.id or "").strip().lower().startswith("gpt-"):
+        payload["service_tier"] = "priority"
+
     # The ChatGPT Codex backend rejects max_output_tokens; keep this explicit
     # rather than pretending the cap is enforced there.
     if not codex_backend:
@@ -517,7 +521,10 @@ def openai_responses_to_gemini_unary(
             for block in item.get("summary") or []:
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     parts.append(make_gemini_thought_part(block["text"]))
-    usage = _extract_responses_usage(resp_obj.get("usage"))
+    usage: dict[str, Any] = _extract_responses_usage(resp_obj.get("usage"))
+    service_tier = str(resp_obj.get("service_tier") or "").strip()
+    if service_tier:
+        usage["service_tier"] = service_tier
     return make_gemini_chunk(parts=parts, finish_reason=finish, usage=usage or None, model_version=model_version), usage
 
 

@@ -426,6 +426,10 @@ class McpAndCliTests(unittest.TestCase):
                 "fb_doc_drift",
                 "fb_refs",
                 "fb_map",
+                "byom_status",
+                "byom_stats",
+                "byom_routes",
+                "byom_models",
             },
         )
 

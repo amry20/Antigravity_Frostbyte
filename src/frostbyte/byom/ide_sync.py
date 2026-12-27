@@ -9,6 +9,7 @@ Adopts agy-byom's safety invariants:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import platform
@@ -16,16 +17,63 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import BYOM_DEFAULT_HOST, BYOM_DEFAULT_PORT, BYOM_LOCAL_API_KEY
 from .config import BYOMConfig
 
 IDE_LS_ENV_KEY = "codeiumDev.languageServerEnv"
 IDE_DISABLE_ONE_LS_KEY = "codeiumDev.disableOneLS"
+VSCODE_EXT_BASE_URL_KEY = "google.google-antigravity.apiBaseUrl"
+VSCODE_EXT_ENV_KEY = "google.google-antigravity.languageServerEnv"
 BACKUP_SUFFIX = ".frostbyte-byom.bak"
 SYNC_STATE_FILENAME = "byom_sync_state.json"
+
+
+@contextlib.contextmanager
+def _settings_file_lock(target_path: Path, *, timeout_sec: float = 10.0) -> Iterator[None]:
+    """Cross-process file lock protecting read-modify-write of settings.json."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target_path.parent / (target_path.name + ".frostbyte-byom.lock")
+    fh = lock_path.open("a+b")
+    locked = False
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring settings lock: {lock_path}")
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
 
 
 def _strip_jsonc(raw: str) -> str:
@@ -330,6 +378,19 @@ def default_cli_settings_path() -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
 
 
+def default_vscode_settings_path() -> Path | None:
+    """Default VS Code user settings.json for opt-in google.google-antigravity extension routing."""
+    home = Path.home()
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+        return appdata / "Code" / "User" / "settings.json"
+    if sys_name == "darwin":
+        return home / "Library" / "Application Support" / "Code" / "User" / "settings.json"
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    return xdg / "Code" / "User" / "settings.json"
+
+
 def _is_loopback_url(val: str) -> bool:
     low = (val or "").strip().lower()
     return low.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
@@ -375,10 +436,12 @@ def get_sync_status(
     mitm_dir: Path,
     ide_settings_path: Path | None = None,
     cli_settings_path: Path | None = None,
+    vscode_settings_path: Path | None = None,
 ) -> dict[str, Any]:
     gw_url = _gateway_url(cfg)
     ide_path = ide_settings_path if ide_settings_path is not None else default_ide_settings_path()
     cli_path = cli_settings_path if cli_settings_path is not None else default_cli_settings_path()
+    vscode_path = vscode_settings_path if vscode_settings_path is not None else default_vscode_settings_path()
     state = _load_sync_state(mitm_dir)
 
     ide_status: dict[str, Any] = {
@@ -394,7 +457,7 @@ def get_sync_status(
         if doc is not None:
             ls_env = doc.get(IDE_LS_ENV_KEY)
             has_url = isinstance(ls_env, dict) and ls_env.get("GOOGLE_GEMINI_BASE_URL") == gw_url
-            has_key = isinstance(ls_env, dict) and bool(ls_env.get("GEMINI_API_KEY"))
+            has_key = isinstance(ls_env, dict) and bool(ls_env.get("GEMINI_API_KEY") or ls_env.get("GOOGLE_API_KEY"))
             has_one_ls = doc.get(IDE_DISABLE_ONE_LS_KEY) is True
             ide_status["in_sync"] = bool(has_url and has_key and has_one_ls)
             if ide_status["in_sync"]:
@@ -420,10 +483,32 @@ def get_sync_status(
             cli_status["synced_models"] = len(fb_models)
             cli_status["in_sync"] = len(fb_models) > 0 or not cfg.has_active_models()
 
+    vscode_status: dict[str, Any] = {
+        "installed": bool(vscode_path and vscode_path.parent.parent.exists()),
+        "path": str(vscode_path) if vscode_path else "",
+        "in_sync": False,
+        "state": "missing",
+        "owned_keys": list(state.get("vscode_owned_keys") or []),
+    }
+    if vscode_path is not None:
+        vdoc, vst = _read_settings_dict(vscode_path)
+        vscode_status["state"] = vst
+        if vdoc is not None:
+            v_env = vdoc.get(VSCODE_EXT_ENV_KEY)
+            has_v_url = vdoc.get(VSCODE_EXT_BASE_URL_KEY) == gw_url or (
+                isinstance(v_env, dict) and v_env.get("GOOGLE_GEMINI_BASE_URL") == gw_url
+            )
+            vscode_status["in_sync"] = bool(has_v_url)
+            if vscode_status["in_sync"]:
+                vscode_status["state"] = "in-sync"
+            elif vst == "ok":
+                vscode_status["state"] = "not-in-sync"
+
     return {
         "gateway_url": gw_url,
         "ide": ide_status,
         "cli": cli_status,
+        "vscode": vscode_status,
     }
 
 
@@ -433,124 +518,185 @@ def apply_sync(
     mitm_dir: Path,
     ide_settings_path: Path | None = None,
     cli_settings_path: Path | None = None,
+    vscode_settings_path: Path | None = None,
+    sync_vscode_extension: bool = False,
+    omit_gemini_api_key: bool = False,
 ) -> dict[str, Any]:
-    """Safely sync BYOM gateway settings into Antigravity IDE and CLI settings."""
+    """Safely sync BYOM gateway settings into Antigravity IDE, CLI, and optional VS Code extension."""
     gw_url = _gateway_url(cfg)
     ide_path = ide_settings_path if ide_settings_path is not None else default_ide_settings_path()
     cli_path = cli_settings_path if cli_settings_path is not None else default_cli_settings_path()
+    vscode_path = vscode_settings_path if vscode_settings_path is not None else default_vscode_settings_path()
     state = _load_sync_state(mitm_dir)
     ide_owned = set(state.get("ide_owned_keys") or [])
+    vscode_owned = set(state.get("vscode_owned_keys") or [])
     changed_files: list[str] = []
     warnings: list[str] = []
 
     # 1. Antigravity IDE settings.json (only if IDE user-data dir exists or path explicitly given)
     if ide_path is not None and (ide_settings_path is not None or ide_path.parent.parent.exists()):
-        doc, st = _read_settings_dict(ide_path)
-        if doc is None:
-            warnings.append(f"IDE settings malformed; left untouched: {ide_path}")
-        else:
-            if ide_path.is_file():
-                bak = Path(str(ide_path) + BACKUP_SUFFIX)
-                if not bak.exists():
-                    shutil.copy2(ide_path, bak)
-
-            ls_env = dict(doc.get(IDE_LS_ENV_KEY) or {}) if isinstance(doc.get(IDE_LS_ENV_KEY), dict) else {}
-            existing_url = str(ls_env.get("GOOGLE_GEMINI_BASE_URL") or "").strip()
-            if not existing_url or _is_loopback_url(existing_url):
-                ls_env["GOOGLE_GEMINI_BASE_URL"] = gw_url
-                ls_env["GEMINI_API_BASE_URL"] = gw_url
-                ide_owned.add("GOOGLE_GEMINI_BASE_URL")
-                ide_owned.add("GEMINI_API_BASE_URL")
+        with _settings_file_lock(ide_path):
+            doc, st = _read_settings_dict(ide_path)
+            if doc is None:
+                warnings.append(f"IDE settings malformed; left untouched: {ide_path}")
             else:
-                warnings.append("Preserved user-owned non-loopback GOOGLE_GEMINI_BASE_URL in IDE settings.")
+                if ide_path.is_file():
+                    bak = Path(str(ide_path) + BACKUP_SUFFIX)
+                    if not bak.exists():
+                        shutil.copy2(ide_path, bak)
 
-            existing_key = str(ls_env.get("GEMINI_API_KEY") or "").strip()
-            if not existing_key or existing_key == BYOM_LOCAL_API_KEY:
-                ls_env["GEMINI_API_KEY"] = BYOM_LOCAL_API_KEY
-                ide_owned.add("GEMINI_API_KEY")
-            else:
-                warnings.append("Preserved user-owned GEMINI_API_KEY in IDE settings.")
+                ls_env = dict(doc.get(IDE_LS_ENV_KEY) or {}) if isinstance(doc.get(IDE_LS_ENV_KEY), dict) else {}
+                existing_url = str(ls_env.get("GOOGLE_GEMINI_BASE_URL") or "").strip()
+                if not existing_url or _is_loopback_url(existing_url):
+                    ls_env["GOOGLE_GEMINI_BASE_URL"] = gw_url
+                    ls_env["GEMINI_API_BASE_URL"] = gw_url
+                    ide_owned.add("GOOGLE_GEMINI_BASE_URL")
+                    ide_owned.add("GEMINI_API_BASE_URL")
+                else:
+                    warnings.append("Preserved user-owned non-loopback GOOGLE_GEMINI_BASE_URL in IDE settings.")
 
-            doc[IDE_LS_ENV_KEY] = ls_env
-            if IDE_DISABLE_ONE_LS_KEY not in doc:
-                ide_owned.add(IDE_DISABLE_ONE_LS_KEY)
-            doc[IDE_DISABLE_ONE_LS_KEY] = True
+                if omit_gemini_api_key:
+                    existing_gkey = str(ls_env.get("GOOGLE_API_KEY") or "").strip()
+                    if not existing_gkey or existing_gkey == BYOM_LOCAL_API_KEY:
+                        ls_env["GOOGLE_API_KEY"] = BYOM_LOCAL_API_KEY
+                        ide_owned.add("GOOGLE_API_KEY")
+                    if "GEMINI_API_KEY" in ide_owned and ls_env.get("GEMINI_API_KEY") == BYOM_LOCAL_API_KEY:
+                        ls_env.pop("GEMINI_API_KEY", None)
+                        ide_owned.discard("GEMINI_API_KEY")
+                else:
+                    existing_key = str(ls_env.get("GEMINI_API_KEY") or "").strip()
+                    if not existing_key or existing_key == BYOM_LOCAL_API_KEY:
+                        ls_env["GEMINI_API_KEY"] = BYOM_LOCAL_API_KEY
+                        ide_owned.add("GEMINI_API_KEY")
+                    else:
+                        warnings.append("Preserved user-owned GEMINI_API_KEY in IDE settings.")
 
-            wrote = False
-            if ide_path.is_file():
-                raw_ide = ide_path.read_text(encoding="utf-8", errors="replace")
-                if _has_jsonc_comments(raw_ide):
-                    patched = _patch_jsonc_top_level(
-                        raw_ide,
-                        {IDE_LS_ENV_KEY: ls_env, IDE_DISABLE_ONE_LS_KEY: True},
-                    )
-                    if patched is not None:
-                        wrote = _atomic_write_text(ide_path, patched)
+                doc[IDE_LS_ENV_KEY] = ls_env
+                if IDE_DISABLE_ONE_LS_KEY not in doc:
+                    ide_owned.add(IDE_DISABLE_ONE_LS_KEY)
+                doc[IDE_DISABLE_ONE_LS_KEY] = True
+
+                wrote = False
+                if ide_path.is_file():
+                    raw_ide = ide_path.read_text(encoding="utf-8", errors="replace")
+                    if _has_jsonc_comments(raw_ide):
+                        patched = _patch_jsonc_top_level(
+                            raw_ide,
+                            {IDE_LS_ENV_KEY: ls_env, IDE_DISABLE_ONE_LS_KEY: True},
+                        )
+                        if patched is not None:
+                            wrote = _atomic_write_text(ide_path, patched)
+                        else:
+                            wrote = _atomic_write_json(ide_path, doc)
                     else:
                         wrote = _atomic_write_json(ide_path, doc)
                 else:
                     wrote = _atomic_write_json(ide_path, doc)
-            else:
-                wrote = _atomic_write_json(ide_path, doc)
-            if wrote:
-                changed_files.append(str(ide_path))
+                if wrote:
+                    changed_files.append(str(ide_path))
 
     # 2. Antigravity CLI settings.json (only if CLI dir exists or path explicitly given)
     if cli_settings_path is not None or cli_path.parent.exists():
-        cli_doc, cli_st = _read_settings_dict(cli_path)
-        if cli_doc is None:
-            warnings.append(f"CLI settings malformed; left untouched: {cli_path}")
-        else:
-            if cli_path.is_file():
-                bak = Path(str(cli_path) + BACKUP_SUFFIX)
-                if not bak.exists():
-                    shutil.copy2(cli_path, bak)
-
-            cmc = cli_doc.get("customModelsConfig")
-            if not isinstance(cmc, dict):
-                cmc = {}
-                cli_doc["customModelsConfig"] = cmc
-            existing_cm = cmc.get("customModels")
-            use_list = isinstance(existing_cm, list) or (existing_cm is None and not _probe_agy_cli_prefers_object())
-            if use_list:
-                base_list = existing_cm if isinstance(existing_cm, list) else []
-                kept = [v for v in base_list if not (isinstance(v, dict) and v.get("_managedBy") == "frostbyte-byom")]
-                for p in cfg.providers:
-                    if not p.enabled:
-                        continue
-                    for m in p.models:
-                        if not m.enabled or m.hidden:
-                            continue
-                        kept.append({
-                            "label": f"byom/{m.effective_alias()}",
-                            "model": f"gemini-api://{gw_url}/models/{p.id}/{m.id}",
-                            "displayName": m.display_name(),
-                            "_managedBy": "frostbyte-byom",
-                        })
-                cmc["customModels"] = kept
+        with _settings_file_lock(cli_path):
+            cli_doc, cli_st = _read_settings_dict(cli_path)
+            if cli_doc is None:
+                warnings.append(f"CLI settings malformed; left untouched: {cli_path}")
             else:
-                cm_map = dict(existing_cm) if isinstance(existing_cm, dict) else {}
-                for k in list(cm_map.keys()):
-                    if isinstance(cm_map[k], dict) and cm_map[k].get("_managedBy") == "frostbyte-byom":
-                        del cm_map[k]
-                for p in cfg.providers:
-                    if not p.enabled:
-                        continue
-                    for m in p.models:
-                        if not m.enabled or m.hidden:
-                            continue
-                        key = f"byom/{m.effective_alias()}"
-                        cm_map[key] = {
-                            "model": f"gemini-api://{gw_url}/models/{p.id}/{m.id}",
-                            "displayName": m.display_name(),
-                            "_managedBy": "frostbyte-byom",
-                        }
-                cmc["customModels"] = cm_map
+                if cli_path.is_file():
+                    bak = Path(str(cli_path) + BACKUP_SUFFIX)
+                    if not bak.exists():
+                        shutil.copy2(cli_path, bak)
 
-            if _atomic_write_json(cli_path, cli_doc):
-                changed_files.append(str(cli_path))
+                cmc = cli_doc.get("customModelsConfig")
+                if not isinstance(cmc, dict):
+                    cmc = {}
+                    cli_doc["customModelsConfig"] = cmc
+                existing_cm = cmc.get("customModels")
+                use_list = isinstance(existing_cm, list) or (existing_cm is None and not _probe_agy_cli_prefers_object())
+                if use_list:
+                    base_list = existing_cm if isinstance(existing_cm, list) else []
+                    kept = [v for v in base_list if not (isinstance(v, dict) and v.get("_managedBy") == "frostbyte-byom")]
+                    for p in cfg.providers:
+                        if not p.enabled:
+                            continue
+                        for m in p.models:
+                            if not m.enabled or m.hidden:
+                                continue
+                            kept.append({
+                                "label": f"byom/{m.effective_alias()}",
+                                "model": f"gemini-api://{gw_url}/models/{p.id}/{m.id}",
+                                "displayName": m.display_name(),
+                                "_managedBy": "frostbyte-byom",
+                            })
+                    cmc["customModels"] = kept
+                else:
+                    cm_map = dict(existing_cm) if isinstance(existing_cm, dict) else {}
+                    for k in list(cm_map.keys()):
+                        if isinstance(cm_map[k], dict) and cm_map[k].get("_managedBy") == "frostbyte-byom":
+                            del cm_map[k]
+                    for p in cfg.providers:
+                        if not p.enabled:
+                            continue
+                        for m in p.models:
+                            if not m.enabled or m.hidden:
+                                continue
+                            key = f"byom/{m.effective_alias()}"
+                            cm_map[key] = {
+                                "model": f"gemini-api://{gw_url}/models/{p.id}/{m.id}",
+                                "displayName": m.display_name(),
+                                "_managedBy": "frostbyte-byom",
+                            }
+                    cmc["customModels"] = cm_map
+
+                if _atomic_write_json(cli_path, cli_doc):
+                    changed_files.append(str(cli_path))
+
+    # 3. Opt-in VS Code Antigravity Extension routing (google.google-antigravity)
+    if (sync_vscode_extension or vscode_settings_path is not None) and vscode_path is not None:
+        if vscode_settings_path is not None or vscode_path.parent.parent.exists():
+            with _settings_file_lock(vscode_path):
+                vdoc, _vst = _read_settings_dict(vscode_path)
+                if vdoc is None:
+                    warnings.append(f"VS Code settings malformed; left untouched: {vscode_path}")
+                else:
+                    if vscode_path.is_file():
+                        bak = Path(str(vscode_path) + BACKUP_SUFFIX)
+                        if not bak.exists():
+                            shutil.copy2(vscode_path, bak)
+                    existing_vurl = str(vdoc.get(VSCODE_EXT_BASE_URL_KEY) or "").strip()
+                    updates_v: dict[str, Any] = {}
+                    if not existing_vurl or _is_loopback_url(existing_vurl):
+                        vdoc[VSCODE_EXT_BASE_URL_KEY] = gw_url
+                        updates_v[VSCODE_EXT_BASE_URL_KEY] = gw_url
+                        vscode_owned.add(VSCODE_EXT_BASE_URL_KEY)
+                    else:
+                        warnings.append("Preserved user-owned non-loopback VS Code extension base URL.")
+                    v_env = dict(vdoc.get(VSCODE_EXT_ENV_KEY) or {}) if isinstance(vdoc.get(VSCODE_EXT_ENV_KEY), dict) else {}
+                    ev_url = str(v_env.get("GOOGLE_GEMINI_BASE_URL") or "").strip()
+                    if not ev_url or _is_loopback_url(ev_url):
+                        v_env["GOOGLE_GEMINI_BASE_URL"] = gw_url
+                        vscode_owned.add("GOOGLE_GEMINI_BASE_URL")
+                    ev_key = str(v_env.get("GOOGLE_API_KEY") or "").strip()
+                    if not ev_key or ev_key == BYOM_LOCAL_API_KEY:
+                        v_env["GOOGLE_API_KEY"] = BYOM_LOCAL_API_KEY
+                        vscode_owned.add("GOOGLE_API_KEY")
+                    vdoc[VSCODE_EXT_ENV_KEY] = v_env
+                    updates_v[VSCODE_EXT_ENV_KEY] = v_env
+                    wrote_v = False
+                    if vscode_path.is_file():
+                        raw_v = vscode_path.read_text(encoding="utf-8", errors="replace")
+                        if _has_jsonc_comments(raw_v):
+                            patched_v = _patch_jsonc_top_level(raw_v, updates_v)
+                            wrote_v = _atomic_write_text(vscode_path, patched_v) if patched_v is not None else _atomic_write_json(vscode_path, vdoc)
+                        else:
+                            wrote_v = _atomic_write_json(vscode_path, vdoc)
+                    else:
+                        wrote_v = _atomic_write_json(vscode_path, vdoc)
+                    if wrote_v:
+                        changed_files.append(str(vscode_path))
 
     state["ide_owned_keys"] = sorted(ide_owned)
+    state["vscode_owned_keys"] = sorted(vscode_owned)
     _save_sync_state(mitm_dir, state)
 
     return {
@@ -559,7 +705,11 @@ def apply_sync(
         "settings_changed": bool(changed_files),
         "warnings": warnings,
         "status": get_sync_status(
-            cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings_path, cli_settings_path=cli_settings_path
+            cfg,
+            mitm_dir=mitm_dir,
+            ide_settings_path=ide_settings_path,
+            cli_settings_path=cli_settings_path,
+            vscode_settings_path=vscode_settings_path,
         ),
     }
 
@@ -570,63 +720,101 @@ def remove_sync(
     mitm_dir: Path,
     ide_settings_path: Path | None = None,
     cli_settings_path: Path | None = None,
+    vscode_settings_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Remove only keys owned by FrostByte BYOM from IDE & CLI settings."""
+    """Remove only keys owned by FrostByte BYOM from IDE, CLI, and VS Code extension settings."""
     ide_path = ide_settings_path if ide_settings_path is not None else default_ide_settings_path()
     cli_path = cli_settings_path if cli_settings_path is not None else default_cli_settings_path()
+    vscode_path = vscode_settings_path if vscode_settings_path is not None else default_vscode_settings_path()
     state = _load_sync_state(mitm_dir)
     ide_owned = set(state.get("ide_owned_keys") or [])
+    vscode_owned = set(state.get("vscode_owned_keys") or [])
     changed_files: list[str] = []
 
     if ide_path is not None and ide_path.is_file():
-        doc, _ = _read_settings_dict(ide_path)
-        if doc is not None:
-            ls_env = doc.get(IDE_LS_ENV_KEY)
-            updates: dict[str, Any] = {}
-            removals: set[str] = set()
-            if isinstance(ls_env, dict):
-                for k in ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL", "GEMINI_API_KEY"):
-                    if k in ide_owned:
-                        ls_env.pop(k, None)
-                if not ls_env:
-                    doc.pop(IDE_LS_ENV_KEY, None)
-                    removals.add(IDE_LS_ENV_KEY)
+        with _settings_file_lock(ide_path):
+            doc, _ = _read_settings_dict(ide_path)
+            if doc is not None:
+                ls_env = doc.get(IDE_LS_ENV_KEY)
+                updates: dict[str, Any] = {}
+                removals: set[str] = set()
+                if isinstance(ls_env, dict):
+                    for k in ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                        if k in ide_owned:
+                            ls_env.pop(k, None)
+                    if not ls_env:
+                        doc.pop(IDE_LS_ENV_KEY, None)
+                        removals.add(IDE_LS_ENV_KEY)
+                    else:
+                        updates[IDE_LS_ENV_KEY] = ls_env
+                if IDE_DISABLE_ONE_LS_KEY in ide_owned:
+                    doc.pop(IDE_DISABLE_ONE_LS_KEY, None)
+                    removals.add(IDE_DISABLE_ONE_LS_KEY)
+                raw_ide = ide_path.read_text(encoding="utf-8", errors="replace")
+                if _has_jsonc_comments(raw_ide):
+                    patched = _patch_jsonc_top_level(raw_ide, updates, removals)
+                    wrote = _atomic_write_text(ide_path, patched) if patched is not None else _atomic_write_json(ide_path, doc)
                 else:
-                    updates[IDE_LS_ENV_KEY] = ls_env
-            if IDE_DISABLE_ONE_LS_KEY in ide_owned:
-                doc.pop(IDE_DISABLE_ONE_LS_KEY, None)
-                removals.add(IDE_DISABLE_ONE_LS_KEY)
-            raw_ide = ide_path.read_text(encoding="utf-8", errors="replace")
-            if _has_jsonc_comments(raw_ide):
-                patched = _patch_jsonc_top_level(raw_ide, updates, removals)
-                wrote = _atomic_write_text(ide_path, patched) if patched is not None else _atomic_write_json(ide_path, doc)
-            else:
-                wrote = _atomic_write_json(ide_path, doc)
-            if wrote:
-                changed_files.append(str(ide_path))
+                    wrote = _atomic_write_json(ide_path, doc)
+                if wrote:
+                    changed_files.append(str(ide_path))
 
     if cli_path.is_file():
-        cli_doc, _ = _read_settings_dict(cli_path)
-        if cli_doc is not None:
-            cmc = cli_doc.get("customModelsConfig")
-            if isinstance(cmc, dict):
-                cm = cmc.get("customModels")
-                if isinstance(cm, list):
-                    cmc["customModels"] = [v for v in cm if not (isinstance(v, dict) and v.get("_managedBy") == "frostbyte-byom")]
-                elif isinstance(cm, dict):
-                    for k in list(cm.keys()):
-                        if isinstance(cm[k], dict) and cm[k].get("_managedBy") == "frostbyte-byom":
-                            del cm[k]
-                if _atomic_write_json(cli_path, cli_doc):
-                    changed_files.append(str(cli_path))
+        with _settings_file_lock(cli_path):
+            cli_doc, _ = _read_settings_dict(cli_path)
+            if cli_doc is not None:
+                cmc = cli_doc.get("customModelsConfig")
+                if isinstance(cmc, dict):
+                    cm = cmc.get("customModels")
+                    if isinstance(cm, list):
+                        cmc["customModels"] = [v for v in cm if not (isinstance(v, dict) and v.get("_managedBy") == "frostbyte-byom")]
+                    elif isinstance(cm, dict):
+                        for k in list(cm.keys()):
+                            if isinstance(cm[k], dict) and cm[k].get("_managedBy") == "frostbyte-byom":
+                                del cm[k]
+                    if _atomic_write_json(cli_path, cli_doc):
+                        changed_files.append(str(cli_path))
+
+    if vscode_path is not None and vscode_path.is_file() and vscode_owned:
+        with _settings_file_lock(vscode_path):
+            vdoc, _ = _read_settings_dict(vscode_path)
+            if vdoc is not None:
+                updates_v: dict[str, Any] = {}
+                removals_v: set[str] = set()
+                if VSCODE_EXT_BASE_URL_KEY in vscode_owned:
+                    vdoc.pop(VSCODE_EXT_BASE_URL_KEY, None)
+                    removals_v.add(VSCODE_EXT_BASE_URL_KEY)
+                v_env = vdoc.get(VSCODE_EXT_ENV_KEY)
+                if isinstance(v_env, dict):
+                    for k in ("GOOGLE_GEMINI_BASE_URL", "GOOGLE_API_KEY"):
+                        if k in vscode_owned:
+                            v_env.pop(k, None)
+                    if not v_env:
+                        vdoc.pop(VSCODE_EXT_ENV_KEY, None)
+                        removals_v.add(VSCODE_EXT_ENV_KEY)
+                    else:
+                        updates_v[VSCODE_EXT_ENV_KEY] = v_env
+                raw_v = vscode_path.read_text(encoding="utf-8", errors="replace")
+                if _has_jsonc_comments(raw_v):
+                    patched_v = _patch_jsonc_top_level(raw_v, updates_v, removals_v)
+                    wrote_v = _atomic_write_text(vscode_path, patched_v) if patched_v is not None else _atomic_write_json(vscode_path, vdoc)
+                else:
+                    wrote_v = _atomic_write_json(vscode_path, vdoc)
+                if wrote_v:
+                    changed_files.append(str(vscode_path))
 
     state["ide_owned_keys"] = []
+    state["vscode_owned_keys"] = []
     _save_sync_state(mitm_dir, state)
     return {
         "ok": True,
         "changed_files": changed_files,
         "settings_changed": bool(changed_files),
         "status": get_sync_status(
-            cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings_path, cli_settings_path=cli_settings_path
+            cfg,
+            mitm_dir=mitm_dir,
+            ide_settings_path=ide_settings_path,
+            cli_settings_path=cli_settings_path,
+            vscode_settings_path=vscode_settings_path,
         ),
     }

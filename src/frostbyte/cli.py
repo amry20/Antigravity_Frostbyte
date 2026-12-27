@@ -634,13 +634,17 @@ def _build_parser() -> argparse.ArgumentParser:
     pb_detect.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
 
     pb_add = byom_sub.add_parser("add-provider", help="Add or update a BYOM provider")
-    pb_add.add_argument("--preset", default="", help="Preset ID (ollama, lmstudio, openrouter, deepseek, groq, openai, anthropic)")
+    pb_add.add_argument("--preset", default="", help="Preset ID (ollama, lmstudio, openrouter, deepseek, groq, openai, openai-responses, gemini, anthropic, ...)")
     pb_add.add_argument("--id", default="", help="Provider ID (defaults to preset)")
     pb_add.add_argument("--dialect", default="", choices=["", "openai-compatible", "anthropic-messages", "openai-responses"], help="API dialect")
     pb_add.add_argument("--base-url", default="", help="Upstream base URL")
     pb_add.add_argument("--api-key-env", default="", help="Environment variable holding the API key")
     pb_add.add_argument("--model", action="append", default=[], help="Model ID to register (repeatable)")
     pb_add.add_argument("--reasoning", action="store_true", help="Enable reasoning / thinking effort variants")
+    pb_add.add_argument("--efforts", default="", help="Comma-separated thinking efforts (e.g. low,medium,high)")
+    pb_add.add_argument("--default-effort", default="high", help="Default thinking effort level")
+    pb_add.add_argument("--hidden", action="store_true", help="Hide registered model(s) from picker")
+    pb_add.add_argument("--fast", action="store_true", help="Enable opt-in Fast switch (service_tier: priority for gpt-* models)")
     pb_add.add_argument("--sync", action="store_true", help="Also sync Antigravity IDE/CLI settings")
     pb_add.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
     pb_add.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
@@ -653,6 +657,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     pb_sync = byom_sub.add_parser("sync", help="Sync BYOM gateway settings to Antigravity IDE & CLI")
     pb_sync.add_argument("--unlock-orchestrator", action="store_true", default=None, help="Enable Orchestrator & /swarm unlock")
+    pb_sync.add_argument("--vscode-extension", action="store_true", help="Also sync opt-in VS Code google.google-antigravity extension settings")
+    pb_sync.add_argument("--omit-gemini-api-key", action="store_true", help="Inject GOOGLE_API_KEY instead of GEMINI_API_KEY in IDE languageServerEnv")
     pb_sync.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
     pb_sync.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
 
@@ -668,6 +674,32 @@ def _build_parser() -> argparse.ArgumentParser:
     pb_import.add_argument("file", help="Path to BYOM config JSON file")
     pb_import.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
     pb_import.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_verify = byom_sub.add_parser("verify", help="Verify BYOM gateway health, catalog fetches, config integrity, and sync state")
+    pb_verify.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_verify.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_fix = byom_sub.add_parser("fix", help="Safely auto-repair orphan fallback refs, vault permissions, and IDE/CLI sync")
+    pb_fix.add_argument("--no-sync", action="store_true", help="Skip re-syncing IDE/CLI settings")
+    pb_fix.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_fix.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_env = byom_sub.add_parser("env", help="Emit shell environment variables for plain agy CLI (GOOGLE_API_KEY without GEMINI_API_KEY)")
+    pb_env.add_argument("--shell", default="", choices=["", "sh", "powershell", "fish", "json"], help="Target shell format")
+    pb_env.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+
+    pb_settings = byom_sub.add_parser("settings", help="Inspect or update BYOM gateway and pool settings")
+    pb_settings.add_argument("--proxy-url", default=None, help="Set outbound proxy URL (http/https/socks5/socks5h)")
+    pb_settings.add_argument("--clear-proxy", action="store_true", help="Clear configured outbound proxy URL")
+    pb_settings.add_argument("--pool-mode", default=None, choices=["priority", "round_robin"], help="ChatGPT multi-account pool mode")
+    pb_settings.add_argument("--unlock-orchestrator", default=None, choices=["true", "false"], help="Toggle Orchestrator unlock")
+    pb_settings.add_argument("--enabled", default=None, choices=["true", "false"], help="Toggle BYOM enabled state")
+    pb_settings.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_settings.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_report = byom_sub.add_parser("report", help="Export a redacted Markdown diagnostic report for BYOM")
+    pb_report.add_argument("--output", "-o", default="", help="Optional output Markdown file path (stdout if omitted)")
+    pb_report.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
 
     return parser
 
@@ -2510,8 +2542,19 @@ def main(argv: list[str] | None = None) -> int:
             if not pid or not base_url:
                 sys.stderr.write("error: --preset or both --id and --base-url are required\n")
                 return 2
+            efforts_list = [e.strip().lower() for e in str(getattr(args, "efforts", "") or "").split(",") if e.strip()]
+            default_eff = str(getattr(args, "default_effort", "high") or "high").strip().lower()
             models = [
-                BYOMModelConfig(id=m.strip(), name=m.strip(), alias=m.strip(), reasoning=bool(args.reasoning))
+                BYOMModelConfig(
+                    id=m.strip(),
+                    name=m.strip(),
+                    alias=m.strip(),
+                    reasoning=bool(args.reasoning or efforts_list),
+                    thinking_efforts=efforts_list,
+                    default_thinking_level=default_eff,
+                    hidden=bool(getattr(args, "hidden", False)),
+                    fast=bool(getattr(args, "fast", False)),
+                )
                 for m in (args.model or [])
                 if m.strip()
             ]
@@ -2549,7 +2592,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.unlock_orchestrator:
                 cfg_b.unlock_orchestrator = True
                 save_byom_config(cfg_b, m_dir)
-            res = apply_sync(cfg_b, mitm_dir=m_dir)
+            res = apply_sync(
+                cfg_b,
+                mitm_dir=m_dir,
+                sync_vscode_extension=bool(getattr(args, "vscode_extension", False)),
+                omit_gemini_api_key=bool(getattr(args, "omit_gemini_api_key", False)),
+            )
             if as_json:
                 sys.stdout.write(json.dumps(res, indent=2) + "\n")
             else:
@@ -2599,6 +2647,226 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(json.dumps({"ok": True, "providers": len(imported.providers)}, indent=2) + "\n")
             else:
                 sys.stdout.write(f"Imported BYOM config ({len(imported.providers)} provider(s)).\n")
+            return 0
+
+        if bcmd == "verify":
+            import urllib.request
+            from .byom.chatgpt_auth import ChatGPTAuthManager
+
+            gw_url = f"http://{cfg_b.host}:{cfg_b.port}"
+            valid_refs = {f"{p.id}/{m.id}" for p in cfg_b.providers for m in p.models}
+            orphan_fallbacks = [r for r in cfg_b.routing.fallback_order if r not in valid_refs]
+            sync_st = get_sync_status(cfg_b, mitm_dir=m_dir)
+            health_ok = False
+            health_doc: dict[str, Any] = {}
+            catalog_fetches: list[dict[str, Any]] = []
+            try:
+                with urllib.request.urlopen(f"{gw_url}/healthz", timeout=2.0) as resp:
+                    health_doc = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+                    health_ok = bool(health_doc.get("ok"))
+            except Exception:
+                health_ok = False
+            if health_ok:
+                try:
+                    with urllib.request.urlopen(f"{gw_url}/api/v1/catalog/fetches", timeout=2.0) as resp:
+                        cf_doc = json.loads(resp.read(131072).decode("utf-8", errors="replace"))
+                        if isinstance(cf_doc, dict) and isinstance(cf_doc.get("fetches"), list):
+                            catalog_fetches = cf_doc["fetches"]
+                except Exception:
+                    pass
+            cgpt_st = ChatGPTAuthManager(m_dir).status()
+            issues: list[str] = []
+            if not health_ok:
+                issues.append(f"BYOM gateway not reachable at {gw_url}/healthz")
+            if orphan_fallbacks:
+                issues.append(f"Orphan fallback_order entries: {', '.join(orphan_fallbacks)}")
+            if health_ok and not catalog_fetches:
+                issues.append("No catalog fetch recorded yet (language_server/agy has not pulled /models since gateway start)")
+            report_doc = {
+                "ok": len(issues) == 0,
+                "gateway_url": gw_url,
+                "gateway_healthy": health_ok,
+                "health": health_doc,
+                "catalog_fetch_count": len(catalog_fetches),
+                "recent_catalog_fetches": catalog_fetches[-5:],
+                "orphan_fallbacks": orphan_fallbacks,
+                "sync": sync_st,
+                "chatgpt_pool": {
+                    "connected": cgpt_st.get("connected", False),
+                    "pool_mode": cgpt_st.get("pool_mode", "priority"),
+                    "account_count": cgpt_st.get("account_count", 0),
+                    "available_count": cgpt_st.get("available_count", 0),
+                },
+                "issues": issues,
+            }
+            if as_json:
+                sys.stdout.write(json.dumps(report_doc, indent=2, ensure_ascii=False) + "\n")
+            else:
+                sys.stdout.write(
+                    f"BYOM verify: {'OK' if report_doc['ok'] else 'WARN'} | gateway={'UP' if health_ok else 'DOWN'} "
+                    f"| catalog_fetches={len(catalog_fetches)} | orphans={len(orphan_fallbacks)}\n"
+                )
+                for iss in issues:
+                    sys.stdout.write(f"  - {iss}\n")
+            return 0 if report_doc["ok"] else 1
+
+        if bcmd == "fix":
+            from .byom.config import byom_config_path
+            from .byom.chatgpt_auth import ChatGPTAuthManager
+
+            valid_refs = {f"{p.id}/{m.id}" for p in cfg_b.providers for m in p.models}
+            removed_orphans = [r for r in cfg_b.routing.fallback_order if r not in valid_refs]
+            if removed_orphans:
+                cfg_b.routing.fallback_order = [r for r in cfg_b.routing.fallback_order if r in valid_refs]
+            cleaned_roles: list[str] = []
+            for role_field in (
+                "default_model",
+                "background_model",
+                "multimodal_model",
+            ):
+                cur_val = str(getattr(cfg_b.routing, role_field, "") or "").strip()
+                if cur_val and cur_val not in valid_refs:
+                    setattr(cfg_b.routing, role_field, "")
+                    cleaned_roles.append(f"{role_field}={cur_val}")
+            for map_name in ("tier_map", "subagent_routes"):
+                rmap = getattr(cfg_b.routing, map_name, None)
+                if isinstance(rmap, dict):
+                    for mk, mv in list(rmap.items()):
+                        if mv and mv not in valid_refs:
+                            del rmap[mk]
+                            cleaned_roles.append(f"{map_name}.{mk}={mv}")
+            if removed_orphans or cleaned_roles:
+                save_byom_config(cfg_b, m_dir)
+
+            fixed_perms: list[str] = []
+            for secret_p in (byom_config_path(m_dir), ChatGPTAuthManager(m_dir).store_path):
+                if secret_p.is_file():
+                    try:
+                        os.chmod(secret_p, 0o600)
+                        fixed_perms.append(str(secret_p))
+                    except OSError:
+                        pass
+
+            sync_res = None if getattr(args, "no_sync", False) else apply_sync(cfg_b, mitm_dir=m_dir)
+            out_doc = {
+                "ok": True,
+                "removed_orphan_fallbacks": removed_orphans,
+                "cleaned_roles": cleaned_roles,
+                "permissions_checked": fixed_perms,
+                "sync": sync_res,
+            }
+            if as_json:
+                sys.stdout.write(json.dumps(out_doc, indent=2, ensure_ascii=False) + "\n")
+            else:
+                sys.stdout.write(
+                    f"BYOM fix complete: removed {len(removed_orphans)} orphan fallback(s), "
+                    f"cleaned {len(cleaned_roles)} role ref(s), checked {len(fixed_perms)} vault file(s).\n"
+                )
+            return 0
+
+        if bcmd == "env":
+            from .byom import BYOM_LOCAL_API_KEY
+
+            gw_url = f"http://{cfg_b.host}:{cfg_b.port}"
+            # Intentionally emit GOOGLE_API_KEY (NOT GEMINI_API_KEY) so native agy Orchestrator stays intact.
+            env_map = {
+                "GOOGLE_GEMINI_BASE_URL": gw_url,
+                "GEMINI_API_BASE_URL": gw_url,
+                "GOOGLE_API_KEY": BYOM_LOCAL_API_KEY,
+            }
+            shell = str(getattr(args, "shell", "") or "").strip().lower()
+            if not shell:
+                shell = "powershell" if os.name == "nt" else "sh"
+            if shell == "json":
+                sys.stdout.write(json.dumps(env_map, indent=2) + "\n")
+            elif shell == "powershell":
+                for k, v in env_map.items():
+                    sys.stdout.write(f'$env:{k} = "{v}"\n')
+            elif shell == "fish":
+                for k, v in env_map.items():
+                    sys.stdout.write(f'set -gx {k} "{v}"\n')
+            else:
+                for k, v in env_map.items():
+                    sys.stdout.write(f'export {k}="{v}"\n')
+            return 0
+
+        if bcmd == "settings":
+            from .byom.chatgpt_auth import ChatGPTAuthManager
+            from .byom.config import validate_proxy_url
+
+            changed = False
+            if getattr(args, "clear_proxy", False):
+                cfg_b.proxy_url = ""
+                changed = True
+            elif getattr(args, "proxy_url", None) is not None:
+                cfg_b.proxy_url = validate_proxy_url(args.proxy_url)
+                changed = True
+            if getattr(args, "unlock_orchestrator", None) is not None:
+                cfg_b.unlock_orchestrator = args.unlock_orchestrator == "true"
+                changed = True
+            if getattr(args, "enabled", None) is not None:
+                cfg_b.enabled = args.enabled == "true"
+                changed = True
+            if changed:
+                save_byom_config(cfg_b, m_dir)
+            cgpt = ChatGPTAuthManager(m_dir)
+            if getattr(args, "pool_mode", None) is not None:
+                cgpt.set_pool_mode(args.pool_mode)
+            masked = cfg_b.to_dict(mask_secrets=True)
+            out_doc = {
+                "ok": True,
+                "enabled": cfg_b.enabled,
+                "gateway": f"http://{cfg_b.host}:{cfg_b.port}",
+                "unlock_orchestrator": cfg_b.unlock_orchestrator,
+                "proxy_url": masked.get("proxy_url", ""),
+                "chatgpt_pool_mode": cgpt.pool_mode,
+            }
+            if as_json:
+                sys.stdout.write(json.dumps(out_doc, indent=2, ensure_ascii=False) + "\n")
+            else:
+                for k, v in out_doc.items():
+                    if k != "ok":
+                        sys.stdout.write(f"{k}: {v}\n")
+            return 0
+
+        if bcmd == "report":
+            from .byom.chatgpt_auth import ChatGPTAuthManager
+
+            sync_st = get_sync_status(cfg_b, mitm_dir=m_dir)
+            cgpt_st = ChatGPTAuthManager(m_dir).status()
+            masked = cfg_b.to_dict(mask_secrets=True)
+            lines = [
+                "# FrostByte BYOM Diagnostic Report",
+                "",
+                f"- **Gateway**: `http://{cfg_b.host}:{cfg_b.port}` (enabled=`{cfg_b.enabled}`)",
+                f"- **Proxy**: `{masked.get('proxy_url') or '(none)'}`",
+                f"- **Unlock Orchestrator**: `{cfg_b.unlock_orchestrator}`",
+                f"- **Providers**: `{len(cfg_b.providers)}`",
+                f"- **ChatGPT Pool**: connected=`{cgpt_st.get('connected')}`, mode=`{cgpt_st.get('pool_mode')}`, "
+                f"accounts=`{cgpt_st.get('account_count')}`, available=`{cgpt_st.get('available_count')}`",
+                f"- **IDE Sync**: `{sync_st.get('ide', {}).get('state')}` | **CLI Sync**: `{sync_st.get('cli', {}).get('in_sync')}` "
+                f"| **VS Code Ext Sync**: `{sync_st.get('vscode', {}).get('state')}`",
+                "",
+                "## Configured Providers & Models (Secrets Redacted)",
+            ]
+            for p in cfg_b.providers:
+                lines.append(f"- `{p.id}` ({p.dialect}, `{p.base_url}`, enabled=`{p.enabled}`)")
+                for m in p.models:
+                    flags = []
+                    if m.reasoning:
+                        flags.append(f"reasoning({','.join(m.thinking_efforts) or m.default_thinking_level})")
+                    if m.fast:
+                        flags.append("fast")
+                    if m.hidden:
+                        flags.append("hidden")
+                    flag_s = f" [{', '.join(flags)}]" if flags else ""
+                    lines.append(f"  - `{m.id}` (alias=`{m.effective_alias()}`, ctx=`{m.context_window}`, max=`{m.max_tokens}`){flag_s}")
+            md_text = "\n".join(lines) + "\n"
+            if getattr(args, "output", ""):
+                Path(args.output).expanduser().write_text(md_text, encoding="utf-8")
+                sys.stdout.write(f"Wrote BYOM diagnostic report to {args.output}\n")
+            else:
+                sys.stdout.write(md_text)
             return 0
 
     if args.subcommand == "versions":

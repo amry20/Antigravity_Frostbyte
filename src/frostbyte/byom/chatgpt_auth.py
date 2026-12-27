@@ -420,8 +420,18 @@ class ChatGPTAccount:
     refresh_token: str = ""
     expires_at_ms: int = 0
     updated_at: float = field(default_factory=time.time)
+    enabled: bool = True
+    cooldown_until: float = 0.0
+    cooldown_reason: str = ""
+    last_used_at: float = 0.0
+
+    def is_in_cooldown(self, now: float | None = None) -> bool:
+        t = time.time() if now is None else float(now)
+        return self.cooldown_until > t
 
     def summary(self) -> dict[str, Any]:
+        now = time.time()
+        in_cd = self.is_in_cooldown(now)
         return {
             "id": self.id,
             "email": self.email,
@@ -431,6 +441,12 @@ class ChatGPTAccount:
             "expires_at_ms": self.expires_at_ms,
             "has_refresh_token": bool(self.refresh_token),
             "updated_at": self.updated_at,
+            "enabled": self.enabled,
+            "in_cooldown": in_cd,
+            "cooldown_until": self.cooldown_until if in_cd else 0.0,
+            "cooldown_remaining_sec": max(0, int(self.cooldown_until - now)) if in_cd else 0,
+            "cooldown_reason": self.cooldown_reason if in_cd else "",
+            "last_used_at": self.last_used_at,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -445,6 +461,10 @@ class ChatGPTAccount:
             "refresh_token": self.refresh_token,
             "expires_at_ms": self.expires_at_ms,
             "updated_at": self.updated_at,
+            "enabled": self.enabled,
+            "cooldown_until": self.cooldown_until,
+            "cooldown_reason": self.cooldown_reason,
+            "last_used_at": self.last_used_at,
         }
 
     @classmethod
@@ -460,6 +480,10 @@ class ChatGPTAccount:
             refresh_token=str(raw.get("refresh_token") or ""),
             expires_at_ms=int(raw.get("expires_at_ms") or 0),
             updated_at=float(raw.get("updated_at") or 0.0),
+            enabled=bool(raw.get("enabled", True)),
+            cooldown_until=float(raw.get("cooldown_until") or 0.0),
+            cooldown_reason=str(raw.get("cooldown_reason") or ""),
+            last_used_at=float(raw.get("last_used_at") or 0.0),
         )
 
 
@@ -528,33 +552,53 @@ class ChatGPTAuthManager:
         self._login_url = ""
         self._last_error = ""
         self._callback_server: ThreadingHTTPServer | None = None
+        self._sticky_sessions: dict[str, str] = {}
 
     @property
     def store_path(self) -> Path:
         return self.mitm_dir / CHATGPT_AUTH_FILENAME
 
-    def load_account(self) -> ChatGPTAccount | None:
+    def _load_pool_doc(self) -> dict[str, Any]:
         path = self.store_path
+        default = {"version": 2, "pool_mode": "priority", "rr_index": 0, "accounts": []}
         if not path.is_file():
-            return None
+            return default
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(doc, dict) and doc.get("access_token"):
-                return ChatGPTAccount.from_dict(doc)
         except Exception:
-            return None
-        return None
+            return default
+        if not isinstance(doc, dict):
+            return default
+        if isinstance(doc.get("accounts"), list):
+            mode = str(doc.get("pool_mode") or "priority").strip().lower()
+            if mode not in {"priority", "round_robin"}:
+                mode = "priority"
+            accounts = [
+                a for a in doc.get("accounts", [])
+                if isinstance(a, dict) and str(a.get("access_token") or "").strip()
+            ]
+            return {
+                "version": 2,
+                "pool_mode": mode,
+                "rr_index": max(0, int(doc.get("rr_index") or 0)),
+                "accounts": accounts,
+            }
+        # Legacy v1 single-account format
+        if doc.get("access_token"):
+            return {
+                "version": 2,
+                "pool_mode": "priority",
+                "rr_index": 0,
+                "accounts": [doc],
+            }
+        return default
 
-    def save_account(self, account: ChatGPTAccount) -> None:
-        with _account_store_lock(self.store_path):
-            self._save_account_unlocked(account)
-
-    def _save_account_unlocked(self, account: ChatGPTAccount) -> None:
+    def _save_pool_doc_unlocked(self, doc: dict[str, Any]) -> None:
         self.mitm_dir.mkdir(parents=True, exist_ok=True)
         if self.store_path.is_symlink():
             raise ValueError("Refusing symlink ChatGPT account store")
         path = self.store_path
-        payload = json.dumps(account.to_dict(), indent=2, ensure_ascii=False)
+        payload = json.dumps(doc, indent=2, ensure_ascii=False)
         fd, tmp_name = tempfile.mkstemp(prefix=".byom_cgpt_", suffix=".tmp", dir=str(self.mitm_dir))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -571,9 +615,234 @@ class ChatGPTAuthManager:
                 pass
             raise
 
-    def logout(self) -> None:
+    def list_accounts(self) -> list[ChatGPTAccount]:
+        doc = self._load_pool_doc()
+        return [ChatGPTAccount.from_dict(a) for a in doc["accounts"]]
+
+    @property
+    def pool_mode(self) -> str:
+        return str(self._load_pool_doc().get("pool_mode") or "priority")
+
+    def set_pool_mode(self, mode: str) -> str:
+        clean = (mode or "priority").strip().lower().replace("-", "_")
+        if clean not in {"priority", "round_robin"}:
+            raise ValueError(f"Unsupported pool_mode: {mode!r} (expected 'priority' or 'round_robin')")
+        with _account_store_lock(self.store_path):
+            doc = self._load_pool_doc()
+            doc["pool_mode"] = clean
+            self._save_pool_doc_unlocked(doc)
+        return clean
+
+    def load_account(self, account_id: str = "") -> ChatGPTAccount | None:
+        accounts = self.list_accounts()
+        if not accounts:
+            return None
+        if account_id:
+            for acc in accounts:
+                if acc.id == account_id:
+                    return acc
+            return None
+        now = time.time()
+        for acc in accounts:
+            if acc.enabled and not acc.is_in_cooldown(now):
+                return acc
+        for acc in accounts:
+            if acc.enabled:
+                return acc
+        return accounts[0]
+
+    def save_account(self, account: ChatGPTAccount) -> None:
+        with _account_store_lock(self.store_path):
+            self._save_account_unlocked(account)
+
+    def _save_account_unlocked(self, account: ChatGPTAccount) -> None:
+        doc = self._load_pool_doc()
+        existing = [ChatGPTAccount.from_dict(a) for a in doc["accounts"]]
+        replaced = False
+        new_list: list[dict[str, Any]] = []
+        for cur in existing:
+            same = (
+                cur.id == account.id
+                or (bool(account.subject) and cur.subject == account.subject)
+                or (bool(account.email) and cur.email.lower() == account.email.lower()
+                    and cur.chatgpt_account_id == account.chatgpt_account_id)
+            )
+            if same and not replaced:
+                # Preserve existing enabled/cooldown state on token refresh unless explicitly changed
+                merged = ChatGPTAccount.from_dict(account.to_dict())
+                merged.id = cur.id if not account.id else account.id
+                new_list.append(merged.to_dict())
+                replaced = True
+            elif not same:
+                new_list.append(cur.to_dict())
+        if not replaced:
+            new_list.append(account.to_dict())
+        doc["accounts"] = new_list
+        self._save_pool_doc_unlocked(doc)
+
+    def select_account(
+        self,
+        *,
+        session_key: str = "",
+        exclude_ids: set[str] | None = None,
+    ) -> ChatGPTAccount | None:
+        """Select an enabled non-cooldown account using sticky session + pool mode."""
+        excluded = exclude_ids or set()
+        now = time.time()
+        with _account_store_lock(self.store_path), self._lock:
+            doc = self._load_pool_doc()
+            accounts = [ChatGPTAccount.from_dict(a) for a in doc["accounts"]]
+            available = [
+                a for a in accounts
+                if a.enabled and not a.is_in_cooldown(now) and a.id not in excluded
+            ]
+            if not available:
+                return None
+
+            chosen: ChatGPTAccount | None = None
+            if session_key:
+                pinned_id = self._sticky_sessions.get(session_key)
+                if pinned_id:
+                    for acc in available:
+                        if acc.id == pinned_id:
+                            chosen = acc
+                            break
+
+            if chosen is None:
+                mode = doc.get("pool_mode", "priority")
+                if mode == "round_robin":
+                    rr = int(doc.get("rr_index") or 0)
+                    chosen = available[rr % len(available)]
+                    doc["rr_index"] = (rr + 1) % max(1, len(accounts))
+                else:
+                    chosen = available[0]
+
+            chosen.last_used_at = now
+            for item in doc["accounts"]:
+                if item.get("id") == chosen.id:
+                    item["last_used_at"] = now
+                    break
+            self._save_pool_doc_unlocked(doc)
+
+            if session_key:
+                if len(self._sticky_sessions) >= 512:
+                    self._sticky_sessions.pop(next(iter(self._sticky_sessions)))
+                self._sticky_sessions[session_key] = chosen.id
+            return chosen
+
+    def mark_account_cooldown(
+        self,
+        account_id: str,
+        *,
+        duration_sec: float = 60.0,
+        reason: str = "rate_limited",
+    ) -> bool:
+        """Put a specific pool account into temporary cooldown and clear its sticky pins."""
+        until = time.time() + max(1.0, float(duration_sec))
+        found = False
+        with _account_store_lock(self.store_path), self._lock:
+            doc = self._load_pool_doc()
+            for item in doc["accounts"]:
+                if item.get("id") == account_id:
+                    item["cooldown_until"] = until
+                    item["cooldown_reason"] = str(reason or "rate_limited")[:120]
+                    found = True
+                    break
+            if found:
+                self._save_pool_doc_unlocked(doc)
+                stale_keys = [k for k, v in self._sticky_sessions.items() if v == account_id]
+                for k in stale_keys:
+                    self._sticky_sessions.pop(k, None)
+        return found
+
+    def has_available_account(self, *, exclude_ids: set[str] | None = None) -> bool:
+        excluded = exclude_ids or set()
+        now = time.time()
+        return any(
+            a.enabled and not a.is_in_cooldown(now) and a.id not in excluded
+            for a in self.list_accounts()
+        )
+
+    def is_account_pool_cooldown(self, *, exclude_ids: set[str] | None = None) -> bool:
+        """Return True when a multi-account pool still has another account to fail over to."""
+        enabled = [a for a in self.list_accounts() if a.enabled]
+        if len(enabled) < 2:
+            return False
+        return self.has_available_account(exclude_ids=exclude_ids)
+
+    def set_account_enabled(self, account_id: str, enabled: bool) -> bool:
+        with _account_store_lock(self.store_path), self._lock:
+            doc = self._load_pool_doc()
+            for item in doc["accounts"]:
+                if item.get("id") == account_id:
+                    item["enabled"] = bool(enabled)
+                    self._save_pool_doc_unlocked(doc)
+                    if not enabled:
+                        for k in [k for k, v in self._sticky_sessions.items() if v == account_id]:
+                            self._sticky_sessions.pop(k, None)
+                    return True
+        return False
+
+    def reorder_accounts(self, account_ids: list[str]) -> list[str]:
+        with _account_store_lock(self.store_path):
+            doc = self._load_pool_doc()
+            by_id = {str(a.get("id")): a for a in doc["accounts"]}
+            ordered: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for aid in account_ids:
+                if aid in by_id and aid not in seen:
+                    ordered.append(by_id[aid])
+                    seen.add(aid)
+            for a in doc["accounts"]:
+                aid = str(a.get("id"))
+                if aid not in seen:
+                    ordered.append(a)
+                    seen.add(aid)
+            doc["accounts"] = ordered
+            self._save_pool_doc_unlocked(doc)
+            return [str(a.get("id")) for a in ordered]
+
+    def reset_account_cooldown(self, account_id: str = "") -> int:
+        reset_count = 0
+        with _account_store_lock(self.store_path):
+            doc = self._load_pool_doc()
+            for item in doc["accounts"]:
+                if not account_id or item.get("id") == account_id:
+                    if float(item.get("cooldown_until") or 0.0) > 0:
+                        item["cooldown_until"] = 0.0
+                        item["cooldown_reason"] = ""
+                        reset_count += 1
+            if reset_count:
+                self._save_pool_doc_unlocked(doc)
+        return reset_count
+
+    def remove_account(self, account_id: str) -> bool:
+        with _account_store_lock(self.store_path), self._lock:
+            doc = self._load_pool_doc()
+            before = len(doc["accounts"])
+            doc["accounts"] = [a for a in doc["accounts"] if a.get("id") != account_id]
+            if len(doc["accounts"]) == before:
+                return False
+            for k in [k for k, v in self._sticky_sessions.items() if v == account_id]:
+                self._sticky_sessions.pop(k, None)
+            if doc["accounts"]:
+                self._save_pool_doc_unlocked(doc)
+            else:
+                for p in (self.store_path, self.quota_cache_path):
+                    try:
+                        if p.exists():
+                            p.unlink()
+                    except OSError:
+                        pass
+            return True
+
+    def logout(self, account_id: str = "") -> None:
+        if account_id:
+            self.remove_account(account_id)
+            return
         with _account_store_lock(self.store_path), self._lock:
             self._last_error = ""
+            self._sticky_sessions.clear()
             for p in (self.store_path, self.quota_cache_path):
                 try:
                     if p.exists():
@@ -623,12 +892,20 @@ class ChatGPTAuthManager:
         return updated
 
     def status(self) -> dict[str, Any]:
+        doc = self._load_pool_doc()
+        accounts = [ChatGPTAccount.from_dict(a) for a in doc["accounts"]]
         acc = self.load_account()
         quota = self.load_cached_quota() if acc is not None else None
+        now = time.time()
+        available_count = sum(1 for a in accounts if a.enabled and not a.is_in_cooldown(now))
         with self._lock:
             return {
                 "connected": acc is not None,
                 "account": acc.summary() if acc else None,
+                "pool_mode": doc.get("pool_mode", "priority"),
+                "accounts": [a.summary() for a in accounts],
+                "account_count": len(accounts),
+                "available_count": available_count,
                 "quota": quota,
                 "login_in_progress": self._login_in_progress,
                 "login_url": self._login_url if self._login_in_progress else "",
@@ -710,12 +987,41 @@ class ChatGPTAuthManager:
             self._last_error = ""
         return acc
 
-    def get_valid_token(self, *, force_refresh: bool = False) -> tuple[str, str]:
+    def get_valid_token(
+        self,
+        *,
+        force_refresh: bool = False,
+        account_id: str = "",
+        session_key: str = "",
+        exclude_ids: set[str] | None = None,
+    ) -> tuple[str, str]:
         """Return ``(access_token, chatgpt_account_id)``, refreshing if near expiry."""
-        observed = self.load_account()
+        token, cgpt_id, _acc_id = self.get_valid_token_with_account(
+            force_refresh=force_refresh,
+            account_id=account_id,
+            session_key=session_key,
+            exclude_ids=exclude_ids,
+        )
+        return token, cgpt_id
+
+    def get_valid_token_with_account(
+        self,
+        *,
+        force_refresh: bool = False,
+        account_id: str = "",
+        session_key: str = "",
+        exclude_ids: set[str] | None = None,
+    ) -> tuple[str, str, str]:
+        """Return ``(access_token, chatgpt_account_id, pool_account_id)`` with pool selection."""
+        target_id = account_id
+        if not target_id:
+            selected = self.select_account(session_key=session_key, exclude_ids=exclude_ids)
+            if selected is not None:
+                target_id = selected.id
+        observed = self.load_account(target_id)
         with _account_store_lock(self.store_path):
             # Another instance/process may already have rotated this token.
-            acc = self.load_account()
+            acc = self.load_account(target_id)
             if force_refresh and observed is not None and acc is not None and acc.to_dict() != observed.to_dict():
                 force_refresh = False
             if acc is None or not acc.access_token:
@@ -723,11 +1029,11 @@ class ChatGPTAuthManager:
             now_ms = int(time.time() * 1000)
             needs_refresh = force_refresh or (acc.expires_at_ms > 0 and now_ms + CLOCK_SKEW_MS >= acc.expires_at_ms)
             if not needs_refresh:
-                return acc.access_token, acc.chatgpt_account_id
+                return acc.access_token, acc.chatgpt_account_id, acc.id
             if not acc.refresh_token:
                 if force_refresh:
                     raise RuntimeError("ChatGPT token expired and no refresh_token available. Please sign in again.")
-                return acc.access_token, acc.chatgpt_account_id
+                return acc.access_token, acc.chatgpt_account_id, acc.id
             _, token_ep = _discover_oidc_endpoints(self.issuer)
             tok = _post_form_json(
                 token_ep,
@@ -750,8 +1056,13 @@ class ChatGPTAuthManager:
                 account_id=acc.chatgpt_account_id,
                 expires_in=expires_in,
             )
+            updated.id = acc.id
+            updated.enabled = acc.enabled
+            updated.cooldown_until = acc.cooldown_until
+            updated.cooldown_reason = acc.cooldown_reason
+            updated.last_used_at = acc.last_used_at
             self._save_account_unlocked(updated)
-            return updated.access_token, updated.chatgpt_account_id
+            return updated.access_token, updated.chatgpt_account_id, updated.id
 
     def start_browser_login(self, *, open_browser: bool = True, timeout_sec: float = 300.0) -> dict[str, Any]:
         """Start browser PKCE OAuth flow on ``127.0.0.1:1455/auth/callback``."""

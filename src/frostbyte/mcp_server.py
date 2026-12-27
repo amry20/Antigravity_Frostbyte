@@ -338,6 +338,48 @@ _TOOLS = [
             },
         },
     },
+    {
+        "name": "byom_status",
+        "description": "Read-only BYOM gateway, provider count, IDE/CLI sync, and ChatGPT OAuth pool status (no secrets, zero spend).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mitm_dir": {"type": "string", "description": "Optional override for MITM data directory"},
+            },
+        },
+    },
+    {
+        "name": "byom_stats",
+        "description": "Read-only aggregated BYOM token, cache-hit, estimated cost, service_tier, and fallback telemetry from usage.jsonl.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 200, "description": "Recent BYOM records to summarize (1-2000)"},
+                "mitm_dir": {"type": "string", "description": "Optional override for MITM data directory"},
+            },
+        },
+    },
+    {
+        "name": "byom_routes",
+        "description": "Read-only BYOM routing rules, fallback order, role assignments, and circuit breaker/rate-limit policy.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mitm_dir": {"type": "string", "description": "Optional override for MITM data directory"},
+            },
+        },
+    },
+    {
+        "name": "byom_models",
+        "description": "Read-only list of configured BYOM providers and models (aliases, efforts, fast tier, context windows, pricing; secrets masked).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_disabled": {"type": "boolean", "default": False, "description": "Include disabled/hidden models"},
+                "mitm_dir": {"type": "string", "description": "Optional override for MITM data directory"},
+            },
+        },
+    },
 ]
 
 
@@ -974,6 +1016,114 @@ def handle_mcp_request(
                         cached=(cache_status == "hit"),
                     )
                 result = _tool_text(map_out, max_bytes=req_max_bytes)
+            elif name in {"byom_status", "byom_stats", "byom_routes", "byom_models"}:
+                from .byom.chatgpt_auth import ChatGPTAuthManager
+                from .byom.config import load_byom_config
+                from .byom.ide_sync import get_sync_status
+                from .state_store import resolve_mitm_dir
+
+                m_dir = Path(str(args["mitm_dir"])).expanduser() if args.get("mitm_dir") else resolve_mitm_dir()
+                bcfg = load_byom_config(m_dir)
+                if name == "byom_status":
+                    sync_st = get_sync_status(bcfg, mitm_dir=m_dir)
+                    cgpt_st = ChatGPTAuthManager(m_dir).status()
+                    active_models = sum(
+                        1 for p in bcfg.providers if p.enabled for m in p.models if m.enabled and not m.hidden
+                    )
+                    payload = {
+                        "enabled": bcfg.enabled,
+                        "gateway": f"http://{bcfg.host}:{bcfg.port}",
+                        "providers": len(bcfg.providers),
+                        "enabled_providers": sum(1 for p in bcfg.providers if p.enabled),
+                        "active_models": active_models,
+                        "proxy_configured": bool(bcfg.proxy_url),
+                        "sync": sync_st,
+                        "chatgpt_pool": {
+                            "connected": cgpt_st.get("connected", False),
+                            "pool_mode": cgpt_st.get("pool_mode", "priority"),
+                            "account_count": cgpt_st.get("account_count", 0),
+                            "available_count": cgpt_st.get("available_count", 0),
+                        },
+                    }
+                    result = _tool_text(json.dumps(payload, indent=2, ensure_ascii=False))
+                elif name == "byom_routes":
+                    payload = {
+                        "enabled": bcfg.enabled,
+                        "routing": bcfg.routing.to_dict(),
+                        "proxy_url": bcfg.to_dict(mask_secrets=True).get("proxy_url", ""),
+                    }
+                    result = _tool_text(json.dumps(payload, indent=2, ensure_ascii=False))
+                elif name == "byom_models":
+                    inc_dis = bool(args.get("include_disabled", False))
+                    rows = []
+                    for p in bcfg.providers:
+                        if not inc_dis and not p.enabled:
+                            continue
+                        for m in p.models:
+                            if not inc_dis and (not m.enabled or m.hidden):
+                                continue
+                            rows.append({
+                                "ref": f"{p.id}/{m.id}",
+                                "provider": p.id,
+                                "dialect": p.dialect,
+                                "id": m.id,
+                                "alias": m.effective_alias(),
+                                "enabled": m.enabled,
+                                "hidden": m.hidden,
+                                "reasoning": m.reasoning,
+                                "thinking_efforts": list(m.thinking_efforts),
+                                "default_thinking_level": m.default_thinking_level,
+                                "fast": m.fast,
+                                "context_window": m.context_window,
+                                "max_tokens": m.max_tokens,
+                                "pricing": {
+                                    "input_per_m": m.input_per_m,
+                                    "output_per_m": m.output_per_m,
+                                    "cache_read_per_m": m.cache_read_per_m,
+                                    "cache_create_per_m": m.cache_create_per_m,
+                                },
+                            })
+                    result = _tool_text(json.dumps({"count": len(rows), "models": rows}, indent=2, ensure_ascii=False))
+                else:  # byom_stats
+                    limit = _opt_int(args, "limit", 200, minimum=1, maximum=2000)
+                    usage_p = m_dir / "usage.jsonl"
+                    byom_rows: list[dict[str, Any]] = []
+                    if usage_p.is_file():
+                        for line in usage_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                            if not line.strip():
+                                continue
+                            try:
+                                rec = json.loads(line)
+                            except Exception:
+                                continue
+                            if isinstance(rec, dict) and rec.get("transport") == "byom":
+                                byom_rows.append(rec)
+                    byom_rows = byom_rows[-limit:]
+                    tot_in = sum(int(r.get("prompt_tokens") or 0) for r in byom_rows)
+                    tot_cached = sum(int(r.get("cached_tokens") or 0) for r in byom_rows)
+                    tot_out = sum(int(r.get("output_tokens") or r.get("candidates_tokens") or 0) for r in byom_rows)
+                    est_cost = round(sum(float(r.get("estimated_cost_usd") or 0.0) for r in byom_rows), 6)
+                    ref_cost = round(sum(float(r.get("reference_cost_usd") or 0.0) for r in byom_rows), 6)
+                    errors = sum(1 for r in byom_rows if int(r.get("status_code") or 0) >= 400)
+                    fallbacks = sum(1 for r in byom_rows if len(r.get("fallback_chain") or []) > 1)
+                    tiers: dict[str, int] = {}
+                    for r in byom_rows:
+                        t = str(r.get("service_tier") or "").strip()
+                        if t:
+                            tiers[t] = tiers.get(t, 0) + 1
+                    payload = {
+                        "records": len(byom_rows),
+                        "errors": errors,
+                        "fallback_requests": fallbacks,
+                        "prompt_tokens": tot_in,
+                        "cached_tokens": tot_cached,
+                        "cache_hit_pct": round((tot_cached / tot_in) * 100.0, 2) if tot_in > 0 else 0.0,
+                        "output_tokens": tot_out,
+                        "estimated_cost_usd": est_cost,
+                        "reference_cost_usd": ref_cost,
+                        "service_tiers": tiers,
+                    }
+                    result = _tool_text(json.dumps(payload, indent=2, ensure_ascii=False))
             else:
                 return {
                     "jsonrpc": "2.0",
