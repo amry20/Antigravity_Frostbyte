@@ -3185,19 +3185,11 @@ def _build_session_tool_reminder(cfg: Config) -> str:
         else "fb_map + fb_doc_drift (parallel)"
     )
     return (
-        "[FrostByte Tool Policy] Orient/Learn: reuse snapshot + core docs; "
-        "initial soft budget: 3 discovery calls, 2-3 key symbols (not a quota); "
-        "expand only for a concrete unanswered question. Stop at purpose/entry points/main flow/key modules; "
-        "state uncertainty, reply briefly. No tests/collection, drift audit, full inventory or long report unless "
-        "requested/necessary; new session is not a re-audit. Guidance, not a hard limit; correctness takes priority. "
-        f"Audit/Review: {discover}; "
-        "large files (>200L): fb_read_slices(outline/signatures_only) or frostbyte read --outline; "
-        "search: fb_batch_search(context_lines=3). "
-        "Trace/Edit: fb_read_slices(symbol, bundle=true) for 1-turn body+sigs+callers+tests; "
-        "fb_refs/fb_impact before/after edits; single small file: bounded read and targeted edit; "
-        "multi-file/1-turn verify: fb_apply_edits(verify=...) / frostbyte edit. "
-        "Build/Test/Lint: fb_diagnose default (one-shot). "
-        "Advisories: frostbyte advisory --sid <sid>."
+        "[FrostByte Tool Policy] Orient/Learn: reuse snapshot + core docs (soft budget: 3 discovery calls, 2-3 key symbols; "
+        "expand only for a concrete unanswered question). Stop at purpose/entry points/main flow/key modules; "
+        "No tests/collection or full inventory unless needed (new session is not a re-audit; correctness takes priority). "
+        f"Audit/Review: {discover}; >200L: fb_read_slices(outline/signatures_only) or frostbyte read --outline; "
+        "search: fb_batch_search. Edit/Verify: fb_read_slices(symbol, bundle=true), fb_impact, fb_apply_edits / frostbyte edit, fb_diagnose."
     )
 
 
@@ -4185,24 +4177,56 @@ def handle_pre_invocation(
                     k in prev_goal.lower() for k in ("orchestrator", "frostbyte", "smart_router", "hook.py")
                 )
                 is_external_repo_ctx = prev_is_meta and not any(tok in ws_cwd.name.lower() for tok in ("super rtk", "frostbyte"))
-                _generic_hint_dirs = {".", "./", "src", "src/", "tests", "tests/", "docs", "docs/"}
+                _generic_hint_dirs = {
+                    ".", "./", "src", "src/", "tests", "tests/", "docs", "docs/",
+                    "plugin", "plugin/", "scripts", "scripts/", "tools", "tools/",
+                    "reports", "reports/", "extensions", "extensions/", "config", "config/",
+                }
                 _raw_hints = [
                     str(h or "").strip().lower().replace("\\", "/")
                     for h in (decision.get("target_hints") or [])
                     if str(h or "").strip()
                 ]
                 _has_specific_hints = any(h not in _generic_hint_dirs for h in _raw_hints)
+                _is_subsequent_turn = inv_num > 0 or has_prior_turn
+                _has_prompt_file_ref = bool(smart_router._PREFETCH_FILE_RE.search(prompt))
+                _is_short_ack_followup = (
+                    _is_subsequent_turn
+                    and is_followup_msg
+                    and not _has_prompt_file_ref
+                    and (_is_ack_followup or len(goal_now.split()) <= 3)
+                )
                 gather_brief = (
                     ""
-                    if (is_external_repo_ctx or (is_followup_msg and not _has_specific_hints))
-                    else smart_router.pack_tools_gather_brief(prompt, decision=decision, cwd=ws_cwd)
+                    if (
+                        is_external_repo_ctx
+                        or _is_short_ack_followup
+                        or (is_followup_msg and not _has_specific_hints)
+                    )
+                    else smart_router.pack_tools_gather_brief(
+                        prompt,
+                        decision=decision,
+                        cwd=ws_cwd,
+                        include_workspace_header=(not _is_subsequent_turn),
+                    )
                 )
+                helper_note_tools = str(decision.get("helper_note") or "").strip()
+                is_collab_arch = collab_blackboard.architecture_mode() == "collaboration"
+                if (
+                    (inv_num > 0 or _is_short_ack_followup)
+                    and is_followup_msg
+                    and not is_collab_arch
+                    and not prespin_dispatched
+                    and not decision.get("plan_prespin")
+                    and not helper_note_tools
+                    and not gather_brief
+                ):
+                    return {}
                 parts_msg = [
                     f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin={'dispatched' if prespin_dispatched else 'none'} | fb_sid={rid}]"
                 ]
-                helper_note_tools = str(decision.get("helper_note") or "").strip()
                 if helper_note_tools:
-                    if collab_blackboard.architecture_mode() == "collaboration":
+                    if is_collab_arch:
                         parts_msg.append(
                             f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note_tools}\n"
                             "(Sertakan ringkasan singkat berlabel `**Penengah (gemini-3.5-flash-lite):**` pada balasan Anda ke user bila relevan dengan keluhan/koordinasi tim.)"
@@ -4217,7 +4241,7 @@ def handle_pre_invocation(
                     prespin_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
                     if prespin_gate_hint:
                         parts_msg.append(prespin_gate_hint)
-                if collab_blackboard.architecture_mode() == "collaboration":
+                if is_collab_arch:
                     parts_msg.append(
                         "Collab Gate: Senior Reviewer debate (native gemini-3-flash) is active for this task. "
                         "Its packet arrives as a board advisory; verify claims locally, cast your plan-vote, "
@@ -4225,9 +4249,7 @@ def handle_pre_invocation(
                     )
                 else:
                     parts_msg.append(
-                        "Verifier (default architecture C): native gemini-3-flash verifier checks your plan "
-                        "against workspace evidence (advisory, non-blocking). No plan-vote is required; "
-                        "verify claims locally and proceed."
+                        "Verifier (default architecture C): advisory, non-blocking; no plan-vote required—verify locally and proceed."
                     )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts_msg)}}]}
             helper_note_tools = str(decision.get("helper_note") or "").strip()

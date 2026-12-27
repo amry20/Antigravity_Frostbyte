@@ -588,6 +588,8 @@ def format_diagnose_output(
     elapsed_ms: int = 0,
     base_dir: Path,
     context_lines: int = 8,
+    head_lines: int = 0,
+    tail_lines: int = 12,
     max_bytes: int = 8400,
     store: ContextStore | None = None,
     session_id: str | None = None,
@@ -653,7 +655,24 @@ def format_diagnose_output(
             if raw_bytes <= pass_full_cap and len(all_lines) <= _DIAGNOSE_PASS_FULL_MAX_LINES:
                 body_lines = all_lines
             else:
-                body_lines = all_lines[-12:]
+                eff_head = max(0, min(100, int(head_lines)))
+                eff_tail = max(1, min(200, int(tail_lines)))
+                if len(all_lines) > eff_head + eff_tail:
+                    omitted = len(all_lines) - eff_head - eff_tail
+                    hint = (
+                        f"source_id={idx.source_id} or pass head_lines/tail_lines"
+                        if idx is not None
+                        else "pass head_lines/tail_lines"
+                    )
+                    pos_label = "middle" if eff_head > 0 else "earlier"
+                    marker = f"... ({omitted} {pos_label} line(s) omitted; {hint})"
+                    body_lines = (
+                        [*all_lines[:eff_head], marker, *all_lines[-eff_tail:]]
+                        if eff_head > 0
+                        else [marker, *all_lines[-eff_tail:]]
+                    )
+                else:
+                    body_lines = all_lines
         rendered = cap_utf8_bytes(f"{header}\n\n" + "\n".join(body_lines), max_bytes=max_bytes)
         if telemetry is not None:
             telemetry["raw_bytes"] = raw_bytes
@@ -731,6 +750,8 @@ def diagnose_command(
     *,
     cwd: str | None = None,
     context_lines: int = 8,
+    head_lines: int = 0,
+    tail_lines: int = 12,
     timeout_ms: int = 120_000,
     max_bytes: int = 8400,
     store: ContextStore | None = None,
@@ -785,6 +806,8 @@ def diagnose_command(
         elapsed_ms=elapsed_ms,
         base_dir=base_dir,
         context_lines=context_lines,
+        head_lines=head_lines,
+        tail_lines=tail_lines,
         max_bytes=max_bytes,
         store=store,
         session_id=session_id,

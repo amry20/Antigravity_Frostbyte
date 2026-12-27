@@ -805,5 +805,169 @@ class TestAIFeedbackFixes(unittest.TestCase):
                 os.chdir(old_cwd)
 
 
+    def test_diagnose_tail_lines_option_and_omitted_hint(self) -> None:
+        from frostbyte.config import Config
+        from frostbyte.dev_tools import diagnose_command
+        from frostbyte.mcp_server import handle_mcp_request
+
+        cmd = "python -c \"for i in range(1, 61): print(f'BUILD_LINE_{i:03d}: compiling module_{i:03d}.cpp ok')\""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            out_default = diagnose_command(cmd, cwd=str(ws))
+            self.assertIn("[fb_diagnose PASS", out_default)
+            self.assertIn("48 earlier line(s) omitted", out_default)
+            self.assertIn("BUILD_LINE_049", out_default)
+            self.assertIn("BUILD_LINE_060", out_default)
+            self.assertNotIn("BUILD_LINE_048", out_default)
+
+            out_30 = diagnose_command(cmd, cwd=str(ws), tail_lines=30)
+            self.assertIn("30 earlier line(s) omitted", out_30)
+            self.assertIn("BUILD_LINE_031", out_30)
+            self.assertIn("BUILD_LINE_060", out_30)
+            self.assertNotIn("BUILD_LINE_030", out_30)
+
+            out_head_tail = diagnose_command(cmd, cwd=str(ws), head_lines=5, tail_lines=10)
+            self.assertIn("45 middle line(s) omitted", out_head_tail)
+            self.assertIn("BUILD_LINE_001", out_head_tail)
+            self.assertIn("BUILD_LINE_005", out_head_tail)
+            self.assertNotIn("BUILD_LINE_006", out_head_tail)
+            self.assertIn("BUILD_LINE_051", out_head_tail)
+            self.assertIn("BUILD_LINE_060", out_head_tail)
+            self.assertNotIn("BUILD_LINE_050", out_head_tail)
+
+            cfg = Config(data_dir=ws / "fb_data")
+            resp = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fb_diagnose",
+                        "arguments": {"command": cmd, "cwd": str(ws), "head_lines": 3, "tail_lines": 25},
+                    },
+                },
+                cfg,
+            )
+            self.assertNotIn("isError", resp["result"])
+            mcp_txt = resp["result"]["content"][0]["text"]
+            self.assertIn("32 middle line(s) omitted", mcp_txt)
+            self.assertIn("BUILD_LINE_001", mcp_txt)
+            self.assertIn("BUILD_LINE_003", mcp_txt)
+            self.assertNotIn("BUILD_LINE_004", mcp_txt)
+            self.assertIn("BUILD_LINE_036", mcp_txt)
+            self.assertNotIn("BUILD_LINE_035", mcp_txt)
+
+    def test_hook_slimming_dedups_policy_and_skips_redundant_followup_injection(self) -> None:
+        from unittest import mock
+
+        from frostbyte import hook, smart_router
+        from frostbyte.config import Config
+
+        reminder = hook._build_session_tool_reminder(Config(data_dir=Path("unused"), prefer_codebase_memory=True))
+        self.assertLess(len(reminder.encode("utf-8")), 700)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "plugin").mkdir()
+            (ws / "plugin" / "hooks.json").write_text("{}", encoding="utf-8")
+            brief_dir = smart_router.pack_tools_gather_brief(
+                "oke, perbaiki",
+                decision={"target_hints": ["plugin/"]},
+                cwd=ws,
+                include_workspace_header=False,
+            )
+            self.assertEqual(brief_dir, "")
+
+            # Code file pre-pack uses compact symbol outline (no raw import dump)
+            py_mod = ws / "sample_mod.py"
+            py_mod.write_text(
+                "import os\nimport sys\nimport json\n\ndef compute_total(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            brief_py = smart_router.pack_tools_gather_brief(
+                "review sample_mod.py behavior",
+                decision={"target_hints": ["sample_mod.py"]},
+                cwd=ws,
+                include_workspace_header=False,
+            )
+            self.assertIn("Helper pre-packed outline", brief_py)
+            self.assertIn("compute_total", brief_py)
+            self.assertNotIn("import os", brief_py)
+
+            # Even when IDE resets invocationNum=0 on a subsequent turn, short ack ('ya') skips redundant injection
+            from frostbyte import collab_blackboard as cb
+
+            cdir = ws / "collab"
+            cb.update_blackboard("sid-slim-ack", {"goal_summary": "previous task", "last_route": "tools"}, base_dir=cdir)
+            fake_dec_ack = {
+                "route": "tools",
+                "policy": "smart",
+                "router_source": "heuristic",
+                "router_model": "none",
+                "router_ms": 1,
+                "reason": "followup_ack",
+                "requires_post_review": True,
+                "plan_prespin": False,
+                "target_hints": ["sample_mod.py"],
+            }
+            with mock.patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_MITM_DIR": str(ws / "mitm")},
+                clear=False,
+            ), mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec_ack), mock.patch.object(
+                smart_router, "compute_git_diff_hash", return_value=""
+            ), mock.patch.object(
+                smart_router, "trigger_collab_job_async", return_value=False
+            ):
+                os.environ.pop("FROSTBYTE_ARCHITECTURE", None)
+                os.environ.pop("PYTEST_CURRENT_TEST", None)
+                out_ack = hook.handle_pre_invocation(
+                    {
+                        "conversationId": "sid-slim-ack",
+                        "prompt": "ya",
+                        "invocationNum": 0,
+                        "workspacePath": str(ws),
+                    },
+                    config=Config(data_dir=ws / "data"),
+                )
+            self.assertEqual(out_ack, {})
+
+            fake_dec = {
+                "route": "tools",
+                "policy": "smart",
+                "router_source": "heuristic",
+                "router_model": "none",
+                "router_ms": 1,
+                "reason": "followup_edit",
+                "requires_post_review": True,
+                "plan_prespin": False,
+                "target_hints": ["plugin/"],
+            }
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(ws / "collab"),
+                    "FROSTBYTE_MITM_DIR": str(ws / "mitm"),
+                },
+                clear=False,
+            ), mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), mock.patch.object(
+                smart_router, "compute_git_diff_hash", return_value=""
+            ), mock.patch.object(
+                smart_router, "trigger_collab_job_async", return_value=False
+            ):
+                os.environ.pop("FROSTBYTE_ARCHITECTURE", None)
+                os.environ.pop("PYTEST_CURRENT_TEST", None)
+                out = hook.handle_pre_invocation(
+                    {
+                        "conversationId": "sid-slim-followup",
+                        "prompt": "oke, perbaiki",
+                        "invocationNum": 3,
+                        "workspacePath": str(ws),
+                    },
+                    config=Config(data_dir=ws / "data"),
+                )
+            self.assertEqual(out, {})
+
+
 if __name__ == "__main__":
     unittest.main()

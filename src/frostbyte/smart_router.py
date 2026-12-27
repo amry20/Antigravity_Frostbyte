@@ -1895,7 +1895,11 @@ def compute_git_diff_hash(cwd: Path | None = None) -> str:
         return ""
 
 
-_GENERIC_TARGET_DIRS = frozenset({".", "./", "src", "src/", "tests", "tests/", "docs", "docs/"})
+_GENERIC_TARGET_DIRS = frozenset({
+    ".", "./", "src", "src/", "tests", "tests/", "docs", "docs/",
+    "plugin", "plugin/", "scripts", "scripts/", "tools", "tools/",
+    "reports", "reports/", "extensions", "extensions/", "config", "config/",
+})
 
 
 def _filter_generic_target_hints(hints: list[str] | None, prompt: str) -> list[str]:
@@ -2211,21 +2215,23 @@ def pack_tools_gather_brief(
     *,
     decision: dict[str, Any],
     cwd: Path | None = None,
-    max_total_bytes: int = 3200,
+    max_total_bytes: int = 2000,
+    include_workspace_header: bool = True,
 ) -> str:
     """Gather concise Helper orientation (workspace state + exact zero-turn symbol/file prefetch) for tools turns."""
     root = (cwd or Path.cwd()).resolve()
     if not is_workspace_diff_relevant(prompt, None, cwd=root):
         return ""
-    telem = collect_workspace_telemetry(root)
     lines: list[str] = []
-    if telem.get("workspace_repo"):
-        entries = ", ".join((telem.get("top_entries") or [])[:8])
-        mods = ", ".join((telem.get("git_modified_files") or [])[:5]) or "clean"
-        lines.append(f"Workspace={telem['workspace_repo']} | Entries=[{entries}] | Modified=[{mods}]")
+    if include_workspace_header:
+        telem = collect_workspace_telemetry(root)
+        if telem.get("workspace_repo"):
+            entries = ", ".join((telem.get("top_entries") or [])[:8])
+            mods = ", ".join((telem.get("git_modified_files") or [])[:5]) or "clean"
+            lines.append(f"Workspace={telem['workspace_repo']} | Entries=[{entries}] | Modified=[{mods}]")
     hints = list(decision.get("target_hints") or [])
     filtered_hints = _filter_generic_target_hints(hints, prompt) if hints else []
-    prefetch_budget = max(800, max_total_bytes - 400)
+    prefetch_budget = max(800, max_total_bytes - 300)
     prefetched = pack_zero_turn_prefetch(
         prompt,
         hints=filtered_hints,
@@ -2236,19 +2242,59 @@ def pack_tools_gather_brief(
     if prefetched:
         lines.append("Zero-Turn Prefetch (local deterministic):\n" + prefetched)
     elif filtered_hints:
-        ctx_txt, included, _ = pack_local_context(
-            prompt,
-            filtered_hints,
-            cwd=root,
-            max_files=2,
-            max_file_bytes=1200,
-            max_total_bytes=prefetch_budget,
-        )
-        if ctx_txt:
-            lines.append(
-                f"Helper pre-packed orientation snippet (PARTIAL ~40L — read full target section before auditing/editing) "
-                f"({', '.join(included)}):\n{ctx_txt}"
-            )
+        file_only_hints = [
+            h for h in filtered_hints
+            if not str(h).strip().endswith(("/", "\\")) and (root / str(h).strip()).is_file()
+        ]
+        if file_only_hints:
+            from .symbol_reader import format_outline
+
+            outline_blocks: list[str] = []
+            outline_files: list[str] = []
+            fallback_hints: list[str] = []
+            per_outline_cap = max(400, min(680, prefetch_budget // max(1, min(2, len(file_only_hints)))))
+            for h in file_only_hints[:2]:
+                target = (root / str(h).strip()).resolve()
+                try:
+                    rel_posix = target.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if has_sensitive_file_hint(rel_posix):
+                    continue
+                try:
+                    rc_o, body_o, _, _, _ = format_outline(
+                        target,
+                        max_bytes=per_outline_cap,
+                        hint_style="mcp",
+                        display_path=rel_posix,
+                    )
+                except Exception:
+                    rc_o, body_o = 1, ""
+                if rc_o == 0 and body_o and "kind|qualname|lines" in body_o:
+                    outline_blocks.append(f"### Outline: {rel_posix}\n{body_o}")
+                    outline_files.append(rel_posix)
+                else:
+                    fallback_hints.append(h)
+
+            if outline_blocks:
+                lines.append(
+                    f"Helper pre-packed outline (PARTIAL — read full target section/symbol before auditing/editing) "
+                    f"({', '.join(outline_files)}):\n" + "\n\n".join(outline_blocks)
+                )
+            if fallback_hints:
+                ctx_txt, included, _ = pack_local_context(
+                    prompt,
+                    fallback_hints,
+                    cwd=root,
+                    max_files=max(1, 2 - len(outline_files)),
+                    max_file_bytes=800,
+                    max_total_bytes=max(400, prefetch_budget - sum(len(b) for b in outline_blocks)),
+                )
+                if ctx_txt:
+                    lines.append(
+                        f"Helper pre-packed orientation snippet (PARTIAL ~40L — read full target section before auditing/editing) "
+                        f"({', '.join(included)}):\n{ctx_txt}"
+                    )
     return "\n".join(lines)[:max_total_bytes]
 
 
