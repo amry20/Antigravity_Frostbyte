@@ -32,12 +32,14 @@ Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_r
   - **Tanpa adaptive thinking**: `thinkingConfig`/`thinkingLevel` tidak diubah mid-session agar prefix cache tidak invalid.
 - **Subagent Lock Default Terkunci**: `subagent_lock.py` + `hook.py` memblokir subagent tanpa izin eksplisit dan melarang mutasi shell atas transcript/lock/`hooks.json`.
 - **Cache Persistence & Compaction-on-Expiry**: `mitm_pipeline.py` menyimpan cache lintas restart; `prune_expired_tool_outputs` aktif saat expiry; `FROSTBYTE_RESTART_DEEP_PRUNE=1` (rollback `=0`).
+- **BYOM P0 Parity (2026-12-28)**: selesai untuk boundary Claude-via-proxy + backfill thinking non-Claude + media `tool_result`, sanitasi degraded tool call & leaked markup (`byom/translators/sanitize.py`), strip `\p{...}` + effort ladder + replay ID sanitizer (`openai_responses.py`), browser CSRF/DNS-rebinding guard (`byom/browser_guard.py` di `gateway.py` & `dashboard.py`), skip `(dialect, host)` saat payload fallback (`gateway.py`), serta `extra_content.google.thought_signature` (`openai_chat.py`); Anthropic adaptive thinking sengaja dilewati agar prefix cache aman.
 
 ## Pitfall & Catatan Operasional
 - **Path berspasi**: `D:\National Seismic Instrument\AI\Super RTK` â€” selalu quote path di perintah shell.
 - **Git push**: SSH/wincredman butuh interaksi; user (Bokir) yang menjalankan `git push`.
 - **PowerShell 5.1**: hindari `&&`/`||` di shell command; periksa `$LASTEXITCODE`.
 - **Prefix cache**: jangan ubah `system_instruction`, `tools`, `thinkingConfig`, atau mutasi message prefix yang sudah terkirim; pisahkan task panjang ke sesi baru sebelum TTL cache kadaluarsa.
+- **Windows early-403 `WinError 10053`**: `BaseHTTPRequestHandler.do_POST` mengirim TCP RST jika langsung balas 403 sebelum menguras body `Content-Length` -> selalu drain body (`<= 64 KB`) sebelum kirim respons early-403.
 
 ## Perintah Terverifikasi
 - Test suite: `python -m pytest -q`

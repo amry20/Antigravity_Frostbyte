@@ -7,9 +7,11 @@ import hashlib
 import json
 from typing import Any, Iterable, Iterator
 
+from .. import PLACEHOLDER_THOUGHT_SIGNATURE
 from ..config import BYOMModelConfig, BYOMProviderConfig
-from ..replay_cache import ReplayCache, default_replay_cache
+from ..replay_cache import ReplayCache, default_replay_cache, is_synthetic_thought_signature
 from ._request import prepare_media, tool_controls, structured_output, generation_limits
+from .sanitize import sanitize_gemini_history
 from .tool_args import ToolResponseContext, normalize_outgoing_tool_call
 from . import (
     UpstreamProtocolError,
@@ -23,6 +25,18 @@ from . import (
     new_call_id,
     parse_json_args,
 )
+
+
+def _extract_google_thought_sig(tc: dict[str, Any]) -> str:
+    """Extract ``extra_content.google.thought_signature`` returned by Google OpenAI-compat APIs."""
+    extra = tc.get("extra_content")
+    if isinstance(extra, dict):
+        google = extra.get("google")
+        if isinstance(google, dict):
+            sig = str(google.get("thought_signature") or "").strip()
+            if sig and not is_synthetic_thought_signature(sig):
+                return sig
+    return ""
 
 
 def _map_finish_reason(reason: str | None) -> str | None:
@@ -125,7 +139,7 @@ def gemini_to_openai_chat(
     replay_cache: ReplayCache | None = None,
 ) -> dict[str, Any]:
     """Translate a Gemini ``generateContent`` request into OpenAI ``/v1/chat/completions``."""
-    gemini_req = prepare_media(gemini_req, model=model, dialect="chat")
+    gemini_req = sanitize_gemini_history(prepare_media(gemini_req, model=model, dialect="chat"))
     cache = replay_cache or default_replay_cache
     messages: list[dict[str, Any]] = []
 
@@ -194,14 +208,24 @@ def gemini_to_openai_chat(
                     )
                     emitted_call_ids.add(call_id)
                     pending_call_ids.append((fn_name, call_id))
-                    tool_calls.append({
+                    tc_obj: dict[str, Any] = {
                         "id": call_id,
                         "type": "function",
                         "function": {
                             "name": fn_name,
                             "arguments": args_str,
                         },
-                    })
+                    }
+                    google_sig = str(part.get("thoughtSignature") or part.get("thought_signature") or "").strip()
+                    if (
+                        not google_sig
+                        or google_sig == PLACEHOLDER_THOUGHT_SIGNATURE
+                        or is_synthetic_thought_signature(google_sig)
+                    ):
+                        google_sig = cache.lookup_google_thought_signature(call_id, fn_name, fn_args) or ""
+                    if google_sig:
+                        tc_obj["extra_content"] = {"google": {"thought_signature": google_sig}}
+                    tool_calls.append(tc_obj)
                 elif isinstance(part.get("text"), str) and part["text"]:
                     text_chunks.append(part["text"])
             if text_chunks or tool_calls or thought_chunks or not model_tool_results:
@@ -388,9 +412,12 @@ def openai_chat_to_gemini_unary(
             fn_name = str(fn.get("name") or "")
             fn_args = normalize_outgoing_tool_call(fn_name, parse_json_args(fn.get("arguments")), tool_ctx)
             call_id = str(tc.get("id") or new_call_id("call"))
+            google_sig = _extract_google_thought_sig(tc)
             if reasoning:
                 cache.store_openai_reasoning(call_id, fn_name, fn_args, reasoning)
-            parts.append(make_gemini_function_call_part(fn_name, fn_args, call_id))
+            if google_sig:
+                cache.store_google_thought_signature(call_id, fn_name, fn_args, google_sig)
+            parts.append(make_gemini_function_call_part(fn_name, fn_args, call_id, thought_signature=google_sig))
 
     usage = _extract_openai_usage(resp_obj.get("usage"))
     return make_gemini_chunk(
@@ -444,9 +471,12 @@ def iter_openai_sse_to_gemini(
             if not isinstance(tc, dict):
                 continue
             idx = int(tc.get("index", 0))
-            slot = tool_accum.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+            slot = tool_accum.setdefault(idx, {"id": "", "name": "", "arguments": "", "thought_signature": ""})
             if tc.get("id"):
                 slot["id"] = str(tc["id"])
+            g_sig = _extract_google_thought_sig(tc)
+            if g_sig:
+                slot["thought_signature"] = g_sig
             fn = tc.get("function") or {}
             if fn.get("name"):
                 slot["name"] += str(fn["name"])
@@ -471,9 +501,12 @@ def iter_openai_sse_to_gemini(
             continue
         call_id = slot["id"] or new_call_id("call")
         fn_args = normalize_outgoing_tool_call(fn_name, parse_json_args(slot["arguments"]), tool_ctx)
+        google_sig = slot.get("thought_signature", "")
         if full_reasoning:
             cache.store_openai_reasoning(call_id, fn_name, fn_args, full_reasoning)
-        final_parts.append(make_gemini_function_call_part(fn_name, fn_args, call_id))
+        if google_sig:
+            cache.store_google_thought_signature(call_id, fn_name, fn_args, google_sig)
+        final_parts.append(make_gemini_function_call_part(fn_name, fn_args, call_id, thought_signature=google_sig))
 
     yield make_gemini_chunk(
         parts=final_parts or [{"text": ""}],

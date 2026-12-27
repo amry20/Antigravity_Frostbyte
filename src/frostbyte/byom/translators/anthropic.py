@@ -11,6 +11,7 @@ from typing import Any, Iterable, Iterator
 from ..config import BYOMModelConfig, BYOMProviderConfig, is_official_anthropic_url
 from ..replay_cache import ReplayCache, default_replay_cache
 from ._request import prepare_media, tool_controls, structured_output, generation_limits
+from .sanitize import sanitize_gemini_history
 from .tool_args import ToolResponseContext, normalize_outgoing_tool_call
 from . import (
     UpstreamProtocolError,
@@ -156,6 +157,85 @@ def _apply_ephemeral_cache_breakpoints(payload: dict[str, Any]) -> None:
             budget -= 1
 
 
+def _backfill_anthropic_thinking_blocks(messages: list[dict[str, Any]]) -> None:
+    """Ensure non-Claude thinking mode has a leading thinking block on assistant tool_use turns."""
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list) or not content:
+            continue
+        has_tool_use = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
+        if not has_tool_use:
+            continue
+        first_type = content[0].get("type") if isinstance(content[0], dict) else ""
+        if first_type not in {"thinking", "redacted_thinking"}:
+            content.insert(0, {"type": "thinking", "thinking": "..."})
+
+
+def _anthropic_tool_result_content(
+    fr: dict[str, Any], *, supports_images: bool = True
+) -> str | list[dict[str, Any]]:
+    """Preserve nested image blocks inside Gemini ``functionResponse.parts`` when supported."""
+    fr_parts = fr.get("parts")
+    if not supports_images or not isinstance(fr_parts, list) or not fr_parts:
+        return extract_function_response_text(fr)
+
+    blocks: list[dict[str, Any]] = []
+    has_image = False
+    resp_val = fr.get("response")
+    if isinstance(resp_val, str) and resp_val:
+        blocks.append({"type": "text", "text": resp_val})
+    elif isinstance(resp_val, dict) and resp_val:
+        blocks.append({"type": "text", "text": json.dumps(resp_val, ensure_ascii=False, separators=(",", ":"))})
+    elif resp_val is not None and resp_val != "" and resp_val != {}:
+        blocks.append({"type": "text", "text": json.dumps(resp_val, ensure_ascii=False, separators=(",", ":"))})
+
+    for sub in fr_parts:
+        if not isinstance(sub, dict):
+            if isinstance(sub, str) and sub:
+                blocks.append({"type": "text", "text": sub})
+            continue
+        if isinstance(sub.get("text"), str) and sub["text"]:
+            blocks.append({"type": "text", "text": sub["text"]})
+            continue
+        if "_image_url" in sub and isinstance(sub["_image_url"], str) and sub["_image_url"]:
+            blocks.append({"type": "image", "source": {"type": "url", "url": sub["_image_url"]}})
+            has_image = True
+            continue
+        inline = sub.get("inlineData") or sub.get("inline_data")
+        if isinstance(inline, dict):
+            mime = str(inline.get("mimeType") or inline.get("mime_type") or "").strip()
+            b64 = str(inline.get("data") or "").strip()
+            if mime.lower().startswith("image/") and b64:
+                blocks.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": mime, "data": b64},
+                })
+                has_image = True
+                continue
+            if b64 and (
+                mime.lower().startswith("text/")
+                or "json" in mime.lower()
+                or "xml" in mime.lower()
+                or "csv" in mime.lower()
+            ):
+                try:
+                    decoded = base64.b64decode(b64).decode("utf-8", errors="replace")
+                    if decoded:
+                        blocks.append({"type": "text", "text": decoded})
+                        continue
+                except Exception:
+                    pass
+            blocks.append({"type": "text", "text": f"[inlineData:{mime or 'binary'} {len(b64)} b64 chars]"})
+            continue
+        blocks.append({"type": "text", "text": json.dumps(sub, ensure_ascii=False, separators=(",", ":"))})
+
+    if has_image:
+        return blocks
+    return extract_function_response_text(fr)
+
+
 def gemini_to_anthropic_messages(
     gemini_req: dict[str, Any],
     *,
@@ -168,9 +248,9 @@ def gemini_to_anthropic_messages(
     replay_cache: ReplayCache | None = None,
 ) -> dict[str, Any]:
     """Translate a Gemini ``generateContent`` request into Anthropic ``/v1/messages``."""
-    gemini_req = prepare_media(gemini_req, model=model, dialect="anthropic")
+    gemini_req = sanitize_gemini_history(prepare_media(gemini_req, model=model, dialect="anthropic"))
     cache = replay_cache or default_replay_cache
-    require_sig = is_official_anthropic_url(provider.base_url)
+    require_sig = is_official_anthropic_url(provider.base_url) or ("claude" in model.id.lower())
 
     messages: list[dict[str, Any]] = []
     pending_use_ids: list[tuple[str, str]] = []
@@ -222,7 +302,7 @@ def gemini_to_anthropic_messages(
                     model_tool_results.append({
                         "type": "tool_result",
                         "tool_use_id": call_id,
-                        "content": extract_function_response_text(fr),
+                        "content": _anthropic_tool_result_content(fr, supports_images=bool(model.supports_images)),
                     })
                 elif isinstance(part.get("functionCall") or part.get("function_call"), dict):
                     fc = part.get("functionCall") or part.get("function_call")
@@ -284,11 +364,10 @@ def gemini_to_anthropic_messages(
                         call_id = raw_cid or (
                             "toolu_" + hashlib.sha256(f"resp:{turn_idx}:{part_idx}:{fn_name}".encode("utf-8", errors="replace")).hexdigest()[:16]
                         )
-                    content_str = extract_function_response_text(fr)
                     blocks.append({
                         "type": "tool_result",
                         "tool_use_id": call_id,
-                        "content": content_str,
+                        "content": _anthropic_tool_result_content(fr, supports_images=bool(model.supports_images)),
                     })
                 elif isinstance(part.get("text"), str) and part["text"]:
                     blocks.append({"type": "text", "text": part["text"]})
@@ -351,6 +430,9 @@ def gemini_to_anthropic_messages(
         if budget > 0:
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
             thinking_enabled = True
+
+    if thinking_enabled and not require_sig:
+        _backfill_anthropic_thinking_blocks(messages)
 
     if not thinking_enabled and isinstance(gen_cfg.get("temperature"), (int, float)):
         payload["temperature"] = max(0.0, min(1.0, float(gen_cfg["temperature"])))

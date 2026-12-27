@@ -14,11 +14,66 @@ from ..config import BYOMModelConfig, BYOMProviderConfig
 from ..replay_cache import ReplayCache, default_replay_cache
 from ._request import prepare_media, tool_controls, structured_output, generation_limits
 from . import (extract_function_response_text, extract_gemini_tools, extract_system_text,
+               strip_unicode_property_patterns,
                UpstreamProtocolError, iter_sse_events, parse_json_args, make_gemini_chunk,
                make_gemini_function_call_part, make_gemini_thought_part)
+from .sanitize import sanitize_gemini_history
 from .tool_args import ToolResponseContext, normalize_outgoing_tool_call
 
 _GPT_NUMERIC_RE = re.compile(r"^gpt-(\d+)\.(\d+)(?:$|[-\s_.])", re.I)
+
+CODEX_SUPPORTED_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+OFFICIAL_OPENAI_RESPONSES_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
+_EFFORT_ORDER: dict[str, int] = {"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5}
+_SERVER_REPLAY_ID_PREFIXES: tuple[str, ...] = ("rs_", "fc_", "resp_", "msg_")
+
+
+def resolve_responses_effort(
+    effort: str,
+    *,
+    codex_backend: bool,
+    model_efforts: list[str] | tuple[str, ...] = (),
+) -> str:
+    """Resolve and clamp reasoning effort to the backend + model supported ladder."""
+    ladder = CODEX_SUPPORTED_EFFORTS if codex_backend else OFFICIAL_OPENAI_RESPONSES_EFFORTS
+    normalized_model = [e.strip().lower() for e in (model_efforts or ()) if isinstance(e, str) and e.strip()]
+    allowed = tuple(e for e in ladder if e in normalized_model) if normalized_model else ladder
+    if not allowed:
+        allowed = ladder
+
+    eff = (effort or "").strip().lower()
+    if eff == "none":
+        eff = "low" if codex_backend else "none"
+    elif eff in {"max", "ultra"}:
+        eff = "xhigh" if "xhigh" in allowed else "high"
+    elif eff == "minimal" and "minimal" not in allowed:
+        eff = "low"
+
+    if eff in allowed:
+        return eff
+    target_rank = _EFFORT_ORDER.get(eff, _EFFORT_ORDER["medium"])
+    # Pick closest supported effort (preferring same or lower rank on ties).
+    return min(allowed, key=lambda cand: (abs(_EFFORT_ORDER.get(cand, 3) - target_rank), _EFFORT_ORDER.get(cand, 3)))
+
+
+def sanitize_codex_replay_items(
+    items: list[dict[str, Any]],
+    *,
+    store: bool = False,
+) -> list[dict[str, Any]]:
+    """Drop ``item_reference`` entries and strip server-generated item IDs on ``store: false`` replays."""
+    cleaned: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "item_reference":
+            continue
+        if not store:
+            item_id = item.get("id")
+            if isinstance(item_id, str) and item_id.startswith(_SERVER_REPLAY_ID_PREFIXES):
+                item = {k: v for k, v in item.items() if k != "id"}
+        cleaned.append(item)
+    return cleaned
 
 
 def uses_developer_prefix(model_id: str) -> bool:
@@ -64,7 +119,7 @@ def gemini_to_openai_responses(
     codex_backend: bool = False,
 ) -> dict[str, Any]:
     """Translate a Gemini ``generateContent`` request to OpenAI Responses API payload."""
-    gemini_req = prepare_media(gemini_req, model=model, dialect="responses")
+    gemini_req = sanitize_gemini_history(prepare_media(gemini_req, model=model, dialect="responses"))
     cache = replay_cache or default_replay_cache
     instructions = extract_system_text(gemini_req)
     if model.system_prompt:
@@ -247,7 +302,7 @@ def gemini_to_openai_responses(
             })
             continue
         sanitized_items.append(it)
-    input_items = sanitized_items
+    input_items = sanitize_codex_replay_items(sanitized_items, store=False)
 
     if not input_items:
         input_items.append({
@@ -279,7 +334,7 @@ def gemini_to_openai_responses(
             "type": "function",
             "name": td["name"],
             "description": td["description"],
-            "parameters": td["parameters"],
+            "parameters": strip_unicode_property_patterns(td["parameters"]),
             "strict": False,
         }
         for td in tools
@@ -291,10 +346,7 @@ def gemini_to_openai_responses(
     # Reasoning effort
     gen_cfg, max_out, eff, _ = generation_limits(gemini_req, model, effort)
     if model.reasoning and eff and eff != "off":
-        if eff == "none":
-            eff = "low" if codex_backend else "none"
-        elif eff == "max":
-            eff = "xhigh" if "xhigh" in model.thinking_efforts else "high"
+        eff = resolve_responses_effort(eff, codex_backend=codex_backend, model_efforts=model.thinking_efforts)
         payload["reasoning"] = {"effort": eff, "summary": "auto"}
         if model.preserve_reasoning:
             payload["include"] = ["reasoning.encrypted_content"]
@@ -308,6 +360,9 @@ def gemini_to_openai_responses(
             payload["temperature"] = float(gen_cfg["temperature"])
 
     structured_output(gemini_req, payload, dialect="responses", codex=codex_backend)
+    text_fmt = payload.get("text", {}).get("format") if isinstance(payload.get("text"), dict) else None
+    if isinstance(text_fmt, dict) and isinstance(text_fmt.get("schema"), dict):
+        text_fmt["schema"] = strip_unicode_property_patterns(text_fmt["schema"])
     return payload
 
 

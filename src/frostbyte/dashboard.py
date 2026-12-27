@@ -1896,6 +1896,13 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 sessions = store.list_epoch_memories(limit=limit)
                 self._send_json(HTTPStatus.OK, {"ok": True, "sessions": sessions, "slot_fill_stats": sf_stats})
                 return
+            if path.startswith("/api/byom/"):
+                from .byom.browser_guard import browser_request_allowed
+
+                allowed_req, guard_reason = browser_request_allowed(self.headers)
+                if not allowed_req:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": guard_reason})
+                    return
             if path == "/api/byom/state":
                 from .byom.chatgpt_auth import ChatGPTAuthManager
                 from .byom.config import PROVIDER_PRESETS, load_byom_config
@@ -1979,9 +1986,17 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path.startswith("/api/byom/"):
-                sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-                if sec_site == "cross-site":
-                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "cross_site_blocked"})
+                from .byom.browser_guard import browser_request_allowed
+
+                allowed_req, guard_reason = browser_request_allowed(self.headers)
+                if not allowed_req:
+                    try:
+                        clen = int(self.headers.get("Content-Length") or "0")
+                        if 0 < clen <= 65536 and getattr(self, "rfile", None) is not None:
+                            self.rfile.read(clen)
+                    except Exception:
+                        pass
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": guard_reason})
                     return
                 body = self._read_json_body(max_bytes=131072)
                 if body is None:

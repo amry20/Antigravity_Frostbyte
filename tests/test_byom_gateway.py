@@ -162,9 +162,21 @@ def test_anthropic_translator_breakpoints_and_thinking_boundary() -> None:
     assert asst_blocks[1]["type"] == "tool_use"
     assert out_official["thinking"]["budget_tokens"] < out_official["max_tokens"]
 
-    # Non-Claude Anthropic-compatible backend keeps unsigned thinking block.
-    out_proxy = gemini_to_anthropic_messages(
+    # Claude via third-party Anthropic-compatible proxy STILL requires verified signature (no unsigned leak).
+    out_claude_proxy = gemini_to_anthropic_messages(
         gemini_req, provider=proxy_p, model=model, stream=False, effort="high", skip_cache=True, replay_cache=cache
+    )
+    assert "cache_control" not in out_claude_proxy["system"][-1]
+    assert out_claude_proxy["messages"][1]["content"][0] == {
+        "type": "thinking",
+        "thinking": "cached thought",
+        "signature": "sig_xyz",
+    }
+
+    # Non-Claude Anthropic-compatible backend keeps unsigned thinking block.
+    non_claude_model = BYOMModelConfig(id="MiniMax-M2.5", reasoning=True, max_tokens=16384)
+    out_proxy = gemini_to_anthropic_messages(
+        gemini_req, provider=proxy_p, model=non_claude_model, stream=False, effort="high", skip_cache=True, replay_cache=cache
     )
     assert "cache_control" not in out_proxy["system"][-1]
     assert out_proxy["messages"][1]["content"][0] == {"type": "thinking", "thinking": "unsigned thought"}

@@ -136,6 +136,18 @@ class ReplayCache:
             pass
         return []
 
+    def store_google_thought_signature(self, call_id: str, name: str, args: Any, signature: str) -> None:
+        clean = (signature or "").strip()
+        if not clean or is_synthetic_thought_signature(clean):
+            return
+        self.put(_tool_key("google_sig", call_id, name, args), clean.encode("utf-8"))
+
+    def lookup_google_thought_signature(self, call_id: str, name: str, args: Any) -> str | None:
+        raw = self.get(_tool_key("google_sig", call_id, name, args))
+        if not raw:
+            return None
+        return raw.decode("utf-8", errors="replace")
+
     def scoped(self, scope: str) -> ReplayCache:
         """Share one global byte/TTL budget while isolating provider/session keys."""
         return _ScopedReplayCache(self, scope)

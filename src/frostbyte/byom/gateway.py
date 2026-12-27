@@ -12,12 +12,13 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from frostbyte.state_store import resolve_mitm_dir
 from ..generation_shaper import is_native_checkpoint_request
 
 from . import BYOM_DEFAULT_HOST, BYOM_DEFAULT_PORT
+from .browser_guard import browser_request_allowed
 from .chatgpt_auth import ChatGPTAuthManager, apply_codex_headers
 from .config import (
     BYOMConfig,
@@ -604,6 +605,10 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                 pass
 
         def do_GET(self) -> None:  # noqa: N802
+            allowed_req, guard_reason = browser_request_allowed(self.headers)
+            if not allowed_req:
+                self._send_json(403, {"error": {"code": 403, "message": f"Blocked by browser guard: {guard_reason}"}})
+                return
             path = self.path.split("?", 1)[0]
             if path == "/healthz":
                 cfg = state.current_config()
@@ -639,6 +644,16 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
             self._send_json(404, {"error": {"code": 404, "message": f"Not found: {path}"}})
 
         def do_POST(self) -> None:  # noqa: N802
+            allowed_req, guard_reason = browser_request_allowed(self.headers)
+            if not allowed_req:
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                    if 0 < clen <= 65536 and getattr(self, "rfile", None) is not None:
+                        self.rfile.read(clen)
+                except Exception:
+                    pass
+                self._send_json(403, {"error": {"code": 403, "message": f"Blocked by browser guard: {guard_reason}"}})
+                return
             parsed = parse_gemini_action_path(self.path)
             if parsed is None:
                 self._send_json(404, {"error": {"code": 404, "message": f"Unsupported path: {self.path}"}})
@@ -713,9 +728,16 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                 request_id = uuid.uuid4().hex
                 min_context_window = 0
                 payload_fallbacks = 0
+                failed_payload_endpoints: set[tuple[str, str]] = set()
 
                 for target in targets:
                     if min_context_window > 0 and target.model.context_window <= min_context_window:
+                        continue
+                    endpoint_key = (
+                        target.provider.dialect.strip().lower(),
+                        (urlsplit(target.provider.base_url).hostname or "").strip().lower(),
+                    )
+                    if endpoint_key in failed_payload_endpoints:
                         continue
                     allowed, is_probe = state.breaker.allow(target.ref)
                     if not allowed:
@@ -948,8 +970,10 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                         can_fallback = transient_400 or should_fallback_status(
                             last_err_status, cfg.routing.fallback_on_statuses
                         )
-                        # Payload Error Fallback Cap (ADR-0003): at most 1 fallback hop on payload errors.
+                        # Payload Error Fallback Cap (ADR-0003): at most 1 fallback hop on payload errors,
+                        # skipping subsequent targets that share the same (dialect, host) endpoint.
                         if can_fallback and is_payload_error(err_class) and not transient_400:
+                            failed_payload_endpoints.add(endpoint_key)
                             if payload_fallbacks >= 1:
                                 can_fallback = False
                             else:

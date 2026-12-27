@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from copy import deepcopy
 import json
+import re
 import uuid
 from typing import Any
 
@@ -13,6 +14,7 @@ from ._protocol import UpstreamProtocolError, iter_sse_events
 
 _INT_SCHEMA_KEYS = frozenset({"minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"})
 _DROP_SCHEMA_KEYS = frozenset({"$schema", "$id", "additionalProperties"})
+_UNICODE_PROP_PATTERN_RE = re.compile(r"\\[pP]\{[^}]+\}")
 
 
 def extract_system_text(gemini_req: dict[str, Any]) -> str:
@@ -81,6 +83,32 @@ def normalize_json_schema(schema: Any, *, drop_additional: bool = False) -> dict
     return walk(schema, root=True)
 
 
+def strip_unicode_property_patterns(schema: Any) -> Any:
+    """Remove regex ``pattern`` / ``patternProperties`` using Unicode property escapes (``\\p{...}``/``\\P{...}``).
+
+    Codex / OpenAI Responses rejects JSON Schema regexes containing ``\\p{...}`` or ``\\P{...}`` with HTTP 400.
+    """
+    if isinstance(schema, list):
+        return [strip_unicode_property_patterns(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "pattern" and isinstance(value, str) and _UNICODE_PROP_PATTERN_RE.search(value):
+            continue
+        if key == "patternProperties" and isinstance(value, dict):
+            kept = {
+                pat: strip_unicode_property_patterns(sub)
+                for pat, sub in value.items()
+                if not (isinstance(pat, str) and _UNICODE_PROP_PATTERN_RE.search(pat))
+            }
+            if kept:
+                out[key] = kept
+            continue
+        out[key] = strip_unicode_property_patterns(value)
+    return out
+
+
 def extract_gemini_tools(gemini_req: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract normalized tool declarations ``[{name, description, parameters}]``."""
     decls: list[dict[str, Any]] = []
@@ -145,14 +173,20 @@ def make_gemini_chunk(
     return resp
 
 
-def make_gemini_function_call_part(name: str, args: dict[str, Any], call_id: str = "") -> dict[str, Any]:
-    """Emit a Gemini ``functionCall`` part with the valid base64 placeholder signature."""
+def make_gemini_function_call_part(
+    name: str,
+    args: dict[str, Any],
+    call_id: str = "",
+    *,
+    thought_signature: str = "",
+) -> dict[str, Any]:
+    """Emit a Gemini ``functionCall`` part with a real or valid base64 placeholder signature."""
     fc: dict[str, Any] = {"name": name, "args": args if isinstance(args, dict) else {}}
     if call_id:
         fc["id"] = call_id
     return {
         "functionCall": fc,
-        "thoughtSignature": PLACEHOLDER_THOUGHT_SIGNATURE,
+        "thoughtSignature": thought_signature or PLACEHOLDER_THOUGHT_SIGNATURE,
     }
 
 
