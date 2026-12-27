@@ -37,7 +37,7 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
-_INDEX_PARSER_VERSION = 9
+_INDEX_PARSER_VERSION = 10
 
 _MEM_INDEX_CACHE_LOCK = threading.Lock()
 _MEM_INDEX_CACHE_MAX = 128
@@ -161,12 +161,21 @@ def _python_header_sig(lines: list[str], node: ast.AST) -> str:
     start_idx = max(0, node.lineno - 1)
     if start_idx >= len(lines):
         return getattr(node, "name", "")
+    body = getattr(node, "body", None)
+    first_body_lineno = getattr(body[0], "lineno", 0) if body else 0
+    if first_body_lineno > node.lineno:
+        max_end = min(len(lines), first_body_lineno - 1, start_idx + 32)
+    elif first_body_lineno == node.lineno:
+        max_end = min(len(lines), start_idx + 1)
+    else:
+        max_end = min(len(lines), start_idx + 16)
     parts: list[str] = []
-    # Join up to 6 lines if signature spans multiple lines (e.g., long parameter list)
-    for idx in range(start_idx, min(len(lines), start_idx + 6)):
+    for idx in range(start_idx, max_end):
         stripped = lines[idx].strip()
-        if not stripped:
-            break
+        if not stripped or (idx > start_idx and stripped.startswith("#")):
+            if idx == start_idx:
+                break
+            continue
         parts.append(stripped)
         if stripped.endswith(":"):
             break
@@ -176,7 +185,7 @@ def _python_header_sig(lines: list[str], node: ast.AST) -> str:
     joined = " ".join(parts)
     if joined.endswith(":"):
         joined = joined[:-1].rstrip()
-    return _clean_sig(joined, limit=280)
+    return _clean_sig(joined, limit=512)
 
 
 def _extract_python_symbols(text: str, spans: list[tuple[int, int]]) -> list[SymbolEntry]:
@@ -451,7 +460,7 @@ def _find_cs_decl_end(lines: list[str], start_idx: int) -> tuple[int, bool]:
 def _cs_header_sig(lines: list[str], start_idx: int) -> str:
     """Join multi-line C# declaration header up to body opener or terminator."""
     parts: list[str] = []
-    for idx in range(start_idx, min(len(lines), start_idx + 6)):
+    for idx in range(start_idx, min(len(lines), start_idx + 24)):
         stripped = lines[idx].strip()
         if not stripped:
             break
@@ -465,7 +474,7 @@ def _cs_header_sig(lines: list[str], start_idx: int) -> str:
             break
     if joined.endswith(";"):
         joined = joined[:-1].rstrip()
-    return _clean_sig(joined, limit=280)
+    return _clean_sig(joined, limit=512)
 
 
 def _collect_cs_multiline_header(

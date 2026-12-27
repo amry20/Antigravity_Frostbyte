@@ -576,6 +576,10 @@ def _detect_unreported_failure(output: str) -> bool:
     return bool(output and _UNREPORTED_BUILD_FAILURE_RE.search(output))
 
 
+_DIAGNOSE_PASS_FULL_MAX_BYTES = 2048
+_DIAGNOSE_PASS_FULL_MAX_LINES = 40
+
+
 def format_diagnose_output(
     command: str,
     rc: int,
@@ -639,8 +643,17 @@ def format_diagnose_output(
     header = f"[{header_prefix} {status} | {elapsed_ms}ms | raw={raw_bytes:,} B{source_note}]\ncmd: {raw_cmd}"
 
     if passed:
-        tail_lines = cleaned.splitlines()[-12:] if cleaned else ["(no output)"]
-        return cap_utf8_bytes(f"{header}\n\n" + "\n".join(tail_lines), max_bytes=max_bytes), True
+        if not cleaned:
+            body_lines = ["(no output)"]
+        else:
+            all_lines = cleaned.splitlines()
+            header_bytes = len(header.encode("utf-8", errors="replace"))
+            pass_full_cap = min(_DIAGNOSE_PASS_FULL_MAX_BYTES, max(0, max_bytes - header_bytes - 4))
+            if raw_bytes <= pass_full_cap and len(all_lines) <= _DIAGNOSE_PASS_FULL_MAX_LINES:
+                body_lines = all_lines
+            else:
+                body_lines = all_lines[-12:]
+        return cap_utf8_bytes(f"{header}\n\n" + "\n".join(body_lines), max_bytes=max_bytes), True
 
     # Condense diagnostics into ~45% of budget, reserve remainder for auto-sliced source code
     diag_budget = max(1200, int(max_bytes * 0.45))

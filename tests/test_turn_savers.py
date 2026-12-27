@@ -117,6 +117,49 @@ class TestTurnSavers(unittest.TestCase):
         self.assertIn(">>> 3:     b = a / 0", text)
         self.assertIn(">>> 4:     c = b + 2", text)
 
+    def test_diagnose_pass_preserves_small_output_and_tails_large_output(self) -> None:
+        small_lines = [f"LINE_{i:02d}: summary metric value={i * 100}" for i in range(1, 22)]
+        small_raw = "\n".join(small_lines)
+        text_small, passed_small = format_diagnose_output(
+            "python -m frostbyte.cli stats",
+            0,
+            small_raw,
+            elapsed_ms=25,
+            base_dir=self.root,
+            max_bytes=8400,
+        )
+        self.assertTrue(passed_small)
+        self.assertIn("LINE_01: summary metric value=100", text_small)
+        self.assertIn("LINE_21: summary metric value=2100", text_small)
+
+        large_lines = [f"BUILD_LINE_{i:03d}: compiling module_{i:03d}.cpp ok" for i in range(1, 61)]
+        large_raw = "\n".join(large_lines)
+        text_large, passed_large = format_diagnose_output(
+            "cmake --build build",
+            0,
+            large_raw,
+            elapsed_ms=400,
+            base_dir=self.root,
+            max_bytes=8400,
+        )
+        self.assertTrue(passed_large)
+        self.assertNotIn("BUILD_LINE_001:", text_large)
+        self.assertNotIn("BUILD_LINE_048:", text_large)
+        self.assertIn("BUILD_LINE_049:", text_large)
+        self.assertIn("BUILD_LINE_060:", text_large)
+
+        text_tight, passed_tight = format_diagnose_output(
+            "python -m frostbyte.cli stats",
+            0,
+            small_raw,
+            elapsed_ms=10,
+            base_dir=self.root,
+            max_bytes=450,
+        )
+        self.assertTrue(passed_tight)
+        self.assertNotIn("LINE_01:", text_tight)
+        self.assertLessEqual(len(text_tight.encode("utf-8")), 450)
+
     # ------------------------------------------------------------------
     # 2. fb_apply_edits syntax guard + diagnose-grade verify + rollback
     # ------------------------------------------------------------------

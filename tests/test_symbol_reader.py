@@ -345,6 +345,68 @@ class TestSymbolReader(unittest.TestCase):
             self.assertEqual(rc_sig, 0)
             self.assertIn("delta_enabled: bool = True", out_sigs)
 
+    def test_multiline_python_and_cs_signatures_include_all_params_and_return_type(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            py_file = Path(tmp) / "multiline_sig.py"
+            py_file.write_text(
+                "def render_report(\n"
+                "    path: str,\n"
+                "    *,\n"
+                "    index_dir: str | None = None,\n"
+                "    max_bytes: int = 4096,\n"
+                "    signatures_only: bool = False,\n"
+                "    offset: int = 0,\n"
+                "    limit: int | None = None,\n"
+                "    hint_style: str = 'cli',\n"
+                "    display_path: str | None = None,\n"
+                ") -> tuple[int, str, int, int, bool]:\n"
+                "    '''Docstring.'''\n"
+                "    return (0, '', 0, 0, False)\n"
+                "\n"
+                "def oneline(x: int) -> int: return x + 1\n"
+                "def next_fn() -> None:\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            rc_sym, out_sym, _, _, _ = extract_symbol(py_file, "render_report", signatures_only=True)
+            self.assertEqual(rc_sym, 0)
+            self.assertIn("display_path: str / None = None", out_sym)
+            self.assertIn("-> tuple[int, str, int, int, bool]", out_sym)
+            self.assertNotIn("…", out_sym)
+
+            rc_ol, out_ol, _, _, _ = format_outline(py_file, signatures_only=True)
+            self.assertEqual(rc_ol, 0)
+            self.assertIn("-> tuple[int, str, int, int, bool]", out_ol)
+            # Single-line suite must not swallow the following def line
+            self.assertNotIn("next_fn", [ln for ln in out_ol.splitlines() if "|oneline|" in ln][0])
+
+            # Default outline mode still trims compactly
+            rc_def, out_def, _, _, _ = format_outline(py_file)
+            self.assertEqual(rc_def, 0)
+            self.assertIn("…", out_def)
+            self.assertNotIn("display_path", out_def)
+
+            cs_file = Path(tmp) / "MultiSig.cs"
+            cs_file.write_text(
+                "public class MultiSig {\n"
+                "    public Task<int> SendAsync(\n"
+                "        int a,\n"
+                "        int b,\n"
+                "        int c,\n"
+                "        int d,\n"
+                "        int e,\n"
+                "        int f,\n"
+                "        CancellationToken ct)\n"
+                "    {\n"
+                "        return Task.FromResult(a);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc_cs, out_cs, _, _, _ = extract_symbol(cs_file, "MultiSig.SendAsync", signatures_only=True)
+            self.assertEqual(rc_cs, 0)
+            self.assertIn("CancellationToken ct)", out_cs)
+
 
 if __name__ == "__main__":
     unittest.main()
