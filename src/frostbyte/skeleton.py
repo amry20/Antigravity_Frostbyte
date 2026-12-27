@@ -397,7 +397,10 @@ def format_skeleton(
     full_body = "\n".join(skel_lines)
     full_bytes = len(full_body.encode("utf-8", errors="replace"))
     pct = max(0, int(round((1.0 - (full_bytes / max(1, raw_bytes))) * 100)))
-    header = f"[skeleton: {raw_bytes:,}B -> {full_bytes:,}B ({pct}% denser); lines {s_line}-{e_line}/{total}; exact line numbers]"
+    header = (
+        f"[SKELETON — NAVIGATION ONLY; read raw lines before editing: "
+        f"{raw_bytes:,}B -> {full_bytes:,}B ({pct}% denser); lines {s_line}-{e_line}/{total}; exact line numbers]"
+    )
     budget = max(512, max_bytes)
     hdr_b = len((header + "\n").encode("utf-8"))
 

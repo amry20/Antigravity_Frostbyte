@@ -24,6 +24,7 @@ from frostbyte.composite_tools import (
 )
 from frostbyte.context_store import ContextStore, fetch_and_index
 from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_command
+from frostbyte.edit_guards import SNAP_FUNCTION_SLACK_BYTES, default_read_tracker
 from frostbyte.ledger import SavingsLedger
 from frostbyte.refs import find_references
 from frostbyte.repo_map import build_repo_map, default_map_path
@@ -761,7 +762,7 @@ def handle_mcp_request(
                     strategy="mcp_read_slices",
                     cached=bool(slice_telemetry.get("cache_hits")),
                 )
-                result = _tool_text(text, max_bytes=req_max_bytes)
+                result = _tool_text(text, max_bytes=req_max_bytes + SNAP_FUNCTION_SLACK_BYTES)
             elif name == "fb_apply_edits":
                 raw_edits = args.get("edits")
                 if raw_edits is not None and not isinstance(raw_edits, list):
@@ -772,12 +773,14 @@ def handle_mcp_request(
                 ctx_lines = _opt_int(args, "context_lines", 8, minimum=1, maximum=20)
                 edit_cwd = str(Path.cwd())
                 edit_sid = _resolve_mcp_session_id(cfg, edit_cwd)
+                enforce_read_gate = (os.environ.get("FROSTBYTE_READ_GATE", "1").strip().lower() not in {"0", "false", "no", "off"})
                 res = apply_edits(
                     list(raw_edits or []),
                     verify=verify_cmd,
                     verify_timeout=max(1, int(round(verify_timeout_ms / 1000.0))),
                     dry_run=bool(args.get("dry_run", False)),
                     check_syntax=bool(args.get("check_syntax", True)),
+                    require_raw_read=enforce_read_gate,
                     rollback_on_verify_fail=bool(args.get("rollback_on_verify_fail", False)),
                     context_lines=ctx_lines,
                     store=_get_store() if has_verify else None,
@@ -869,6 +872,7 @@ def handle_mcp_request(
                     telemetry=diag_telemetry,
                 )
                 diag_out_b = int(diag_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace"))))
+                default_read_tracker.record_search_output(text, base_root=Path(diag_cwd))
                 _record_mcp_savings(
                     cfg,
                     cmd=f"fb_diagnose {str(args['command']).strip()[:80]}",

@@ -22,6 +22,14 @@ from typing import Any
 
 from .symbol_reader import extract_symbol, format_outline, get_or_build_index, resolve_symbol
 from .skeleton import filter_by_query, format_skeleton
+from .edit_guards import (
+    ReadTracker,
+    SNAP_FUNCTION_SLACK_BYTES,
+    check_python_local_imports,
+    default_read_tracker,
+    locate_target_line_span,
+    snap_end_line_to_function,
+)
 from .collab_blackboard import file_flock
 from .sandbox import run_bounded_subprocess
 
@@ -384,17 +392,20 @@ def read_slices(
     index_dir: Path | None = None,
     hint_style: str = "mcp",
     telemetry: dict[str, int] | None = None,
+    read_tracker: ReadTracker | None = None,
 ) -> str:
     """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
     if not requests:
         return "[frostbyte: no slices requested]"
 
+    tracker = read_tracker if read_tracker is not None else default_read_tracker
     reqs = requests[:25]
     if max_bytes is None:
         default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(DEFAULT_SLICE_MAX_BYTES)
         max_bytes = max(256, int(default_cap))
     else:
         max_bytes = max(256, int(max_bytes))
+    effective_max_bytes = max_bytes
     parts: list[str] = []
     used_bytes = 0
     resolved_store = context_store
@@ -448,6 +459,7 @@ def read_slices(
                     used_bytes += b_len
                 continue
         disk_path = _resolve_path(raw_path, root) if raw_path else None
+        raw_slice_meta: tuple[Path, int, int, bool] | None = None
         if raw_sid is not None and (disk_path is None or not disk_path.is_file()):
             try:
                 sid = int(raw_sid)
@@ -495,6 +507,13 @@ def read_slices(
                     telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(sym_raw_b or 0)
                     if sym_hit:
                         telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
+                if code == 0:
+                    if signatures_only:
+                        tracker.record_nav_only(path)
+                    else:
+                        sym_lns = [int(n) for n in re.findall(r"(?m)^(\d+):", sym_out)]
+                        if sym_lns:
+                            tracker.record_raw(path, min(sym_lns), max(sym_lns))
                 alt_note = f"\n[other definitions: {', '.join(alt_matches)}]" if alt_matches else ""
                 block = f"### {raw_path}::{symbol_query}\n{sym_out}{alt_note}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
             elif slice_query:
@@ -507,6 +526,10 @@ def read_slices(
                 )
                 if telemetry is not None and code == 0:
                     telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(q_raw_b or 0)
+                if code == 0:
+                    for q_ln in re.findall(r"(?m)^(\d+):", q_out):
+                        ln_i = int(q_ln)
+                        tracker.record_raw(path, ln_i, ln_i)
                 block = f"### {raw_path} (query)\n{q_out}\n" if code == 0 else f"### {raw_path} (query)\n[error: {q_out}]\n"
             elif want_skeleton:
                 hdr_overhead = len(f"### {raw_path} (skeleton)\n\n".encode("utf-8", errors="replace")) + 16
@@ -519,10 +542,13 @@ def read_slices(
                 )
                 if telemetry is not None and code == 0:
                     telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(sk_raw_b or 0)
+                if code == 0:
+                    tracker.record_nav_only(path)
                 block = f"### {raw_path} (skeleton)\n{sk_out}\n" if code == 0 else f"### {raw_path} (skeleton)\n[error: {sk_out}]\n"
             elif want_outline or signatures_only:
                 label = "signatures" if signatures_only and not want_outline else "outline"
-                hdr_overhead = len(f"### {raw_path} ({label})\n\n".encode("utf-8", errors="replace")) + 16
+                nav_banner = f"[{label.upper()} — NAVIGATION ONLY; read raw lines before editing]\n"
+                hdr_overhead = len(f"### {raw_path} ({label})\n{nav_banner}\n".encode("utf-8", errors="replace")) + 16
                 code, out_out, out_raw_b, _, out_hit = format_outline(
                     path,
                     index_dir=index_dir,
@@ -537,7 +563,9 @@ def read_slices(
                     telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(out_raw_b or 0)
                     if out_hit:
                         telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
-                block = f"### {raw_path} ({label})\n{out_out}\n" if code == 0 else f"### {raw_path} ({label})\n[error: {out_out}]\n"
+                if code == 0:
+                    tracker.record_nav_only(path)
+                block = f"### {raw_path} ({label})\n{nav_banner}{out_out}\n" if code == 0 else f"### {raw_path} ({label})\n[error: {out_out}]\n"
             else:
                 try:
                     file_size = path.stat().st_size
@@ -566,6 +594,7 @@ def read_slices(
                             total_label = str(last_seen) if reached_eof else f"{actual_end}+"
                             body = "\n".join(numbered)
                             block = f"### {raw_path}:{start_line}-{actual_end} (of {total_label})\n{body}\n"
+                            raw_slice_meta = (path, start_line, actual_end, False)
                     else:
                         lines = file_cache.get(path)
                         if lines is None:
@@ -580,6 +609,7 @@ def read_slices(
                             numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
                             body = "\n".join(numbered)
                             block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
+                            raw_slice_meta = (path, s, e, True)
                 except OSError as exc:
                     block = f"### {raw_path}\n[error: {exc}]\n"
 
@@ -629,15 +659,65 @@ def read_slices(
                 kept_bytes += line_bytes
             shown = "".join(kept)
             numbered = re.findall(r"(?m)^(\d+):", shown)
-            next_line = int(numbered[-1]) + 1 if numbered else start_line
+            last_kept_line = int(numbered[-1]) if numbered else 0
+            snapped_fn = ""
+            snapped_complete = False
+            if (
+                raw_slice_meta is not None
+                and raw_slice_meta[3]
+                and last_kept_line >= raw_slice_meta[1]
+            ):
+                r_path, r_start, r_end, _ = raw_slice_meta
+                cached_lines = file_cache.get(r_path)
+                if cached_lines is not None:
+                    snap_res = snap_end_line_to_function(
+                        r_path,
+                        cached_lines,
+                        cut_line=last_kept_line,
+                        requested_end=r_end,
+                        slack_bytes=SNAP_FUNCTION_SLACK_BYTES,
+                    )
+                    if snap_res is not None:
+                        snapped_fn, snapped_end = snap_res
+                        extra = [
+                            f"{idx}: {cached_lines[idx - 1]}\n"
+                            for idx in range(last_kept_line + 1, snapped_end + 1)
+                        ]
+                        kept.extend(extra)
+                        shown = "".join(kept)
+                        kept_bytes = len(shown.encode("utf-8", errors="replace"))
+                        last_kept_line = snapped_end
+                        effective_max_bytes = min(
+                            max_bytes + SNAP_FUNCTION_SLACK_BYTES,
+                            max(effective_max_bytes, used_bytes + kept_bytes + 512),
+                        )
+                        snapped_complete = snapped_end >= r_end
+
+            if raw_slice_meta is not None and last_kept_line >= raw_slice_meta[1]:
+                tracker.record_raw(
+                    raw_slice_meta[0],
+                    raw_slice_meta[1],
+                    last_kept_line,
+                    partial_cutoff=None if snapped_complete else last_kept_line,
+                )
+
+            if snapped_complete:
+                snap_note = f"\n[snapped to end of '{snapped_fn}' at L{last_kept_line}]"
+                entry = shown + snap_note
+                parts.append(entry)
+                used_bytes += len(entry.encode("utf-8", errors="replace"))
+                break
+
+            next_line = (last_kept_line + 1) if last_kept_line > 0 else start_line
             source = f"source_id={raw_sid}" if raw_sid is not None else raw_path
             skel_tip = (
                 ' Use skeleton=true for 3-4x denser logic digest or query="..." to filter sections.'
                 if (raw_sid is None and not want_skeleton and not slice_query and not want_outline and not signatures_only)
                 else ""
             )
+            snap_prefix = f"snapped to end of '{snapped_fn}' at L{last_kept_line}; " if snapped_fn else ""
             notice = (
-                f"\n[PARTIAL: capped at {max_bytes:,} B; not the full requested evidence. "
+                f"\n[PARTIAL: {snap_prefix}capped at {max_bytes:,} B; not the full requested evidence. "
                 f"Continue {source} start_line={next_line}, end_line={next_line + 40}; "
                 f"or request a narrower symbol/outline page.{skel_tip} For an oversized single line use "
                 "targeted search or native ByteOffset pagination. "
@@ -645,12 +725,14 @@ def read_slices(
             )
             parts.append(shown + notice)
             break
+        if raw_slice_meta is not None:
+            tracker.record_raw(raw_slice_meta[0], raw_slice_meta[1], raw_slice_meta[2])
         parts.append(block)
         used_bytes += b_len
 
     if not parts:
         return "[frostbyte: no valid slices requested]"
-    rendered = cap_utf8_bytes("\n".join(parts).strip(), max_bytes=max_bytes)
+    rendered = cap_utf8_bytes("\n".join(parts).strip(), max_bytes=effective_max_bytes)
     if telemetry is not None:
         telemetry["out_bytes"] = len(rendered.encode("utf-8", errors="replace"))
     return rendered
@@ -707,6 +789,7 @@ def _apply_symbol_edit(
     replace_all: bool,
     index_cache: dict[Any, Any] | None = None,
     tmp_root: Path | None = None,
+    out_span: list[tuple[int, int]] | None = None,
 ) -> tuple[str | None, str | None]:
     """Apply a symbol-scoped or full-symbol replacement against ``content``."""
     raw = content.encode("utf-8")
@@ -730,6 +813,8 @@ def _apply_symbol_edit(
     sym, err_msg = resolve_symbol(index, symbol_query, filename=path.name)
     if sym is None:
         return None, err_msg or f"symbol '{symbol_query}' not found"
+    if out_span is not None:
+        out_span.append((int(sym.start_line), int(sym.end_line)))
 
     nl = "\r\n" if "\r\n" in content else "\n"
     old_span_lf = raw[sym.start_byte : sym.end_byte].decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -770,18 +855,22 @@ def apply_edits(
     verify_timeout: int = 30,
     dry_run: bool = False,
     check_syntax: bool = True,
+    check_imports: bool = True,
+    require_raw_read: bool = False,
     rollback_on_verify_fail: bool = False,
     context_lines: int = 8,
     store: Any = None,
     session_id: str | None = None,
     index_dir: Path | None = None,
+    read_tracker: ReadTracker | None = None,
 ) -> dict[str, Any]:
-    """Atomically validate and apply up to 50 edits across files, check syntax, and optionally run diagnose-grade verify."""
+    """Atomically validate and apply up to 50 edits across files, check syntax/imports, and optionally run diagnose-grade verify."""
     if not edits:
         return {"applied": 0, "files": [], "error": "No edits provided"}
     if len(edits) > 50:
         return {"applied": 0, "files": [], "error": f"Too many edits ({len(edits)} > 50 limit)"}
 
+    tracker = read_tracker if read_tracker is not None else default_read_tracker
     staged: dict[Path, str] = {}
     originals: dict[Path, bytes] = {}
     display_names: dict[Path, str] = {}
@@ -813,7 +902,10 @@ def apply_edits(
             except (OSError, UnicodeDecodeError) as exc:
                 errors.append(f"Edit #{idx} ({raw_path}): {exc}")
                 continue
+        orig_text_for_span = originals[path].decode("utf-8", errors="replace")
+        edit_span: tuple[int, int] | None = None
         if symbol_query:
+            span_box: list[tuple[int, int]] = []
             updated, sym_err = _apply_symbol_edit(
                 path,
                 staged[path],
@@ -822,14 +914,30 @@ def apply_edits(
                 replacement=replacement,
                 replace_all=replace_all,
                 index_cache=index_cache,
+                out_span=span_box,
             )
             if updated is None:
                 errors.append(f"Edit #{idx} ({raw_path}::{symbol_query}): {sym_err}")
                 continue
+            if span_box:
+                edit_span = span_box[0]
         else:
+            edit_span = locate_target_line_span(orig_text_for_span, target) or locate_target_line_span(staged[path], target)
             updated, edit_err = _apply_single_edit(staged[path], target, replacement, replace_all)
             if updated is None:
                 errors.append(f"Edit #{idx} ({raw_path}): {edit_err or 'target not found'}")
+                continue
+        if edit_span is not None:
+            gate_err = tracker.check_edit(
+                path,
+                display_path=raw_path,
+                target_start=edit_span[0],
+                target_end=edit_span[1],
+                is_symbol_edit=bool(symbol_query),
+                require_raw_read=require_raw_read,
+            )
+            if gate_err is not None:
+                errors.append(f"Edit #{idx}: {gate_err}")
                 continue
         staged[path] = updated
 
@@ -858,6 +966,30 @@ def apply_edits(
                 "error": "Syntax validation failed (no files modified):\n" + "\n\n".join(syntax_errors),
             }
 
+        if check_imports:
+            import_errors: list[str] = []
+            for path, new_text in staged.items():
+                if new_text.encode("utf-8") == originals[path]:
+                    continue
+                orig_text = originals[path].decode("utf-8", errors="replace")
+                import_errors.extend(
+                    check_python_local_imports(
+                        path,
+                        new_text,
+                        orig_text,
+                        root=root,
+                        display_name=display_names[path],
+                        staged=staged,
+                    )
+                )
+            if import_errors:
+                return {
+                    "applied": 0,
+                    "files": [],
+                    "error": "Import validation failed (no files modified):\n"
+                    + "\n".join(f"- {e}" for e in import_errors),
+                }
+
     written: list[str] = []
     written_paths: list[Path] = []
     if not dry_run:
@@ -877,6 +1009,7 @@ def apply_edits(
                     path.write_bytes(new_bytes)
                 written_paths.append(path)
                 written.append(display_names[path])
+                tracker.record_written(path, new_text.count("\n") + 1)
         except OSError as exc:
             for prev_path in reversed(written_paths):
                 try:
@@ -931,6 +1064,7 @@ def apply_edits(
                         header_prefix="fb_apply_edits verify",
                         index_dir=index_dir,
                     )
+                    tracker.record_search_output(diag_text, base_root=base_dir)
                     verify_res = {
                         "exit_code": int(v_code) if (passed or int(v_code) != 0) else 1,
                         "passed": passed,
@@ -1678,6 +1812,7 @@ def batch_search(
     max_bytes: int | None = None,
     total_timeout_s: float = 25.0,
     telemetry: dict[str, int] | None = None,
+    read_tracker: ReadTracker | None = None,
 ) -> str:
     """Run up to 20 code searches in one local call (uses ``rg`` if available)."""
     if not queries:
@@ -1786,6 +1921,8 @@ def batch_search(
     joined_full = "\n\n".join(full_sections)
     raw_total_bytes = len(joined_full.encode("utf-8", errors="replace"))
     if raw_total_bytes <= max_bytes:
+        tracker = read_tracker if read_tracker is not None else default_read_tracker
+        tracker.record_search_output(joined_full, base_root=base_root)
         if telemetry is not None:
             telemetry["raw_bytes"] = raw_total_bytes
             telemetry["out_bytes"] = raw_total_bytes
@@ -1938,6 +2075,8 @@ def batch_search(
         carry_slack = max(0, q_budget - len(sec_text.encode("utf-8", errors="replace")))
 
     final_out = cap_utf8_bytes("\n\n".join(rendered), max_bytes=max_bytes)
+    tracker = read_tracker if read_tracker is not None else default_read_tracker
+    tracker.record_search_output(final_out, base_root=base_root)
     if telemetry is not None:
         telemetry["raw_bytes"] = raw_total_bytes
         telemetry["out_bytes"] = len(final_out.encode("utf-8", errors="replace"))

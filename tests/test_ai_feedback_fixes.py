@@ -757,7 +757,7 @@ class TestAIFeedbackFixes(unittest.TestCase):
                         ),
                         (3, "fb_doc_drift", {"root": str(ws)}),
                         (4, "fb_impact", {"root": str(ws), "symbols": ["worker_00"]}),
-                        (5, "fb_batch_search", {"queries": [{"pattern": "worker_00", "path": str(ws)}]}),
+                        (5, "fb_batch_search", {"queries": [{"pattern": "worker_00", "path": str(ws)}, {"pattern": "return x", "path": str(mod)}]}),
                         (
                             6,
                             "fb_apply_edits",
