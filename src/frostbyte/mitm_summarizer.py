@@ -740,6 +740,8 @@ class PrefixRewriter:
                                         seen_rng.pop(k_rng, None)
                                     for k_sha in [k for k in seen_sha if k[0] == wn]:
                                         seen_sha.pop(k_sha, None)
+                            if fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
+                                pending_by_name.setdefault(fc_name, []).append(None)
                         elif eff_name in _READ_TOOL_NAMES:
                             raw_path = _extract_path_from_args(eff_args)
                             norm_path = _norm_dedup_path(raw_path)
@@ -872,7 +874,7 @@ class PrefixRewriter:
                                     (
                                         cand
                                         for cand in (
-                                            seen_full.get(norm_path),
+                                            seen_full.get(norm_path) if "bundle=1" not in rng else None,
                                             seen_rng.get((norm_path, rng)),
                                             seen_sha.get((norm_path, sha16)),
                                         )
@@ -899,7 +901,7 @@ class PrefixRewriter:
                             if norm_path:
                                 is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
                                 if not is_non_verbatim:
-                                    if rng == ":":
+                                    if rng == ":" and eff_fr_name != "get_code_snippet":
                                         seen_full.setdefault(norm_path, idx)
                                     seen_rng.setdefault((norm_path, rng), idx)
                                 seen_sha.setdefault((norm_path, sha16), idx)
@@ -1257,6 +1259,8 @@ class PrefixRewriter:
                                         seen_rng.pop(k_rng, None)
                                     for k_sha in [k for k in seen_sha if k[0] == wn]:
                                         seen_sha.pop(k_sha, None)
+                            if fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
+                                pending_by_name.setdefault(fc_name, []).append(None)
                         elif eff_name in _READ_TOOL_NAMES:
                             raw_path = _extract_path_from_args(eff_args)
                             norm_path = _norm_dedup_path(raw_path)
@@ -1390,7 +1394,7 @@ class PrefixRewriter:
                                     (
                                         cand
                                         for cand in (
-                                            seen_full.get(norm_path),
+                                            seen_full.get(norm_path) if "bundle=1" not in rng else None,
                                             seen_rng.get((norm_path, rng)),
                                             seen_sha.get((norm_path, sha16)),
                                         )
@@ -1420,7 +1424,7 @@ class PrefixRewriter:
                             if norm_path:
                                 is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
                                 if not is_non_verbatim:
-                                    if rng == ":":
+                                    if rng == ":" and eff_fr_name != "get_code_snippet":
                                         seen_full.setdefault(norm_path, cur_pos)
                                     seen_rng.setdefault((norm_path, rng), cur_pos)
                                 seen_sha.setdefault((norm_path, sha16), cur_pos)

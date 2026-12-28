@@ -898,6 +898,20 @@ _FILE_BLOCK_RE = re.compile(
     r"(?m)^(?P<label>File|Path):\s*(?P<path>[^\r\n]+)\r?\n```[^\r\n]*\r?\n(?P<body>[\s\S]*?)\r?\n```"
 )
 _SHOWING_LINES_RE = re.compile(r"Showing lines\s+(\d+)-(\d+)")
+_SLICE_HEADER_RE = re.compile(r"### [^\r\n\"]+?:(\d+)-(\d+) \(of \d+\+?\)")
+_NON_VERBATIM_SLICE_HDR_RE = re.compile(
+    r"### [^\r\n\"]+ \((?:query|skeleton|outline|signatures)\)(?:(?:\\r)?\\n|\r?\n)"
+)
+
+
+def _parse_pos_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return None
 
 
 def _norm_dedup_path(raw_path: str) -> str:
@@ -936,18 +950,18 @@ def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
         paths.add(norm)
         if not first_raw:
             first_raw = p
-        s = item.get("start_line") if item.get("start_line") is not None else item.get("StartLine")
-        e = item.get("end_line") if item.get("end_line") is not None else item.get("EndLine")
-        s_str = str(s) if isinstance(s, int) and not isinstance(s, bool) else ""
-        e_str = str(e) if isinstance(e, int) and not isinstance(e, bool) else ""
+        s_int = _parse_pos_int(item.get("start_line") if item.get("start_line") is not None else item.get("StartLine"))
+        e_int = _parse_pos_int(item.get("end_line") if item.get("end_line") is not None else item.get("EndLine"))
+        s_str = str(s_int) if s_int is not None else ""
+        e_str = str(e_int) if e_int is not None else ""
         sym = str(item.get("symbol") or "").strip()
         want_outline = bool(item.get("outline", False))
         want_skeleton = bool(item.get("skeleton", False))
         sigs_only = bool(item.get("signatures_only", False))
         want_bundle = bool(item.get("bundle", False))
         slice_query = str(item.get("query") or "").strip()
-        sym_off = item.get("offset")
-        sym_lim = item.get("limit")
+        sym_off = _parse_pos_int(item.get("offset"))
+        sym_lim = _parse_pos_int(item.get("limit"))
         mode_parts: list[str] = []
         if sym:
             mode_parts.append(f"sym={sym}")
@@ -960,16 +974,24 @@ def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
         if want_bundle:
             mode_parts.append("bundle=1")
         if slice_query:
-            mode_parts.append(f"q={slice_query[:48]}")
-        if isinstance(sym_off, int) and not isinstance(sym_off, bool) and sym_off > 0:
+            if len(slice_query) > 48:
+                q_hash = hashlib.sha256(slice_query.encode("utf-8", errors="replace")).hexdigest()[:8]
+                mode_parts.append(f"q={slice_query[:36]}#{q_hash}")
+            else:
+                mode_parts.append(f"q={slice_query}")
+        if sym_off is not None and sym_off > 0:
             mode_parts.append(f"off={sym_off}")
-        if isinstance(sym_lim, int) and not isinstance(sym_lim, bool) and sym_lim > 0:
+        if sym_lim is not None and sym_lim > 0:
             mode_parts.append(f"lim={sym_lim}")
         if mode_parts:
             mode_tag = ";".join(mode_parts)
             rng_tok = f"{s_str}:{e_str}|{mode_tag}" if (s_str or e_str) else mode_tag
         else:
-            rng_tok = f"{s_str}:{e_str}"
+            # fb_read_slices plain slice defaults to lines 1..121 (composite_tools.py),
+            # never an unbounded full-file read; emit effective range so it never poisons seen_full.
+            s_eff = s_int if (s_int is not None and s_int >= 1) else 1
+            e_eff = max(s_eff, e_int if (e_int is not None and e_int >= 1) else (s_eff + 120))
+            rng_tok = f"{s_eff}:{e_eff}"
         ranges.append(rng_tok)
     if len(paths) != 1:
         return "", ""
@@ -979,10 +1001,17 @@ def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
 def _extract_read_range_from_args(args: dict[str, Any]) -> str:
     if "offset" in args or "limit" in args:
         return f"sqz:{args.get('offset')}:{args.get('limit')}"
-    start = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
-    end = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
-    s_str = str(start) if isinstance(start, int) and not isinstance(start, bool) else ""
-    e_str = str(end) if isinstance(end, int) and not isinstance(end, bool) else ""
+    byte_off = args.get("ByteOffset") if args.get("ByteOffset") is not None else args.get("byte_offset")
+    byte_lim = args.get("ByteLimit") if args.get("ByteLimit") is not None else args.get("byte_limit")
+    if byte_off is not None or byte_lim is not None:
+        return f"bytes:{byte_off}:{byte_lim}"
+    qname = str(args.get("qualified_name") or "").strip()
+    if qname:
+        return f"qname={qname}"
+    start = _parse_pos_int(args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line"))
+    end = _parse_pos_int(args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line"))
+    s_str = str(start) if start is not None else ""
+    e_str = str(end) if end is not None else ""
     if not s_str and not e_str:
         _, slice_rng = _extract_single_slice_request(args)
         if slice_rng:
@@ -995,17 +1024,30 @@ def _extract_read_meta_from_response(resp: Any) -> tuple[str, str]:
     rng = ""
     if isinstance(resp, dict):
         raw_path = _extract_path_from_args(resp)
+        r_start = _parse_pos_int(resp.get("start_line") if resp.get("start_line") is not None else resp.get("StartLine"))
+        r_end = _parse_pos_int(resp.get("end_line") if resp.get("end_line") is not None else resp.get("EndLine"))
+        if r_start is not None or r_end is not None:
+            rng = f"{r_start if r_start is not None else ''}:{r_end if r_end is not None else ''}"
         for key in ("output", "content", "result", "text"):
             val = resp.get(key)
             if isinstance(val, str):
-                m = _SHOWING_LINES_RE.search(val[:200])
-                if m:
-                    rng = f"{m.group(1)}:{m.group(2)}"
+                if not rng:
+                    m = _SHOWING_LINES_RE.search(val[:240])
+                    if m:
+                        rng = f"{m.group(1)}:{m.group(2)}"
+                    else:
+                        ms = _SLICE_HEADER_RE.search(val[:240])
+                        if ms and val.count("\n### ") == 0:
+                            rng = f"{ms.group(1)}:{ms.group(2)}"
                 break
     elif isinstance(resp, str):
-        m = _SHOWING_LINES_RE.search(resp[:200])
+        m = _SHOWING_LINES_RE.search(resp[:240])
         if m:
             rng = f"{m.group(1)}:{m.group(2)}"
+        else:
+            ms = _SLICE_HEADER_RE.search(resp[:240])
+            if ms and resp.count("\n### ") == 0:
+                rng = f"{ms.group(1)}:{ms.group(2)}"
     return raw_path, rng
 
 
@@ -1092,21 +1134,46 @@ def _is_error_read_response(resp: Any) -> bool:
 
 def _is_non_verbatim_read_summary(resp: Any, resp_rendered: str) -> bool:
     """Return True if a read response is an archived/condensed/partial/filtered view rather than full verbatim text."""
-    if isinstance(resp, dict) and resp.get("frostbyte_mitm_summary"):
-        return True
+    if isinstance(resp, dict):
+        for flag in (
+            "frostbyte_mitm_summary",
+            "frostbyte_mitm_dedup",
+            "frostbyte_externalized",
+            "frostbyte_arg_vault",
+            "partial",
+        ):
+            if resp.get(flag):
+                return True
+        nested = resp.get("result")
+        if isinstance(nested, dict):
+            for flag in (
+                "frostbyte_mitm_summary",
+                "frostbyte_mitm_dedup",
+                "frostbyte_externalized",
+                "frostbyte_arg_vault",
+                "partial",
+            ):
+                if nested.get(flag):
+                    return True
     if _ARCHIVED_CTX_MARKER in resp_rendered:
         return True
     for marker in (
         "[PARTIAL:",
+        "[PARTIAL discovery:",
+        "[PARTIAL]",
         "[SKELETON",
         "[OUTLINE",
         "NAVIGATION ONLY",
-        " (query)\n",
-        "[query='",
+        "[query=",
+        "[no sections matching query=",
+        "[no lines matching query=",
         "[frostbyte: remaining slices omitted",
+        "[frostbyte: output capped at",
     ):
         if marker in resp_rendered:
             return True
+    if _NON_VERBATIM_SLICE_HDR_RE.search(resp_rendered):
+        return True
     return False
 
 
@@ -1201,7 +1268,8 @@ def _plan_dedup_targets(
                     meta = (eff_name, norm_path, raw_path, rng)
                     if isinstance(fc_id, str) and fc_id:
                         pending_by_id[fc_id] = meta
-                    pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
+                    else:
+                        pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
                 else:
                     is_dry_run = bool(eff_args.get("dry_run")) or (
                         isinstance(eff_args.get("Arguments"), dict) and bool(eff_args["Arguments"].get("dry_run"))
@@ -1259,8 +1327,9 @@ def _plan_dedup_targets(
                 norm_path = ""
                 raw_path = ""
                 rng = ":"
+                eff_fr_name = fr_name
                 if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
-                    _, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                    eff_fr_name, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
                 elif pending_by_name.get(fr_name):
                     item = pending_by_name[fr_name].pop(0)
                     if item is None:
@@ -1288,6 +1357,7 @@ def _plan_dedup_targets(
                         "kind": "read",
                         "m_idx": m_idx,
                         "p_idx": p_idx,
+                        "eff_name": eff_fr_name,
                         "norm_path": norm_path,
                         "raw_path": raw_path or fr_name,
                         "rng": rng or ":",
@@ -1350,10 +1420,11 @@ def _plan_dedup_targets(
 
         if kind == "read":
             later_ref: int | None = None
+            allow_full_anchor = "bundle=1" not in ev["rng"]
             if norm_path:
                 for cand in (
                     latest_write_by_path.get(norm_path),
-                    latest_full_read_by_path.get(norm_path),
+                    latest_full_read_by_path.get(norm_path) if allow_full_anchor else None,
                     latest_read_by_path_rng.get((norm_path, ev["rng"])),
                     latest_read_by_sha.get(ev["sha"]),
                 ):
@@ -1373,7 +1444,7 @@ def _plan_dedup_targets(
 
             if norm_path and not ev.get("non_verbatim"):
                 latest_read_by_path_rng.setdefault((norm_path, ev["rng"]), ref_num)
-                if ev["rng"] == ":":
+                if ev["rng"] == ":" and ev.get("eff_name") != "get_code_snippet":
                     latest_full_read_by_path.setdefault(norm_path, ref_num)
             latest_read_by_sha.setdefault(ev["sha"], ref_num)
             continue

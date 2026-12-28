@@ -5104,9 +5104,16 @@ class TestSmartTailCondensation(unittest.TestCase):
         self.assertIn("baca baris asli sebelum edit atau klaim pasti", resp_read["output"])
 
     def test_query_skeleton_partial_reads_never_poison_full_file_dedup(self) -> None:
-        from frostbyte.tail_condenser import _extract_single_slice_request, _is_non_verbatim_read_summary
+        import json as _json
+        from frostbyte.tail_condenser import (
+            _extract_read_meta_from_response,
+            _extract_read_range_from_args,
+            _extract_single_slice_request,
+            _is_non_verbatim_read_summary,
+            _plan_dedup_targets,
+        )
 
-        # 1. query and skeleton must emit distinct non-empty mode tags (never bare ":")
+        # 1. query, skeleton, and bare fb_read_slices (defaults to 1:121) must NEVER emit bare ":"
         p_q, r_q = _extract_single_slice_request(
             {"requests": [{"path": "src/frostbyte/ast_member_guard.py", "query": "dataclass"}]}
         )
@@ -5121,11 +5128,237 @@ class TestSmartTailCondensation(unittest.TestCase):
         self.assertNotEqual(r_sk, ":")
         self.assertIn("skeleton=1", r_sk)
 
-        # 2. Filtered/navigation/partial outputs must be recognized as non-verbatim
-        self.assertTrue(_is_non_verbatim_read_summary({}, "### a.py (query)\n[query='foo': 2 match block(s)]"))
+        p_bare, r_bare = _extract_single_slice_request({"requests": [{"path": "src/big.py"}]})
+        self.assertEqual(p_bare, "src/big.py")
+        self.assertEqual(r_bare, "1:121")
+
+        # Long queries (>48 chars) with shared prefix must not collide
+        long_a = "x" * 52 + "_alpha"
+        long_b = "x" * 52 + "_beta"
+        _, r_la = _extract_single_slice_request({"requests": [{"path": "src/big.py", "query": long_a}]})
+        _, r_lb = _extract_single_slice_request({"requests": [{"path": "src/big.py", "query": long_b}]})
+        self.assertNotEqual(r_la, r_lb)
+
+        # get_code_snippet qualified_name and view_file ByteOffset must not emit ":"
+        self.assertEqual(_extract_read_range_from_args({"qualified_name": "pkg/a.Foo"}), "qname=pkg/a.Foo")
+        self.assertEqual(_extract_read_range_from_args({"ByteOffset": 4096, "ByteLimit": 4096}), "bytes:4096:4096")
+
+        # _extract_read_meta_from_response parses fb_read_slices header and dict start/end
+        _, meta_rng = _extract_read_meta_from_response({"output": "### src/big.py:1-121 (of 500)\n1: x = 1\n"})
+        self.assertEqual(meta_rng, "1:121")
+        _, dict_rng = _extract_read_meta_from_response({"file_path": "pkg/a.py", "start_line": 10, "end_line": 40})
+        self.assertEqual(dict_rng, "10:40")
+
+        # 2. Non-verbatim detection must work on BOTH plain text AND JSON-dumped dicts (escaped \\n)
+        query_dict = {"output": "### a.py (query)\n[no lines matching query=\"don't\" in 400 lines]"}
+        self.assertTrue(_is_non_verbatim_read_summary(query_dict, _json.dumps(query_dict)))
+        skel_dict = {"output": "### a.py (skeleton)\n(no structural lines found in 1-50 of 50)"}
+        self.assertTrue(_is_non_verbatim_read_summary(skel_dict, _json.dumps(skel_dict)))
+        tb_stub = {
+            "partial": True,
+            "source_id": 7,
+            "content": "[PARTIAL discovery: 9000 bytes archived verbatim; not complete evidence.]",
+        }
+        self.assertTrue(_is_non_verbatim_read_summary(tb_stub, _json.dumps(tb_stub)))
+        self.assertTrue(_is_non_verbatim_read_summary({}, "[frostbyte: output capped at 8,192 B to prevent disk spill]"))
         self.assertTrue(_is_non_verbatim_read_summary({}, "[SKELETON — NAVIGATION ONLY; read exact lines]"))
         self.assertTrue(_is_non_verbatim_read_summary({}, "1: x = 1\n[PARTIAL: capped at 8,192 B]"))
         self.assertFalse(_is_non_verbatim_read_summary({}, "### a.py:1-5 (of 5)\n1: x = 1\n2: y = 2\n"))
+
+        # 3. End-to-end PrefixRewriter.apply: bare fb_read_slices (1-121) MUST NOT dedup lines 200-350
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=0,
+                tail_read_dedup=True,
+                model_condense_min_chars=0,
+            )
+            slice1 = "### src/big.py:1-121 (of 500)\n" + "\n".join(f"{i}: line_a_{i} = 'padding'" for i in range(1, 35))
+            slice2 = "### src/big.py:200-350 (of 500)\n" + "\n".join(f"{i}: line_b_{i} = 'other_block'" for i in range(200, 235))
+            contents_bare = [
+                {"role": "user", "parts": [{"text": "Inspect big.py"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "s1",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": {"requests": [{"path": "src/big.py"}]}},
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"id": "s1", "name": "call_mcp_tool", "response": {"output": slice1}}}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "s2",
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "frostbyte",
+                                    "ToolName": "fb_read_slices",
+                                    "Arguments": {"requests": [{"path": "src/big.py", "start_line": 200, "end_line": 350}]},
+                                },
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"id": "s2", "name": "call_mcp_tool", "response": {"output": slice2}}}]},
+            ]
+            res_bare = rw.apply(contents_bare)
+            self.assertEqual(res_bare["contents"][4]["parts"][0]["functionResponse"]["response"]["output"], slice2)
+
+            # 4. End-to-end: turn_budget [PARTIAL discovery:] stub MUST NOT dedup subsequent verbatim read_file
+            tb_resp = {
+                "partial": True,
+                "source_id": 11,
+                "original_bytes": 9500,
+                "content": (
+                    "[PARTIAL discovery: 9500 bytes archived verbatim; not complete evidence. "
+                    "source_id=11. Use fb_search(source_id=11, queries=[\"<needed>\"]) then fb_read_slices "
+                    "with source_id and exact line range. Retrieve omitted evidence before editing or exhaustive claims.]"
+                    + " " * 180
+                ),
+            }
+            full_verbatim = "\n".join(f"line_{i} = {i}  # complete verbatim body" for i in range(40))
+            contents_tb = [
+                {"role": "user", "parts": [{"text": "Read full file"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "t1", "name": "read_file", "args": {"Path": "src/tb.py"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "t1", "name": "read_file", "response": tb_resp}}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "t2", "name": "read_file", "args": {"Path": "src/tb.py"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "t2", "name": "read_file", "response": {"output": full_verbatim}}}]},
+            ]
+            res_tb = rw.apply(contents_tb)
+            self.assertEqual(res_tb["contents"][4]["parts"][0]["functionResponse"]["response"]["output"], full_verbatim)
+
+            # 5. End-to-end: full read_file MUST NOT dedup subsequent cross-file fb_read_slices(..., bundle=True)
+            bundle_out = "### src/a.py::fn\n10: def fn(): pass\n\n#### Context Bundle\nCallers: src/other.py:42\n" + "c" * 420
+            contents_bundle = [
+                {"role": "user", "parts": [{"text": "Read then bundle"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "b1", "name": "read_file", "args": {"Path": "src/a.py"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "b1", "name": "read_file", "response": {"output": full_verbatim}}}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "b2",
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "frostbyte",
+                                    "ToolName": "fb_read_slices",
+                                    "Arguments": {"requests": [{"path": "src/a.py", "symbol": "fn", "bundle": True}]},
+                                },
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"id": "b2", "name": "call_mcp_tool", "response": {"output": bundle_out}}}]},
+            ]
+            res_bundle = rw.apply(contents_bundle)
+            self.assertEqual(res_bundle["contents"][4]["parts"][0]["functionResponse"]["response"]["output"], bundle_out)
+
+            # 6. End-to-end: get_code_snippet(qualified_name=...) MUST NOT poison seen_full for another symbol in same file
+            snip_a = {"file_path": "pkg/mod.py", "source": "def foo():\n" + "    x = 1\n" * 40}
+            snip_b = {"file_path": "pkg/mod.py", "source": "def bar():\n" + "    y = 2\n" * 40}
+            contents_snip = [
+                {"role": "user", "parts": [{"text": "Read two snippets"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "g1",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "codebase-memory-mcp", "ToolName": "get_code_snippet", "Arguments": {"qualified_name": "pkg/mod.foo"}},
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"id": "g1", "name": "call_mcp_tool", "response": snip_a}}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "g2",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "codebase-memory-mcp", "ToolName": "get_code_snippet", "Arguments": {"qualified_name": "pkg/mod.bar"}},
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"id": "g2", "name": "call_mcp_tool", "response": snip_b}}]},
+            ]
+            res_snip = rw.apply(contents_snip)
+            self.assertEqual(res_snip["contents"][4]["parts"][0]["functionResponse"]["response"], snip_b)
+
+            # 7. ID-less call_mcp_tool write (fb_apply_edits) interleaved with ID-less read MUST NOT desync queue
+            contents_noid = [
+                {"role": "user", "parts": [{"text": "Edit then read twice without call ids"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "frostbyte",
+                                    "ToolName": "fb_apply_edits",
+                                    "Arguments": {"edits": [{"path": "src/other.py", "target": "a", "replacement": "b"}]},
+                                },
+                            }
+                        },
+                        {
+                            "functionCall": {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "frostbyte",
+                                    "ToolName": "fb_read_slices",
+                                    "Arguments": {"requests": [{"path": "src/big.py", "start_line": 1, "end_line": 50}]},
+                                },
+                            }
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"name": "call_mcp_tool", "response": {"output": "edited src/other.py ok " + "z" * 400}}},
+                        {"functionResponse": {"name": "call_mcp_tool", "response": {"output": slice1}}},
+                    ],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "frostbyte",
+                                    "ToolName": "fb_read_slices",
+                                    "Arguments": {"requests": [{"path": "src/big.py", "start_line": 200, "end_line": 350}]},
+                                },
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"name": "call_mcp_tool", "response": {"output": slice2}}}]},
+            ]
+            res_noid = rw.apply(contents_noid)
+            self.assertEqual(res_noid["contents"][4]["parts"][0]["functionResponse"]["response"]["output"], slice2)
+
+        # 8. _plan_dedup_targets (backward dedup) must also keep bundle=True and bare fb_read_slices distinct
+        resp_targets, _ = _plan_dedup_targets(contents_bare)
+        self.assertNotIn((2, 0), resp_targets)
+        resp_targets_b, _ = _plan_dedup_targets(contents_bundle)
+        self.assertNotIn((4, 0), resp_targets_b)
 
 
 if __name__ == "__main__":
