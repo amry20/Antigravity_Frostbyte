@@ -320,6 +320,11 @@ class MitmPipeline:
         self._native_cp_pins_path = d / "native_cp_pins.json"
         self._native_cp_pins: dict[str, str] = self._load_native_cp_pins()
         self._last_native_cp_mem_key: tuple[str, float, str] | None = None
+        # Post-compact Continuity Bundle snapshots (recent clean turns + working diffs + journal)
+        self._continuity_snapshots_path = d / "continuity_snapshots.json"
+        self._continuity_snapshots: dict[str, dict[str, Any]] = self._load_continuity_snapshots()
+        self._last_continuity_key: tuple[str, float, str] | None = None
+        self._last_main_contents: OrderedDict[str, tuple[list[Any], str, float]] = OrderedDict()
         # Optional per-model empirical TTL override table (model_cache_ttl.json).
         self._model_ttl_path = d / "model_cache_ttl.json"
         self._model_ttl_overrides: dict[str, float] = self._load_model_cache_ttls()
@@ -529,6 +534,219 @@ class MitmPipeline:
         except Exception:
             pass
 
+    def _load_continuity_snapshots(self) -> dict[str, dict[str, Any]]:
+        try:
+            raw = json.loads(self._continuity_snapshots_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in list(raw.items())[-16:]:
+            if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
+                out[k] = v
+        return out
+
+    def _save_continuity_snapshots(self) -> None:
+        try:
+            if len(self._continuity_snapshots) > 16:
+                keys = list(self._continuity_snapshots.keys())[-16:]
+                self._continuity_snapshots = {k: self._continuity_snapshots[k] for k in keys}
+            self._continuity_snapshots_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._continuity_snapshots_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._continuity_snapshots, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._continuity_snapshots_path)
+        except Exception:
+            pass
+
+    def _record_last_main_contents(
+        self,
+        contents: list[Any],
+        *,
+        fb_sid: str,
+        truth_key: str,
+        request_cwd: str = "",
+    ) -> None:
+        """Keep a lightweight in-memory pointer to recent main-turn contents for live compact fallback."""
+        if not contents or len(contents) < 2:
+            return
+        if len(contents) == 1 and self._is_native_compaction_summary_msg(contents[0]):
+            return
+        now = time.time()
+        cwd_norm = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
+        keys: list[str] = []
+        if fb_sid:
+            keys.append(f"native_cp:{fb_sid}")
+        if truth_key:
+            tk = f"native_cp:{truth_key}"
+            if tk not in keys:
+                keys.append(tk)
+        if cwd_norm:
+            ws_k = f"native_cp:ws:{hashlib.sha256(cwd_norm.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+            if ws_k not in keys:
+                keys.append(ws_k)
+        for k in keys:
+            self._last_main_contents[k] = (contents, request_cwd or "", now)
+            self._last_main_contents.move_to_end(k)
+        while len(self._last_main_contents) > 16:
+            self._last_main_contents.popitem(last=False)
+
+    def _capture_native_checkpoint_continuity(
+        self,
+        contents: list[Any],
+        *,
+        fb_sid: str,
+        truth_key: str,
+        request_cwd: str = "",
+        ground_truth_block: str = "",
+        method: str,
+        host: str,
+        path: str,
+    ) -> None:
+        """Capture deterministic Post-Compact Continuity Bundle before native checkpoint slimming."""
+        if not self.post_compact_continuity_enabled or self.post_compact_bundle_max_chars < 4000 or not contents:
+            return
+        try:
+            from frostbyte.post_compact_continuity import capture_continuity_snapshot
+
+            source_slice = contents[:-1] if len(contents) > 1 else contents
+            journal_text = ""
+            try:
+                store = self._get_context_store()
+                journal_text = store.build_resume_state(fb_sid or "", max_bytes=2800)
+            except Exception:
+                journal_text = ""
+            snap = capture_continuity_snapshot(
+                source_slice,
+                workspace_cwd=request_cwd,
+                ground_truth_text=ground_truth_block,
+                resume_journal_text=journal_text,
+                max_turns=self.post_compact_tail_turns,
+                max_chars=self.post_compact_bundle_max_chars,
+            )
+            if not snap.get("bundle"):
+                return
+            snap["ts"] = time.time()
+            cwd_norm = str(snap.get("workspace_cwd") or "")
+            keys: list[str] = []
+            if fb_sid:
+                keys.append(f"native_cp:{fb_sid}")
+            if truth_key:
+                tk = f"native_cp:{truth_key}"
+                if tk not in keys:
+                    keys.append(tk)
+            if cwd_norm:
+                ws_k = f"native_cp:ws:{hashlib.sha256(cwd_norm.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+                if ws_k not in keys:
+                    keys.append(ws_k)
+            if not keys:
+                return
+            for k in keys:
+                self._continuity_snapshots[k] = snap
+            self._last_continuity_key = (keys[0], float(snap["ts"]), cwd_norm)
+            self._save_continuity_snapshots()
+            self._debug_req(
+                method,
+                host,
+                path,
+                f"NATIVE-CHECKPOINT-CONTINUITY saved key={keys[0]} chars={snap['chars']} "
+                f"tail={snap['tail_chars']} ws={snap['working_set_chars']} gt={snap['ground_truth_chars']} "
+                f"journal={snap['journal_chars']}",
+            )
+        except Exception:
+            pass
+
+    def _resolve_continuity_bundle(
+        self,
+        *,
+        fb_sid: str,
+        truth_key: str,
+        request_cwd: str = "",
+    ) -> tuple[str, str]:
+        """Resolve the matching Post-Compact Continuity Bundle (checkpoint snapshot or live fallback)."""
+        if not self.post_compact_continuity_enabled or self.post_compact_bundle_max_chars < 4000:
+            return "", ""
+        try:
+            cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
+            candidates: list[str] = []
+            if fb_sid:
+                candidates.append(f"native_cp:{fb_sid}")
+            if truth_key:
+                tk = f"native_cp:{truth_key}"
+                if tk not in candidates:
+                    candidates.append(tk)
+            if cur_cwd:
+                ws_k = f"native_cp:ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+                if ws_k not in candidates:
+                    candidates.append(ws_k)
+            fallback_key = ""
+            sid_exact_fallback = False
+            if self._last_continuity_key is not None:
+                lk, lts, lcwd = self._last_continuity_key
+                sid_exact_fallback = bool(fb_sid) and (lk == f"native_cp:{fb_sid}")
+                if lcwd and cur_cwd:
+                    cwd_ok = lcwd == cur_cwd
+                elif lcwd or cur_cwd:
+                    cwd_ok = sid_exact_fallback
+                else:
+                    cwd_ok = True
+                sid_ok = (not fb_sid) or sid_exact_fallback
+                if cwd_ok and sid_ok and (time.time() - lts) <= 600.0 and lk not in candidates:
+                    candidates.append(lk)
+                    fallback_key = lk
+
+            for cand in candidates:
+                snap = self._continuity_snapshots.get(cand)
+                if not isinstance(snap, dict):
+                    continue
+                bundle = str(snap.get("bundle") or "").strip()
+                if not bundle:
+                    continue
+                snap_cwd = str(snap.get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
+                if snap_cwd and cur_cwd and snap_cwd != cur_cwd:
+                    continue
+                if cand == fallback_key and (snap_cwd or cur_cwd) and snap_cwd != cur_cwd and not sid_exact_fallback:
+                    continue
+                if fallback_key and cand == fallback_key:
+                    self._last_continuity_key = None
+                return bundle, cand
+
+            # Live fallback: build bundle on-the-fly from last pre-compact main-turn contents
+            for cand in candidates:
+                entry = self._last_main_contents.get(cand)
+                if entry is None:
+                    continue
+                prev_contents, prev_cwd, prev_ts = entry
+                if (time.time() - prev_ts) > 1800.0:
+                    continue
+                prev_cwd_norm = str(prev_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
+                if prev_cwd_norm and cur_cwd and prev_cwd_norm != cur_cwd:
+                    continue
+                from frostbyte.post_compact_continuity import capture_continuity_snapshot
+
+                gt_block = ""
+                if self.frostshield_ground_truth:
+                    gt_block = self.session_truth.render_anchor_block(truth_key, max_chars=3600)
+                journal_text = ""
+                try:
+                    journal_text = self._get_context_store().build_resume_state(fb_sid or "", max_bytes=2800)
+                except Exception:
+                    journal_text = ""
+                snap = capture_continuity_snapshot(
+                    prev_contents,
+                    workspace_cwd=request_cwd or prev_cwd,
+                    ground_truth_text=gt_block,
+                    resume_journal_text=journal_text,
+                    max_turns=self.post_compact_tail_turns,
+                    max_chars=self.post_compact_bundle_max_chars,
+                )
+                bundle = str(snap.get("bundle") or "").strip()
+                if bundle:
+                    return bundle, f"live:{cand}"
+        except Exception:
+            pass
+        return "", ""
+
     def _load_pin_to_fb_sid(self) -> OrderedDict[str, str]:
         try:
             raw = json.loads(self._pin_to_fb_sid_path.read_text(encoding="utf-8"))
@@ -680,7 +898,7 @@ class MitmPipeline:
         host: str,
         path: str,
     ) -> bool:
-        """Append byte-stable Epoch Memory to a native post-compact summary prefix."""
+        """Append byte-stable Epoch Memory + Continuity Bundle to a native post-compact summary prefix."""
         if not contents or not self._is_native_compaction_summary_msg(contents[0]):
             return False
         try:
@@ -689,6 +907,7 @@ class MitmPipeline:
                 has_meaningful_memory,
                 render_epoch_memory_block,
             )
+            from frostbyte.post_compact_continuity import CONTINUITY_BUNDLE_MARKER
 
             msg0 = contents[0]
             parts = msg0.get("parts")
@@ -697,7 +916,7 @@ class MitmPipeline:
             target_part: dict[str, Any] | None = None
             for p in parts:
                 if isinstance(p, dict) and p.get("thought") is not True and isinstance(p.get("text"), str):
-                    if EPOCH_MEMORY_MARKER in p["text"]:
+                    if EPOCH_MEMORY_MARKER in p["text"] or CONTINUITY_BUNDLE_MARKER in p["text"]:
                         return False
                     if target_part is None and p["text"].strip():
                         target_part = p
@@ -783,32 +1002,47 @@ class MitmPipeline:
                 rec = loaded
                 matched_key = cand
                 break
-            if rec is None:
-                return False
 
-            mem_raw = rec.get("memory") or {}
-            compact_mem: dict[str, Any] = {
-                "ideas": [
-                    i for i in (mem_raw.get("ideas") or [])
-                    if isinstance(i, dict) and i.get("status", "open") == "open"
-                ][-6:],
-                "decisions": list(mem_raw.get("decisions") or [])[-8:],
-                "constraints": list(mem_raw.get("constraints") or [])[-8:],
-                "open_tasks": list(mem_raw.get("open_tasks") or [])[-8:],
-                "hashes": list(mem_raw.get("hashes") or [])[-8:],
-                "numbers": list(mem_raw.get("numbers") or [])[-12:],
-                "files": list(mem_raw.get("files") or [])[-10:],
-                "risks": list(mem_raw.get("risks") or [])[-4:],
-                "unverified": list(mem_raw.get("unverified") or [])[-4:],
-            }
-            block = render_epoch_memory_block(
-                compact_mem,
-                revision=int(rec.get("revision") or 1),
-                digest=str(rec.get("digest") or ""),
-                max_chars=4400,
+            epoch_block = ""
+            if rec is not None:
+                mem_raw = rec.get("memory") or {}
+                expanded = bool(self.post_compact_continuity_enabled and self.post_compact_bundle_max_chars >= 4000)
+                compact_mem: dict[str, Any] = {
+                    "ideas": [
+                        i for i in (mem_raw.get("ideas") or [])
+                        if isinstance(i, dict) and i.get("status", "open") == "open"
+                    ][-(10 if expanded else 6):],
+                    "decisions": list(mem_raw.get("decisions") or [])[-(16 if expanded else 8):],
+                    "constraints": list(mem_raw.get("constraints") or [])[-(14 if expanded else 8):],
+                    "open_tasks": list(mem_raw.get("open_tasks") or [])[-(12 if expanded else 8):],
+                    "hashes": list(mem_raw.get("hashes") or [])[-(12 if expanded else 8):],
+                    "numbers": list(mem_raw.get("numbers") or [])[-(20 if expanded else 12):],
+                    "files": list(mem_raw.get("files") or [])[-(20 if expanded else 10):],
+                    "risks": list(mem_raw.get("risks") or [])[-(8 if expanded else 4):],
+                    "unverified": list(mem_raw.get("unverified") or [])[-(8 if expanded else 4):],
+                }
+                epoch_cap = (
+                    min(9000, max(4400, int(self.post_compact_bundle_max_chars * 0.16)))
+                    if expanded
+                    else 4400
+                )
+                epoch_block = render_epoch_memory_block(
+                    compact_mem,
+                    revision=int(rec.get("revision") or 1),
+                    digest=str(rec.get("digest") or ""),
+                    max_chars=epoch_cap,
+                )
+
+            continuity_block, continuity_key = self._resolve_continuity_bundle(
+                fb_sid=fb_sid,
+                truth_key=truth_key,
+                request_cwd=request_cwd,
             )
-            if not block:
+
+            combined_parts = [b for b in (epoch_block, continuity_block) if b]
+            if not combined_parts:
                 return False
+            block = "\n\n".join(combined_parts)
 
             self._native_cp_pins[pin_id] = block
             self._native_cp_pins[text_pin_id] = block
@@ -820,7 +1054,9 @@ class MitmPipeline:
                 method,
                 host,
                 path,
-                f"NATIVE-COMPACT-EPOCH-MEM injected key={matched_key} pin={pin_id[:8]} chars={len(block)}",
+                f"NATIVE-COMPACT-EPOCH-MEM injected key={matched_key or continuity_key} "
+                f"pin={pin_id[:8]} epoch_chars={len(epoch_block)} continuity_chars={len(continuity_block)} "
+                f"total_chars={len(block)}",
             )
             return True
         except Exception:
@@ -1137,6 +1373,13 @@ class MitmPipeline:
             8, int(cfg.get("frostshield_archive_tool_args_keep_tail_msgs", 32))
         )
         self.frostshield_auto_slice_read = bool(cfg.get("frostshield_auto_slice_read", True))
+        self.post_compact_continuity_enabled = bool(cfg.get("post_compact_continuity_enabled", True))
+        self.post_compact_bundle_max_chars = max(
+            0, int(cfg.get("post_compact_bundle_max_chars", 56_000))
+        )
+        self.post_compact_tail_turns = max(
+            1, min(12, int(cfg.get("post_compact_tail_turns", 5)))
+        )
         self.rewriter.context_store = self._get_context_store()
         self.rewriter.archive_tool_args_enabled = bool(
             self.frostshield_enabled and self.frostshield_archive_tool_args
@@ -3070,6 +3313,16 @@ class MitmPipeline:
                     if len(contents) > 1:
                         self.session_truth.observe_request(truth_key, contents[:-1])
                     gt_block = self.session_truth.render_anchor_block(truth_key)
+                self._capture_native_checkpoint_continuity(
+                    contents,
+                    fb_sid=fb_sid,
+                    truth_key=truth_key,
+                    request_cwd=cp_request_cwd,
+                    ground_truth_block=gt_block,
+                    method=method,
+                    host=host,
+                    path=path,
+                )
                 fs_cp = slim_checkpoint_contents(
                     contents,
                     preslim_enabled=self.frostshield_checkpoint_preslim,
@@ -3277,6 +3530,12 @@ class MitmPipeline:
                 ):
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
+                self._record_last_main_contents(
+                    contents,
+                    fb_sid=fb_sid,
+                    truth_key=truth_key,
+                    request_cwd=raw_request_cwd,
+                )
             expiry_res: dict[str, Any] = {
                 "stubs_count": 0,
                 "raw_chars": 0,

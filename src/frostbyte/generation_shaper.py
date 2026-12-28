@@ -577,6 +577,14 @@ def default_shaping_config() -> dict[str, Any]:
         ),
         "frostshield_auto_slice_read": os.environ.get("FROSTBYTE_GUARD_AUTO_SLICE_READ", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        "post_compact_continuity_enabled": os.environ.get("FROSTBYTE_POST_COMPACT_CONTINUITY", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "post_compact_bundle_max_chars": max(
+            0, int(os.environ.get("FROSTBYTE_POST_COMPACT_BUNDLE_MAX_CHARS", "56000"))
+        ),
+        "post_compact_tail_turns": max(
+            1, min(12, int(os.environ.get("FROSTBYTE_POST_COMPACT_TAIL_TURNS", "5")))
+        ),
         "model_condense_llm_model": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MODEL", "gemini-2.5-flash-lite").strip()
         or "gemini-2.5-flash-lite",
         "model_condense_thinking_budget": max(
@@ -792,6 +800,7 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         "frostshield_ground_truth",
         "frostshield_archive_tool_args",
         "frostshield_auto_slice_read",
+        "post_compact_continuity_enabled",
         "bg_verifier_enabled",
     ):
         if isinstance(raw.get(fs_bool), bool):
@@ -806,6 +815,12 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         val = raw.get(fs_int)
         if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
             cfg[fs_int] = val
+    pc_max = raw.get("post_compact_bundle_max_chars")
+    if isinstance(pc_max, int) and not isinstance(pc_max, bool) and (pc_max == 0 or pc_max >= 4_000):
+        cfg["post_compact_bundle_max_chars"] = pc_max
+    pc_turns = raw.get("post_compact_tail_turns")
+    if isinstance(pc_turns, int) and not isinstance(pc_turns, bool) and 1 <= pc_turns <= 12:
+        cfg["post_compact_tail_turns"] = pc_turns
     return cfg
 
 
