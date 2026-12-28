@@ -146,7 +146,7 @@ class ReadTracker:
             st.nav_only = True
 
     def record_written(self, path: Path, line_count: int) -> None:
-        """Record a successful fb_apply_edits write so follow-up edits never false-reject."""
+        """Record a newly created file write so follow-up edits never false-reject."""
         key = _norm_key(path)
         sig = _file_sig(path)
         with self._lock:
@@ -159,6 +159,47 @@ class ReadTracker:
                 st.sig = sig
             st.raw_ranges = _merge_ranges(st.raw_ranges + [(1, max(1, int(line_count)))])
             st.partial_cutoff = None
+
+    def record_edited_ranges(
+        self,
+        path: Path,
+        ranges: list[tuple[int, int]],
+        *,
+        line_delta: int = 0,
+        created: bool = False,
+        total_lines: int = 1,
+    ) -> None:
+        """Refresh file sig after our own write without promoting unseen lines.
+
+        For newly created files, marks all authored lines ``(1, total_lines)``.
+        For modified existing files, preserves prior raw ranges unaffected by line
+        shifts and merges only the explicitly edited ranges so unseen lines remain
+        guarded by Gate #1 while iterative follow-up edits work without re-reads.
+        """
+        if created:
+            self.record_written(path, total_lines)
+            return
+        clean_ranges = [(max(1, int(s)), max(1, int(e))) for s, e in ranges if s > 0 and e >= s]
+        key = _norm_key(path)
+        sig = _file_sig(path)
+        with self._lock:
+            st = self._files.get(key)
+            if st is None:
+                st = _FileReadState(sig)
+                self._files[key] = st
+                while len(self._files) > self._max_files:
+                    self._files.popitem(last=False)
+            else:
+                self._files.move_to_end(key)
+                st.sig = sig
+            if line_delta == 0:
+                kept = list(st.raw_ranges)
+            elif clean_ranges:
+                min_edit = min(s for s, _ in clean_ranges)
+                kept = [(s, min(e, min_edit - 1)) for s, e in st.raw_ranges if s < min_edit]
+            else:
+                kept = []
+            st.raw_ranges = _merge_ranges(kept + clean_ranges)
 
     def record_search_output(self, rendered: str, *, base_root: Path) -> None:
         """Register matched and context lines actually returned by fb_batch_search or fb_diagnose."""

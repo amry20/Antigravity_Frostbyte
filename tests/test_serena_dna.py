@@ -488,3 +488,55 @@ def test_batch_partial_write_rolls_back_and_keeps_unseen_lines_untrusted(tmp_pat
     assert result["applied"] == 0 and "rollback: complete" in result["error"]
     assert a.read_bytes() == b'x = "old"\r\n' and b.read_bytes() == b'y = "old"\n'
     assert not list(tmp_path.glob(".fb-edit-*"))
+
+
+def test_edited_ranges_allow_followup_without_promoting_unread_lines(tmp_path):
+    from frostbyte.composite_tools import apply_edits
+    from frostbyte.edit_guards import ReadTracker
+
+    fp = tmp_path / "mod.py"
+    fp.write_text("line1 = 1\nline2 = 2\nline3 = 3\n", encoding="utf-8")
+    rt = ReadTracker()
+    rt.record_raw(fp, 1, 1)
+
+    r1 = apply_edits(
+        [{"path": "mod.py", "target": "line1 = 1", "replacement": "line1 = 10"}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+    )
+    assert r1["applied"] == 1 and not r1.get("error")
+
+    # Follow-up edit on the exact line we just edited succeeds without a wasted re-read
+    r2 = apply_edits(
+        [{"path": "mod.py", "target": "line1 = 10", "replacement": "line1 = 20"}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+    )
+    assert r2["applied"] == 1 and not r2.get("error")
+
+    # Unseen line 3 remains strictly guarded by Gate #1
+    r3 = apply_edits(
+        [{"path": "mod.py", "target": "line3 = 3", "replacement": "line3 = 30"}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+    )
+    assert r3["applied"] == 0 and "Read-before-edit gate" in str(r3.get("error"))
+
+    # Newly created file via create_if_missing can be edited immediately without re-read
+    r4 = apply_edits(
+        [{"path": "new_mod.py", "replacement": "val = 1\n", "create_if_missing": True}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+    )
+    assert r4["applied"] == 1 and not r4.get("error")
+    r5 = apply_edits(
+        [{"path": "new_mod.py", "target": "val = 1", "replacement": "val = 2"}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+    )
+    assert r5["applied"] == 1 and not r5.get("error")

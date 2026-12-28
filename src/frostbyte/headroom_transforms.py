@@ -595,9 +595,16 @@ def fold_repeated_blocks(
     if n < min_block_lines * 2 or "\n".join(lines) + ("\n" if text.endswith("\n") else "") != text:
         return text, False
     log_start = re.compile(r"^\s*(?:\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\b|\d{4}-\d\d-\d\d[T ])")
-    log_frame = re.compile(r"^\s+(?:at\s+|File\s+|retrying\b)")
+    log_frame = re.compile(r"^(?:\s+(?:at\s+|File\s+|retrying\b|\S)|(?:Traceback\s*\(|Caused by:|E\s{2,}|[A-Z][A-Za-z0-9_.]*(?:Error|Exception|Warning)\s*:))")
     log_event = re.compile(r"^event #\d+$")
-    if not any(log_start.match(ln) for ln in lines) or not all(
+    code_stmt = re.compile(
+        r"^(?:def |async def |class |import |from |function |export |interface |struct |fn |const |let |var |[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?\s*=\s*)"
+    )
+    if sum(1 for ln in lines if log_start.match(ln)) < 2 and sum(1 for ln in lines if log_event.fullmatch(ln)) < 2:
+        return text, False
+    if any(code_stmt.match(ln) for ln in lines):
+        return text, False
+    if not all(
         not ln.strip() or log_start.match(ln) or log_frame.match(ln) or log_event.fullmatch(ln) for ln in lines
     ):
         return text, False

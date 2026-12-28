@@ -1045,6 +1045,7 @@ def apply_edits(
     originals: dict[Path, bytes] = {}
     created_files: set[Path] = set()
     display_names: dict[Path, str] = {}
+    edited_ranges: dict[Path, list[tuple[int, int]]] = {}
     errors: list[str] = []
     index_cache: dict[Any, Any] = {}
 
@@ -1156,6 +1157,11 @@ def apply_edits(
             if gate_err is not None:
                 errors.append(f"Edit #{idx}: {gate_err}")
                 continue
+        prev_lines = staged[path].count("\n")
+        new_lines = updated.count("\n")
+        if edit_span is not None:
+            new_end = max(edit_span[0], edit_span[1] + (new_lines - prev_lines))
+            edited_ranges.setdefault(path, []).append((edit_span[0], new_end))
         staged[path] = updated
 
     if errors:
@@ -1344,6 +1350,19 @@ def apply_edits(
                 return {"applied": 0, "files": [], "verify": verify_res,
                         "error": "Verify failed and rollback was incomplete: " + "; ".join(failures)}
             rolled_back = True
+
+    if not dry_run and not rolled_back:
+        for path in written_paths:
+            new_text = staged[path]
+            new_line_count = new_text.count("\n") + 1
+            old_line_count = originals[path].decode("utf-8", errors="replace").count("\n") + 1 if path not in created_files else 0
+            tracker.record_edited_ranges(
+                path,
+                edited_ranges.get(path, []),
+                line_delta=(new_line_count - old_line_count) if path not in created_files else 0,
+                created=(path in created_files),
+                total_lines=new_line_count,
+            )
 
     caller_warnings: list[str] = []
     if not rolled_back:

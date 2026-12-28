@@ -880,21 +880,30 @@ class MitmPipeline:
                     continue
                 txt = p.get("text")
                 if isinstance(txt, str) and txt:
-                    # Strip only actual rendered FrostByte Epoch Memory / Continuity Bundle blocks
-                    # (never prose mentions in code/backticks) so origin hash is stable before/after injection.
-                    from frostbyte.epoch_memory import find_injected_epoch_memory_pos
-                    from frostbyte.post_compact_continuity import find_injected_continuity_bundle_pos
+                    # Strip only actual rendered FrostByte Epoch Memory / Continuity Bundle block spans
+                    # (never prose mentions in code/backticks, and never trailing text after a footer)
+                    # so origin hash is stable before/after injection.
+                    from frostbyte.epoch_memory import find_injected_epoch_memory_span
+                    from frostbyte.post_compact_continuity import find_injected_continuity_bundle_span
 
-                    cut_positions = [
-                        pos
-                        for pos in (
-                            find_injected_epoch_memory_pos(txt),
-                            find_injected_continuity_bundle_pos(txt),
+                    spans = sorted(
+                        sp
+                        for sp in (
+                            find_injected_epoch_memory_span(txt),
+                            find_injected_continuity_bundle_span(txt),
                         )
-                        if pos >= 0
-                    ]
-                    if cut_positions:
-                        txt = txt[: min(cut_positions)]
+                        if sp is not None
+                    )
+                    if spans:
+                        parts_out: list[str] = []
+                        cursor = 0
+                        for sp_start, sp_end in spans:
+                            if sp_start > cursor:
+                                parts_out.append(txt[cursor:sp_start])
+                            cursor = max(cursor, sp_end)
+                        if cursor < len(txt):
+                            parts_out.append(txt[cursor:])
+                        txt = "".join(parts_out)
                     chunks.append("t:" + txt.rstrip())
                 fc = p.get("functionCall")
                 if isinstance(fc, dict) and fc.get("name"):
@@ -946,7 +955,6 @@ class MitmPipeline:
             cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
             if not cur_cwd:
                 return False
-            ws_scope = f"ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
             pin_seed = json.dumps(["workspace-pin-v2", cur_cwd, orig_text], ensure_ascii=False)
             pin_id = "v2:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
             pinned = self._native_cp_pins.get(pin_id)

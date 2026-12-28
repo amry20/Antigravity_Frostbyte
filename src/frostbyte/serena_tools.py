@@ -671,6 +671,7 @@ def replace_in_files(
     backups: dict[Path, bytes] = {}
     written_paths: list[Path] = []
     written_files: list[str] = []
+    written_ranges: dict[Path, list[tuple[int, int]]] = {}
     try:
         for fpath, new_text in staged.items():
             backups[fpath] = file_raws[fpath]
@@ -680,6 +681,15 @@ def replace_in_files(
             atomic_replace_bytes(fpath, out_text.encode("utf-8"))
             written_paths.append(fpath)
             written_files.append(rel_map[fpath])
+            occ_ranges: list[tuple[int, int]] = []
+            shift = 0
+            for o in sorted(by_path[fpath], key=lambda x: x.start):
+                s_ln = max(1, o.line_no + shift)
+                new_nl = o.replaced_text.rstrip("\n").count("\n")
+                e_ln = max(s_ln, s_ln + new_nl)
+                occ_ranges.append((s_ln, e_ln))
+                shift += (o.replaced_text.count("\n") - o.matched_text.count("\n"))
+            written_ranges[fpath] = occ_ranges
     except OSError as exc:
         rollback_errors = restore_replacements({path: backups[path] for path in written_paths})
         detail = "; ".join(rollback_errors) if rollback_errors else "complete"
@@ -692,6 +702,16 @@ def replace_in_files(
             "dry_run": False,
             "error": f"Write failed: {exc}; rollback: {detail}",
         }
+
+    for fpath in written_paths:
+        new_text = staged[fpath]
+        tracker.record_edited_ranges(
+            fpath,
+            written_ranges.get(fpath, []),
+            line_delta=new_text.count("\n") - file_texts[fpath].count("\n"),
+            created=False,
+            total_lines=new_text.count("\n") + 1,
+        )
 
     return {
         "applied": len(written_files),

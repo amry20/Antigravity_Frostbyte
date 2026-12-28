@@ -34,11 +34,17 @@ def has_injected_continuity_bundle(text: str) -> bool:
     return find_injected_continuity_bundle_pos(text) >= 0
 
 
+def find_injected_continuity_bundle_span(text: str) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of a complete injected Continuity Bundle outside summary/fences."""
+    from frostbyte.native_summary import find_native_block_span
+
+    return find_native_block_span(text, _CONTINUITY_BUNDLE_HEADER_RE, CONTINUITY_BUNDLE_END_MARKER)
+
+
 def find_injected_continuity_bundle_pos(text: str) -> int:
     """Find a complete injected block outside summary text and code fences."""
-    from frostbyte.native_summary import find_native_block
-
-    return find_native_block(text, _CONTINUITY_BUNDLE_HEADER_RE, CONTINUITY_BUNDLE_END_MARKER)
+    span = find_injected_continuity_bundle_span(text)
+    return span[0] if span is not None else -1
 
 DEFAULT_POST_COMPACT_BUNDLE_MAX_CHARS = 56_000
 DEFAULT_POST_COMPACT_TAIL_TURNS = 5

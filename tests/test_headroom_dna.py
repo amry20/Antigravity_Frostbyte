@@ -261,3 +261,15 @@ def test_crowded_anomalies_keep_query_error_first():
     out, changed, _ = densify_json_arrays(json.dumps(rows), max_lossless_rows=20, max_kept_rows=15,
                                            allow_lossy=True, query_tokens={"target"})
     assert changed and "special75" in out and "anomaly and" in out
+
+
+def test_fold_repeated_blocks_handles_real_traceback_logs_without_folding_code():
+    pytest_log = (
+        "2026-01-01 00:00:01 ERROR test_foo failed\n"
+        '  File "a.py", line 10, in test_foo\n'
+        "    assert x == 1\n"
+        "AssertionError: expected 1 got 2\n"
+    ) * 6
+    folded, changed = fold_repeated_blocks(pytest_log, min_save_bytes=1)
+    assert changed
+    assert unfold_repeated_blocks(folded) == pytest_log

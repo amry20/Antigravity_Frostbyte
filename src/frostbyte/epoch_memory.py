@@ -26,11 +26,17 @@ def has_injected_epoch_memory(text: str) -> bool:
     return find_injected_epoch_memory_pos(text) >= 0
 
 
+def find_injected_epoch_memory_span(text: str) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of a complete injected Epoch Memory block outside summary/fences."""
+    from frostbyte.native_summary import find_native_block_span
+
+    return find_native_block_span(text, _EPOCH_MEMORY_HEADER_RE, EPOCH_MEMORY_END_MARKER)
+
+
 def find_injected_epoch_memory_pos(text: str) -> int:
     """Find a complete injected block outside summary text and code fences."""
-    from frostbyte.native_summary import find_native_block
-
-    return find_native_block(text, _EPOCH_MEMORY_HEADER_RE, EPOCH_MEMORY_END_MARKER)
+    span = find_injected_epoch_memory_span(text)
+    return span[0] if span is not None else -1
 
 DEFAULT_MAX_OPEN_IDEAS = 20
 DEFAULT_MAX_RESOLVED_IDEAS = 10

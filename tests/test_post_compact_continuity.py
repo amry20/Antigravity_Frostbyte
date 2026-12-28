@@ -657,3 +657,40 @@ def test_adversarial_marker_isolation_and_frozen_prefix(tmp_path):
     long = "<CONTEXT_SUMMARY>\n" + "a detailed fact\n" * 200 + "</CONTEXT_SUMMARY>"
     shorter = "<CONTEXT_SUMMARY>\n" + "a detailed fact\n" * 120 + "[+80 lines omitted]\n</CONTEXT_SUMMARY>"
     assert PrefixRewriter._is_poisoned_compact_entry({"messages": [msg(shorter)]}, [msg(long)])
+
+
+def test_native_block_detection_handles_context_summary_mentions_and_nested_fences(tmp_path):
+    from frostbyte.epoch_memory import has_injected_epoch_memory
+    from frostbyte.post_compact_continuity import has_injected_continuity_bundle
+
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    orig = "<CONTEXT_SUMMARY>\nSummary prose.\n</CONTEXT_SUMMARY>"
+    epoch_with_tag = (
+        "[FROSTBYTE_EPOCH_MEMORY rev=9 digest=6c08def86ac02184]\n"
+        "DECISIONS:\n"
+        "- Ensure `<CONTEXT_SUMMARY>` keeps file paths intact.\n"
+        "[/FROSTBYTE_EPOCH_MEMORY]"
+    )
+    bundle_with_nested_fence = (
+        "[FROSTBYTE_CONTINUITY_BUNDLE digest=c597c43a6f4165fc chars=400]\n"
+        "ASSISTANT:\n"
+        "```markdown\n"
+        "Prompt:\n"
+        "   ```powershell\n"
+        "   python -m pytest -q\n"
+        "   ```\n"
+        "... [48 line(s) omitted] ...\n"
+        "```\n"
+        "[/FROSTBYTE_CONTINUITY_BUNDLE]"
+    )
+    injected = f"{orig}\n\n{epoch_with_tag}\n\n{bundle_with_nested_fence}"
+    assert has_injected_epoch_memory(injected)
+    assert has_injected_continuity_bundle(injected)
+
+    msg = lambda t: {"role": "user", "parts": [{"text": t}]}
+    assert pipe._contents_origin_hash([msg(orig), msg("ok")]) == pipe._contents_origin_hash([msg(injected), msg("ok")])
+
+    # Trailing text after a validated block must still participate in origin hash
+    h1 = pipe._contents_origin_hash([msg(injected + "\nTAIL_A"), msg("ok")])
+    h2 = pipe._contents_origin_hash([msg(injected + "\nTAIL_B"), msg("ok")])
+    assert h1 != h2
