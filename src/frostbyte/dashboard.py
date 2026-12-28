@@ -37,8 +37,8 @@ from .quota_tracker import (
     refresh_antigravity_quota,
     refresh_codex_quota,
     summarize_quota_history,
+    sync_codex_quota_from_byom,
 )
-
 _DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
 CACHE_TTL_IDLE_SECONDS = 240.0
 _MODEL_DASHBOARD_TTL_SECONDS: dict[str, float] = {
@@ -948,13 +948,26 @@ def collect_metrics(
     quota_auth = load_quota_auth(m_dir)
     quota_refresh_available = bool(quota_auth.get("host") and quota_auth.get("authorization"))
 
+    byom_cgpt_connected = False
+    try:
+        cgpt_mgr = _get_chatgpt_auth_mgr(Path(m_dir))
+        if cgpt_mgr.load_account() is not None:
+            byom_cgpt_connected = True
+            cached_byom_q = cgpt_mgr.load_cached_quota()
+            if cached_byom_q is not None:
+                sync_codex_quota_from_byom(m_dir, cached_byom_q, force_overwrite=False)
+    except Exception:
+        pass
     codex_quota_state = load_codex_quota_state(m_dir)
     if not (m_dir / CODEX_QUOTA_HISTORY_FILENAME).is_file():
         record_codex_quota_history(m_dir, codex_quota_state)
     codex_quota_history = summarize_quota_history(_cached_load_quota_history(m_dir, CODEX_QUOTA_HISTORY_FILENAME), codex_quota_state)
     codex_quota_auth = load_codex_quota_auth(m_dir)
-    codex_quota_refresh_available = bool(codex_quota_auth.get("authorization") or codex_quota_auth.get("cookie"))
-
+    codex_quota_refresh_available = bool(
+        codex_quota_auth.get("authorization")
+        or codex_quota_auth.get("cookie")
+        or byom_cgpt_connected
+    )
     prompt_catalog = load_prompt_catalog(m_dir)
     codex_prompt_catalog = load_codex_prompt_catalog(m_dir)
 

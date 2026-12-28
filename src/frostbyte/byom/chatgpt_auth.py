@@ -880,7 +880,12 @@ class ChatGPTAuthManager:
             except OSError:
                 pass
             raise
+        try:
+            from frostbyte.quota_tracker import sync_codex_quota_from_byom
 
+            sync_codex_quota_from_byom(self.mitm_dir, quota, force_overwrite=True)
+        except Exception:
+            pass
     def update_quota_from_headers(self, headers: Any) -> dict[str, Any] | None:
         existing = self.load_cached_quota()
         updated = parse_codex_quota_headers(headers, existing=existing)

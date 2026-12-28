@@ -1016,3 +1016,96 @@ def test_codex_true_incremental_delta_skips_prefix_rewrite_but_externalizes(tmp_
     assert "[frostbyte: archived in ContextStore" in parsed["input"][2]["output"]
     assert pipe.rewriter.store._data == {}
 
+
+def test_byom_chatgpt_quota_syncs_codex_state_history_and_refresh(tmp_path: Path, monkeypatch) -> None:
+    from frostbyte.byom.chatgpt_auth import ChatGPTAccount, ChatGPTAuthManager
+    from frostbyte.quota_tracker import sync_codex_quota_from_byom
+
+    # 1. Seed stale legacy Free-tier state (no 5h window) from 2 days earlier
+    stale_dt = datetime(2026, 12, 26, 7, 11, 24, tzinfo=timezone.utc)
+    stale_ext = extract_codex_quota(
+        "/backend-api/wham/usage",
+        {
+            "plan_type": "free",
+            "rate_limit": {
+                "primary_window": {"used_percent": 1.0, "limit_window_seconds": 604800, "reset_after_seconds": 500000},
+            },
+        },
+        now_ts=stale_dt,
+    )
+    assert stale_ext is not None
+    save_codex_quota_state(tmp_path, merge_quota_state(load_codex_quota_state(tmp_path), stale_ext))
+
+    # 2. Save live BYOM ChatGPT Team quota -> automatically syncs state + appends history sample
+    mgr = ChatGPTAuthManager(tmp_path)
+    t1 = int(datetime(2026, 12, 28, 17, 50, 0, tzinfo=timezone.utc).timestamp())
+    reset_5h = int(datetime(2026, 12, 28, 21, 38, 41, tzinfo=timezone.utc).timestamp())
+    reset_1w = int(datetime(2027, 1, 4, 16, 38, 41, tzinfo=timezone.utc).timestamp())
+    byom_q1 = {
+        "fetched_at": t1,
+        "source": "wham/usage",
+        "email": "user@example.com",
+        "plan_type": "team",
+        "primary": {
+            "used_percent": 20.0,
+            "remaining_percent": 80.0,
+            "limit_window_seconds": 18000,
+            "reset_after_seconds": reset_5h - t1,
+            "reset_at": reset_5h,
+            "reset_time_iso": "2026-12-28T21:38:41Z",
+        },
+        "secondary": {
+            "used_percent": 3.0,
+            "remaining_percent": 97.0,
+            "limit_window_seconds": 604800,
+            "reset_after_seconds": reset_1w - t1,
+            "reset_at": reset_1w,
+            "reset_time_iso": "2027-01-04T16:38:41Z",
+        },
+        "credits": {"has_credits": False, "unlimited": False, "balance": None},
+    }
+    mgr.save_cached_quota(byom_q1)
+
+    state1 = load_codex_quota_state(tmp_path)
+    assert state1["tier"]["id"] == "team"
+    assert state1["five_hour"]["available"] is True
+    assert state1["five_hour"]["remaining_pct"] == 80.0
+    assert state1["one_week"]["remaining_pct"] == 97.0
+
+    # Non-forced sync with same timestamp is a no-op (prevents redundant dashboard writes)
+    assert sync_codex_quota_from_byom(tmp_path, byom_q1, force_overwrite=False) is None
+
+    # 3. Subsequent live header update (5h used 20% -> 24%) appends sample #2 immediately
+    t2 = int(datetime(2026, 12, 28, 18, 0, 0, tzinfo=timezone.utc).timestamp())
+    byom_q2 = dict(byom_q1, fetched_at=t2, primary={**byom_q1["primary"], "used_percent": 24.0, "remaining_percent": 76.0})
+    mgr.save_cached_quota(byom_q2)
+
+    hist = load_codex_quota_history(tmp_path)
+    assert len(hist) >= 2
+    assert hist[-1]["five_hour_rem"] == 76.0
+    summary = summarize_quota_history(hist, load_codex_quota_state(tmp_path), now_ts=datetime.fromtimestamp(t2, tz=timezone.utc))
+    assert summary["since_reset"]["available"] is True
+    assert summary["since_reset"]["burn_rate_per_hour"] is not None and summary["since_reset"]["burn_rate_per_hour"] > 0
+    assert summary["since_reset"]["projected_empty_minutes"] is not None
+
+    # 4. refresh_codex_quota prefers connected BYOM OAuth even without codex_quota_auth.json
+    mgr.save_account(
+        ChatGPTAccount(
+            id="acct_team",
+            email="user@example.com",
+            chatgpt_account_id="acct_team",
+            plan_type="team",
+            access_token="tok_access",
+            refresh_token="tok_refresh",
+            expires_at_ms=(t2 + 3600) * 1000,
+        )
+    )
+    t3 = int(datetime(2026, 12, 28, 18, 5, 0, tzinfo=timezone.utc).timestamp())
+    byom_q3 = dict(byom_q1, fetched_at=t3, primary={**byom_q1["primary"], "used_percent": 26.0, "remaining_percent": 74.0})
+    monkeypatch.setattr(ChatGPTAuthManager, "fetch_quota", lambda self, **kw: (self.save_cached_quota(byom_q3) or byom_q3))
+
+    res = refresh_codex_quota(tmp_path)
+    assert res["ok"] is True
+    assert res["source"] == "byom_oauth"
+    assert res["quota"]["five_hour"]["remaining_pct"] == 74.0
+    assert load_codex_quota_history(tmp_path)[-1]["five_hour_rem"] == 74.0

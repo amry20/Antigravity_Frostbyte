@@ -3829,6 +3829,9 @@ async function refreshQuotaNow() {
       throw new Error(data.error || ('HTTP ' + res.status));
     }
     showBanner('', false);
+    if (prov === 'codex' && chatGPTQuotaState.connected) {
+      Promise.resolve(refreshChatGPTQuota(false)).catch(() => {});
+    }
     await refreshNow();
   } catch (e) {
     showBanner('Quota refresh failed: ' + (e && e.message ? e.message : String(e)), true);
@@ -5073,7 +5076,7 @@ function renderQuotaHistory(d) {
   _lastQuotaRenderData = d;
   const mitm = d.mitm || {};
   const qProv = _resolveQuotaProvider(mitm);
-  const q = (qProv === 'codex' ? mitm.codex_quota : mitm.quota) || {};
+  const q = (qProv === 'codex' ? _getCodexQuota(mitm) : mitm.quota) || {};
   const qh = (qProv === 'codex' ? mitm.codex_quota_history : mitm.quota_history) || {};
   const panel = document.getElementById('panel-quota-history');
   if (!panel) return;
@@ -7501,6 +7504,9 @@ async function refreshChatGPTQuota(force) {
     const res = await fetch('/api/byom/chatgpt/quota' + (force ? '?force=1' : ''), { cache: 'no-store' });
     const data = await res.json();
     renderChatGPTQuota(data.quota || null, !!data.connected);
+    if (force && !data.error && typeof refreshNow === 'function') {
+      Promise.resolve(refreshNow()).catch(() => {});
+    }
     if (force && data.error) {
       const msgEl = document.getElementById('byom-cgpt-msg');
       if (msgEl) msgEl.textContent = 'Refresh quota error: ' + data.error;

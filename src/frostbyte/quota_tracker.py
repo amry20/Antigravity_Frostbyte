@@ -1406,6 +1406,71 @@ def load_codex_quota_history(mitm_dir: Path, *, limit: int = 240) -> list[dict[s
         history_filename=CODEX_QUOTA_HISTORY_FILENAME,
     )
 
+def sync_codex_quota_from_byom(
+    mitm_dir: Path,
+    byom_quota: dict[str, Any] | None,
+    *,
+    force_overwrite: bool = False,
+) -> dict[str, Any] | None:
+    """Sync a normalized BYOM ChatGPT quota reading into codex_quota_state.json + codex_quota_history.jsonl."""
+    if not isinstance(byom_quota, dict):
+        return None
+    primary = byom_quota.get("primary")
+    secondary = byom_quota.get("secondary")
+    if not isinstance(primary, dict) and not isinstance(secondary, dict):
+        return None
+
+    fetched_ts = _coerce_float(byom_quota.get("fetched_at"))
+    if fetched_ts is not None and fetched_ts > 0:
+        now_dt = datetime.fromtimestamp(fetched_ts, tz=timezone.utc)
+    else:
+        now_dt = datetime.now(timezone.utc)
+
+    existing = load_codex_quota_state(mitm_dir)
+    if not force_overwrite and isinstance(existing, dict):
+        existing_dt = _parse_rfc3339(existing.get("updated_at"))
+        has_existing_data = bool(
+            (existing.get("five_hour") or {}).get("available")
+            or (existing.get("one_week") or {}).get("available")
+        )
+        # No-op if stored state is already at least as fresh as the cached BYOM reading.
+        if has_existing_data and existing_dt is not None and existing_dt >= now_dt:
+            return None
+
+    rate_limit: dict[str, Any] = {}
+    for src_key, dst_key in (("primary", "primary_window"), ("secondary", "secondary_window")):
+        raw_win = byom_quota.get(src_key)
+        if isinstance(raw_win, dict):
+            win = dict(raw_win)
+            if win.get("used_percent") is None and win.get("remaining_percent") is not None:
+                rem = _coerce_float(win.get("remaining_percent"))
+                if rem is not None:
+                    win["used_percent"] = round(max(0.0, min(100.0, 100.0 - rem)), 1)
+            if win.get("reset_at") is None and win.get("reset_time_iso"):
+                win["reset_at"] = win["reset_time_iso"]
+            rate_limit[dst_key] = win
+
+    body: dict[str, Any] = {"rate_limit": rate_limit}
+    if byom_quota.get("plan_type"):
+        body["plan_type"] = byom_quota["plan_type"]
+    if isinstance(byom_quota.get("credits"), dict):
+        body["credits"] = byom_quota["credits"]
+
+    source = str(byom_quota.get("source") or "byom_wham_usage").strip()
+    extracted = extract_codex_quota(source, body, now_ts=now_dt)
+    if not extracted:
+        return None
+
+    existing_tier_id = str((existing.get("tier") or {}).get("id") or "").strip().lower()
+    new_tier_id = str((extracted.get("tier") or {}).get("id") or "").strip().lower()
+    base_state = (
+        default_quota_state()
+        if (existing_tier_id and new_tier_id and existing_tier_id != new_tier_id)
+        else existing
+    )
+    merged = merge_quota_state(base_state, extracted)
+    return save_codex_quota_state(mitm_dir, merged)
+
 
 def refresh_codex_quota(
     mitm_dir: Path,
@@ -1413,18 +1478,42 @@ def refresh_codex_quota(
     timeout: float = 6.0,
     opener: Any = None,
 ) -> dict[str, Any]:
-    """Actively query Codex WHAM usage/account endpoints using cached MITM auth context."""
+    """Actively query Codex WHAM usage/account endpoints via connected BYOM OAuth or cached MITM auth."""
+    byom_error = ""
+    if opener is None:
+        try:
+            from .byom.chatgpt_auth import ChatGPTAuthManager
+
+            cgpt = ChatGPTAuthManager(Path(mitm_dir))
+            if cgpt.load_account() is not None:
+                byom_quota = cgpt.fetch_quota(force=True, timeout=timeout)
+                state = sync_codex_quota_from_byom(Path(mitm_dir), byom_quota, force_overwrite=True)
+                if state is not None:
+                    return {
+                        "ok": True,
+                        "quota": state,
+                        "refreshed_endpoints": ["/backend-api/wham/usage"],
+                        "source": "byom_oauth",
+                    }
+        except Exception as exc:
+            byom_error = str(exc)
+
     auth = load_codex_quota_auth(mitm_dir)
     host = str(auth.get("host") or "").strip() or "chatgpt.com"
     authorization = str(auth.get("authorization") or "").strip()
     cookie = str(auth.get("cookie") or "").strip()
     if not authorization and not cookie:
+        if byom_error:
+            return {
+                "ok": False,
+                "reason": "upstream_failed",
+                "error": f"BYOM ChatGPT quota refresh failed: {byom_error}",
+            }
         return {
             "ok": False,
             "reason": "no_auth",
             "error": "No captured Codex auth context yet; send a Codex request in IDE first.",
         }
-
     state = load_codex_quota_state(mitm_dir)
     endpoints_map = auth.get("endpoints") if isinstance(auth.get("endpoints"), dict) else {}
     candidate_paths: list[str] = []
