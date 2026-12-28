@@ -343,3 +343,124 @@ def test_capture_continuity_snapshot_empty_safe() -> None:
     snap = capture_continuity_snapshot([], workspace_cwd="", max_chars=56_000)
     assert snap["bundle"] == ""
     assert snap["chars"] == 0
+
+
+def test_compact_tail_strips_system_banner_and_slash_compact_without_splitting_turns() -> None:
+    contents = [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nImplement 6 DNA upgrades\n</USER_REQUEST>"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "fb_apply_edits", "args": {"edits": [{"path": "src/app.py"}]}}}]},
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+                        "It is provided by the system as important information to pay attention to.\n\n"
+                        "<SYSTEM_MESSAGE>\n[FrostByte Mini-Team]\n</SYSTEM_MESSAGE>"
+                    )
+                },
+                {"functionResponse": {"id": "c1", "name": "fb_apply_edits", "response": {"output": "Applied 1 edit"}}},
+            ],
+        },
+        {"role": "model", "parts": [{"text": "All 6 upgrades implemented and 242 tests passed."}]},
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"}]},
+    ]
+    tail = extract_recent_working_tail(contents, max_turns=5, max_chars=8000)
+    assert "Implement 6 DNA upgrades" in tail
+    assert "All 6 upgrades implemented and 242 tests passed." in tail
+    assert "The following is a" not in tail
+    assert "/compact" not in tail
+    # System banner + functionResponse stayed in the same turn (only 1 turn, not 3 fragmented turns)
+    assert "--- TURN -1 ---" in tail
+    assert "--- TURN -2 ---" not in tail
+
+
+def test_session_truth_clears_resolved_errors_and_ignores_context_summary_prompts(tmp_path: Path) -> None:
+    from frostbyte.session_truth import SessionTruthTracker
+
+    tracker = SessionTruthTracker(tmp_path / "truth.json")
+    contents = [
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        "<CONTEXT_SUMMARY>\n"
+                        "The following is a summary of the conversation history...\n"
+                        "</CONTEXT_SUMMARY>\n"
+                        "<USER_REQUEST>\nFix condenser formatter\n</USER_REQUEST>"
+                    )
+                }
+            ],
+        },
+        # 1. fb_apply_edits fails verify
+        {"role": "model", "parts": [{"functionCall": {"id": "e1", "name": "fb_apply_edits", "args": {"edits": [{"path": "src/condenser.py"}]}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "e1", "name": "fb_apply_edits", "response": {"output": "Applied 1 edit\nverify exit=1\n4 failed, 7 passed in 1.2s"}}}]},
+        # 2. fb_execute exits 0 while inspecting sample TS error string -> must be CMD_OK
+        {"role": "model", "parts": [{"functionCall": {"id": "x1", "name": "fb_execute", "args": {"intent": "Inspect TS error formatter"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "x1", "name": "fb_execute", "response": {"output": "exit 0 · 84 B (raw 84 B, 40ms)\nsrc/ui.ts(1,12): error TS2322: Type mismatch"}}}]},
+        # 3. Subsequent fb_apply_edits passes verify exit=0 -> clears stale fb_apply_edits error
+        {"role": "model", "parts": [{"functionCall": {"id": "e2", "name": "fb_apply_edits", "args": {"edits": [{"path": "src/condenser.py"}]}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "e2", "name": "fb_apply_edits", "response": {"output": "Applied 1 edit\nverify exit=0\n11 passed in 0.8s"}}}]},
+        # 4. /compact prompt must not pollute RECENT_USER_REQUESTS
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"}]},
+    ]
+    tracker.observe_request("s-clean", contents)
+    block = tracker.render_anchor_block("s-clean")
+    assert "Fix condenser formatter" in block
+    assert "<CONTEXT_SUMMARY>" not in block
+    assert "/compact" not in block
+    assert "UNRESOLVED_ERRORS:" not in block
+    assert "[CMD_OK] fb_execute: Inspect TS error formatter" in block
+    assert "[CMD_ERR]" not in block
+
+    # Also verify a passing pytest run clears a prior fb_apply_edits verify failure
+    contents_pytest = [
+        {"role": "model", "parts": [{"functionCall": {"id": "e3", "name": "fb_apply_edits", "args": {"edits": [{"path": "src/a.py"}]}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "e3", "name": "fb_apply_edits", "response": {"output": "Applied 1 edit\nverify exit=1\n2 failed, 3 passed in 0.5s"}}}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "t1", "name": "fb_diagnose", "args": {"command": "python -m pytest -q"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "t1", "name": "fb_diagnose", "response": {"output": "exit 0 · 40 B\n242 passed in 4.1s"}}}]},
+    ]
+    tracker.observe_request("s-pytest-clear", contents_pytest)
+    block2 = tracker.render_anchor_block("s-pytest-clear")
+    assert "UNRESOLVED_ERRORS:" not in block2
+
+
+def test_context_store_resume_demotes_resolved_errors_and_keeps_unresolved(tmp_path: Path) -> None:
+    from frostbyte.context_store import ContextStore
+
+    store = ContextStore(tmp_path / "ctx.db")
+    sid = "sess-resume-clean"
+    store.record_event("error", "applied 1 edit(s) (verify exit=1)", session_id=sid, target="src/a.py")
+    store.record_event("error", "applied 1 edit(s) (verify exit=1)", session_id=sid, target="src/b.py")
+    store.record_event("edit", "applied 1 edit(s) (verify exit=0)", session_id=sid, target="src/a.py")
+    store.record_event("decision", "Keep post-compact bundle ~21k tokens", session_id=sid, target="compact")
+    # Small budget so resolved error for src/a.py must yield to unresolved src/b.py + decision + edit
+    resume = store.build_resume_state(sid, max_bytes=360)
+    assert "src/b.py" in resume
+    assert "Keep post-compact bundle ~21k tokens" in resume
+    # Unresolved src/b.py error and passing edit/decision win over resolved src/a.py error
+    assert "src/a.py: applied 1 edit(s) (verify exit=1)" not in resume
+
+
+def test_epoch_memory_ignores_url_encoded_file_uri_fragments() -> None:
+    from frostbyte.epoch_memory import extract_memory_from_contents
+
+    contents = [
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "text": (
+                        "Updated [tool_policy.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/tool_policy.py) "
+                        "and src/frostbyte/condenser.py cleanly."
+                    )
+                }
+            ],
+        }
+    ]
+    mem = extract_memory_from_contents(contents)
+    files = mem["files"]
+    assert "tool_policy.py" in files
+    assert "src/frostbyte/condenser.py" in files
+    assert not any("20RTK" in f for f in files)

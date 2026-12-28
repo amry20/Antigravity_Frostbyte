@@ -28,8 +28,16 @@ _GROUND_TRUTH_START = "<frostbyte_verified_ground_truth>"
 _GROUND_TRUTH_END = "</frostbyte_verified_ground_truth>"
 
 _SYS_TAG_BLOCK_RE = re.compile(
-    r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|environment_context|frostbyte_verified_ground_truth)\b[^>]*>.*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|environment_context|frostbyte_verified_ground_truth)>",
+    r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|environment_context|frostbyte_verified_ground_truth|frostbyte_resume)\b[^>]*>.*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|environment_context|frostbyte_verified_ground_truth|frostbyte_resume)>",
     re.DOTALL | re.IGNORECASE,
+)
+_FROSTBYTE_BLOCK_RE = re.compile(
+    r"\[FROSTBYTE_(?:EPOCH_MEMORY|CONTINUITY_BUNDLE|PROMPT_IMPROVE)[^\]]*\].*?\[/FROSTBYTE_(?:EPOCH_MEMORY|CONTINUITY_BUNDLE|PROMPT_IMPROVE)\]",
+    re.DOTALL | re.IGNORECASE,
+)
+_SYS_BANNER_RE = re.compile(
+    r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*",
+    re.IGNORECASE,
 )
 _USER_REQ_TAG_RE = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
 _TRUNCATED_SUMMARY_PREFIX = "The following is a summary of the conversation history"
@@ -37,8 +45,20 @@ _PASS_FAIL_RE = re.compile(
     r"\b\d+\s+(?:passed|failed|skipped|errors?|warnings?)\b|Command exited with code\s+-?\d+|exit\s+code\s*[:=]?\s*-?\d+",
     re.IGNORECASE,
 )
+_EXPLICIT_OK_EXIT_RE = re.compile(
+    r"(?:Command exited with code\s+0\b|^exit\s+0(?:\s|·|$)|\bverify\s+exit\s*=\s*0\b|\bexit_code\s*[:=]\s*0\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_ERR_EXIT_RE = re.compile(
+    r"(?:Command exited with code\s+[1-9]\d*\b|^exit\s+[1-9]\d*(?:\s|·|$)|\bverify\s+exit\s*=\s*[1-9]\d*\b|\bexit_code\s*[:=]\s*[1-9]\d*\b)",
+    re.IGNORECASE,
+)
 _ERROR_LINE_RE = re.compile(
     r"(?:AssertionError|Traceback|FAILED\b|ERROR\b|SyntaxError|ImportError|error:\s|exited with code\s+[1-9])",
+    re.IGNORECASE,
+)
+_TEST_CMD_HINT_RE = re.compile(
+    r"(?:\bpytest\b|\bunittest\b|\bvitest\b|\bjest\b|\bcargo\s+test\b|\bgo\s+test\b|\bdotnet\s+test\b|\bnpm\s+test\b|\bfb_diagnose\b)",
     re.IGNORECASE,
 )
 _EXTRA_WRITE_TOOLS = WRITE_TOOLS | frozenset({"apply_patch", "patch_file"})
@@ -49,10 +69,14 @@ _EXTRA_CMD_TOOLS = EAGER_RESPONSE_TOOLS | MCP_SHELL_EXEC_TOOLS | frozenset({"bas
 def _clean_user_prompt(text: str) -> str:
     if not text:
         return ""
-    cleaned = _SYS_TAG_BLOCK_RE.sub(" ", text)
+    cleaned = _SYS_BANNER_RE.sub(" ", text)
+    cleaned = _SYS_TAG_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _FROSTBYTE_BLOCK_RE.sub(" ", cleaned)
     cleaned = _USER_REQ_TAG_RE.sub(" ", cleaned)
     cleaned = " ".join(cleaned.split()).strip()
     if not cleaned or cleaned.startswith(_TRUNCATED_SUMMARY_PREFIX):
+        return ""
+    if cleaned.lower() in {"/compact", "compact"}:
         return ""
     if cleaned.startswith("[FROSTBYTE_") or cleaned.startswith("[frostbyte"):
         return ""
@@ -104,13 +128,20 @@ def _render_response_brief(resp: Any) -> tuple[bool, str]:
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
     joined = " | ".join(lines[:3])
     is_err = False
+    explicit_ok = False
+    explicit_err = False
     for ln in lines:
-        if "Command exited with code 0" in ln:
-            is_err = False
-            break
-        if _ERROR_LINE_RE.search(ln):
+        if _EXPLICIT_ERR_EXIT_RE.search(ln):
+            explicit_err = True
             is_err = True
             break
+        if _EXPLICIT_OK_EXIT_RE.search(ln):
+            explicit_ok = True
+    if not explicit_err and not explicit_ok:
+        for ln in lines:
+            if _ERROR_LINE_RE.search(ln):
+                is_err = True
+                break
     # Prefer informative summary/status line if present
     for ln in reversed(lines):
         if _PASS_FAIL_RE.search(ln):
@@ -254,6 +285,10 @@ class SessionTruthTracker:
                                 read_only_files[:] = [
                                     r for r in read_only_files if r.replace("\\", "/").lower() != norm_wp
                                 ]
+                            write_pfx = f"{eff_name.lower()}:"
+                            active_errors[:] = [
+                                e for e in active_errors if not e.lower().startswith(write_pfx)
+                            ]
                         elif brief:
                             _push_unique(active_errors, f"{eff_name}: {brief}", limit=4)
                     elif eff_name in _EXTRA_READ_TOOLS:
@@ -275,10 +310,23 @@ class SessionTruthTracker:
                             _push_unique(active_errors, f"{cmd_lbl[:80]} -> {brief}", limit=4)
                         elif ok:
                             # Successful test/command clears prior stale command error of same prefix
-                            head_tok = cmd_lbl.split(" ", 1)[0].lower()
-                            active_errors[:] = [
-                                e for e in active_errors if not e.lower().startswith(head_tok)
-                            ]
+                            head_tok = cmd_lbl.split(" ", 1)[0].rstrip(":").lower()
+                            is_test_pass = bool(_TEST_CMD_HINT_RE.search(cmd_lbl)) or (
+                                "passed" in brief.lower() and "failed" not in brief.lower()
+                            )
+                            cleaned_errs: list[str] = []
+                            for e in active_errors:
+                                el = e.lower()
+                                if head_tok and el.startswith(head_tok):
+                                    continue
+                                if is_test_pass and (
+                                    el.startswith("fb_apply_edits:")
+                                    or "failed" in el
+                                    or "pytest" in el
+                                ):
+                                    continue
+                                cleaned_errs.append(e)
+                            active_errors[:] = cleaned_errs
 
         with self._lock:
             prev = self._sessions.get(session_key) or {}

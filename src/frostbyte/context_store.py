@@ -1529,11 +1529,35 @@ class ContextStore:
             "command": 1.5,
             "index": 1.0,
         }
-        scored: list[tuple[float, int, Any]] = []
+        # Rows are ordered newest-first; track targets that already recovered via a newer passing
+        # edit/command so stale resolved errors don't crowd out recent milestones.
+        resolved_targets: set[str] = set()
+        scored: list[tuple[float, int, Any, bool]] = []
         for age_rank, r in enumerate(rows):
-            w = weights.get(str(r["kind"] or "").lower(), 1.2)
+            kind = str(r["kind"] or "").lower()
+            tgt_raw = str(r["target"] or "").strip()
+            summ_low = str(r["summary"] or "").lower()
+            tgt_parts = {
+                p.strip().replace("\\", "/").lower()
+                for p in tgt_raw.split(",")
+                if p.strip()
+            }
+            is_resolved_err = False
+            if kind == "edit":
+                if "exit=0" in summ_low or ("exit=" not in summ_low and "error" not in summ_low and "fail" not in summ_low):
+                    resolved_targets.update(tgt_parts)
+            elif kind == "command":
+                if "exit 0" in summ_low or ("passed" in summ_low and "failed" not in summ_low):
+                    resolved_targets.update(tgt_parts)
+            elif kind == "error":
+                if tgt_parts and tgt_parts.issubset(resolved_targets):
+                    is_resolved_err = True
+                elif "verify exit=" in summ_low and tgt_parts and (tgt_parts & resolved_targets):
+                    is_resolved_err = True
+
+            w = 0.35 if is_resolved_err else weights.get(kind, 1.2)
             score = w / (1.0 + math.log1p(age_rank) * 0.35)
-            scored.append((score, int(r["id"]), r))
+            scored.append((score, int(r["id"]), r, is_resolved_err))
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
         header = f'<frostbyte_resume session="{sid_str or "project"}" events="{len(rows)}">'
@@ -1543,8 +1567,8 @@ class ContextStore:
 
         picked: list[tuple[int, str]] = []
         used = 0
-        for _, eid, r in scored:
-            kind = str(r["kind"])
+        for _, eid, r, is_resolved_err in scored:
+            kind = "resolved" if is_resolved_err else str(r["kind"])
             tgt = str(r["target"] or "").strip()
             summ = str(r["summary"] or "").strip()
             src_sfx = f" [src#{int(r['source_id'])}]" if r["source_id"] is not None else ""

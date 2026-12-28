@@ -3289,13 +3289,13 @@ def _build_session_tool_reminder(cfg: Config) -> str:
         else "fb_map + fb_doc_drift (parallel)"
     )
     return (
-        "[FrostByte Tool Policy] Orient/Learn: reuse snapshot + core docs (soft budget: 3 discovery calls, 2-3 key symbols; "
+        "[FrostByte Tool Policy] Orient/Learn: reuse snapshot + core docs (3 discovery calls, 2-3 key symbols; "
         "expand only for a concrete unanswered question). Stop at purpose/entry points/main flow/key modules; "
-        "No tests/collection or full inventory unless needed (new session is not a re-audit; correctness takes priority). "
-        f"Audit/Review: {discover}; >200L: fb_read_slices(skeleton/outline) or frostbyte read --outline; "
-        "docs/MEMORY: fb_read_slices(query=...); search: fb_batch_search. "
-        "Edit/Verify: fb_read_slices(symbol, bundle=true), fb_impact, fb_apply_edits / frostbyte edit, fb_diagnose. "
-        "Reuse existing helpers first; shortest complete diff (update callers/tests; never cut validation, error-handling, or security)."
+        "No tests/collection unless needed (new session is not a re-audit; correctness takes priority). "
+        f"Audit/Review: {discover}; >200L: fb_read_slices(skeleton/outline); "
+        "MEMORY: fb_read_slices(query=...); search: fb_batch_search. "
+        "Edit: fb_read_slices(bundle=true), fb_impact, fb_apply_edits, fb_diagnose. "
+        "Reuse helpers first; shortest complete diff (keep validation/security)."
     )
 
 

@@ -51,9 +51,11 @@ _PROPOSED_TAG_RE = re.compile(r"\[PROPOSED[^\]]*\]", re.IGNORECASE)
 # Extractors
 _HASH_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
 # Longest extensions first + trailing boundary so usage.jsonl never matches usage.js or usage.json.
+# Exclude '%' in lookbehind so URL-encoded paths like Super%20RTK/src/a.py never emit 20RTK/src/a.py.
 _FILE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_@])([A-Za-z0-9_./\\-]+\.(?:jsonl|json|jsx|js|tsx|ts|yaml|yml|html|css|toml|sql|bat|md|py|sh|go|rs)(?![A-Za-z0-9_])(?::\d+(?:-\d+)?)?)"
+    r"(?<![A-Za-z0-9_@%])([A-Za-z0-9_./\\-]+\.(?:jsonl|json|jsx|js|tsx|ts|yaml|yml|html|css|toml|sql|bat|md|py|sh|go|rs)(?![A-Za-z0-9_])(?::\d+(?:-\d+)?)?)"
 )
+_MD_FILE_URI_RE = re.compile(r"\(file://[^)]+\)", re.IGNORECASE)
 _NUMBER_TOKEN_RE = re.compile(
     r"\b(\d[\d,._]*(?:\s*(?:passed|failed|warnings?|errors?|tokens?|tok|detik|sec|ms|s|m|h|files?|lines?|bytes?|chars?|KB|MB|GB|K|M|x|%))?)\b",
     re.IGNORECASE,
@@ -324,7 +326,8 @@ def _extract_inline_facts(mem: dict[str, Any], line: str) -> None:
         tok = m.group(1).lower()
         if _is_commit_hash(tok):
             _append_unique(mem["hashes"], tok, max_len=40, cap=DEFAULT_MAX_HASHES)
-    for m in _FILE_PATH_RE.finditer(line):
+    clean_for_files = _MD_FILE_URI_RE.sub("()", line)
+    for m in _FILE_PATH_RE.finditer(clean_for_files):
         tok = m.group(1).replace("\\", "/")
         if len(tok) >= 4:
             _append_unique(mem["files"], tok, max_len=160, cap=DEFAULT_MAX_FILES)

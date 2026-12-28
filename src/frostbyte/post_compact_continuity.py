@@ -30,13 +30,13 @@ DEFAULT_POST_COMPACT_TAIL_TURNS = 5
 
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL | re.IGNORECASE)
 _STRIP_WRAPPER_RES = (
+    re.compile(r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*", re.IGNORECASE),
     re.compile(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", re.DOTALL | re.IGNORECASE),
     re.compile(r"\[FROSTBYTE_EPOCH_MEMORY[^\]]*\].*?\[/FROSTBYTE_EPOCH_MEMORY\]", re.DOTALL),
     re.compile(r"\[FROSTBYTE_CONTINUITY_BUNDLE[^\]]*\].*?\[/FROSTBYTE_CONTINUITY_BUNDLE\]", re.DOTALL),
     re.compile(r"\[FROSTBYTE_PROMPT_IMPROVE\].*?\[/FROSTBYTE_PROMPT_IMPROVE\]", re.DOTALL),
     re.compile(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", re.DOTALL | re.IGNORECASE),
     re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL | re.IGNORECASE),
-    re.compile(r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*", re.IGNORECASE),
 )
 
 _SECRET_LINE_RE = re.compile(
@@ -147,7 +147,14 @@ def _clean_user_text(raw: str) -> str:
         for rx in _STRIP_WRAPPER_RES:
             cleaned = rx.sub("", cleaned)
         cleaned = cleaned.strip()
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    if low in {"/compact", "compact", "the following is a"}:
+        return ""
+    if low.startswith("the following is a summary of the conversation history"):
+        return ""
     return redact_secrets(cleaned)
 
 

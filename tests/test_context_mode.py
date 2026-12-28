@@ -867,7 +867,8 @@ class McpAndCliTests(unittest.TestCase):
         store._connect = _wrapped_connect  # type: ignore[method-assign]
         hits = store.search(["alpha"] * 20, limit=1)
         self.assertEqual(len(hits), 1)
-        self.assertEqual(match_queries, 1)
+        expected_matches = 2 if getattr(store, "_has_trigram", False) else 1
+        self.assertEqual(match_queries, expected_matches)
         store._connect = orig_connect  # type: ignore[method-assign]
 
         # 2. Both search() and read_lines() succeed promptly under active write lock.
