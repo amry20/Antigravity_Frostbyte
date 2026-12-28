@@ -16,6 +16,24 @@ from typing import Any
 
 EPOCH_MEMORY_MARKER = "[FROSTBYTE_EPOCH_MEMORY"
 EPOCH_MEMORY_END_MARKER = "[/FROSTBYTE_EPOCH_MEMORY]"
+_EPOCH_MEMORY_HEADER_RE = re.compile(
+    r"(?m)^\[FROSTBYTE_EPOCH_MEMORY\s+rev=\d+\s+digest=[^\s\]]+\]\s*$"
+)
+
+
+def has_injected_epoch_memory(text: str) -> bool:
+    """Return True only when ``text`` contains an actual rendered Epoch Memory block header."""
+    if not text or EPOCH_MEMORY_MARKER not in text:
+        return False
+    return bool(_EPOCH_MEMORY_HEADER_RE.search(text))
+
+
+def find_injected_epoch_memory_pos(text: str) -> int:
+    """Return start index of an actual rendered Epoch Memory header, or -1."""
+    if not text or EPOCH_MEMORY_MARKER not in text:
+        return -1
+    m = _EPOCH_MEMORY_HEADER_RE.search(text)
+    return m.start() if m is not None else -1
 
 DEFAULT_MAX_OPEN_IDEAS = 20
 DEFAULT_MAX_RESOLVED_IDEAS = 10

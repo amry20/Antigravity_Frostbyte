@@ -808,9 +808,12 @@ def _append_mitm_truncation_signal(
 
 def _is_protected_summary_text(text: str) -> bool:
     """Return True for pinned post-compact / epoch-memory / continuity summary text that must stay verbatim."""
+    from frostbyte.epoch_memory import has_injected_epoch_memory
+    from frostbyte.post_compact_continuity import has_injected_continuity_bundle
+
     if (
-        "[FROSTBYTE_CONTINUITY_BUNDLE" in text
-        or "[FROSTBYTE_EPOCH_MEMORY" in text
+        has_injected_continuity_bundle(text)
+        or has_injected_epoch_memory(text)
         or "<CONTEXT_SUMMARY>" in text
     ):
         return True

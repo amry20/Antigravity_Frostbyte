@@ -1739,9 +1739,9 @@ def build_llm_compaction_pair(
     always preserved regardless of ``budget``.
     """
     from .epoch_memory import (
-        EPOCH_MEMORY_MARKER,
         extract_memory_from_contents,
         extract_structured_memory,
+        has_injected_epoch_memory,
         has_meaningful_memory,
         merge_epoch_memory,
         render_epoch_memory_block,
@@ -1805,7 +1805,7 @@ def build_llm_compaction_pair(
         epoch_mem = merge_epoch_memory(extract_structured_memory(prior_summary, source="prior_epoch"), epoch_mem)
     mem_block = (
         render_epoch_memory_block(epoch_mem, revision=max(1, int(chain_depth)), max_chars=max(1200, int(budget * 0.50)))
-        if has_meaningful_memory(epoch_mem) and EPOCH_MEMORY_MARKER not in body
+        if has_meaningful_memory(epoch_mem) and not has_injected_epoch_memory(body)
         else ""
     )
     max_body = max(128, budget - len(header) - (len(mem_block) + 2 if mem_block else 0))

@@ -511,3 +511,114 @@ def test_prefix_rewriter_preserves_post_compact_continuity_bundle_verbatim(tmp_p
     res_healed = rw.apply(turn1)
     assert res_healed["contents"][0]["parts"][0]["text"] == summary_body
     assert "lines omitted]" not in res_healed["contents"][0]["parts"][0]["text"]
+
+
+def test_native_compact_injects_even_when_summary_prose_mentions_marker_names(tmp_path: Path) -> None:
+    """Regression v1.6.3: prose mentioning `[FROSTBYTE_CONTINUITY_BUNDLE` must NOT block real injection."""
+    import hashlib
+    from frostbyte.mitm_pipeline import MitmPipeline
+    from frostbyte.post_compact_continuity import has_injected_continuity_bundle
+
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+    ws = str(tmp_path / "repo")
+    Path(ws).mkdir(parents=True, exist_ok=True)
+    ws_norm = ws.lower().replace("\\", "/").rstrip("/")
+    ws_key = f"native_cp:ws:{hashlib.sha256(ws_norm.encode('utf-8')).hexdigest()[:12]}"
+
+    bundle_body = (
+        f"{CONTINUITY_BUNDLE_MARKER} digest=abcdef1234567890 chars=120]\n"
+        "## RECENT WORKING TAIL (PRE-COMPACT)\n"
+        "TURN -1: verified post-compact bundle injection.\n"
+        f"{CONTINUITY_BUNDLE_END_MARKER}"
+    )
+    pipe._continuity_snapshots[ws_key] = {
+        "workspace_cwd": ws_norm,
+        "bundle": bundle_body,
+        "chars": len(bundle_body),
+        "ts": 2000.0,
+    }
+
+    summary_with_prose_mention = (
+        "<CONTEXT_SUMMARY>\n"
+        "This summary was generated at 2026-12-28T23:21:43+07:00.\n"
+        "- Added `_is_protected_summary_text()` to protect `[FROSTBYTE_CONTINUITY_BUNDLE`, "
+        "`[FROSTBYTE_EPOCH_MEMORY`, and `<CONTEXT_SUMMARY>`.\n"
+        "</CONTEXT_SUMMARY>"
+    )
+    contents = [{"role": "user", "parts": [{"text": summary_with_prose_mention}]}]
+    origin_before = pipe._contents_origin_hash(contents)
+
+    injected = pipe._apply_native_compact_epoch_memory(
+        contents,
+        fb_sid="sess-1",
+        truth_key="default",
+        request_cwd=ws,
+        method="POST",
+        host="example.com",
+        path="/v1internal:streamGenerateContent",
+    )
+    assert injected is True
+    out_text = contents[0]["parts"][0]["text"]
+    assert has_injected_continuity_bundle(out_text) is True
+    assert "TURN -1: verified post-compact bundle injection." in out_text
+
+    # Origin hash must stay identical before and after injection (even with prose mention before the real header)
+    origin_after = pipe._contents_origin_hash(contents)
+    assert origin_after == origin_before
+
+    # Second call on already-injected contents must be a no-op (no double injection)
+    injected_again = pipe._apply_native_compact_epoch_memory(
+        contents,
+        fb_sid="sess-1",
+        truth_key="default",
+        request_cwd=ws,
+        method="POST",
+        host="example.com",
+        path="/v1internal:streamGenerateContent",
+    )
+    assert injected_again is False
+    assert contents[0]["parts"][0]["text"] == out_text
+
+
+def test_resolve_continuity_bundle_prefers_fresher_workspace_snapshot_over_stale_sid(tmp_path: Path) -> None:
+    """Regression v1.6.3: fresh post-restart workspace snapshot must beat stale pre-restart fb_sid snapshot."""
+    import hashlib
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+    ws = str(tmp_path / "repo")
+    Path(ws).mkdir(parents=True, exist_ok=True)
+    ws_norm = ws.lower().replace("\\", "/").rstrip("/")
+    ws_key = f"native_cp:ws:{hashlib.sha256(ws_norm.encode('utf-8')).hexdigest()[:12]}"
+
+    stale_bundle = (
+        f"{CONTINUITY_BUNDLE_MARKER} digest=1111111111111111 chars=60]\n"
+        "STALE_PRE_RESTART_BUNDLE\n"
+        f"{CONTINUITY_BUNDLE_END_MARKER}"
+    )
+    fresh_bundle = (
+        f"{CONTINUITY_BUNDLE_MARKER} digest=2222222222222222 chars=60]\n"
+        "FRESH_POST_RESTART_BUNDLE\n"
+        f"{CONTINUITY_BUNDLE_END_MARKER}"
+    )
+    pipe._continuity_snapshots["native_cp:sess-1"] = {
+        "workspace_cwd": ws_norm,
+        "bundle": stale_bundle,
+        "chars": len(stale_bundle),
+        "ts": 1000.0,
+    }
+    pipe._continuity_snapshots[ws_key] = {
+        "workspace_cwd": ws_norm,
+        "bundle": fresh_bundle,
+        "chars": len(fresh_bundle),
+        "ts": 2200.0,
+    }
+
+    bundle, key = pipe._resolve_continuity_bundle(
+        fb_sid="sess-1",
+        truth_key="default",
+        request_cwd=ws,
+    )
+    assert key == ws_key
+    assert "FRESH_POST_RESTART_BUNDLE" in bundle
+    assert "STALE_PRE_RESTART_BUNDLE" not in bundle

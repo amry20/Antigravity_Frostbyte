@@ -695,6 +695,9 @@ class MitmPipeline:
                     candidates.append(lk)
                     fallback_key = lk
 
+            best_bundle = ""
+            best_cand = ""
+            best_ts = -1.0
             for cand in candidates:
                 snap = self._continuity_snapshots.get(cand)
                 if not isinstance(snap, dict):
@@ -707,9 +710,15 @@ class MitmPipeline:
                     continue
                 if cand == fallback_key and (snap_cwd or cur_cwd) and snap_cwd != cur_cwd and not sid_exact_fallback:
                     continue
-                if fallback_key and cand == fallback_key:
+                cand_ts = float(snap.get("ts") or 0.0)
+                if not best_cand or (cand_ts > best_ts + 5.0):
+                    best_bundle = bundle
+                    best_cand = cand
+                    best_ts = cand_ts
+            if best_cand:
+                if fallback_key and best_cand == fallback_key:
                     self._last_continuity_key = None
-                return bundle, cand
+                return best_bundle, best_cand
 
             # Live fallback: build bundle on-the-fly from last pre-compact main-turn contents
             for cand in candidates:
@@ -871,10 +880,21 @@ class MitmPipeline:
                     continue
                 txt = p.get("text")
                 if isinstance(txt, str) and txt:
-                    # Strip any FrostByte Epoch Memory footer so hash is stable before/after injection
-                    marker_pos = txt.find("[FROSTBYTE_EPOCH_MEMORY")
-                    if marker_pos >= 0:
-                        txt = txt[:marker_pos]
+                    # Strip only actual rendered FrostByte Epoch Memory / Continuity Bundle blocks
+                    # (never prose mentions in code/backticks) so origin hash is stable before/after injection.
+                    from frostbyte.epoch_memory import find_injected_epoch_memory_pos
+                    from frostbyte.post_compact_continuity import find_injected_continuity_bundle_pos
+
+                    cut_positions = [
+                        pos
+                        for pos in (
+                            find_injected_epoch_memory_pos(txt),
+                            find_injected_continuity_bundle_pos(txt),
+                        )
+                        if pos >= 0
+                    ]
+                    if cut_positions:
+                        txt = txt[: min(cut_positions)]
                     chunks.append("t:" + txt.rstrip())
                 fc = p.get("functionCall")
                 if isinstance(fc, dict) and fc.get("name"):
@@ -903,11 +923,11 @@ class MitmPipeline:
             return False
         try:
             from frostbyte.epoch_memory import (
-                EPOCH_MEMORY_MARKER,
+                has_injected_epoch_memory,
                 has_meaningful_memory,
                 render_epoch_memory_block,
             )
-            from frostbyte.post_compact_continuity import CONTINUITY_BUNDLE_MARKER
+            from frostbyte.post_compact_continuity import has_injected_continuity_bundle
 
             msg0 = contents[0]
             parts = msg0.get("parts")
@@ -916,7 +936,13 @@ class MitmPipeline:
             target_part: dict[str, Any] | None = None
             for p in parts:
                 if isinstance(p, dict) and p.get("thought") is not True and isinstance(p.get("text"), str):
-                    if EPOCH_MEMORY_MARKER in p["text"] or CONTINUITY_BUNDLE_MARKER in p["text"]:
+                    if has_injected_epoch_memory(p["text"]) or has_injected_continuity_bundle(p["text"]):
+                        self._debug_req(
+                            method,
+                            host,
+                            path,
+                            "NATIVE-COMPACT-EPOCH-MEM skipped reason=already_injected",
+                        )
                         return False
                     if target_part is None and p["text"].strip():
                         target_part = p
@@ -990,6 +1016,7 @@ class MitmPipeline:
 
             rec: dict[str, Any] | None = None
             matched_key = ""
+            best_rec_ts = -1.0
             for cand in candidates:
                 loaded = store.load_epoch_memory(cand)
                 if loaded is None or not has_meaningful_memory(loaded.get("memory")):
@@ -999,9 +1026,11 @@ class MitmPipeline:
                     continue
                 if cand == fallback_key and (rec_cwd or cur_cwd) and rec_cwd != cur_cwd and not sid_exact_fallback:
                     continue
-                rec = loaded
-                matched_key = cand
-                break
+                cand_ts = float(loaded.get("updated_at") or 0.0)
+                if rec is None or (cand_ts > best_rec_ts + 5.0):
+                    rec = loaded
+                    matched_key = cand
+                    best_rec_ts = cand_ts
 
             epoch_block = ""
             if rec is not None:
@@ -1041,6 +1070,12 @@ class MitmPipeline:
 
             combined_parts = [b for b in (epoch_block, continuity_block) if b]
             if not combined_parts:
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"NATIVE-COMPACT-EPOCH-MEM skipped reason=no_snapshot_or_memory candidates={candidates[:4]}",
+                )
                 return False
             block = "\n\n".join(combined_parts)
 
@@ -1452,8 +1487,8 @@ class MitmPipeline:
         survive process restarts and enter the next epoch cleanly.
         """
         from frostbyte.epoch_memory import (
-            EPOCH_MEMORY_MARKER,
             extract_memory_from_contents,
+            has_injected_epoch_memory,
             has_meaningful_memory,
             render_epoch_memory_block,
         )
@@ -1492,7 +1527,7 @@ class MitmPipeline:
             if not isinstance(msg, dict):
                 continue
             for part in msg.get("parts") or []:
-                if isinstance(part, dict) and isinstance(part.get("text"), str) and EPOCH_MEMORY_MARKER in part["text"]:
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and has_injected_epoch_memory(part["text"]):
                     return {"injected": False, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
 
         # Inject append-only into the last non-thought model text part inside the pruned
