@@ -686,3 +686,398 @@ def capture_continuity_snapshot(
         "ground_truth_chars": len(ground_truth_text or ""),
         "journal_chars": len(resume_journal_text or ""),
     }
+
+
+def is_native_compaction_summary_msg(msg: Any) -> bool:
+    """Return True if ``msg`` is an Antigravity native post-compaction summary turn."""
+    if not isinstance(msg, dict):
+        return False
+    parts = msg.get("parts")
+    if not isinstance(parts, list):
+        return False
+    for p in parts:
+        if not isinstance(p, dict) or p.get("thought") is True:
+            continue
+        txt = p.get("text")
+        if not isinstance(txt, str) or not txt:
+            continue
+        low = txt.lower()
+        if (
+            "# resuming from a compaction" in low
+            or "this summary was generated at " in low
+            or "summary of the conversation history that has been truncated" in low
+        ):
+            return True
+    return False
+
+
+class PostCompactContinuityStore:
+    """Shared workspace-isolated Post-Compact Continuity & Epoch Memory coordinator.
+
+    Uses the exact same ``continuity_snapshots.json``, ``native_cp_pins.json`` (v2
+    workspace-scoped pins), and ``ContextStore`` Epoch Memory schema as
+    ``MitmPipeline``, with mtime-aware reloads and atomic writes so native Gemini
+    and BYOM pipelines share continuity cleanly without clobbering each other.
+    """
+
+    def __init__(self, mitm_dir: Path) -> None:
+        from collections import OrderedDict
+
+        self.mitm_dir = Path(mitm_dir)
+        self._pins_path = self.mitm_dir / "native_cp_pins.json"
+        self._snaps_path = self.mitm_dir / "continuity_snapshots.json"
+        self._pins_mtime: float = -1.0
+        self._snaps_mtime: float = -1.0
+        self._pins: dict[str, str] = {}
+        self._snaps: dict[str, dict[str, Any]] = {}
+        self._last_main_contents: OrderedDict[str, tuple[list[Any], str, float]] = OrderedDict()
+
+    @staticmethod
+    def _norm_cwd(cwd: str) -> str:
+        return str(cwd or "").strip().lower().replace("\\", "/").rstrip("/")
+
+    @staticmethod
+    def _ws_key(cwd_norm: str) -> str:
+        return f"native_cp:ws:{hashlib.sha256(cwd_norm.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+
+    def _reload_pins(self) -> dict[str, str]:
+        try:
+            st = self._pins_path.stat()
+            mtime = float(st.st_mtime)
+        except OSError:
+            return self._pins
+        if mtime == self._pins_mtime:
+            return self._pins
+        try:
+            raw = json.loads(self._pins_path.read_text(encoding="utf-8"))
+        except Exception:
+            return self._pins
+        if isinstance(raw, dict):
+            self._pins = {
+                str(k): str(v)
+                for k, v in list(raw.items())[-64:]
+                if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip()
+            }
+            self._pins_mtime = mtime
+        return self._pins
+
+    def _save_pins(self) -> None:
+        try:
+            if len(self._pins) > 64:
+                keys = list(self._pins.keys())[-64:]
+                self._pins = {k: self._pins[k] for k in keys}
+            self._pins_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._pins_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._pins, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._pins_path)
+            self._pins_mtime = float(self._pins_path.stat().st_mtime)
+        except Exception:
+            pass
+
+    def _reload_snaps(self) -> dict[str, dict[str, Any]]:
+        try:
+            st = self._snaps_path.stat()
+            mtime = float(st.st_mtime)
+        except OSError:
+            return self._snaps
+        if mtime == self._snaps_mtime:
+            return self._snaps
+        try:
+            raw = json.loads(self._snaps_path.read_text(encoding="utf-8"))
+        except Exception:
+            return self._snaps
+        if isinstance(raw, dict):
+            self._snaps = {
+                str(k): v
+                for k, v in list(raw.items())[-16:]
+                if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip()
+            }
+            self._snaps_mtime = mtime
+        return self._snaps
+
+    def _save_snaps(self) -> None:
+        try:
+            if len(self._snaps) > 16:
+                keys = list(self._snaps.keys())[-16:]
+                self._snaps = {k: self._snaps[k] for k in keys}
+            self._snaps_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._snaps_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._snaps, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._snaps_path)
+            self._snaps_mtime = float(self._snaps_path.stat().st_mtime)
+        except Exception:
+            pass
+
+    def _candidate_keys(self, *, fb_sid: str, truth_key: str, cwd_norm: str) -> list[str]:
+        keys: list[str] = []
+        if fb_sid:
+            keys.append(f"native_cp:{fb_sid}")
+        if truth_key:
+            tk = f"native_cp:{truth_key}"
+            if tk not in keys:
+                keys.append(tk)
+        if cwd_norm:
+            wk = self._ws_key(cwd_norm)
+            if wk not in keys:
+                keys.append(wk)
+        return keys
+
+    def record_main_contents(
+        self,
+        contents: list[Any],
+        *,
+        fb_sid: str,
+        truth_key: str,
+        request_cwd: str = "",
+    ) -> None:
+        if not contents or len(contents) < 2:
+            return
+        if len(contents) == 1 and is_native_compaction_summary_msg(contents[0]):
+            return
+        import time
+
+        cwd_norm = self._norm_cwd(request_cwd)
+        keys = self._candidate_keys(fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cwd_norm)
+        now = time.time()
+        for k in keys:
+            self._last_main_contents[k] = (contents, request_cwd or "", now)
+            self._last_main_contents.move_to_end(k)
+        while len(self._last_main_contents) > 16:
+            self._last_main_contents.popitem(last=False)
+
+    def capture_checkpoint(
+        self,
+        contents: list[Any],
+        *,
+        store: Any,
+        fb_sid: str,
+        truth_key: str,
+        request_cwd: str = "",
+        ground_truth_block: str = "",
+        enabled: bool = True,
+        max_chars: int = DEFAULT_POST_COMPACT_BUNDLE_MAX_CHARS,
+        max_turns: int = DEFAULT_POST_COMPACT_TAIL_TURNS,
+    ) -> dict[str, int]:
+        """Capture deterministic Epoch Memory + Continuity Bundle before checkpoint slimming."""
+        import time
+        from frostbyte.epoch_memory import (
+            extract_memory_from_contents,
+            has_meaningful_memory,
+            merge_epoch_memory,
+        )
+
+        stats = {"epoch_saved": 0, "bundle_chars": 0}
+        if not contents:
+            return stats
+        source_slice = contents[:-1] if len(contents) > 1 else contents
+        cwd_norm = self._norm_cwd(request_cwd)
+        keys = self._candidate_keys(fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cwd_norm)
+        if not keys:
+            return stats
+
+        # 1. Epoch Memory -> ContextStore
+        try:
+            extracted = extract_memory_from_contents(source_slice)
+            if has_meaningful_memory(extracted):
+                if cwd_norm:
+                    extracted["workspace_cwd"] = cwd_norm
+                for k in keys:
+                    existing = store.load_epoch_memory(k)
+                    prev_mem = (existing or {}).get("memory") if isinstance(existing, dict) else None
+                    merged = merge_epoch_memory(prev_mem, extracted)
+                    if cwd_norm:
+                        merged["workspace_cwd"] = cwd_norm
+                    store.save_epoch_memory(k, merged)
+                stats["epoch_saved"] = len(keys)
+        except Exception:
+            pass
+
+        # 2. Continuity Bundle -> continuity_snapshots.json
+        if not enabled or max_chars < 4000:
+            return stats
+        try:
+            journal_text = ""
+            try:
+                journal_text = store.build_resume_state(fb_sid or "", max_bytes=2800)
+            except Exception:
+                journal_text = ""
+            snap = capture_continuity_snapshot(
+                source_slice,
+                workspace_cwd=request_cwd,
+                ground_truth_text=ground_truth_block,
+                resume_journal_text=journal_text,
+                max_turns=max_turns,
+                max_chars=max_chars,
+            )
+            if snap.get("bundle"):
+                snap["ts"] = time.time()
+                self._reload_snaps()
+                for k in keys:
+                    self._snaps[k] = snap
+                self._save_snaps()
+                stats["bundle_chars"] = int(snap.get("chars") or 0)
+        except Exception:
+            pass
+        return stats
+
+    def apply_post_compact_injection(
+        self,
+        contents: list[Any],
+        *,
+        store: Any,
+        fb_sid: str,
+        truth_key: str,
+        request_cwd: str = "",
+        enabled: bool = True,
+        max_chars: int = DEFAULT_POST_COMPACT_BUNDLE_MAX_CHARS,
+        max_turns: int = DEFAULT_POST_COMPACT_TAIL_TURNS,
+    ) -> tuple[bool, int, int]:
+        """Inject byte-stable Epoch Memory + Continuity Bundle into a post-compact summary.
+
+        Returns ``(injected, epoch_chars, continuity_chars)``.
+        Fail-closed whenever workspace identity is missing or mismatches the snapshot.
+        """
+        import time
+        from frostbyte.epoch_memory import (
+            has_injected_epoch_memory,
+            has_meaningful_memory,
+            render_epoch_memory_block,
+        )
+
+        if not contents or not is_native_compaction_summary_msg(contents[0]):
+            return False, 0, 0
+        msg0 = contents[0]
+        parts = msg0.get("parts")
+        if not isinstance(parts, list):
+            return False, 0, 0
+        text_parts = [
+            p for p in parts
+            if isinstance(p, dict) and p.get("thought") is not True
+            and isinstance(p.get("text"), str) and p["text"].strip()
+        ]
+        if not text_parts:
+            return False, 0, 0
+        target_part = text_parts[0]
+        has_epoch = any(has_injected_epoch_memory(p["text"]) for p in text_parts)
+        has_bundle = any(has_injected_continuity_bundle(p["text"]) for p in text_parts)
+        if has_epoch and has_bundle:
+            return False, 0, 0
+
+        orig_text = target_part["text"]
+        cur_cwd = self._norm_cwd(request_cwd)
+        if not cur_cwd:
+            return False, 0, 0
+
+        pin_seed = json.dumps(["workspace-pin-v2", cur_cwd, orig_text], ensure_ascii=False)
+        pin_id = "v2:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+        pins = self._reload_pins()
+        pinned = pins.get(pin_id)
+        if pinned:
+            target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
+            return True, 0, len(pinned)
+
+        candidates = self._candidate_keys(fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cur_cwd)
+
+        # 1. Resolve freshest workspace-matched Epoch Memory
+        rec: dict[str, Any] | None = None
+        best_rec_ts = -1.0
+        for cand in candidates:
+            loaded = store.load_epoch_memory(cand)
+            if loaded is None or not has_meaningful_memory(loaded.get("memory")):
+                continue
+            rec_cwd = self._norm_cwd((loaded.get("memory") or {}).get("workspace_cwd") or "")
+            if rec_cwd != cur_cwd:
+                continue
+            cand_ts = float(loaded.get("updated_at") or 0.0)
+            if rec is None or (cand_ts > best_rec_ts + 5.0):
+                rec = loaded
+                best_rec_ts = cand_ts
+
+        epoch_block = ""
+        if rec is not None and not has_epoch:
+            mem_raw = rec.get("memory") or {}
+            expanded = bool(enabled and max_chars >= 4000)
+            compact_mem: dict[str, Any] = {
+                "ideas": [
+                    i for i in (mem_raw.get("ideas") or [])
+                    if isinstance(i, dict) and i.get("status", "open") == "open"
+                ][-(10 if expanded else 6):],
+                "decisions": list(mem_raw.get("decisions") or [])[-(16 if expanded else 8):],
+                "constraints": list(mem_raw.get("constraints") or [])[-(12 if expanded else 6):],
+                "commit_hashes": list(mem_raw.get("commit_hashes") or [])[-(12 if expanded else 6):],
+                "exact_numbers": list(mem_raw.get("exact_numbers") or [])[-(20 if expanded else 8):],
+                "file_paths": list(mem_raw.get("file_paths") or [])[-(20 if expanded else 8):],
+                "open_tasks": list(mem_raw.get("open_tasks") or [])[-(12 if expanded else 6):],
+                "risks": list(mem_raw.get("risks") or [])[-(8 if expanded else 4):],
+                "unverified": list(mem_raw.get("unverified") or [])[-(8 if expanded else 4):],
+            }
+            epoch_cap = (
+                min(9000, max(4400, int(max_chars * 0.16)))
+                if expanded
+                else 4400
+            )
+            epoch_block = render_epoch_memory_block(
+                compact_mem,
+                revision=int(rec.get("revision") or 1),
+                digest=str(rec.get("digest") or ""),
+                max_chars=epoch_cap,
+            )
+
+        # 2. Resolve freshest workspace-matched Continuity Bundle (disk snapshot -> live main-turn fallback)
+        continuity_block = ""
+        if enabled and max_chars >= 4000 and not has_bundle:
+            snaps = self._reload_snaps()
+            best_bundle = ""
+            best_ts = -1.0
+            for cand in candidates:
+                snap = snaps.get(cand)
+                if not isinstance(snap, dict):
+                    continue
+                bundle = str(snap.get("bundle") or "").strip()
+                if not bundle:
+                    continue
+                snap_cwd = self._norm_cwd(snap.get("workspace_cwd") or "")
+                if snap_cwd != cur_cwd:
+                    continue
+                cand_ts = float(snap.get("ts") or 0.0)
+                if not best_bundle or (cand_ts > best_ts + 5.0):
+                    best_bundle = bundle
+                    best_ts = cand_ts
+            if best_bundle:
+                continuity_block = best_bundle
+            else:
+                for cand in candidates:
+                    entry = self._last_main_contents.get(cand)
+                    if entry is None:
+                        continue
+                    prev_contents, prev_cwd, prev_ts = entry
+                    if (time.time() - prev_ts) > 1800.0:
+                        continue
+                    if self._norm_cwd(prev_cwd) != cur_cwd:
+                        continue
+                    journal_text = ""
+                    try:
+                        journal_text = store.build_resume_state(fb_sid or "", max_bytes=2800)
+                    except Exception:
+                        journal_text = ""
+                    snap = capture_continuity_snapshot(
+                        prev_contents,
+                        workspace_cwd=prev_cwd,
+                        resume_journal_text=journal_text,
+                        max_turns=max_turns,
+                        max_chars=max_chars,
+                    )
+                    if snap.get("bundle"):
+                        continuity_block = str(snap["bundle"])
+                        break
+
+        combined_parts = [b for b in (epoch_block, continuity_block) if b]
+        if not combined_parts:
+            return False, 0, 0
+
+        block = "\n\n".join(combined_parts)
+        self._reload_pins()
+        self._pins[pin_id] = block
+        self._save_pins()
+        target_part["text"] = f"{orig_text.rstrip()}\n\n{block}"
+        return True, len(epoch_block), len(continuity_block)

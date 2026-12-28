@@ -500,3 +500,94 @@ def test_byom_native_checkpoint_request_is_slimmed_and_skips_cache(tmp_path):
     planned = router.plan_targets(t.ref, req, is_compaction=True)
     assert planned and planned[0].skip_cache is True and planned[0].reason == "compaction"
 
+
+def test_byom_post_compact_continuity_bundle_capture_inject_stability_and_isolation(tmp_path):
+    """BYOM GPT/Claude /compact must capture & inject byte-stable Continuity Bundle + Epoch Memory."""
+    from frostbyte.epoch_memory import has_injected_epoch_memory
+    from frostbyte.post_compact_continuity import has_injected_continuity_bundle
+
+    ws_a = str(tmp_path / "repoA")
+    ws_b = str(tmp_path / "repoB")
+    (tmp_path / "repoA").mkdir()
+    (tmp_path / "repoB").mkdir()
+
+    sys_a = (
+        "System prompt\n"
+        f"Command Working Directory: {ws_a}\n"
+        "Conversation ID: byom-conv-12345\n"
+    )
+    sys_b = (
+        "System prompt\n"
+        f"Command Working Directory: {ws_b}\n"
+        "Conversation ID: byom-conv-99999\n"
+    )
+
+    configure(
+        tmp_path,
+        frostshield_enabled=True,
+        frostshield_ground_truth=True,
+        post_compact_continuity_enabled=True,
+        post_compact_bundle_max_chars=56000,
+    )
+
+    # 1. Pre-compact checkpoint request on BYOM GPT (captures Epoch Memory + Continuity Bundle)
+    cp_contents = [
+        {"role": "user", "parts": [{"text": "DECISIONS:\n- Keep KV prefix cache 100% stable on BYOM GPT.\n- Commit hash 8386409 verified 65 passed.\n"}]},
+        {"role": "model", "parts": [{"text": "Updated src/frostbyte/byom/optimizer.py with exact continuity capture."}]},
+        {"role": "user", "parts": [{"text": "You have been working on the task described above. Write a continuation summary and wrap your response in <summary></summary> tags."}]},
+    ]
+    cp_req = {"systemInstruction": {"parts": [{"text": sys_a}]}, "contents": cp_contents}
+    t = target("openai-responses")
+    opt_cp = BYOMRequestOptimizer(tmp_path).optimize(cp_req, target=t)
+    assert opt_cp.turn_kind == "checkpoint"
+
+    # 2. Turn 1 post-compact on fresh BYOMRequestOptimizer (simulating restart) -> injects both blocks
+    summary_text = (
+        "<CONTEXT_SUMMARY>\n"
+        "This summary was generated at 2026-12-29T00:25:00+07:00.\n"
+        "# Previous Session Summary\n"
+        "Worked on BYOM parity.\n"
+        "</CONTEXT_SUMMARY>"
+    )
+    turn1_req = {
+        "systemInstruction": {"parts": [{"text": sys_a}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": summary_text}, {"text": "<USER_REQUEST>lanjut</USER_REQUEST>"}]},
+        ],
+    }
+    opt1 = BYOMRequestOptimizer(tmp_path).optimize(turn1_req, target=t)
+    msg0_t1 = opt1.request["contents"][0]["parts"][0]["text"]
+    assert opt1.post_compact_chars > 0
+    assert has_injected_epoch_memory(msg0_t1)
+    assert has_injected_continuity_bundle(msg0_t1)
+    assert "8386409" in msg0_t1
+
+    # 3. Turn 2 & Turn 3 (including after restart) must keep contents[0] byte-identical via v2 pin
+    turn2_req = {
+        "systemInstruction": {"parts": [{"text": sys_a}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": summary_text}, {"text": "<USER_REQUEST>lanjut</USER_REQUEST>"}]},
+            {"role": "model", "parts": [{"text": "Siap, saya cek."}]},
+            {"role": "user", "parts": [{"text": "Oke lanjutkan tes."}]},
+        ],
+    }
+    opt2 = BYOMRequestOptimizer(tmp_path).optimize(turn2_req, target=t)
+    assert opt2.request["contents"][0]["parts"][0]["text"] == msg0_t1
+
+    # 4. Workspace isolation: repoB and empty CWD must fail-closed (zero leakage from repoA)
+    other_ws_req = {
+        "systemInstruction": {"parts": [{"text": sys_b}]},
+        "contents": [{"role": "user", "parts": [{"text": summary_text}]}],
+    }
+    opt_b = BYOMRequestOptimizer(tmp_path).optimize(other_ws_req, target=t)
+    assert opt_b.post_compact_chars == 0
+    assert opt_b.request["contents"][0]["parts"][0]["text"] == summary_text
+
+    no_cwd_req = {
+        "systemInstruction": {"parts": [{"text": "System prompt without workspace"}]},
+        "contents": [{"role": "user", "parts": [{"text": summary_text}]}],
+    }
+    opt_no_cwd = BYOMRequestOptimizer(tmp_path).optimize(no_cwd_req, target=t)
+    assert opt_no_cwd.post_compact_chars == 0
+    assert opt_no_cwd.request["contents"][0]["parts"][0]["text"] == summary_text
+

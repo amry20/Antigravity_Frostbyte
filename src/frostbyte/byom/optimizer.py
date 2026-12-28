@@ -28,6 +28,13 @@ from typing import Any
 
 from ..context_store import ContextStore, externalize_large_function_responses, prune_expired_tool_outputs
 from ..generation_shaper import is_native_checkpoint_request, slim_checkpoint_contents
+from ..post_compact_continuity import (
+    DEFAULT_POST_COMPACT_BUNDLE_MAX_CHARS,
+    DEFAULT_POST_COMPACT_TAIL_TURNS,
+    PostCompactContinuityStore,
+    is_native_compaction_summary_msg,
+)
+from ..session_truth import SessionTruthTracker
 from ..mitm_summarizer import (
     DEFAULT_CALL_ARG_BUDGET,
     DEFAULT_CALL_ARG_TIER,
@@ -67,6 +74,8 @@ from ..prompt_inspector import (
     PromptCatalogStore,
     PinnedSystemStore,
     ToolDescCache,
+    extract_request_workspace_cwd,
+    extract_session_pin_key,
     inspect_prompt_components,
     relocate_dynamic_system_blocks,
     strip_prompt_components,
@@ -142,6 +151,7 @@ class BYOMOptimizationResult:
     session_key: str = ""
     system_pin_action: str = "noop"
     expired_saved_chars: int = 0
+    post_compact_chars: int = 0
     limitations: list[str] = field(default_factory=list)
     stage_errors: list[str] = field(default_factory=list)
 
@@ -173,6 +183,8 @@ class BYOMRequestOptimizer:
         self._context_store: ContextStore | None = None
         self.lifecycle = SessionLifecycle(self.mitm_dir / "byom_sessions.json")
         self.pinned_system = PinnedSystemStore(self.mitm_dir / "byom_pinned_system.json", max_entries=128)
+        self.session_truth = SessionTruthTracker(self.mitm_dir / "session_truth.json")
+        self.post_compact = PostCompactContinuityStore(self.mitm_dir)
 
         self.model_summary_store = ModelSummaryStore(
             self.mitm_dir / "byom_model_summaries.json", max_entries=1024
@@ -315,17 +327,49 @@ class BYOMRequestOptimizer:
             session_key = f"byom:{target.ref}:{identity}" if identity else ""
             res.session_key = session_key
 
+            # Extract workspace CWD & conversation SID BEFORE checkpoint slimming or prompt stripping/relocation.
+            raw_request_cwd = extract_request_workspace_cwd(wrapper, contents) or ""
+            pin_key = extract_session_pin_key(wrapper, contents) or ""
+            fb_sid = pin_key[5:].strip() if pin_key.startswith("conv:") else ""
+            truth_key = fb_sid or session_key or "default"
+            pc_enabled = bool(cfg.get("post_compact_continuity_enabled", True))
+            pc_max_chars = max(
+                0,
+                int(cfg.get("post_compact_bundle_max_chars", DEFAULT_POST_COMPACT_BUNDLE_MAX_CHARS)),
+            )
+            pc_tail_turns = max(
+                1,
+                int(cfg.get("post_compact_tail_turns", DEFAULT_POST_COMPACT_TAIL_TURNS)),
+            )
+
             if is_native_checkpoint_request(contents):
                 res.turn_kind = "checkpoint"
                 try:
                     if bool(cfg.get("frostshield_enabled", True)):
+                        gt_block = ""
+                        if bool(cfg.get("frostshield_ground_truth", True)):
+                            if len(contents) > 1:
+                                self.session_truth.observe_request(truth_key, contents[:-1])
+                            gt_block = self.session_truth.render_anchor_block(truth_key)
+                        self.post_compact.capture_checkpoint(
+                            contents,
+                            store=self._get_context_store(),
+                            fb_sid=fb_sid,
+                            truth_key=truth_key,
+                            request_cwd=raw_request_cwd,
+                            ground_truth_block=gt_block,
+                            enabled=pc_enabled,
+                            max_chars=pc_max_chars,
+                            max_turns=pc_tail_turns,
+                        )
                         fs_cp = slim_checkpoint_contents(
                             contents,
                             preslim_enabled=bool(cfg.get("frostshield_checkpoint_preslim", True)),
                             keep_tail_msgs=int(cfg.get("frostshield_checkpoint_keep_tail_msgs", 16)),
                             min_chars=int(cfg.get("frostshield_checkpoint_min_chars", 120_000)),
+                            ground_truth_block=gt_block,
                         )
-                        if fs_cp["slimmed"]:
+                        if fs_cp["slimmed"] or fs_cp["ground_truth_injected"]:
                             contents = fs_cp["contents"]
                             wrapper["contents"] = contents
                             res.mitm_rewritten = True
@@ -492,6 +536,35 @@ class BYOMRequestOptimizer:
                     )
             except Exception as exc:
                 res.stage_errors.append(f"prompt_catalog:{type(exc).__name__}")
+
+            # 3c. Post-compact Continuity Bundle + Epoch Memory injection (parity with native Gemini)
+            try:
+                if bool(cfg.get("frostshield_enabled", True)):
+                    if bool(cfg.get("frostshield_ground_truth", True)):
+                        self.session_truth.observe_request(truth_key, contents)
+                    if contents and is_native_compaction_summary_msg(contents[0]):
+                        pc_injected, ep_chars, cb_chars = self.post_compact.apply_post_compact_injection(
+                            contents,
+                            store=self._get_context_store(),
+                            fb_sid=fb_sid,
+                            truth_key=truth_key,
+                            request_cwd=raw_request_cwd,
+                            enabled=pc_enabled,
+                            max_chars=pc_max_chars,
+                            max_turns=pc_tail_turns,
+                        )
+                        if pc_injected:
+                            res.post_compact_chars = ep_chars + cb_chars
+                            res.mitm_rewritten = True
+                    else:
+                        self.post_compact.record_main_contents(
+                            contents,
+                            fb_sid=fb_sid,
+                            truth_key=truth_key,
+                            request_cwd=raw_request_cwd,
+                        )
+            except Exception as exc:
+                res.stage_errors.append(f"post_compact_continuity:{type(exc).__name__}")
 
             # Cold-cache pruning: freeze a digest-validated cutoff and replay it on
             # warm turns instead of sliding the boundary and busting cache each turn.
@@ -685,6 +758,7 @@ class BYOMRequestOptimizer:
                     "tail_raw_chars": res.tail_raw_chars,
                     "tail_out_chars": res.tail_out_chars,
                     "stripped_chars": res.stripped_chars,
+                    "post_compact_chars": res.post_compact_chars,
                     "externalized_saved_chars": res.externalized_saved_chars,
                     "expired_saved_chars": res.expired_saved_chars,
                     "system_pin_action": res.system_pin_action,
