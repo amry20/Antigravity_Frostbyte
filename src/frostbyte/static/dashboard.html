@@ -2731,6 +2731,12 @@
           <label class="byom-toggle-chip">
             <input type="checkbox" id="byom-cache-ctrl" onchange="byomSaveSettings()"> Anthropic 4x Prompt Cache
           </label>
+          <label class="byom-toggle-chip" title="Opt-in routing untuk VS Code Antigravity Extension (google.google-antigravity)">
+            <input type="checkbox" id="byom-sync-vscode"> Sync VS Code Ext
+          </label>
+          <label class="byom-toggle-chip" title="Jangan suntikkan GEMINI_API_KEY ke IDE env agar tidak mengganggu native Orchestrator">
+            <input type="checkbox" id="byom-omit-gemini-key"> Omit GEMINI_API_KEY
+          </label>
           <span id="byom-status-msg" style="margin-left:auto;font-size:12px;color:var(--muted)"></span>
         </div>
 
@@ -2765,6 +2771,7 @@
               <div id="byom-cgpt-1w-meta" class="byom-cgpt-qmeta mono">-</div>
             </div>
           </div>
+          <div id="byom-cgpt-pool" class="is-hidden" style="width:100%;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)"></div>
           <div id="byom-cgpt-msg" class="byom-chatgpt-msg"></div>
         </div>
 
@@ -2790,7 +2797,13 @@
           <button type="button" class="byom-preset-btn" data-preset="deepseek" onclick="byomSelectPreset('deepseek')">DeepSeek</button>
           <button type="button" class="byom-preset-btn" data-preset="groq" onclick="byomSelectPreset('groq')">Groq</button>
           <button type="button" class="byom-preset-btn" data-preset="openai" onclick="byomSelectPreset('openai')">OpenAI</button>
+          <button type="button" class="byom-preset-btn" data-preset="openai-responses" onclick="byomSelectPreset('openai-responses')">OpenAI Resp</button>
           <button type="button" class="byom-preset-btn" data-preset="anthropic" onclick="byomSelectPreset('anthropic')">Anthropic</button>
+          <button type="button" class="byom-preset-btn" data-preset="gemini" onclick="byomSelectPreset('gemini')">Gemini</button>
+          <button type="button" class="byom-preset-btn" data-preset="opencode-go" onclick="byomSelectPreset('opencode-go')">OpenCode Go</button>
+          <button type="button" class="byom-preset-btn" data-preset="nvidia" onclick="byomSelectPreset('nvidia')">NVIDIA</button>
+          <button type="button" class="byom-preset-btn" data-preset="cerebras" onclick="byomSelectPreset('cerebras')">Cerebras</button>
+          <button type="button" class="byom-preset-btn" data-preset="codestral" onclick="byomSelectPreset('codestral')">Codestral</button>
         </div>
         <input type="hidden" id="byom-preset" value="custom">
 
@@ -2869,7 +2882,7 @@
 
         <div class="byom-routing-box">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
-            <strong style="font-size:13px">Routing &amp; Auto-Fallback</strong>
+            <strong style="font-size:13px">Routing, Outbound Proxy &amp; Diagnostics</strong>
             <button type="button" class="btn" style="padding:5px 12px;font-size:11.5px" onclick="byomSaveSettings()">Save Routing</button>
           </div>
           <div class="byom-row-2">
@@ -2882,6 +2895,11 @@
               <input id="byom-bg-model" class="byom-input mono" type="text" placeholder="Bariska/deepseek-v4.1-flash">
             </div>
           </div>
+          <div class="byom-field" style="margin-top:8px">
+            <label for="byom-proxy-url">Outbound Proxy <span class="hint">http/https/socks5/socks5h (hargai NO_PROXY)</span></label>
+            <input id="byom-proxy-url" class="byom-input mono" type="text" placeholder="socks5h://127.0.0.1:1080 atau kosongkan">
+          </div>
+          <div id="byom-diag-strip" style="margin-top:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:11.5px;color:var(--muted)"></div>
         </div>
       </div>
     </article>
@@ -7391,13 +7409,16 @@ async function loadByomState() {
     const elCache = document.getElementById('byom-cache-ctrl');
     const elFb = document.getElementById('byom-fallback');
     const elBg = document.getElementById('byom-bg-model');
+    const elProxy = document.getElementById('byom-proxy-url');
     if (elEn) elEn.checked = !!cfg.enabled;
     if (elOrch) elOrch.checked = !!cfg.unlock_orchestrator;
     if (elCache) elCache.checked = !!(cfg.routing && cfg.routing.prompt_cache_control !== false);
     if (elFb) elFb.value = ((cfg.routing && cfg.routing.fallback_order) || []).join(', ');
     if (elBg) elBg.value = (cfg.routing && cfg.routing.background_model) || '';
+    if (elProxy) elProxy.value = cfg.proxy_url || '';
     renderByomProviders(_byomProviders);
     renderByomChatGPT(data.chatgpt_auth || null);
+    renderByomDiagnostics(data.telemetry || null, data.catalog_fetches || null);
     _byomUpdateCount();
   } catch (e) {
     if (msg) msg.textContent = 'Error loading BYOM state: ' + e;
@@ -7535,6 +7556,101 @@ function renderByomChatGPT(auth) {
     if (msgEl && auth && auth.last_error) {
       msgEl.textContent = auth.last_error;
     }
+  }
+  renderByomChatGPTPool(auth);
+}
+
+function renderByomDiagnostics(telemetry, catalogFetches) {
+  const el = document.getElementById('byom-diag-strip');
+  if (!el) return;
+  const t = telemetry || {};
+  const cf = catalogFetches || {};
+  const pills = [];
+  pills.push(`<span class="byom-pill">Req: ${Number(t.records || 0)}</span>`);
+  if (t.errors) pills.push(`<span class="byom-pill err">Err: ${Number(t.errors)}</span>`);
+  if (t.fallback_requests) pills.push(`<span class="byom-pill info">Fallbacks: ${Number(t.fallback_requests)}</span>`);
+  const est = Number(t.estimated_cost_usd || 0);
+  const ref = Number(t.reference_cost_usd || 0);
+  pills.push(`<span class="byom-pill">Est: $${est.toFixed(4)} / Ref: $${ref.toFixed(4)}</span>`);
+  const tiers = t.service_tiers || {};
+  const tierTxt = Object.keys(tiers).map(k => `${k}:${tiers[k]}`).join(', ');
+  if (tierTxt) pills.push(`<span class="byom-pill ok">Tier: ${esc(tierTxt)}</span>`);
+  const cfCount = Number(cf.count || 0);
+  pills.push(`<span class="byom-pill ${cfCount > 0 ? 'ok' : ''}">Catalog Fetches: ${cfCount}</span>`);
+  el.innerHTML = pills.join('');
+}
+
+let _byomCgptPoolAccounts = [];
+
+function renderByomChatGPTPool(auth) {
+  const host = document.getElementById('byom-cgpt-pool');
+  if (!host) return;
+  const accounts = (auth && Array.isArray(auth.accounts)) ? auth.accounts : [];
+  _byomCgptPoolAccounts = accounts;
+  if (!accounts.length) {
+    host.classList.add('is-hidden');
+    host.innerHTML = '';
+    return;
+  }
+  const mode = (auth && auth.pool_mode) || 'priority';
+  const avail = Number((auth && auth.available_count) || 0);
+  const rows = accounts.map((a, idx) => {
+    const label = a.email || a.name || a.id || ('Account ' + (idx + 1));
+    const plan = a.plan_type ? ` (${a.plan_type})` : '';
+    const cd = Number(a.cooldown_remaining_s || 0);
+    const cdBadge = cd > 0
+      ? `<span class="byom-pill err">cooldown ${cd}s</span><button type="button" class="btn" style="padding:2px 7px;font-size:10.5px" onclick="byomChatGPTPoolAction('reset_cooldown',{account_id:'${esc(a.id)}'})">Reset</button>`
+      : '';
+    return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;font-size:11.5px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:6px">
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" ${a.enabled !== false ? 'checked' : ''} onchange="byomChatGPTPoolAction('set_enabled',{account_id:'${esc(a.id)}',enabled:this.checked})">
+          <span class="mono">${esc(label + plan)}</span>
+        </label>
+        ${cdBadge}
+      </div>
+      <div style="display:flex;gap:4px">
+        <button type="button" class="btn" style="padding:1px 6px;font-size:10.5px" ${idx === 0 ? 'disabled' : ''} onclick="byomChatGPTPoolMove(${idx},-1)">↑</button>
+        <button type="button" class="btn" style="padding:1px 6px;font-size:10.5px" ${idx === accounts.length - 1 ? 'disabled' : ''} onclick="byomChatGPTPoolMove(${idx},1)">↓</button>
+        <button type="button" class="btn byom-btn-danger" style="padding:1px 7px;font-size:10.5px" onclick="byomChatGPTPoolAction('remove',{account_id:'${esc(a.id)}'})">Remove</button>
+      </div>
+    </div>`;
+  }).join('');
+  host.classList.remove('is-hidden');
+  host.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;flex-wrap:wrap">
+    <span style="font-size:11.5px;color:var(--muted)"><strong>Account Pool</strong> (${avail}/${accounts.length} available)</span>
+    <label style="font-size:11.5px;display:inline-flex;align-items:center;gap:6px">Mode:
+      <select class="byom-select" style="padding:2px 8px;font-size:11.5px;width:auto" onchange="byomChatGPTPoolAction('set_mode',{pool_mode:this.value})">
+        <option value="priority" ${mode === 'priority' ? 'selected' : ''}>priority</option>
+        <option value="round_robin" ${mode === 'round_robin' ? 'selected' : ''}>round_robin</option>
+      </select>
+    </label>
+  </div>${rows}`;
+}
+
+async function byomChatGPTPoolMove(idx, delta) {
+  const target = idx + delta;
+  if (target < 0 || target >= _byomCgptPoolAccounts.length) return;
+  const ids = _byomCgptPoolAccounts.map(a => a.id);
+  const tmp = ids[idx];
+  ids[idx] = ids[target];
+  ids[target] = tmp;
+  await byomChatGPTPoolAction('reorder', { account_ids: ids });
+}
+
+async function byomChatGPTPoolAction(action, extra) {
+  const msgEl = document.getElementById('byom-cgpt-msg');
+  try {
+    const res = await fetch('/api/byom/chatgpt/pool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, ...(extra || {}) })
+    });
+    const data = await res.json();
+    if (!data.ok && msgEl) { msgEl.textContent = 'Pool error: ' + (data.error || 'failed'); return; }
+    if (data.chatgpt_auth) renderByomChatGPT(data.chatgpt_auth);
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Pool error: ' + e;
   }
 }
 
@@ -7800,20 +7916,27 @@ function renderByomProviders(providers) {
   }
   host.innerHTML = providers.map(p => {
     const models = p.models || [];
-    const modelsHtml = models.map(m => `
+    const modelsHtml = models.map(m => {
+      const priceTag = (m.input_per_m != null || m.output_per_m != null)
+        ? `<span class="byom-pill" style="font-size:10px">$${Number(m.input_per_m || 0).toFixed(2)}/$${Number(m.output_per_m || 0).toFixed(2)}</span>`
+        : '';
+      return `
       <div class="byom-model-row ${m.enabled ? '' : 'is-off'}">
         <div class="byom-model-info">
           <span class="byom-model-id">${esc(m.name || m.id)}</span>
           <span class="byom-model-alias">→ byom/${esc(m.alias || m.id)}</span>
+          ${priceTag}
           <span id="probe-${esc(p.id)}-${esc(m.id)}" style="font-size:11px"></span>
         </div>
         <div class="byom-model-actions">
           <label><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{enabled:this.checked},this)"> Active</label>
           <label><input type="checkbox" ${m.hidden ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{hidden:this.checked},this)"> Hidden</label>
           <label><input type="checkbox" ${m.reasoning ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{reasoning:this.checked},this)"> Thinking</label>
+          <label title="Opt-in service_tier: priority (ChatGPT / OpenAI gpt-*)"><input type="checkbox" ${m.fast ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{fast:this.checked},this)"> Fast</label>
           <button type="button" class="btn" style="padding:2px 8px;font-size:11px" onclick="byomProbeModel('${esc(p.id)}','${esc(m.id)}')">Test</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
     return `
       <div class="byom-provider-card">
         <div class="byom-provider-head">
@@ -7929,10 +8052,12 @@ async function byomSaveSettings() {
   const prompt_cache_control = document.getElementById('byom-cache-ctrl').checked;
   const fallback_order = document.getElementById('byom-fallback').value.split(',').map(s => s.trim()).filter(Boolean);
   const background_model = document.getElementById('byom-bg-model').value.trim();
+  const proxyEl = document.getElementById('byom-proxy-url');
+  const proxy_url = proxyEl ? proxyEl.value.trim() : '';
   const res = await fetch('/api/byom/settings', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enabled, unlock_orchestrator, routing: { prompt_cache_control, fallback_order, background_model } })
+    body: JSON.stringify({ enabled, unlock_orchestrator, proxy_url, routing: { prompt_cache_control, fallback_order, background_model } })
   });
   const data = await res.json();
   const msg = document.getElementById('byom-status-msg');
@@ -7970,10 +8095,14 @@ async function byomImportLocal(id, base_url, models) {
 
 async function byomSync(apply) {
   const msg = document.getElementById('byom-status-msg');
+  const payload = apply ? {
+    sync_vscode_extension: !!(document.getElementById('byom-sync-vscode') || {}).checked,
+    omit_gemini_api_key: !!(document.getElementById('byom-omit-gemini-key') || {}).checked
+  } : {};
   const res = await fetch(apply ? '/api/byom/sync' : '/api/byom/unsync', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: '{}'
+    body: JSON.stringify(payload)
   });
   const data = await res.json();
   if (msg) msg.textContent = data.ok ? ((apply ? 'Synced ' : 'Unsynced ') + (data.changed_files || []).length + ' file. Restart Antigravity untuk menerapkan.') : ('Error: ' + (data.error || 'failed'));

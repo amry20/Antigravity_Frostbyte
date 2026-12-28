@@ -5103,6 +5103,30 @@ class TestSmartTailCondensation(unittest.TestCase):
         self.assertIn("lines omitted]", resp_read["output"])
         self.assertIn("baca baris asli sebelum edit atau klaim pasti", resp_read["output"])
 
+    def test_query_skeleton_partial_reads_never_poison_full_file_dedup(self) -> None:
+        from frostbyte.tail_condenser import _extract_single_slice_request, _is_non_verbatim_read_summary
+
+        # 1. query and skeleton must emit distinct non-empty mode tags (never bare ":")
+        p_q, r_q = _extract_single_slice_request(
+            {"requests": [{"path": "src/frostbyte/ast_member_guard.py", "query": "dataclass"}]}
+        )
+        self.assertEqual(p_q, "src/frostbyte/ast_member_guard.py")
+        self.assertNotEqual(r_q, ":")
+        self.assertIn("q=dataclass", r_q)
+
+        p_sk, r_sk = _extract_single_slice_request(
+            {"requests": [{"path": "src/frostbyte/ast_member_guard.py", "skeleton": True}]}
+        )
+        self.assertEqual(p_sk, "src/frostbyte/ast_member_guard.py")
+        self.assertNotEqual(r_sk, ":")
+        self.assertIn("skeleton=1", r_sk)
+
+        # 2. Filtered/navigation/partial outputs must be recognized as non-verbatim
+        self.assertTrue(_is_non_verbatim_read_summary({}, "### a.py (query)\n[query='foo': 2 match block(s)]"))
+        self.assertTrue(_is_non_verbatim_read_summary({}, "[SKELETON — NAVIGATION ONLY; read exact lines]"))
+        self.assertTrue(_is_non_verbatim_read_summary({}, "1: x = 1\n[PARTIAL: capped at 8,192 B]"))
+        self.assertFalse(_is_non_verbatim_read_summary({}, "### a.py:1-5 (of 5)\n1: x = 1\n2: y = 2\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

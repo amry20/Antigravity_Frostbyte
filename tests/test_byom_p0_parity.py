@@ -466,3 +466,24 @@ def test_p0_6_openai_chat_google_thought_signature_roundtrip() -> None:
     }
     out_plain = gemini_to_openai_chat(req_plain, provider=p, model=m, stream=False, replay_cache=ReplayCache())
     assert "extra_content" not in out_plain["messages"][1]["tool_calls"][0]
+
+
+def test_anthropic_explicit_disabled_thinking_without_adaptive():
+    p = BYOMProviderConfig(
+        id="anth",
+        name="Anthropic",
+        dialect="anthropic-messages",
+        base_url="https://api.anthropic.com",
+    )
+    m = BYOMModelConfig(id="claude-sonnet-4-6", reasoning=True, default_thinking_level="high")
+    req = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+
+    out_off = gemini_to_anthropic_messages(req, provider=p, model=m, effort="off", stream=False)
+    assert out_off.get("thinking") == {"type": "disabled"}
+
+    out_none = gemini_to_anthropic_messages(req, provider=p, model=m, effort="none", stream=False)
+    assert out_none.get("thinking") == {"type": "disabled"}
+
+    out_high = gemini_to_anthropic_messages(req, provider=p, model=m, effort="high", stream=False)
+    assert out_high.get("thinking", {}).get("type") == "enabled"
+    assert out_high.get("thinking", {}).get("type") != "adaptive"

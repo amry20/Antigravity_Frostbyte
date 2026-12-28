@@ -411,9 +411,19 @@ def read_slices(
     used_bytes = 0
     resolved_store = context_store
     file_cache: dict[Path, list[str]] = {}
+    valid_req_count = sum(1 for r in reqs if isinstance(r, dict))
+    sibling_floor = min(1600, max(384, max_bytes // max(2, valid_req_count))) if valid_req_count > 1 else 0
     for req_i, item in enumerate(reqs):
         if not isinstance(item, dict):
             continue
+        remaining_items = sum(1 for r in reqs[req_i:] if isinstance(r, dict))
+        remaining_total = max(0, max_bytes - used_bytes)
+        reserve_for_siblings = (
+            min(int(remaining_total * 0.55), (remaining_items - 1) * sibling_floor)
+            if remaining_items > 1 and remaining_total >= 1024 and sibling_floor > 0
+            else 0
+        )
+        item_limit = max(512, remaining_total - reserve_for_siblings)
         raw_sid = item.get("source_id")
         raw_path = str(item.get("path") or "").strip()
         symbol_query = str(item.get("symbol") or "").strip()
@@ -488,7 +498,7 @@ def read_slices(
                     )
         else:
             path = disk_path if disk_path is not None else _resolve_path(raw_path, root)
-            remaining_for_item = max(512, max_bytes - used_bytes)
+            remaining_for_item = max(512, item_limit)
             bundle_reserve = min(2400, max(700, int(remaining_for_item * 0.35))) if want_bundle else 0
             code_budget = max(512, remaining_for_item - bundle_reserve)
             if not path.is_file():
@@ -629,7 +639,7 @@ def read_slices(
                     block = f"{block}\n{bundle_txt}\n"
 
         b_len = len(block.encode("utf-8", errors="replace"))
-        if used_bytes + b_len > max_bytes and parts and (max_bytes - used_bytes) < 1024:
+        if used_bytes + b_len > max_bytes and parts and (max_bytes - used_bytes) < 768:
             omitted_labels: list[str] = []
             for rem_item in reqs[req_i:]:
                 if not isinstance(rem_item, dict):
@@ -647,31 +657,33 @@ def read_slices(
             cap_hint = " — read only the needed range/symbol; increase max_bytes explicitly only when necessary"
             parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap{cap_hint}{omitted_tail}]")
             break
-        if used_bytes + b_len > max_bytes:
+        if b_len > item_limit or used_bytes + b_len > max_bytes:
+            will_continue_siblings = reserve_for_siblings > 0 and (max_bytes - used_bytes - item_limit) >= 512
             trailing_omitted: list[str] = []
-            for rem_item in reqs[req_i + 1:]:
-                if not isinstance(rem_item, dict):
-                    continue
-                rp = str(rem_item.get("path") or "").strip()
-                rsid = rem_item.get("source_id")
-                if rp:
-                    rs = rem_item.get("start_line")
-                    re_ = rem_item.get("end_line")
-                    rng_sfx = f":{rs}-{re_}" if rs is not None or re_ is not None else ""
-                    trailing_omitted.append(f"{rp}{rng_sfx}")
-                elif rsid is not None:
-                    trailing_omitted.append(f"source_id={rsid}")
+            if not will_continue_siblings:
+                for rem_item in reqs[req_i + 1:]:
+                    if not isinstance(rem_item, dict):
+                        continue
+                    rp = str(rem_item.get("path") or "").strip()
+                    rsid = rem_item.get("source_id")
+                    if rp:
+                        rs = rem_item.get("start_line")
+                        re_ = rem_item.get("end_line")
+                        rng_sfx = f":{rs}-{re_}" if rs is not None or re_ is not None else ""
+                        trailing_omitted.append(f"{rp}{rng_sfx}")
+                    elif rsid is not None:
+                        trailing_omitted.append(f"source_id={rsid}")
             trailing_note = (
                 f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap: {', '.join(trailing_omitted[:8])}]"
                 if trailing_omitted
                 else ""
             )
             # Keep exact complete source lines, never an unmarked partial code line.
-            remaining = max_bytes - used_bytes
+            remaining = item_limit if will_continue_siblings else (max_bytes - used_bytes)
             kept: list[str] = []
             kept_bytes = 0
             trailing_bytes = len(trailing_note.encode("utf-8", errors="replace"))
-            reserve = (650 if not parts else 520) + trailing_bytes
+            reserve = (520 if will_continue_siblings else (650 if not parts else 520)) + trailing_bytes
             for line in block.splitlines(keepends=True):
                 line_bytes = len(line.encode("utf-8", errors="replace"))
                 if kept_bytes + line_bytes > max(0, remaining - reserve):
@@ -684,7 +696,8 @@ def read_slices(
             snapped_fn = ""
             snapped_complete = False
             if (
-                raw_slice_meta is not None
+                not will_continue_siblings
+                and raw_slice_meta is not None
                 and raw_slice_meta[3]
                 and last_kept_line >= raw_slice_meta[1]
             ):
@@ -737,14 +750,19 @@ def read_slices(
                 else ""
             )
             snap_prefix = f"snapped to end of '{snapped_fn}' at L{last_kept_line}; " if snapped_fn else ""
+            cap_label = f"{item_limit:,} B fair share of {max_bytes:,} B" if will_continue_siblings else f"{max_bytes:,} B"
             notice = (
-                f"\n[PARTIAL: {snap_prefix}capped at {max_bytes:,} B; not the full requested evidence. "
+                f"\n[PARTIAL: {snap_prefix}capped at {cap_label}; not the full requested evidence. "
                 f"Continue {source} start_line={next_line}, end_line={next_line + 40}; "
                 f"or request a narrower symbol/outline page.{skel_tip} For an oversized single line use "
                 "targeted search or native ByteOffset pagination. "
                 "Read omitted evidence before editing or exhaustive claims.]"
             )
-            parts.append(shown + notice + trailing_note)
+            entry = shown + notice + trailing_note
+            parts.append(entry)
+            used_bytes += len(entry.encode("utf-8", errors="replace"))
+            if will_continue_siblings:
+                continue
             break
         if raw_slice_meta is not None:
             tracker.record_raw(raw_slice_meta[0], raw_slice_meta[1], raw_slice_meta[2])

@@ -795,6 +795,27 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn("main/app_main.c:1:", out_fb)
         self.assertIn("main/CMakeLists.txt:1:", out_fb)
 
+    def test_read_slices_multi_slice_fairness_prevents_sibling_starvation(self) -> None:
+        big = self.root / "big_doc.md"
+        small = self.root / "MEMORY.md"
+        big.write_text("\n".join(f"line {i}: " + ("x" * 110) for i in range(1, 140)), encoding="utf-8")
+        small.write_text("# Memory\n- Gate 5 active\n- BYOM parity verified\n", encoding="utf-8")
+
+        out = read_slices(
+            [
+                {"path": "big_doc.md"},
+                {"path": "MEMORY.md", "query": "Gate 5"},
+            ],
+            root=self.root,
+            max_bytes=8192,
+        )
+        self.assertIn("### big_doc.md:", out)
+        self.assertIn("fair share of 8,192 B", out)
+        self.assertIn("### MEMORY.md", out)
+        self.assertIn("Gate 5 active", out)
+        self.assertNotIn("remaining slices omitted", out)
+        self.assertLessEqual(len(out.encode("utf-8")), 8192)
+
 
 if __name__ == "__main__":
     unittest.main()

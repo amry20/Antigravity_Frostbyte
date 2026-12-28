@@ -420,7 +420,9 @@ def gemini_to_anthropic_messages(
         payload["system"] = sys_blocks
 
     thinking_enabled = False
-    if model.reasoning and eff and eff not in {"off", "none"}:
+    if model.reasoning and eff in {"off", "none"} and requested_budget is None:
+        payload["thinking"] = {"type": "disabled"}
+    elif model.reasoning and eff and eff not in {"off", "none"}:
         budget = _thinking_budget_for_effort(eff, payload["max_tokens"])
         if requested_budget is not None:
             # Never round a user cap upward to Anthropic's 1024 minimum.

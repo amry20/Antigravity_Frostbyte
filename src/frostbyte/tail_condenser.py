@@ -942,8 +942,10 @@ def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
         e_str = str(e) if isinstance(e, int) and not isinstance(e, bool) else ""
         sym = str(item.get("symbol") or "").strip()
         want_outline = bool(item.get("outline", False))
+        want_skeleton = bool(item.get("skeleton", False))
         sigs_only = bool(item.get("signatures_only", False))
         want_bundle = bool(item.get("bundle", False))
+        slice_query = str(item.get("query") or "").strip()
         sym_off = item.get("offset")
         sym_lim = item.get("limit")
         mode_parts: list[str] = []
@@ -951,10 +953,14 @@ def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
             mode_parts.append(f"sym={sym}")
         if want_outline:
             mode_parts.append("outline=1")
+        if want_skeleton:
+            mode_parts.append("skeleton=1")
         if sigs_only:
             mode_parts.append("sigs=1")
         if want_bundle:
             mode_parts.append("bundle=1")
+        if slice_query:
+            mode_parts.append(f"q={slice_query[:48]}")
         if isinstance(sym_off, int) and not isinstance(sym_off, bool) and sym_off > 0:
             mode_parts.append(f"off={sym_off}")
         if isinstance(sym_lim, int) and not isinstance(sym_lim, bool) and sym_lim > 0:
@@ -1085,10 +1091,23 @@ def _is_error_read_response(resp: Any) -> bool:
 
 
 def _is_non_verbatim_read_summary(resp: Any, resp_rendered: str) -> bool:
-    """Return True if a read response is an archived/condensed stub rather than full verbatim text."""
+    """Return True if a read response is an archived/condensed/partial/filtered view rather than full verbatim text."""
     if isinstance(resp, dict) and resp.get("frostbyte_mitm_summary"):
         return True
-    return _ARCHIVED_CTX_MARKER in resp_rendered
+    if _ARCHIVED_CTX_MARKER in resp_rendered:
+        return True
+    for marker in (
+        "[PARTIAL:",
+        "[SKELETON",
+        "[OUTLINE",
+        "NAVIGATION ONLY",
+        " (query)\n",
+        "[query='",
+        "[frostbyte: remaining slices omitted",
+    ):
+        if marker in resp_rendered:
+            return True
+    return False
 
 
 def _resolve_mcp_tool(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:

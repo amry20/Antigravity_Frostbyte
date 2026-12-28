@@ -598,3 +598,106 @@ def test_ide_sync_vscode_extension_and_omit_gemini_key(tmp_path: Path) -> None:
     assert "// vscode comment" in vsc_p.read_text(encoding="utf-8")
     st_after = get_sync_status(cfg, mitm_dir=tmp_path, ide_settings_path=ide_p, cli_settings_path=cli_p, vscode_settings_path=vsc_p)
     assert st_after["vscode"]["in_sync"] is False
+
+
+def test_dashboard_byom_p1_p2_endpoints_round_trip(tmp_path):
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from frostbyte.config import Config
+    from frostbyte.dashboard import make_handler
+
+    cfg = BYOMConfig(
+        enabled=True,
+        providers=[
+            BYOMProviderConfig(
+                id="chatgpt",
+                name="ChatGPT",
+                dialect="openai-responses",
+                base_url="https://chatgpt.com/backend-api/codex",
+                models=[BYOMModelConfig(id="gpt-5.4", name="gpt-5.4", alias="gpt-5.4")],
+            )
+        ],
+    )
+    save_byom_config(cfg, tmp_path)
+    (tmp_path / "usage.jsonl").write_text(
+        json.dumps(
+            {
+                "transport": "byom",
+                "status_code": 200,
+                "estimated_cost_usd": 0.0125,
+                "reference_cost_usd": 0.025,
+                "service_tier": "priority",
+                "fallback_chain": [{"provider": "p1"}, {"provider": "chatgpt"}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    fb_cfg = Config(data_dir=tmp_path)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(fb_cfg, mitm_dir=tmp_path, mitm_port=59999))
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=data,
+                method=method,
+                headers={"Content-Type": "application/json"} if data is not None else {},
+            )
+            try:
+                with opener.open(r, timeout=3) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        # 1. /api/byom/state exposes telemetry & catalog_fetches
+        st_code, st_data = _req("GET", "/api/byom/state")
+        assert st_code == 200 and st_data["ok"] is True
+        assert st_data["telemetry"]["records"] == 1
+        assert st_data["telemetry"]["fallback_requests"] == 1
+        assert st_data["telemetry"]["service_tiers"] == {"priority": 1}
+        assert st_data["telemetry"]["estimated_cost_usd"] == 0.0125
+        assert "catalog_fetches" in st_data
+
+        # 2. /api/byom/model/toggle round-trip for fast + pricing
+        c1, d1 = _req(
+            "POST",
+            "/api/byom/model/toggle",
+            {"provider_id": "chatgpt", "model_id": "gpt-5.4", "fast": True, "input_per_m": 2.5, "output_per_m": 15.0},
+        )
+        assert c1 == 200 and d1["ok"] is True
+        m0 = d1["config"]["providers"][0]["models"][0]
+        assert m0["fast"] is True
+        assert m0["input_per_m"] == 2.5 and m0["output_per_m"] == 15.0
+
+        # Revert fast back to False
+        c2, d2 = _req("POST", "/api/byom/model/toggle", {"provider_id": "chatgpt", "model_id": "gpt-5.4", "fast": False})
+        assert c2 == 200 and bool(d2["config"]["providers"][0]["models"][0].get("fast", False)) is False
+
+        # Negative pricing rejected
+        c_bad_p, d_bad_p = _req(
+            "POST",
+            "/api/byom/model/toggle",
+            {"provider_id": "chatgpt", "model_id": "gpt-5.4", "input_per_m": -1.0},
+        )
+        assert c_bad_p == 400 and d_bad_p["ok"] is False
+
+        # 3. /api/byom/settings proxy_url socks5h round-trip + invalid scheme rejection
+        c3, d3 = _req("POST", "/api/byom/settings", {"proxy_url": "socks5h://127.0.0.1:1080"})
+        assert c3 == 200 and d3["config"]["proxy_url"] == "socks5h://127.0.0.1:1080"
+
+        c_bad, d_bad = _req("POST", "/api/byom/settings", {"proxy_url": "ftp://127.0.0.1:21"})
+        assert c_bad == 400 and d_bad["ok"] is False
+
+        c4, d4 = _req("POST", "/api/byom/settings", {"proxy_url": ""})
+        assert c4 == 200 and d4["config"].get("proxy_url", "") == ""
+    finally:
+        server.shutdown()
+        server.server_close()

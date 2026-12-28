@@ -1904,6 +1904,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": guard_reason})
                     return
             if path == "/api/byom/state":
+                import urllib.request as _urlreq
                 from .byom.chatgpt_auth import ChatGPTAuthManager
                 from .byom.config import PROVIDER_PRESETS, load_byom_config
                 from .byom.ide_sync import get_sync_status
@@ -1911,6 +1912,50 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 cfg_byom = load_byom_config(m_dir)
                 gw_running = _is_port_open(cfg_byom.host, cfg_byom.port, timeout=0.2)
                 cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
+
+                usage_p = Path(m_dir) / "usage.jsonl"
+                byom_rows: list[dict[str, Any]] = []
+                if usage_p.is_file():
+                    for _line in usage_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not _line.strip():
+                            continue
+                        try:
+                            _rec = json.loads(_line)
+                        except Exception:
+                            continue
+                        if isinstance(_rec, dict) and _rec.get("transport") == "byom":
+                            byom_rows.append(_rec)
+                byom_rows = byom_rows[-200:]
+                tiers_cnt: dict[str, int] = {}
+                for _r in byom_rows:
+                    _t = str(_r.get("service_tier") or "").strip()
+                    if _t:
+                        tiers_cnt[_t] = tiers_cnt.get(_t, 0) + 1
+                telemetry_summary = {
+                    "records": len(byom_rows),
+                    "errors": sum(1 for _r in byom_rows if int(_r.get("status_code") or 0) >= 400),
+                    "fallback_requests": sum(1 for _r in byom_rows if len(_r.get("fallback_chain") or []) > 1),
+                    "estimated_cost_usd": round(sum(float(_r.get("estimated_cost_usd") or 0.0) for _r in byom_rows), 6),
+                    "reference_cost_usd": round(sum(float(_r.get("reference_cost_usd") or 0.0) for _r in byom_rows), 6),
+                    "service_tiers": tiers_cnt,
+                }
+                catalog_fetches: dict[str, Any] = {"count": 0, "fetches": []}
+                if gw_running:
+                    try:
+                        _opener = _urlreq.build_opener(_urlreq.ProxyHandler({}))
+                        with _opener.open(
+                            f"http://{cfg_byom.host}:{cfg_byom.port}/api/v1/catalog/fetches",
+                            timeout=0.25,
+                        ) as _resp:
+                            _cf = json.loads(_resp.read().decode("utf-8", errors="replace"))
+                            if isinstance(_cf, dict):
+                                catalog_fetches = {
+                                    "count": int(_cf.get("count") or 0),
+                                    "fetches": list(_cf.get("fetches") or [])[-10:],
+                                }
+                    except Exception:
+                        pass
+
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -1921,6 +1966,8 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         "gateway_url": f"http://{cfg_byom.host}:{cfg_byom.port}",
                         "sync_status": get_sync_status(cfg_byom, mitm_dir=Path(m_dir)),
                         "chatgpt_auth": cgpt.status(),
+                        "telemetry": telemetry_summary,
+                        "catalog_fetches": catalog_fetches,
                     },
                 )
                 return
@@ -2010,6 +2057,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     save_byom_config,
                     provider_url_origin,
                     validate_provider_base_url,
+                    validate_proxy_url,
                 )
                 from .byom.gateway import fetch_provider_models, probe_model
                 from .byom.ide_sync import apply_sync, remove_sync
@@ -2095,6 +2143,18 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                                             m.hidden = bool(body["hidden"])
                                         if "reasoning" in body:
                                             m.reasoning = bool(body["reasoning"])
+                                        if "fast" in body:
+                                            m.fast = bool(body["fast"])
+                                        for pkey in ("input_per_m", "output_per_m", "cache_read_per_m", "cache_create_per_m"):
+                                            if pkey in body:
+                                                raw_p = body[pkey]
+                                                if raw_p in (None, ""):
+                                                    setattr(m, pkey, None)
+                                                else:
+                                                    val_p = float(raw_p)
+                                                    if val_p < 0:
+                                                        raise ValueError(f"{pkey} must be >= 0")
+                                                    setattr(m, pkey, val_p)
                         save_byom_config(cfg_byom, m_dir)
                         self._send_json(HTTPStatus.OK, {"ok": True, "config": cfg_byom.to_dict(mask_secrets=True)})
                         return
@@ -2105,6 +2165,9 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             cfg_byom.unlock_orchestrator = bool(body["unlock_orchestrator"])
                         if "port" in body and isinstance(body["port"], int) and 1024 <= body["port"] <= 65535:
                             cfg_byom.port = int(body["port"])
+                        if "proxy_url" in body:
+                            raw_proxy = str(body.get("proxy_url") or "").strip()
+                            cfg_byom.proxy_url = validate_proxy_url(raw_proxy) if raw_proxy else ""
                         if isinstance(body.get("routing"), dict):
                             merged_r = {**cfg_byom.routing.to_dict(), **body["routing"]}
                             cfg_byom.routing = BYOMRoutingConfig.from_dict(merged_r)
@@ -2198,7 +2261,12 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         self._send_json(HTTPStatus.OK, {"ok": True, "chatgpt_auth": cgpt.status()})
                         return
                     if path == "/api/byom/sync":
-                        res = apply_sync(cfg_byom, mitm_dir=Path(m_dir))
+                        res = apply_sync(
+                            cfg_byom,
+                            mitm_dir=Path(m_dir),
+                            sync_vscode_extension=bool(body.get("sync_vscode_extension", False)),
+                            omit_gemini_api_key=bool(body.get("omit_gemini_api_key", False)),
+                        )
                         self._send_json(HTTPStatus.OK, res)
                         return
                     if path == "/api/byom/unsync":
