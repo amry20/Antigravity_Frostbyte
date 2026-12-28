@@ -4029,6 +4029,12 @@ class MitmPipeline:
                     "contents": contents,
                 }
             else:
+                _req_obj = wrapper.get("request") if isinstance(wrapper.get("request"), dict) else wrapper
+                _sys_instr = (
+                    (_req_obj.get("systemInstruction") or _req_obj.get("system_instruction"))
+                    if isinstance(_req_obj, dict)
+                    else None
+                )
                 result = self.rewriter.apply(
                     contents,
                     auto_compact=auto_compact_active,
@@ -4052,6 +4058,22 @@ class MitmPipeline:
                     compact_min_savings_ratio=self.compact_min_savings_ratio,
                     speculative_boundary_hashes=spec_hashes,
                     session_key=rewriter_session_key,
+                    system_instruction=_sys_instr,
+                )
+            if result.get("cold_recompacted"):
+                _cs = result.get("cold_recompact_stats") or {}
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"COLD-PREFIX-RECOMPACT matured={_cs.get('matured_reads', 0)} folded={_cs.get('folded_outputs', 0)} saved={_cs.get('chars_saved', 0)}c",
+                )
+            if int(result.get("volatile_prefix_count") or 0) > 0:
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"VOLATILE-PREFIX-DETECTED count={result.get('volatile_prefix_count')} kinds={','.join(result.get('volatile_prefix_kinds') or [])}",
                 )
             if result.get("idle_compacted") and idle_seconds is not None:
                 self._debug_req(method, host, path, f"IDLE-COMPACT triggered idle={idle_seconds:.0f}s ttl={self.idle_compact_ttl_sec:.0f}s")

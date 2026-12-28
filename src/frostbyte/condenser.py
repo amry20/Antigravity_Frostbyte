@@ -8,6 +8,15 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from .headroom_transforms import (
+    build_relevance_query,
+    densify_json_arrays,
+    elide_dense_lines,
+    extract_omitted_symbols,
+    fold_repeated_blocks,
+    format_omitted_symbols_note,
+    relevance_split_text,
+)
 from .safe_mode import detect_safe_mode, safe_mode_signal_indices
 from .sqz_filters import (
     MIN_NET_WIN_BYTES,
@@ -1237,7 +1246,13 @@ def _format_with_header(body: str, raw_bytes: int, *, omitted_lines: int = 0) ->
     return full, out_bytes, est_saved
 
 
-def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -> CondenseResult:
+def condense(
+    text: str,
+    max_bytes: int = 2048,
+    *,
+    safe_max_bytes: int = 32768,
+    relevance_query: str = "",
+) -> CondenseResult:
     """Condense raw tool/command text deterministically while preserving signals."""
     raw_bytes = len(text.encode("utf-8"))
     raw_lines_list = text.splitlines()
@@ -1297,18 +1312,45 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
             condensed=True,
         )
 
-    # Pre-pass lossless compactors (aligned CLI tables + JSON bookkeeping/null stripping)
-    pre_strategy = ""
-    table_text, table_changed = compact_aligned_table(cleaned)
-    if table_changed:
-        cleaned = table_text
-        pre_strategy = "table_compact"
-    else:
+    # Pre-pass deterministic compactors: dense-line elision, JSON bookkeeping + lossless
+    # csv-schema array densification, repeated-block folding, and aligned CLI tables.
+    q_tokens = build_relevance_query(relevance_query) if relevance_query else set()
+    pre_strategies: list[str] = []
+
+    dense_text, dense_cnt = elide_dense_lines(cleaned)
+    if dense_cnt > 0:
+        cleaned = dense_text
+        pre_strategies.append("dense_elide")
+
+    stripped_head = cleaned.lstrip()
+    is_json_like = bool(stripped_head and stripped_head[0] in "{[" and cleaned.rstrip()[-1:] in "}]")
+
+    if is_json_like:
         json_text, json_changed = compact_json_bookkeeping(cleaned)
         if json_changed:
             cleaned = json_text
-            pre_strategy = "json_compact"
+            pre_strategies.append("json_compact")
+        csv_text, csv_changed, csv_mode = densify_json_arrays(
+            cleaned,
+            allow_lossy=False,
+            skip_if_over_max_lossless=(raw_bytes > max_bytes),
+            query_tokens=q_tokens or None,
+        )
+        if csv_changed and len(csv_text.encode("utf-8")) <= max_bytes:
+            cleaned = csv_text
+            pre_strategies.append(csv_mode)
+    else:
+        folded_text, folded_changed = fold_repeated_blocks(cleaned)
+        if folded_changed:
+            cleaned = folded_text
+            pre_strategies.append("block_fold")
 
+        table_text, table_changed = compact_aligned_table(cleaned)
+        if table_changed:
+            cleaned = table_text
+            pre_strategies.append("table_compact")
+
+    pre_strategy = "+".join(pre_strategies)
     if pre_strategy:
         pre_out_bytes = len(cleaned.encode("utf-8"))
         if pre_out_bytes <= max_bytes and meets_net_win_gate(raw_bytes, pre_out_bytes):
@@ -1394,23 +1436,43 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
     candidate_body = "\n".join(candidate_lines)
 
     if len(candidate_body.encode("utf-8")) > body_budget:
-        has_diff_headers = any(
-            ln.startswith(("diff --git ", "@@ -", "--- a/", "+++ b/"))
-            for ln in candidate_lines[:120]
-        )
-        sig_cap = 80 if has_diff_headers else 50
-        truncated_lines, trunc_omitted = _select_head_signal_tail(
-            candidate_lines,
-            body_budget,
-            max_signals=sig_cap,
-        )
-        candidate_body = "\n".join(truncated_lines)
-        if strategy in {"clean", "head_tail"}:
-            strategy = "head_tail"
-            omitted = max(omitted, trunc_omitted)
-        else:
-            strategy = f"{strategy}+head_tail"
-            omitted = max(omitted, trunc_omitted)
+        rel_applied = False
+        if q_tokens:
+            rel_body, rel_ok = relevance_split_text(
+                candidate_body,
+                q_tokens,
+                max_chars=body_budget,
+            )
+            if rel_ok and len(rel_body.encode("utf-8")) <= body_budget:
+                candidate_body = rel_body
+                omitted = max(omitted, max(0, len(candidate_lines) - len(rel_body.splitlines())))
+                strategy = "relevance_split" if strategy in {"clean", "head_tail"} else f"{strategy}+relevance_split"
+                rel_applied = True
+        if not rel_applied:
+            has_diff_headers = any(
+                ln.startswith(("diff --git ", "@@ -", "--- a/", "+++ b/"))
+                for ln in candidate_lines[:120]
+            )
+            sig_cap = 80 if has_diff_headers else 50
+            truncated_lines, trunc_omitted = _select_head_signal_tail(
+                candidate_lines,
+                body_budget,
+                max_signals=sig_cap,
+            )
+            if trunc_omitted > 0:
+                kept_set = set(truncated_lines)
+                dropped_lines = [ln for ln in candidate_lines if ln not in kept_set]
+                dropped_syms = extract_omitted_symbols(dropped_lines)
+                sym_note = format_omitted_symbols_note(dropped_syms)
+                if sym_note and len(("\n".join(truncated_lines) + "\n" + sym_note).encode("utf-8")) <= body_budget:
+                    truncated_lines = [*truncated_lines, sym_note]
+            candidate_body = "\n".join(truncated_lines)
+            if strategy in {"clean", "head_tail"}:
+                strategy = "head_tail"
+                omitted = max(omitted, trunc_omitted)
+            else:
+                strategy = f"{strategy}+head_tail"
+                omitted = max(omitted, trunc_omitted)
 
     if not candidate_body.strip():
         candidate_body = "(no printable output after stripping ANSI/CLIXML)"

@@ -751,10 +751,20 @@ def read_slices(
             )
             snap_prefix = f"snapped to end of '{snapped_fn}' at L{last_kept_line}; " if snapped_fn else ""
             cap_label = f"{item_limit:,} B fair share of {max_bytes:,} B" if will_continue_siblings else f"{max_bytes:,} B"
+            omitted_sym_clause = ""
+            if raw_slice_meta is not None and raw_sid is None and last_kept_line > 0:
+                _om_lines = file_cache.get(raw_slice_meta[0])
+                if _om_lines and last_kept_line < raw_slice_meta[2]:
+                    from .headroom_transforms import extract_omitted_symbols, format_omitted_symbols_note
+
+                    _om_syms = extract_omitted_symbols(_om_lines[last_kept_line : raw_slice_meta[2]])
+                    _om_note = format_omitted_symbols_note(_om_syms, max_show=6)
+                    if _om_note:
+                        omitted_sym_clause = f" {_om_note}"
             notice = (
                 f"\n[PARTIAL: {snap_prefix}capped at {cap_label}; not the full requested evidence. "
                 f"Continue {source} start_line={next_line}, end_line={next_line + 40}; "
-                f"or request a narrower symbol/outline page.{skel_tip} For an oversized single line use "
+                f"or request a narrower symbol/outline page.{skel_tip}{omitted_sym_clause} For an oversized single line use "
                 "targeted search or native ByteOffset pagination. "
                 "Read omitted evidence before editing or exhaustive claims.]"
             )

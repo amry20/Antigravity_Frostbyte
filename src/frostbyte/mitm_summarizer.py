@@ -80,6 +80,16 @@ from .tail_condenser import (
     _summarize_part,
     _tokenize,
 )
+from .headroom_transforms import (
+    DEFAULT_COLD_PREFIX_TTL_SEC,
+    build_relevance_query,
+    cold_recompact_prefix,
+    densify_json_arrays,
+    detect_volatile_prefix,
+    elide_dense_lines,
+    fold_repeated_blocks,
+    is_cold_prefix,
+)
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
@@ -96,8 +106,12 @@ def _extract_response_plain_text(resp: Any) -> str:
     return ""
 
 
-def _sqz_compact_response_part(part: dict[str, Any]) -> dict[str, Any] | None:
-    """Apply lossless sqz JSON/table compactors to medium/large new-tail tool outputs."""
+def _sqz_compact_response_part(
+    part: dict[str, Any],
+    *,
+    query_tokens: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Apply lossless sqz/headroom compactors to medium/large new-tail tool outputs."""
     fr = part.get("functionResponse")
     if not isinstance(fr, dict):
         return None
@@ -121,19 +135,53 @@ def _sqz_compact_response_part(part: dict[str, Any]) -> dict[str, Any] | None:
     if len(txt) < 240:
         return None
     head = txt[:160]
-    if "[frostbyte:" in head or "[deduped:" in head or "[reread-diff:" in head or "<SYSTEM_MESSAGE>" in txt:
+    if (
+        "[frostbyte:" in head
+        or "[deduped:" in head
+        or "[reread-diff:" in head
+        or "[matured-read:" in head
+        or "<SYSTEM_MESSAGE>" in txt
+    ):
         return None
     if detect_safe_mode(txt).matched:
         return None
-    compacted, changed = compact_json_bookkeeping(txt)
-    if not changed:
-        compacted, changed = compact_aligned_table(txt)
-    if not changed or not meets_net_win_gate(len(txt.encode("utf-8")), len(compacted.encode("utf-8"))):
+
+    cur = txt
+    any_changed = False
+
+    dense_out, dense_cnt = elide_dense_lines(cur)
+    if dense_cnt > 0:
+        cur = dense_out
+        any_changed = True
+
+    cur_s = cur.strip()
+    is_json_like = bool(cur_s and cur_s[0] in "{[" and cur_s[-1] in "}]")
+
+    if is_json_like:
+        json_out, json_ok = compact_json_bookkeeping(cur)
+        if json_ok:
+            cur = json_out
+            any_changed = True
+        csv_out, csv_ok, _ = densify_json_arrays(cur, allow_lossy=False, query_tokens=query_tokens)
+        if csv_ok:
+            cur = csv_out
+            any_changed = True
+    else:
+        fold_out, fold_ok = fold_repeated_blocks(cur)
+        if fold_ok:
+            cur = fold_out
+            any_changed = True
+        tbl_out, tbl_ok = compact_aligned_table(cur)
+        if tbl_ok:
+            cur = tbl_out
+            any_changed = True
+
+    if not any_changed or not meets_net_win_gate(len(txt.encode("utf-8")), len(cur.encode("utf-8"))):
         return None
     if field_key is None:
-        new_resp: Any = compacted
+        new_resp: Any = cur
     else:
-        new_resp = {**resp, field_key: compacted}
+        new_resp = {**resp, field_key: cur}
     return {"functionResponse": {**fr, "response": new_resp}}
 
 
@@ -1177,7 +1225,9 @@ class PrefixRewriter:
                             raw_chars += raw_len
                             out_chars += out_len
                 if can_mutate:
-                    sqz_part = _sqz_compact_response_part(part)
+                    _prev_u = _extract_prev_user_context(rewritten, idx)
+                    _q_toks = build_relevance_query(_prev_u, fr_name) if _prev_u else None
+                    sqz_part = _sqz_compact_response_part(part, query_tokens=_q_toks)
                     if sqz_part is not None:
                         raw_len = len(_dumps(part))
                         out_len = len(_dumps(sqz_part))
@@ -1278,11 +1328,20 @@ class PrefixRewriter:
                                     }
                                 }
                     if new_part is None:
+                        _eff_condense_fn = condense_fn
+                        if condense_fn is _default_condense:
+                            _rel_hint = f"{_extract_prev_user_context(rewritten, idx)} {cmd_text}".strip()
+                            if _rel_hint:
+                                from .condenser import condense as _condense_impl
+
+                                def _eff_condense_fn(txt: str, budget: int, _rh: str = _rel_hint) -> str:
+                                    return _condense_impl(txt, max_bytes=budget, relevance_query=_rh).text
+
                         new_part = _summarize_part(
                             part,
                             text_threshold=self.text_threshold,
                             response_budget=presend_budget,
-                            condense_fn=condense_fn,
+                            condense_fn=_eff_condense_fn,
                             call_arg_budget=self.call_arg_budget,
                             call_arg_tier=self.call_arg_tier,
                         )
@@ -2844,10 +2903,16 @@ class PrefixRewriter:
         speculative_boundary_hashes: set[str] | None = None,
         session_key: str = "",
         now_ts: float | None = None,
+        cold_prefix_recompact: bool = True,
+        cold_prefix_ttl_sec: float = DEFAULT_COLD_PREFIX_TTL_SEC,
+        prior_cached_tokens: int | None = None,
+        prior_input_tokens: int = 0,
+        system_instruction: Any = None,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
         defer_prefix = False
         shared_hashes: list[str] | None = None
+        cold_recompact_stats: dict[str, int] = {"matured_reads": 0, "folded_outputs": 0, "chars_saved": 0}
         idle_triggered = (
             idle_seconds is not None
             and idle_compact_ttl_sec > 0
@@ -2934,6 +2999,20 @@ class PrefixRewriter:
                 or _rewritable_chars(contents, drop_old_thoughts=eff_drop) < prefix_defer_chars
             ):
                 defer_prefix = True
+
+        if (
+            cold_prefix_recompact
+            and len(contents) >= 8
+            and is_cold_prefix(
+                idle_seconds=idle_seconds,
+                ttl_sec=cold_prefix_ttl_sec,
+                prior_cached_tokens=prior_cached_tokens,
+                prior_input_tokens=prior_input_tokens,
+            )
+        ):
+            contents, cold_recompact_stats = cold_recompact_prefix(contents)
+            if cold_recompact_stats["chars_saved"] > 0:
+                shared_hashes = None
 
         if defer_prefix:
             result = {
@@ -3037,6 +3116,20 @@ class PrefixRewriter:
             if th_rewritten:
                 result["thoughts_dropped"] = True
                 result["thoughts_dropped_chars"] = th_saved
+        if cold_recompact_stats["chars_saved"] > 0:
+            result["cold_recompacted"] = True
+            result["cold_recompact_stats"] = cold_recompact_stats
+            result.pop("skipped", None)
+        else:
+            result.setdefault("cold_recompacted", False)
+        _vol_findings = detect_volatile_prefix(
+            result["contents"],
+            system_instruction=system_instruction,
+            freeze_until=start if start > 0 else max(0, len(result["contents"]) - 1),
+        )
+        result["volatile_prefix_count"] = len(_vol_findings)
+        if _vol_findings:
+            result["volatile_prefix_kinds"] = sorted({f.kind for f in _vol_findings})
         return result
 
     def _apply_prefix(
