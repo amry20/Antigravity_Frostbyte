@@ -70,6 +70,15 @@ class TestHeadroomDNA1JsonCsvSchema(unittest.TestCase):
         self.assertIn("items omitted", out)
         self.assertLess(len(out), len(raw) // 3)
 
+        # End-to-end condense() on large wrapped JSON must preserve anomaly + query via csv-schema
+        res = condense(raw, max_bytes=3000, relevance_query="seismic_dsp")
+        self.assertTrue(res.condensed)
+        self.assertIn("json", res.strategy)
+        self.assertIn("csv_schema", res.strategy)
+        self.assertIn("auth_gateway", res.text)
+        self.assertIn("4900", res.text)
+        self.assertIn("seismic_dsp", res.text)
+
 
 class TestHeadroomDNA2RelevanceSplit(unittest.TestCase):
     def test_relevance_split_keeps_middle_query_match_and_condense_integration(self) -> None:
@@ -173,14 +182,17 @@ class TestHeadroomDNA4RepeatedBlockFold(unittest.TestCase):
 class TestHeadroomDNA5DenseLineElider(unittest.TestCase):
     def test_elides_minified_js_and_base64_but_protects_normal_and_tags(self) -> None:
         minified = "var _0x1a=function(a,b){" + ("a=b+1;" * 220) + "return a;};"
+        minified_spaced = "var a=1,b=2;" + "".join(f"function _f{i}(x){{return x*{i}+a-b;}}" for i in range(60))
+        prose_long = " ".join(["This normal documentation paragraph explains system telemetry and caching."] * 22)
         b64_line = "payload=data:image/png;base64," + ("A" * 600)
         tag_line = "<SYSTEM_MESSAGE>" + ("x" * 900) + "</SYSTEM_MESSAGE>"
-        raw = "\n".join(["normal status ok", minified, b64_line, tag_line, "done"])
+        raw = "\n".join(["normal status ok", minified, minified_spaced, prose_long, b64_line, tag_line, "done"])
         out, count = elide_dense_lines(raw)
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 3)
         self.assertIn("[dense line elided:", out)
         self.assertIn("[base64 elided: 600 chars]", out)
         self.assertIn("normal status ok", out)
+        self.assertIn(prose_long, out)
         self.assertIn(tag_line, out)
 
 

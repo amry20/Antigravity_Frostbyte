@@ -4058,6 +4058,7 @@ class MitmPipeline:
                     compact_min_savings_ratio=self.compact_min_savings_ratio,
                     speculative_boundary_hashes=spec_hashes,
                     session_key=rewriter_session_key,
+                    cold_prefix_recompact=self.compaction_on_expiry_enabled,
                     system_instruction=_sys_instr,
                 )
             if result.get("cold_recompacted"):

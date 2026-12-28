@@ -1329,7 +1329,7 @@ def condense(
         json_text, json_changed = compact_json_bookkeeping(cleaned)
         if json_changed:
             cleaned = json_text
-            pre_strategies.append("json_compact")
+            pre_strategies.append("json_clean" if raw_bytes > max_bytes else "json_compact")
         csv_text, csv_changed, csv_mode = densify_json_arrays(
             cleaned,
             allow_lossy=False,
@@ -1415,7 +1415,27 @@ def condense(
     body_budget = max(128, max_bytes - header_reserve)
 
     if cleaned_bytes > max_bytes:
-        json_summary = _try_summarize_json_or_jsonl(cleaned, body_budget=body_budget)
+        json_summary = None
+        if is_json_like:
+            csv_lossy_text, csv_lossy_changed, csv_lossy_mode = densify_json_arrays(
+                cleaned,
+                allow_lossy=True,
+                query_tokens=q_tokens or None,
+            )
+            _use_csv_lossy = (
+                csv_lossy_changed
+                and len(csv_lossy_text.encode("utf-8")) <= body_budget
+                and (
+                    stripped_head.startswith("{")
+                    or bool(q_tokens)
+                    or csv_lossy_mode == "csv_schema_lossless"
+                    or " kept=8]" not in csv_lossy_text
+                )
+            )
+            if _use_csv_lossy:
+                json_summary = (csv_lossy_text.splitlines(), f"json_{csv_lossy_mode}")
+        if json_summary is None:
+            json_summary = _try_summarize_json_or_jsonl(cleaned, body_budget=body_budget)
         if json_summary is not None:
             candidate_lines, strategy = json_summary
             omitted = max(0, raw_lines - len(candidate_lines))

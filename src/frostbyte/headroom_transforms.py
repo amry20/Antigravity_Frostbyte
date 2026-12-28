@@ -706,7 +706,13 @@ def is_dense_line(line: str) -> bool:
         return False
     ws_count = sum(1 for ch in s if ch.isspace())
     ws_ratio = ws_count / max(1, len(s))
-    return ws_ratio < 0.025
+    if ws_ratio < 0.025:
+        return True
+    if n >= 1000 and ws_ratio < 0.085:
+        punct_count = sum(1 for ch in s if ch in "{};:=,()[]")
+        if (punct_count / max(1, len(s))) >= 0.10:
+            return True
+    return False
 
 
 def elide_dense_lines(
