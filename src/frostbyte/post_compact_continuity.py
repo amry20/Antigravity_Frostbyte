@@ -19,6 +19,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -761,13 +762,27 @@ class PostCompactContinuityStore:
             self._pins_mtime = mtime
         return self._pins
 
-    def _save_pins(self) -> None:
+    def _save_pins(self, updates: dict[str, str] | None = None) -> None:
         try:
-            if len(self._pins) > 64:
-                keys = list(self._pins.keys())[-64:]
-                self._pins = {k: self._pins[k] for k in keys}
+            merged: dict[str, str] = {}
+            try:
+                raw = json.loads(self._pins_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip():
+                            merged[k] = v
+            except Exception:
+                pass
+            src = updates if updates is not None else self._pins
+            for k, v in src.items():
+                if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip():
+                    merged[k] = v
+            if len(merged) > 64:
+                keys = list(merged.keys())[-64:]
+                merged = {k: merged[k] for k in keys}
+            self._pins = merged
             self._pins_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._pins_path.with_suffix(".json.tmp")
+            tmp = self._pins_path.with_name(f"{self._pins_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(self._pins, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._pins_path)
             self._pins_mtime = float(self._pins_path.stat().st_mtime)
@@ -795,32 +810,51 @@ class PostCompactContinuityStore:
             self._snaps_mtime = mtime
         return self._snaps
 
-    def _save_snaps(self) -> None:
+    def _save_snaps(self, updates: dict[str, dict[str, Any]] | None = None) -> None:
         try:
-            if len(self._snaps) > 16:
-                keys = list(self._snaps.keys())[-16:]
-                self._snaps = {k: self._snaps[k] for k in keys}
+            merged: dict[str, dict[str, Any]] = {}
+            try:
+                raw = json.loads(self._snaps_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
+                            merged[k] = v
+            except Exception:
+                pass
+            src = updates if updates is not None else self._snaps
+            for k, v in src.items():
+                if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
+                    merged[k] = v
+            if len(merged) > 16:
+                keys = list(merged.keys())[-16:]
+                merged = {k: merged[k] for k in keys}
+            self._snaps = merged
             self._snaps_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._snaps_path.with_suffix(".json.tmp")
+            tmp = self._snaps_path.with_name(f"{self._snaps_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(self._snaps, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._snaps_path)
             self._snaps_mtime = float(self._snaps_path.stat().st_mtime)
         except Exception:
             pass
 
-    def _candidate_keys(self, *, fb_sid: str, truth_key: str, cwd_norm: str) -> list[str]:
-        keys: list[str] = []
+    def _split_candidate_keys(self, *, fb_sid: str, truth_key: str, cwd_norm: str) -> tuple[list[str], list[str]]:
+        exact: list[str] = []
         if fb_sid:
-            keys.append(f"native_cp:{fb_sid}")
+            exact.append(f"native_cp:{fb_sid}")
         if truth_key:
             tk = f"native_cp:{truth_key}"
-            if tk not in keys:
-                keys.append(tk)
+            if tk not in exact:
+                exact.append(tk)
+        ws: list[str] = []
         if cwd_norm:
             wk = self._ws_key(cwd_norm)
-            if wk not in keys:
-                keys.append(wk)
-        return keys
+            if wk not in exact:
+                ws.append(wk)
+        return exact, ws
+
+    def _candidate_keys(self, *, fb_sid: str, truth_key: str, cwd_norm: str) -> list[str]:
+        exact, ws = self._split_candidate_keys(fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cwd_norm)
+        return exact + ws
 
     def record_main_contents(
         self,
@@ -876,17 +910,22 @@ class PostCompactContinuityStore:
             return stats
 
         # 1. Epoch Memory -> ContextStore
+        src_sid = str(fb_sid or "").strip()
         try:
             extracted = extract_memory_from_contents(source_slice)
             if has_meaningful_memory(extracted):
                 if cwd_norm:
                     extracted["workspace_cwd"] = cwd_norm
+                if src_sid:
+                    extracted["source_sid"] = src_sid
                 for k in keys:
                     existing = store.load_epoch_memory(k)
                     prev_mem = (existing or {}).get("memory") if isinstance(existing, dict) else None
                     merged = merge_epoch_memory(prev_mem, extracted)
                     if cwd_norm:
                         merged["workspace_cwd"] = cwd_norm
+                    if src_sid:
+                        merged["source_sid"] = src_sid
                     store.save_epoch_memory(k, merged)
                 stats["epoch_saved"] = len(keys)
         except Exception:
@@ -911,10 +950,9 @@ class PostCompactContinuityStore:
             )
             if snap.get("bundle"):
                 snap["ts"] = time.time()
-                self._reload_snaps()
-                for k in keys:
-                    self._snaps[k] = snap
-                self._save_snaps()
+                if src_sid:
+                    snap["source_sid"] = src_sid
+                self._save_snaps({k: snap for k in keys})
                 stats["bundle_chars"] = int(snap.get("chars") or 0)
         except Exception:
             pass
@@ -976,17 +1014,31 @@ class PostCompactContinuityStore:
             target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
             return True, 0, len(pinned)
 
-        candidates = self._candidate_keys(fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cur_cwd)
+        exact_keys, ws_keys = self._split_candidate_keys(
+            fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cur_cwd
+        )
+        exact_set = set(exact_keys)
+        candidates = exact_keys + ws_keys
+        req_sid = str(fb_sid or "").strip()
 
-        # 1. Resolve freshest workspace-matched Epoch Memory
+        def _sid_allowed(stored_sid: str, cand: str) -> bool:
+            if cand in exact_set:
+                return True
+            s = str(stored_sid or "").strip()
+            return (not req_sid) or (not s) or (s == req_sid)
+
+        # 1. Resolve freshest workspace-matched Epoch Memory (block cross-tab source_sid mismatch)
         rec: dict[str, Any] | None = None
         best_rec_ts = -1.0
         for cand in candidates:
             loaded = store.load_epoch_memory(cand)
             if loaded is None or not has_meaningful_memory(loaded.get("memory")):
                 continue
-            rec_cwd = self._norm_cwd((loaded.get("memory") or {}).get("workspace_cwd") or "")
+            mem_meta = loaded.get("memory") or {}
+            rec_cwd = self._norm_cwd(mem_meta.get("workspace_cwd") or "")
             if rec_cwd != cur_cwd:
+                continue
+            if not _sid_allowed(str(mem_meta.get("source_sid") or ""), cand):
                 continue
             cand_ts = float(loaded.get("updated_at") or 0.0)
             if rec is None or (cand_ts > best_rec_ts + 5.0):
@@ -1003,11 +1055,11 @@ class PostCompactContinuityStore:
                     if isinstance(i, dict) and i.get("status", "open") == "open"
                 ][-(10 if expanded else 6):],
                 "decisions": list(mem_raw.get("decisions") or [])[-(16 if expanded else 8):],
-                "constraints": list(mem_raw.get("constraints") or [])[-(12 if expanded else 6):],
-                "commit_hashes": list(mem_raw.get("commit_hashes") or [])[-(12 if expanded else 6):],
-                "exact_numbers": list(mem_raw.get("exact_numbers") or [])[-(20 if expanded else 8):],
-                "file_paths": list(mem_raw.get("file_paths") or [])[-(20 if expanded else 8):],
-                "open_tasks": list(mem_raw.get("open_tasks") or [])[-(12 if expanded else 6):],
+                "constraints": list(mem_raw.get("constraints") or [])[-(14 if expanded else 8):],
+                "hashes": list(mem_raw.get("hashes") or [])[-(12 if expanded else 8):],
+                "numbers": list(mem_raw.get("numbers") or [])[-(20 if expanded else 12):],
+                "files": list(mem_raw.get("files") or [])[-(20 if expanded else 10):],
+                "open_tasks": list(mem_raw.get("open_tasks") or [])[-(12 if expanded else 8):],
                 "risks": list(mem_raw.get("risks") or [])[-(8 if expanded else 4):],
                 "unverified": list(mem_raw.get("unverified") or [])[-(8 if expanded else 4):],
             }
@@ -1039,6 +1091,8 @@ class PostCompactContinuityStore:
                 snap_cwd = self._norm_cwd(snap.get("workspace_cwd") or "")
                 if snap_cwd != cur_cwd:
                     continue
+                if not _sid_allowed(str(snap.get("source_sid") or ""), cand):
+                    continue
                 cand_ts = float(snap.get("ts") or 0.0)
                 if not best_bundle or (cand_ts > best_ts + 5.0):
                     best_bundle = bundle
@@ -1046,7 +1100,8 @@ class PostCompactContinuityStore:
             if best_bundle:
                 continuity_block = best_bundle
             else:
-                for cand in candidates:
+                live_candidates = exact_keys + ([] if req_sid else ws_keys)
+                for cand in live_candidates:
                     entry = self._last_main_contents.get(cand)
                     if entry is None:
                         continue
@@ -1076,8 +1131,6 @@ class PostCompactContinuityStore:
             return False, 0, 0
 
         block = "\n\n".join(combined_parts)
-        self._reload_pins()
-        self._pins[pin_id] = block
-        self._save_pins()
+        self._save_pins({pin_id: block})
         target_part["text"] = f"{orig_text.rstrip()}\n\n{block}"
         return True, len(epoch_block), len(continuity_block)

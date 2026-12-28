@@ -492,6 +492,9 @@ def merge_epoch_memory(
     ws_cwd = str(new.get("workspace_cwd") or base.get("workspace_cwd") or "").strip()
     if ws_cwd:
         out["workspace_cwd"] = ws_cwd
+    src_sid = str(new.get("source_sid") or base.get("source_sid") or "").strip()
+    if src_sid:
+        out["source_sid"] = src_sid
     return out
 
 

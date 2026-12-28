@@ -532,7 +532,7 @@ def test_byom_post_compact_continuity_bundle_capture_inject_stability_and_isolat
 
     # 1. Pre-compact checkpoint request on BYOM GPT (captures Epoch Memory + Continuity Bundle)
     cp_contents = [
-        {"role": "user", "parts": [{"text": "DECISIONS:\n- Keep KV prefix cache 100% stable on BYOM GPT.\n- Commit hash 8386409 verified 65 passed.\n"}]},
+        {"role": "user", "parts": [{"text": "DECISIONS:\n- Keep KV prefix cache 100% stable on BYOM GPT.\n- Commit hash fe6bfd1 verified 65 passed.\n"}]},
         {"role": "model", "parts": [{"text": "Updated src/frostbyte/byom/optimizer.py with exact continuity capture."}]},
         {"role": "user", "parts": [{"text": "You have been working on the task described above. Write a continuation summary and wrap your response in <summary></summary> tags."}]},
     ]
@@ -560,7 +560,11 @@ def test_byom_post_compact_continuity_bundle_capture_inject_stability_and_isolat
     assert opt1.post_compact_chars > 0
     assert has_injected_epoch_memory(msg0_t1)
     assert has_injected_continuity_bundle(msg0_t1)
-    assert "8386409" in msg0_t1
+    epoch_end = msg0_t1.index("[/FROSTBYTE_EPOCH_MEMORY]")
+    epoch_slice = msg0_t1[:epoch_end]
+    assert "COMMIT HASHES:" in epoch_slice and "fe6bfd1" in epoch_slice
+    assert "EXACT NUMBERS:" in epoch_slice and "65 passed" in epoch_slice
+    assert "FILES:" in epoch_slice and "src/frostbyte/byom/optimizer.py" in epoch_slice
 
     # 3. Turn 2 & Turn 3 (including after restart) must keep contents[0] byte-identical via v2 pin
     turn2_req = {
@@ -590,4 +594,82 @@ def test_byom_post_compact_continuity_bundle_capture_inject_stability_and_isolat
     opt_no_cwd = BYOMRequestOptimizer(tmp_path).optimize(no_cwd_req, target=t)
     assert opt_no_cwd.post_compact_chars == 0
     assert opt_no_cwd.request["contents"][0]["parts"][0]["text"] == summary_text
+
+
+def test_post_compact_cross_process_pin_merge_and_cross_tab_isolation(tmp_path):
+    """MitmPipeline and BYOMRequestOptimizer must never clobber each other's pins or leak across tabs in the same repo."""
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    ws = str(tmp_path / "shared_repo")
+    (tmp_path / "shared_repo").mkdir()
+    configure(
+        tmp_path,
+        frostshield_enabled=True,
+        frostshield_ground_truth=True,
+        post_compact_continuity_enabled=True,
+        post_compact_bundle_max_chars=56000,
+    )
+
+    sys_gpt = f"System prompt\nCommand Working Directory: {ws}\nConversation ID: tab-gpt-bbb\n"
+
+    # Simulate two separate OS processes instantiated BEFORE either writes to disk
+    pipe = MitmPipeline(tmp_path)
+    byom_opt = BYOMRequestOptimizer(tmp_path)
+    t = target("openai-responses")
+
+    # 1. Tab Gemini compacts via MitmPipeline
+    gem_cp = [
+        {"role": "user", "parts": [{"text": "DECISIONS:\n- Gemini tab secret alpha_111.\n"}]},
+        {"role": "model", "parts": [{"text": "Updated alpha.py"}]},
+        {"role": "user", "parts": [{"text": "Write a continuation summary and wrap your response in <summary></summary> tags."}]},
+    ]
+    pipe._capture_native_checkpoint_epoch_memory(
+        gem_cp, fb_sid="tab-gemini-aaa", truth_key="tab-gemini-aaa", request_cwd=ws,
+        method="POST", host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent",
+    )
+    pipe._capture_native_checkpoint_continuity(
+        gem_cp, fb_sid="tab-gemini-aaa", truth_key="tab-gemini-aaa", request_cwd=ws,
+        ground_truth_block="", method="POST", host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent",
+    )
+
+    # 2. Tab GPT (different Conversation ID in SAME repo, has NOT compacted yet) must NOT receive Gemini's bundle!
+    gpt_summary = "<CONTEXT_SUMMARY>\nThis summary was generated at 2026-12-29T00:16:00+07:00.\nGPT own summary.\n</CONTEXT_SUMMARY>"
+    gpt_pre = byom_opt.optimize(
+        {"systemInstruction": {"parts": [{"text": sys_gpt}]}, "contents": [{"role": "user", "parts": [{"text": gpt_summary}]}]},
+        target=t,
+    )
+    assert gpt_pre.post_compact_chars == 0
+    assert "alpha_111" not in gpt_pre.request["contents"][0]["parts"][0]["text"]
+
+    # 3. Tab GPT runs its OWN /compact -> then gets its own bundle + writes GPT's v2 pin
+    gpt_cp = [
+        {"role": "user", "parts": [{"text": "DECISIONS:\n- GPT tab secret beta_222.\n- Commit deadbeef12 verified 125 passed.\n"}]},
+        {"role": "model", "parts": [{"text": "Updated beta.py"}]},
+        {"role": "user", "parts": [{"text": "Write a continuation summary and wrap your response in <summary></summary> tags."}]},
+    ]
+    byom_opt.optimize({"systemInstruction": {"parts": [{"text": sys_gpt}]}, "contents": gpt_cp}, target=t)
+    gpt_t1 = byom_opt.optimize(
+        {"systemInstruction": {"parts": [{"text": sys_gpt}]}, "contents": [{"role": "user", "parts": [{"text": gpt_summary}]}]},
+        target=t,
+    )
+    assert gpt_t1.post_compact_chars > 0
+    gpt_text = gpt_t1.request["contents"][0]["parts"][0]["text"]
+    assert "beta_222" in gpt_text and "alpha_111" not in gpt_text
+
+    # 4. Now MitmPipeline (stale startup instance in separate process) injects & saves Gemini's v2 pin
+    gem_summary = "<CONTEXT_SUMMARY>\nThis summary was generated at 2026-12-29T00:33:00+07:00.\nGemini own summary.\n</CONTEXT_SUMMARY>"
+    gem_contents = [{"role": "user", "parts": [{"text": gem_summary}]}]
+    assert pipe._apply_native_compact_epoch_memory(
+        gem_contents, fb_sid="tab-gemini-aaa", truth_key="tab-gemini-aaa", request_cwd=ws,
+        method="POST", host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent",
+    )
+    assert "alpha_111" in gem_contents[0]["parts"][0]["text"]
+    assert "beta_222" not in gem_contents[0]["parts"][0]["text"]
+
+    # 5. BOTH v2 pins (GPT + Gemini) must coexist on disk — MitmPipeline must NOT have clobbered GPT's pin!
+    pins_on_disk = json.loads((tmp_path / "native_cp_pins.json").read_text(encoding="utf-8"))
+    assert len(pins_on_disk) == 2
+    joined = "\n".join(pins_on_disk.values())
+    assert "beta_222" in joined and "alpha_111" in joined
+
 

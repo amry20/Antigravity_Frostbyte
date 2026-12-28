@@ -318,10 +318,12 @@ class MitmPipeline:
         # Native /compact Epoch Memory pins: byte-stable per (scope, sha256(msg0_text))
         # so post-compact prefix stays cacheable across turns and restarts.
         self._native_cp_pins_path = d / "native_cp_pins.json"
+        self._native_cp_pins_mtime: float = -1.0
         self._native_cp_pins: dict[str, str] = self._load_native_cp_pins()
         self._last_native_cp_mem_key: tuple[str, float, str] | None = None
         # Post-compact Continuity Bundle snapshots (recent clean turns + working diffs + journal)
         self._continuity_snapshots_path = d / "continuity_snapshots.json"
+        self._continuity_snapshots_mtime: float = -1.0
         self._continuity_snapshots: dict[str, dict[str, Any]] = self._load_continuity_snapshots()
         self._last_continuity_key: tuple[str, float, str] | None = None
         self._last_main_contents: OrderedDict[str, tuple[list[Any], str, float]] = OrderedDict()
@@ -511,31 +513,63 @@ class MitmPipeline:
 
     def _load_native_cp_pins(self) -> dict[str, str]:
         try:
+            mtime = float(self._native_cp_pins_path.stat().st_mtime)
             raw = json.loads(self._native_cp_pins_path.read_text(encoding="utf-8"))
         except Exception:
             return {}
         if not isinstance(raw, dict):
             return {}
+        self._native_cp_pins_mtime = mtime
         return {
             str(k): str(v)
             for k, v in list(raw.items())[-64:]
             if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip()
         }
 
-    def _save_native_cp_pins(self) -> None:
+    def _reload_native_cp_pins(self) -> dict[str, str]:
         try:
-            if len(self._native_cp_pins) > 64:
-                keys = list(self._native_cp_pins.keys())[-64:]
-                self._native_cp_pins = {k: self._native_cp_pins[k] for k in keys}
+            mtime = float(self._native_cp_pins_path.stat().st_mtime)
+        except OSError:
+            return self._native_cp_pins
+        if mtime == self._native_cp_pins_mtime:
+            return self._native_cp_pins
+        disk = self._load_native_cp_pins()
+        if disk:
+            self._native_cp_pins = {**self._native_cp_pins, **disk}
+        return self._native_cp_pins
+
+    def _save_native_cp_pins(self, updates: dict[str, str] | None = None) -> None:
+        try:
+            merged: dict[str, str] = {}
+            try:
+                raw = json.loads(self._native_cp_pins_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip():
+                            merged[k] = v
+            except Exception:
+                pass
+            src = updates if updates is not None else self._native_cp_pins
+            for k, v in src.items():
+                if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip():
+                    merged[k] = v
+            if len(merged) > 64:
+                keys = list(merged.keys())[-64:]
+                merged = {k: merged[k] for k in keys}
+            self._native_cp_pins = merged
             self._native_cp_pins_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._native_cp_pins_path.with_suffix(".json.tmp")
+            tmp = self._native_cp_pins_path.with_name(
+                f"{self._native_cp_pins_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
             tmp.write_text(json.dumps(self._native_cp_pins, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._native_cp_pins_path)
+            self._native_cp_pins_mtime = float(self._native_cp_pins_path.stat().st_mtime)
         except Exception:
             pass
 
     def _load_continuity_snapshots(self) -> dict[str, dict[str, Any]]:
         try:
+            mtime = float(self._continuity_snapshots_path.stat().st_mtime)
             raw = json.loads(self._continuity_snapshots_path.read_text(encoding="utf-8"))
         except Exception:
             return {}
@@ -545,17 +579,47 @@ class MitmPipeline:
         for k, v in list(raw.items())[-16:]:
             if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
                 out[k] = v
+        self._continuity_snapshots_mtime = mtime
         return out
 
-    def _save_continuity_snapshots(self) -> None:
+    def _reload_continuity_snapshots(self) -> dict[str, dict[str, Any]]:
         try:
-            if len(self._continuity_snapshots) > 16:
-                keys = list(self._continuity_snapshots.keys())[-16:]
-                self._continuity_snapshots = {k: self._continuity_snapshots[k] for k in keys}
+            mtime = float(self._continuity_snapshots_path.stat().st_mtime)
+        except OSError:
+            return self._continuity_snapshots
+        if mtime == self._continuity_snapshots_mtime:
+            return self._continuity_snapshots
+        disk = self._load_continuity_snapshots()
+        if disk:
+            self._continuity_snapshots = {**self._continuity_snapshots, **disk}
+        return self._continuity_snapshots
+
+    def _save_continuity_snapshots(self, updates: dict[str, dict[str, Any]] | None = None) -> None:
+        try:
+            merged: dict[str, dict[str, Any]] = {}
+            try:
+                raw = json.loads(self._continuity_snapshots_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
+                            merged[k] = v
+            except Exception:
+                pass
+            src = updates if updates is not None else self._continuity_snapshots
+            for k, v in src.items():
+                if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
+                    merged[k] = v
+            if len(merged) > 16:
+                keys = list(merged.keys())[-16:]
+                merged = {k: merged[k] for k in keys}
+            self._continuity_snapshots = merged
             self._continuity_snapshots_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._continuity_snapshots_path.with_suffix(".json.tmp")
+            tmp = self._continuity_snapshots_path.with_name(
+                f"{self._continuity_snapshots_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
             tmp.write_text(json.dumps(self._continuity_snapshots, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._continuity_snapshots_path)
+            self._continuity_snapshots_mtime = float(self._continuity_snapshots_path.stat().st_mtime)
         except Exception:
             pass
 
@@ -627,6 +691,9 @@ class MitmPipeline:
             if not snap.get("bundle"):
                 return
             snap["ts"] = time.time()
+            src_sid = str(fb_sid or "").strip()
+            if src_sid:
+                snap["source_sid"] = src_sid
             cwd_norm = str(snap.get("workspace_cwd") or "")
             keys: list[str] = []
             if fb_sid:
@@ -641,10 +708,9 @@ class MitmPipeline:
                     keys.append(ws_k)
             if not keys:
                 return
-            for k in keys:
-                self._continuity_snapshots[k] = snap
+            updates = {k: snap for k in keys}
             self._last_continuity_key = (keys[0], float(snap["ts"]), cwd_norm)
-            self._save_continuity_snapshots()
+            self._save_continuity_snapshots(updates)
             self._debug_req(
                 method,
                 host,
@@ -667,14 +733,18 @@ class MitmPipeline:
         if not self.post_compact_continuity_enabled or self.post_compact_bundle_max_chars < 4000:
             return "", ""
         try:
+            self._reload_continuity_snapshots()
             cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-            candidates: list[str] = []
+            req_sid = str(fb_sid or "").strip()
+            exact_keys: list[str] = []
             if fb_sid:
-                candidates.append(f"native_cp:{fb_sid}")
+                exact_keys.append(f"native_cp:{fb_sid}")
             if truth_key:
                 tk = f"native_cp:{truth_key}"
-                if tk not in candidates:
-                    candidates.append(tk)
+                if tk not in exact_keys:
+                    exact_keys.append(tk)
+            exact_set = set(exact_keys)
+            candidates: list[str] = list(exact_keys)
             if cur_cwd:
                 ws_k = f"native_cp:ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
                 if ws_k not in candidates:
@@ -708,6 +778,10 @@ class MitmPipeline:
                 snap_cwd = str(snap.get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
                 if not cur_cwd or snap_cwd != cur_cwd:
                     continue
+                if cand not in exact_set:
+                    snap_sid = str(snap.get("source_sid") or "").strip()
+                    if req_sid and snap_sid and snap_sid != req_sid:
+                        continue
                 if cand == fallback_key and (snap_cwd or cur_cwd) and snap_cwd != cur_cwd and not sid_exact_fallback:
                     continue
                 cand_ts = float(snap.get("ts") or 0.0)
@@ -721,6 +795,8 @@ class MitmPipeline:
                 return best_bundle, best_cand
 
             # Live fallback: build bundle on-the-fly from last pre-compact main-turn contents
+            if req_sid:
+                candidates = exact_keys
             for cand in candidates:
                 entry = self._last_main_contents.get(cand)
                 if entry is None:
@@ -831,6 +907,9 @@ class MitmPipeline:
             cwd_norm = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
             if cwd_norm:
                 extracted["workspace_cwd"] = cwd_norm
+            src_sid = str(fb_sid or "").strip()
+            if src_sid:
+                extracted["source_sid"] = src_sid
             store = self._get_context_store()
             keys: list[str] = []
             if fb_sid:
@@ -957,19 +1036,23 @@ class MitmPipeline:
                 return False
             pin_seed = json.dumps(["workspace-pin-v2", cur_cwd, orig_text], ensure_ascii=False)
             pin_id = "v2:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+            self._reload_native_cp_pins()
             pinned = self._native_cp_pins.get(pin_id)
             if pinned:
                 target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
                 return True
 
             store = self._get_context_store()
-            candidates: list[str] = []
+            req_sid = str(fb_sid or "").strip()
+            exact_keys: list[str] = []
             if fb_sid:
-                candidates.append(f"native_cp:{fb_sid}")
+                exact_keys.append(f"native_cp:{fb_sid}")
             if truth_key:
                 tk = f"native_cp:{truth_key}"
-                if tk not in candidates:
-                    candidates.append(tk)
+                if tk not in exact_keys:
+                    exact_keys.append(tk)
+            exact_set = set(exact_keys)
+            candidates: list[str] = list(exact_keys)
             if cur_cwd:
                 ws_k = f"native_cp:ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
                 if ws_k not in candidates:
@@ -1000,9 +1083,14 @@ class MitmPipeline:
                 loaded = store.load_epoch_memory(cand)
                 if loaded is None or not has_meaningful_memory(loaded.get("memory")):
                     continue
-                rec_cwd = str((loaded.get("memory") or {}).get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
+                mem_meta = loaded.get("memory") or {}
+                rec_cwd = str(mem_meta.get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
                 if not cur_cwd or rec_cwd != cur_cwd:
                     continue
+                if cand not in exact_set:
+                    rec_sid = str(mem_meta.get("source_sid") or "").strip()
+                    if req_sid and rec_sid and rec_sid != req_sid:
+                        continue
                 if cand == fallback_key and (rec_cwd or cur_cwd) and rec_cwd != cur_cwd and not sid_exact_fallback:
                     continue
                 cand_ts = float(loaded.get("updated_at") or 0.0)
@@ -1058,8 +1146,7 @@ class MitmPipeline:
                 return False
             block = "\n\n".join(combined_parts)
 
-            self._native_cp_pins[pin_id] = block
-            self._save_native_cp_pins()
+            self._save_native_cp_pins({pin_id: block})
             if fallback_key and matched_key == fallback_key:
                 self._last_native_cp_mem_key = None
             target_part["text"] = f"{orig_text.rstrip()}\n\n{block}"
