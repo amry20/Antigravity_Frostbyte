@@ -1244,12 +1244,29 @@ def apply_edits(
                     pass
             rolled_back = True
 
+    caller_warnings: list[str] = []
+    if not rolled_back:
+        try:
+            from .ponytail_tools import detect_breaking_signature_changes
+
+            caller_warnings = detect_breaking_signature_changes(
+                staged,
+                originals,
+                created_files,
+                root=root,
+                display_names=display_names,
+            )
+        except Exception:
+            caller_warnings = []
+
     res_dict: dict[str, Any] = {
         "applied": len(edits),
         "files": written,
         "dry_run": dry_run,
         "verify": verify_res,
     }
+    if caller_warnings:
+        res_dict["caller_warnings"] = caller_warnings
     if rolled_back:
         res_dict["rolled_back"] = True
     return res_dict

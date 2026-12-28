@@ -977,6 +977,8 @@ def handle_mcp_request(
                         + (" [rolled back on verify fail]" if res.get("rolled_back") else "")
                         + f": {', '.join(res['files'])}"
                     ]
+                    for cw in res.get("caller_warnings") or []:
+                        lines.append(str(cw))
                     edit_rc = 0
                     verify_raw_b = 0
                     if res.get("verify"):

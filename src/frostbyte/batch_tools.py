@@ -909,5 +909,24 @@ def session_snapshot(
                 if not candidate:
                     candidate = cand_no_footer
 
+    # Optional reuse-first symbol map (only fills spare room inside max_bytes)
+    spare_bytes = max_bytes - len(candidate.encode("utf-8"))
+    if spare_bytes >= 260 and time.perf_counter() < deadline:
+        try:
+            from .ponytail_tools import build_reuse_symbol_map
+
+            rem_ms = max(40, int((deadline - time.perf_counter()) * 1000))
+            reuse_map = build_reuse_symbol_map(
+                root_path,
+                max_chars=min(1200, spare_bytes - 4),
+                timeout_ms=rem_ms,
+            )
+            if reuse_map:
+                cand_with_map = f"{candidate}\n{reuse_map}"
+                if len(cand_with_map.encode("utf-8")) <= max_bytes:
+                    candidate = cand_with_map
+        except Exception:
+            pass
+
     snapshot, _ = truncate_head_tail_utf8(candidate, max_bytes=max_bytes)
     return snapshot

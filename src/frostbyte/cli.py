@@ -131,6 +131,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--doc-drift", action="store_true", help="Also run deterministic doc-drift audit on current workspace")
     p_doctor.add_argument("--root", default=".", help="Workspace root for --doc-drift (default: current directory)")
 
+    p_debt = sub.add_parser("debt", help="Harvest shortcut: deferred-debt comments into a ledger")
+    p_debt.add_argument("--root", default=".", help="Workspace root to scan (default: current directory)")
+    p_debt.add_argument("--marker", default="shortcut", help="Comment marker word to harvest (default: shortcut)")
+    p_debt.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON debt ledger")
+
     p_plan_vote = sub.add_parser("plan-vote", help="Record pre-execution 3-party plan consensus vote")
     p_plan_vote.add_argument("--sid", required=True, help="Collab blackboard session key")
     p_plan_vote.add_argument("--vote", required=True, choices=["agree", "object"], help="Vote value")
@@ -1773,6 +1778,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             + "\n"
         )
+        return 0
+
+    if args.subcommand == "debt":
+        from .ponytail_tools import format_shortcut_debt_report, scan_shortcut_debt
+
+        report = scan_shortcut_debt(args.root, marker=args.marker)
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        else:
+            sys.stdout.write(format_shortcut_debt_report(report) + "\n")
         return 0
 
     if args.subcommand == "doctor":

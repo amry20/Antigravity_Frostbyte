@@ -3190,7 +3190,8 @@ def _build_session_tool_reminder(cfg: Config) -> str:
         "No tests/collection or full inventory unless needed (new session is not a re-audit; correctness takes priority). "
         f"Audit/Review: {discover}; >200L: fb_read_slices(skeleton/outline) or frostbyte read --outline; "
         "docs/MEMORY: fb_read_slices(query=...); search: fb_batch_search. "
-        "Edit/Verify: fb_read_slices(symbol, bundle=true), fb_impact, fb_apply_edits / frostbyte edit, fb_diagnose."
+        "Edit/Verify: fb_read_slices(symbol, bundle=true), fb_impact, fb_apply_edits / frostbyte edit, fb_diagnose. "
+        "Reuse existing helpers first; shortest complete diff (update callers/tests; never cut validation, error-handling, or security)."
     )
 
 
