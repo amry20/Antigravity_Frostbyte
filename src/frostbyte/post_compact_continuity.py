@@ -771,12 +771,11 @@ def build_post_compact_pin_id(
     """Build a session- and workspace-bound v3 pin key so identical summaries never leak across tabs."""
     req_sid = str(fb_sid or "").strip()
     req_tk = str(truth_key or "").strip()
-    if req_sid:
-        scope = f"sid:{req_sid}"
-    elif req_tk:
-        scope = f"tk:{req_tk}"
-    else:
-        scope = "anon"
+    if not cwd_norm or (not req_sid and (
+        not req_tk or req_tk in {"default", "anon"} or "msg0:" in req_tk
+    )):
+        return ""
+    scope = f"sid:{req_sid}" if req_sid else f"tk:{req_tk}"
     pin_seed = json.dumps(["workspace-pin-v3", cwd_norm, scope, orig_text], ensure_ascii=False)
     return "v3:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
 
@@ -1174,6 +1173,8 @@ class PostCompactContinuityStore:
             fb_sid=fb_sid,
             truth_key=truth_key,
         )
+        if not pin_id:
+            return False, 0, 0
         pins = self._reload_pins()
         pinned = pins.get(pin_id)
         if pinned:
@@ -1191,7 +1192,7 @@ class PostCompactContinuityStore:
             if cand in exact_set:
                 return True
             s = str(stored_sid or "").strip()
-            return (not req_sid) or (not s) or (s == req_sid)
+            return bool(req_sid and s == req_sid)
 
         # 1. Resolve freshest workspace-matched Epoch Memory (block cross-tab source_sid mismatch)
         rec: dict[str, Any] | None = None

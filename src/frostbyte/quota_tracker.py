@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .collab_blackboard import file_flock
 from .state_store import append_jsonl, atomic_write_json, read_json_dict, read_jsonl
 
 QUOTA_STATE_FILENAME = "quota_state.json"
@@ -1363,13 +1364,23 @@ def load_codex_quota_state(mitm_dir: Path) -> dict[str, Any]:
     return load_quota_state(mitm_dir, state_filename=CODEX_QUOTA_STATE_FILENAME)
 
 
+def _codex_quota_lock_path(mitm_dir: Path) -> Path:
+    return (mitm_dir / CODEX_QUOTA_STATE_FILENAME).with_suffix(".lock")
+
+
 def save_codex_quota_state(mitm_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
-    return save_quota_state(
-        mitm_dir,
-        state,
-        state_filename=CODEX_QUOTA_STATE_FILENAME,
-        history_filename=CODEX_QUOTA_HISTORY_FILENAME,
-    )
+    with file_flock(_codex_quota_lock_path(mitm_dir)):
+        current = load_codex_quota_state(mitm_dir)
+        current_at = _parse_rfc3339(current.get("updated_at"))
+        incoming_at = _parse_rfc3339(state.get("updated_at"))
+        if current_at is not None and incoming_at is not None and incoming_at < current_at:
+            return current
+        return save_quota_state(
+            mitm_dir,
+            state,
+            state_filename=CODEX_QUOTA_STATE_FILENAME,
+            history_filename=CODEX_QUOTA_HISTORY_FILENAME,
+        )
 
 
 def load_codex_quota_auth(mitm_dir: Path) -> dict[str, Any]:
@@ -1412,7 +1423,17 @@ def sync_codex_quota_from_byom(
     *,
     force_overwrite: bool = False,
 ) -> dict[str, Any] | None:
-    """Sync a normalized BYOM ChatGPT quota reading into codex_quota_state.json + codex_quota_history.jsonl."""
+    """Compare and persist a BYOM reading under the shared Codex writer lock."""
+    with file_flock(_codex_quota_lock_path(mitm_dir)):
+        return _sync_codex_quota_from_byom_locked(mitm_dir, byom_quota, force_overwrite=force_overwrite)
+
+
+def _sync_codex_quota_from_byom_locked(
+    mitm_dir: Path,
+    byom_quota: dict[str, Any] | None,
+    *,
+    force_overwrite: bool,
+) -> dict[str, Any] | None:
     if not isinstance(byom_quota, dict):
         return None
     primary = byom_quota.get("primary")

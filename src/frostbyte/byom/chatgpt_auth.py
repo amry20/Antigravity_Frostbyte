@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from frostbyte.collab_blackboard import file_flock
 from frostbyte.state_store import resolve_mitm_dir
 
 from .config import (
@@ -867,7 +868,7 @@ class ChatGPTAuthManager:
         return _refresh_window_countdowns(raw)
 
     def save_cached_quota(self, quota: dict[str, Any]) -> None:
-        with self._lock:
+        with file_flock(self.quota_cache_path.with_suffix(".lock")):
             existing = self.load_cached_quota()
             if isinstance(existing, dict):
                 ex_ts = float(existing.get("fetched_at") or 0)

@@ -11,7 +11,6 @@ from typing import Any
 from .headroom_transforms import (
     build_relevance_query,
     densify_json_arrays,
-    elide_dense_lines,
     extract_omitted_symbols,
     fold_repeated_blocks,
     format_omitted_symbols_note,
@@ -1312,15 +1311,9 @@ def condense(
             condensed=True,
         )
 
-    # Pre-pass deterministic compactors: dense-line elision, JSON bookkeeping + lossless
-    # csv-schema array densification, repeated-block folding, and aligned CLI tables.
+    # Dense elision requires an archive, which this generic condenser does not own.
     q_tokens = build_relevance_query(relevance_query) if relevance_query else set()
     pre_strategies: list[str] = []
-
-    dense_text, dense_cnt = elide_dense_lines(cleaned)
-    if dense_cnt > 0:
-        cleaned = dense_text
-        pre_strategies.append("dense_elide")
 
     stripped_head = cleaned.lstrip()
     is_json_like = bool(stripped_head and stripped_head[0] in "{[" and cleaned.rstrip()[-1:] in "}]")

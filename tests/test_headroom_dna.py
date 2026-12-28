@@ -305,3 +305,11 @@ def test_p1_03_sqz_dense_elision_requires_archive_source_id_or_passes_lossless(t
     hits = store.search("DENY_SYNTHETIC", source_id=sid)
     assert hits and any("DENY_SYNTHETIC" in h.snippet for h in hits)
 
+
+def test_generic_condenser_preserves_dense_output_within_budget():
+    from frostbyte.condenser import condense
+
+    raw = "const rules={" + "".join(f"f{i}:()=>{{return {i};}}," for i in range(90))
+    raw += '};const FINAL_DECISION="DENY_SYNTHETIC";'
+    assert condense(raw, max_bytes=4096).text == raw
+

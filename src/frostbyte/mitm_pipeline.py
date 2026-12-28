@@ -1032,6 +1032,8 @@ class MitmPipeline:
                 fb_sid=fb_sid,
                 truth_key=truth_key,
             )
+            if not pin_id:
+                return False
             self._reload_native_cp_pins()
             pinned = self._native_cp_pins.get(pin_id)
             if pinned:
@@ -3292,6 +3294,7 @@ class MitmPipeline:
             if session_pin_key
             else ""
         )
+        native_pc_has_identity = bool(fb_sid or session_pin_key.startswith("conv:"))
         if fb_sid and session_pin_key:
             prev_mapped = self._pin_to_fb_sid.get(session_pin_key)
             self._pin_to_fb_sid.pop(session_pin_key, None)
@@ -3395,30 +3398,32 @@ class MitmPipeline:
             rewritten_applied = False
             if self.frostshield_enabled:
                 cp_request_cwd = extract_request_workspace_cwd(wrapper, contents)
-                self._capture_native_checkpoint_epoch_memory(
-                    contents,
-                    fb_sid=fb_sid,
-                    truth_key=truth_key,
-                    request_cwd=cp_request_cwd,
-                    method=method,
-                    host=host,
-                    path=path,
-                )
+                if native_pc_has_identity:
+                    self._capture_native_checkpoint_epoch_memory(
+                        contents,
+                        fb_sid=fb_sid,
+                        truth_key=truth_key,
+                        request_cwd=cp_request_cwd,
+                        method=method,
+                        host=host,
+                        path=path,
+                    )
                 gt_block = ""
                 if self.frostshield_ground_truth:
                     if len(contents) > 1:
                         self.session_truth.observe_request(truth_key, contents[:-1])
                     gt_block = self.session_truth.render_anchor_block(truth_key)
-                self._capture_native_checkpoint_continuity(
-                    contents,
-                    fb_sid=fb_sid,
-                    truth_key=truth_key,
-                    request_cwd=cp_request_cwd,
-                    ground_truth_block=gt_block,
-                    method=method,
-                    host=host,
-                    path=path,
-                )
+                if native_pc_has_identity:
+                    self._capture_native_checkpoint_continuity(
+                        contents,
+                        fb_sid=fb_sid,
+                        truth_key=truth_key,
+                        request_cwd=cp_request_cwd,
+                        ground_truth_block=gt_block,
+                        method=method,
+                        host=host,
+                        path=path,
+                    )
                 fs_cp = slim_checkpoint_contents(
                     contents,
                     preslim_enabled=self.frostshield_checkpoint_preslim,
@@ -3614,7 +3619,7 @@ class MitmPipeline:
             if codex_meta is None and self.frostshield_enabled and self.frostshield_ground_truth and contents:
                 self.session_truth.observe_request(truth_key, contents)
             _contents_origin_hash = self._contents_origin_hash(contents) if contents else ""
-            if codex_meta is None and self.frostshield_enabled and contents:
+            if codex_meta is None and self.frostshield_enabled and contents and native_pc_has_identity:
                 if self._apply_native_compact_epoch_memory(
                     contents,
                     fb_sid=fb_sid,

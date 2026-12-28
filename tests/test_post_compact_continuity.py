@@ -920,3 +920,20 @@ def test_p2_01_capture_working_set_snapshot_includes_staged_only_diffs(tmp_path:
     assert "ACTIVE STAGED DIFFS (READY TO COMMIT):" in snap
     assert "+staged_feature = 'READY'" in snap
 
+
+def test_post_compact_rejects_anonymous_and_content_derived_identity(tmp_path):
+    from frostbyte.post_compact_continuity import PostCompactContinuityStore, build_post_compact_pin_id
+
+    pc = PostCompactContinuityStore(tmp_path)
+    summary = "# Resuming from a compaction\nIdentical summary in two tabs"
+    cwd = str(tmp_path)
+    for weak_key in ("", "default", "anon", "msg0:same", "byom:provider:model:msg0:same"):
+        assert not build_post_compact_pin_id(cwd_norm=cwd, orig_text=summary, truth_key=weak_key)
+        contents = [{"role": "user", "parts": [{"text": summary}]}]
+        # No ContextStore: a rejected request must not reach snapshot lookup.
+        assert pc.apply_post_compact_injection(
+            contents, store=None, fb_sid="", truth_key=weak_key, request_cwd=cwd,
+        ) == (False, 0, 0)
+        assert contents[0]["parts"][0]["text"] == summary
+    assert build_post_compact_pin_id(cwd_norm=cwd, orig_text=summary, fb_sid="tab-a").startswith("v3:")
+

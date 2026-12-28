@@ -1126,3 +1126,34 @@ def test_byom_chatgpt_quota_syncs_codex_state_history_and_refresh(tmp_path: Path
     assert len(load_codex_quota_history(tmp_path)) == hist_count_before
     assert load_codex_quota_history(tmp_path)[-1]["five_hour_rem"] == 70.0
 
+
+def test_codex_quota_concurrent_stale_write_waits_for_freshness_check(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+    from threading import Event
+
+    import pytest
+    from frostbyte.collab_blackboard import file_flock
+    from frostbyte.quota_tracker import load_codex_quota_state, sync_codex_quota_from_byom
+
+    def observation(ts, used):
+        return {
+            "source": "codex-headers", "plan_type": "plus", "fetched_at": ts,
+            "primary": {"used_percent": used, "limit_window_seconds": 18000, "reset_at": 1800000000},
+        }
+
+    started = Event()
+
+    def stale_writer():
+        started.set()
+        return sync_codex_quota_from_byom(tmp_path, observation(1790000000, 10), force_overwrite=True)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with file_flock(tmp_path / "codex_quota_state.lock"):
+            pending = executor.submit(stale_writer)
+            assert started.wait(5)
+            with pytest.raises(FutureTimeout):
+                pending.result(timeout=0.2)
+            assert sync_codex_quota_from_byom(tmp_path, observation(1790000010, 30)) is not None
+        assert pending.result(timeout=5) is None
+    assert load_codex_quota_state(tmp_path)["five_hour"]["used_pct"] == 30.0
+

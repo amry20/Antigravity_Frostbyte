@@ -332,6 +332,7 @@ class BYOMRequestOptimizer:
             pin_key = extract_session_pin_key(wrapper, contents) or ""
             fb_sid = pin_key[5:].strip() if pin_key.startswith("conv:") else ""
             truth_key = fb_sid or session_key or "default"
+            pc_has_identity = bool(fb_sid or identity.startswith(("conv:", "sid:")))
             pc_enabled = bool(cfg.get("post_compact_continuity_enabled", True))
             pc_max_chars = max(
                 0,
@@ -351,17 +352,18 @@ class BYOMRequestOptimizer:
                             if len(contents) > 1:
                                 self.session_truth.observe_request(truth_key, contents[:-1])
                             gt_block = self.session_truth.render_anchor_block(truth_key)
-                        self.post_compact.capture_checkpoint(
-                            contents,
-                            store=self._get_context_store(),
-                            fb_sid=fb_sid,
-                            truth_key=truth_key,
-                            request_cwd=raw_request_cwd,
-                            ground_truth_block=gt_block,
-                            enabled=pc_enabled,
-                            max_chars=pc_max_chars,
-                            max_turns=pc_tail_turns,
-                        )
+                        if pc_has_identity:
+                            self.post_compact.capture_checkpoint(
+                                contents,
+                                store=self._get_context_store(),
+                                fb_sid=fb_sid,
+                                truth_key=truth_key,
+                                request_cwd=raw_request_cwd,
+                                ground_truth_block=gt_block,
+                                enabled=pc_enabled,
+                                max_chars=pc_max_chars,
+                                max_turns=pc_tail_turns,
+                            )
                         fs_cp = slim_checkpoint_contents(
                             contents,
                             preslim_enabled=bool(cfg.get("frostshield_checkpoint_preslim", True)),
@@ -539,7 +541,7 @@ class BYOMRequestOptimizer:
 
             # 3c. Post-compact Continuity Bundle + Epoch Memory injection (parity with native Gemini)
             try:
-                if bool(cfg.get("frostshield_enabled", True)):
+                if pc_has_identity and bool(cfg.get("frostshield_enabled", True)):
                     if bool(cfg.get("frostshield_ground_truth", True)):
                         self.session_truth.observe_request(truth_key, contents)
                     if contents and is_native_compaction_summary_msg(contents[0]):
