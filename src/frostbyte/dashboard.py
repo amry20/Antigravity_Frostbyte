@@ -243,11 +243,16 @@ def _detect_provider(host: str = "", path: str = "", model: str = "") -> str:
     h = (host or "").lower()
     p = (path or "").lower()
     m = (model or "").lower().removeprefix("models/")
+    m_leaf = m.rsplit("/", 1)[-1]
     if (
         "chatgpt.com" in h
         or "openai.com" in h
+        or h.startswith(("byom:chatgpt", "byom:openai", "byom:codex"))
         or "/codex/" in p
-        or m.startswith(("gpt-", "o1", "o3", "o4", "codex"))
+        or "/models/chatgpt/" in p
+        or "/models/openai/" in p
+        or m.startswith(("byom/chatgpt/", "byom/openai/", "byom/codex/"))
+        or m_leaf.startswith(("gpt-", "o1", "o3", "o4", "codex"))
     ):
         return "codex"
     return "gemini"
@@ -446,7 +451,11 @@ def _collect_mitm_ledger_agg(ledger_path: Path) -> dict[str, Any]:
 
     for idx in range(start_idx, total_len):
         ev = events[idx]
-        prov = _detect_provider(str(ev.get("host", "")), str(ev.get("path", "")))
+        prov = _detect_provider(
+            str(ev.get("host", "")),
+            str(ev.get("path", "")),
+            str(ev.get("model", "")),
+        )
         b = by_prov[prov]
         rc = int(ev.get("raw_chars", 0))
         oc = int(ev.get("out_chars", 0))

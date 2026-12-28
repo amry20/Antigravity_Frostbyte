@@ -1679,6 +1679,114 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(main_ide["cache_ratio"], 0.9)
             self.assertEqual(office["telemetry"]["cache_ratio"], 0.9)
 
+    def test_byom_chatgpt_classified_as_codex_and_stripped_badge_present(self) -> None:
+        from frostbyte.dashboard import _detect_provider
+
+        self.assertEqual(
+            _detect_provider(
+                "byom:chatgpt",
+                "/v1beta/models/chatgpt/gpt-6.2-sol",
+                "byom/chatgpt/gpt-6.2-sol",
+            ),
+            "codex",
+        )
+        self.assertEqual(_detect_provider(model="byom/chatgpt/gpt-6.2-sol"), "codex")
+        self.assertEqual(_detect_provider(model="byom/openai/o3-mini"), "codex")
+        self.assertEqual(
+            _detect_provider(
+                "daily-cloudcode-pa.googleapis.com",
+                "/v1internal:streamGenerateContent",
+                "gemini-4-neon-high",
+            ),
+            "gemini",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp)
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            ledger_rows = [
+                {
+                    "ts": "2026-12-28T18:41:02Z",
+                    "host": "byom:chatgpt",
+                    "path": "/v1beta/models/chatgpt/gpt-6.2-sol",
+                    "model": "byom/chatgpt/gpt-6.2-sol",
+                    "messages": 135,
+                    "stage": "tail_only",
+                    "tail_rewritten": True,
+                    "tail_raw_chars": 482,
+                    "tail_out_chars": 427,
+                    "raw_chars": 482,
+                    "out_chars": 427,
+                    "thoughts_dropped_chars": 55,
+                    "stripped_chars": 49563,
+                },
+                {
+                    "ts": "2026-12-28T18:41:07Z",
+                    "host": "byom:chatgpt",
+                    "path": "/v1beta/models/chatgpt/gpt-6.2-sol",
+                    "model": "byom/chatgpt/gpt-6.2-sol",
+                    "messages": 137,
+                    "stage": "rewritten",
+                    "raw_chars": 569685,
+                    "out_chars": 501027,
+                    "stripped_chars": 49563,
+                },
+                {
+                    "ts": "2026-12-28T18:42:37Z",
+                    "host": "daily-cloudcode-pa.googleapis.com",
+                    "path": "/v1internal:streamGenerateContent",
+                    "model": "gemini-4-neon-high",
+                    "messages": 21,
+                    "stage": "rewritten",
+                },
+            ]
+            usage_rows = [
+                {
+                    "ts": "2026-12-28T18:41:02Z",
+                    "host": "byom:chatgpt",
+                    "path": "/v1beta/models/chatgpt/gpt-6.2-sol",
+                    "model": "byom/chatgpt/gpt-6.2-sol",
+                    "status_code": 200,
+                    "prompt_tokens": 135313,
+                    "cached_tokens": 134515,
+                    "output_tokens": 96,
+                },
+                {
+                    "ts": "2026-12-28T18:42:37Z",
+                    "host": "daily-cloudcode-pa.googleapis.com",
+                    "path": "/v1internal:streamGenerateContent",
+                    "model": "gemini-4-neon",
+                    "status_code": 200,
+                    "prompt_tokens": 46457,
+                    "cached_tokens": 44330,
+                    "output_tokens": 141,
+                },
+            ]
+            (mitm_dir / "ledger.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in ledger_rows) + "\n", encoding="utf-8"
+            )
+            (mitm_dir / "usage.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in usage_rows) + "\n", encoding="utf-8"
+            )
+            m = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            by_ts = {r["ts"]: r["provider"] for r in m["mitm"]["recent"]}
+            self.assertEqual(by_ts["2026-12-28T18:41:02Z"], "codex")
+            self.assertEqual(by_ts["2026-12-28T18:41:07Z"], "codex")
+            self.assertEqual(by_ts["2026-12-28T18:42:37Z"], "gemini")
+            self.assertEqual(m["mitm"]["by_provider"]["codex"]["requests"], 2)
+            self.assertEqual(m["mitm"]["by_provider"]["gemini"]["requests"], 1)
+            self.assertEqual(m["mitm"]["by_provider"]["codex"]["turns"], 1)
+            self.assertEqual(m["mitm"]["by_provider"]["gemini"]["turns"], 1)
+            u_by_ts = {r["ts"]: r["provider"] for r in m["mitm"]["output_usage"]["recent"]}
+            self.assertEqual(u_by_ts["2026-12-28T18:41:02Z"], "codex")
+            self.assertEqual(u_by_ts["2026-12-28T18:42:37Z"], "gemini")
+
+        html = (Path(__file__).resolve().parents[1] / "src/frostbyte/static/dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("stage === 'byom_stripped' || strippedSaved > 0", html)
+        self.assertIn("prompt stripped", html)
+
 
 if __name__ == "__main__":
     unittest.main()

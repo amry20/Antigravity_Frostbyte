@@ -5768,6 +5768,8 @@ function render(d) {
     const boundary = (r.compacted && r.compact_boundary) ? r.compact_boundary : (r.boundary || 0);
     const thoughtSaved = Number(r.thoughts_dropped_chars || 0);
     const prefixSaved = Number(r.prefix_saved_chars || 0);
+    const strippedSaved = Number(r.stripped_chars || 0);
+    const stage = String(r.stage || '');
     const hasTailFlow = Boolean(r.tail_rewritten && (r.tail_raw_chars || r.tail_out_chars));
 
     let badge = '<span class="pill">pass-through</span>';
@@ -5782,6 +5784,10 @@ function render(d) {
       badge = '<span class="pill blue">frozen hit</span>';
     } else if (hasTailFlow || thoughtSaved > 0) {
       badge = '<span class="pill green">tail shaped</span>';
+    } else if (stage === 'byom_stripped' || strippedSaved > 0) {
+      badge = '<span class="pill blue">prompt stripped</span>';
+    } else if (stage === 'rewritten' && (Number(r.raw_chars || 0) > Number(r.out_chars || 0))) {
+      badge = '<span class="pill blue">rewritten</span>';
     }
 
     let chars = '<span class="muted">no rewrite</span>';
