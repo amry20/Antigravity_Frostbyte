@@ -516,6 +516,7 @@ def _append_byom_usage(
     subagent_mode: str = "",
     account_id: str = "",
     service_tier: str = "",
+    wire_telemetry: dict[str, Any] | None = None,
 ) -> None:
     try:
         mitm_dir.mkdir(parents=True, exist_ok=True)
@@ -611,6 +612,16 @@ def _append_byom_usage(
             rec["root_class"] = root_class
         if fallback_chain:
             rec["fallback_chain"] = fallback_chain
+        if wire_telemetry:
+            for _wk in (
+                "wire_prefix_hash",
+                "wire_static_hash",
+                "wire_root_msg_hash",
+                "wire_reasoning_effort",
+                "wire_reasoning_summary",
+            ):
+                if _wk in wire_telemetry and wire_telemetry[_wk] is not None and wire_telemetry[_wk] != "":
+                    rec[_wk] = wire_telemetry[_wk]
         if error:
             rec["error"] = error[:400]
         with (mitm_dir / "usage.jsonl").open("a", encoding="utf-8") as fh:
@@ -946,6 +957,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                     opt = None
                     headers_sent = False
                     last_payload_bytes = b""
+                    last_wire_telemetry: dict[str, Any] = {}
                     final_usage: dict[str, Any] = {}
                     attempt_id = ""
                     active_account_id = ""
@@ -958,7 +970,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             f"{target.provider.base_url}|{target.ref}|{replay_scope}"
                         )
                         def _open_upstream(*, force_refresh: bool = False, exclude_accounts: set[str] | None = None):
-                            nonlocal last_payload_bytes, attempt_id, active_account_id
+                            nonlocal last_payload_bytes, last_wire_telemetry, attempt_id, active_account_id
                             req_meta: dict[str, str] = {}
                             url, headers, payload_bytes = _build_upstream_request(
                                 target,
@@ -976,6 +988,14 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             if req_meta.get("account_id"):
                                 active_account_id = req_meta["account_id"]
                             last_payload_bytes = payload_bytes
+                            try:
+                                from ..dna_telemetry import observe_byom_wire_payload
+
+                                last_wire_telemetry = observe_byom_wire_payload(
+                                    payload_bytes, dialect=target.provider.dialect
+                                )
+                            except Exception:
+                                last_wire_telemetry = {}
                             if opt.messages >= 4 and opt.wire_bytes > 10000 and len(payload_bytes) < opt.wire_bytes * 0.45:
                                 try:
                                     c_list = opt.request.get("contents") or []
@@ -1145,6 +1165,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                     subagent_mode=subagent_mode,
                                     account_id=active_account_id,
                                     service_tier=req_tier,
+                                    wire_telemetry=last_wire_telemetry,
                                 )
                                 return
                             else:
@@ -1200,6 +1221,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                     subagent_mode=subagent_mode,
                                     account_id=active_account_id,
                                     service_tier=req_tier,
+                                    wire_telemetry=last_wire_telemetry,
                                 )
                                 self._send_json(200, gem_resp)
                                 return

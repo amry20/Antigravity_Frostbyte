@@ -4170,6 +4170,30 @@ class MitmPipeline:
                     path,
                     f"COLD-PREFIX-RECOMPACT matured={_cs.get('matured_reads', 0)} folded={_cs.get('folded_outputs', 0)} saved={_cs.get('chars_saved', 0)}c",
                 )
+                try:
+                    _cs_saved = int(_cs.get("chars_saved") or 0)
+                    _cs_raw = int(_cs.get("raw_chars") or _cs_saved)
+                    self._get_context_store().record_dna_metric(
+                        "cold_prefix_recompact",
+                        "applied",
+                        raw_chars=_cs_raw,
+                        out_chars=max(0, _cs_raw - _cs_saved),
+                    )
+                except Exception:
+                    pass
+            elif (
+                self.compaction_on_expiry_enabled
+                and idle_seconds is not None
+                and idle_seconds >= self.idle_compact_ttl_sec
+            ):
+                try:
+                    self._get_context_store().record_dna_metric(
+                        "cold_prefix_recompact",
+                        "skipped",
+                        reason="ineligible_or_no_gain",
+                    )
+                except Exception:
+                    pass
             if int(result.get("volatile_prefix_count") or 0) > 0:
                 self._debug_req(
                     method,
@@ -4684,6 +4708,15 @@ class MitmPipeline:
             if outcome.rewritten_text is not None
             else req_bytes
         )
+        wire_telemetry: dict[str, Any] = {}
+        try:
+            from .dna_telemetry import observe_gemini_wire_payload
+
+            wire_telemetry = observe_gemini_wire_payload(
+                outcome.rewritten_text if outcome.rewritten_text is not None else body
+            )
+        except Exception:
+            wire_telemetry = {}
 
         rewrite_ms = round((time.monotonic() - req_start_mono) * 1000.0, 2)
         outcome.metadata["frostbyte_req"] = {
@@ -4748,6 +4781,11 @@ class MitmPipeline:
             "auth_hash": auth_hash,
             "hdr_hash": hdr_hash,
             "wire_rewritten": wire_rewritten,
+            "wire_prefix_hash": wire_telemetry.get("wire_prefix_hash", ""),
+            "wire_static_hash": wire_telemetry.get("wire_static_hash", ""),
+            "wire_root_msg_hash": wire_telemetry.get("wire_root_msg_hash", ""),
+            "wire_reasoning_effort": wire_telemetry.get("wire_reasoning_effort"),
+            "wire_thinking_config": wire_telemetry.get("wire_thinking_config"),
             **context_parts,
             **cache_events,
             "start_mono": time.monotonic(),
@@ -5403,8 +5441,10 @@ class MitmPipeline:
                 **({"headers_changed": True} if headers_changed_drop else {}),
             } if cache_drop_reason else {}),
             **{k: req_meta.get(k) for k in (
-                "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
+                "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch",
+                "wire_prefix_hash", "wire_static_hash", "wire_root_msg_hash", "wire_reasoning_effort",
             )},
+            **({"wire_thinking_config": req_meta["wire_thinking_config"]} if req_meta.get("wire_thinking_config") else {}),
             "prompt_tokens": usage["prompt_tokens"],
             "cached_tokens": usage["cached_tokens"],
             "candidates_tokens": usage["candidates_tokens"],
@@ -5541,8 +5581,10 @@ class MitmPipeline:
             "context_config_hash": req_meta["context_config_hash"],
             "cache_drop_reason": drop_tag,
             **{k: req_meta.get(k) for k in (
-                "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
+                "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch",
+                "wire_prefix_hash", "wire_static_hash", "wire_root_msg_hash", "wire_reasoning_effort",
             )},
+            **({"wire_thinking_config": req_meta["wire_thinking_config"]} if req_meta.get("wire_thinking_config") else {}),
             "prompt_tokens": usage["prompt_tokens"],
             "cached_tokens": usage["cached_tokens"],
             "candidates_tokens": usage["candidates_tokens"],

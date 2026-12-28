@@ -397,6 +397,21 @@ class ContextStore:
                 CREATE INDEX IF NOT EXISTS idx_regret_kind_ts ON regret_events(kind, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_regret_hash_ts ON regret_events(content_hash, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_regret_sid_ts ON regret_events(source_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS dna_metrics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dna_name TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    raw_chars INTEGER NOT NULL DEFAULT 0,
+                    out_chars INTEGER NOT NULL DEFAULT 0,
+                    saved_chars INTEGER NOT NULL DEFAULT 0,
+                    source_id INTEGER,
+                    recoverable INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_dna_metrics_name_ts ON dna_metrics(dna_name, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_dna_metrics_sid ON dna_metrics(source_id);
                 """
             )
             # Idempotent migration for sources.session_id
@@ -1196,7 +1211,22 @@ class ContextStore:
         )
         rendered = "\n".join(parts)
         out_bytes = len(rendered.encode("utf-8", errors="replace"))
+        _dna_name = (
+            "presend_bm25"
+            if str(label or "").startswith("presend:")
+            else ("post_tool_bm25" if str(label or "").startswith("post_tool:") else "bm25_chunks")
+        )
         if not meets_net_win_gate(raw_bytes, out_bytes):
+            try:
+                self.record_dna_metric(
+                    _dna_name,
+                    "skipped",
+                    raw_chars=len(raw_text),
+                    out_chars=len(raw_text),
+                    reason="net_win_gate",
+                )
+            except Exception:
+                pass
             return None
         try:
             self.record_regret(
@@ -1208,6 +1238,14 @@ class ContextStore:
                 raw_bytes=raw_bytes,
                 out_bytes=out_bytes,
                 session_id=session_id or "",
+            )
+            self.record_dna_metric(
+                _dna_name,
+                "applied",
+                raw_chars=len(raw_text),
+                out_chars=len(rendered),
+                source_id=sid,
+                recoverable=True,
             )
         except Exception:
             pass
@@ -1316,20 +1354,149 @@ class ContextStore:
             label = str(row["label"] or "")
             raw_b = int(row["raw_bytes"] or 0)
             # Only treat expansions of condensed/guarded outputs (not user-fetched docs/indexes) as regret
-            is_condensed_src = label.startswith(("post_tool:", "presend:", "turn-read-budget:", "mitm_externalize:"))
-            if not is_condensed_src:
+            is_condensed_src = label.startswith(("post_tool:", "presend:", "turn-read-budget:", "mitm_externalize:", "sqz-dense:"))
+            dna_row = conn.execute(
+                "SELECT dna_name FROM dna_metrics WHERE outcome = 'applied' AND source_id = ? ORDER BY id DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if not is_condensed_src and dna_row is None:
                 c_row = conn.execute(
                     "SELECT id FROM regret_events WHERE kind = 'condense' AND source_id = ? LIMIT 1",
                     (sid,),
                 ).fetchone()
                 if c_row is None:
                     return False
+            now_ts = time.time()
             conn.execute(
                 "INSERT INTO regret_events (session_id, kind, tool_name, strategy, content_hash, source_id, raw_bytes, out_bytes, created_at) "
                 "VALUES (?, 'ref_expand', ?, ?, '', ?, ?, 0, ?)",
-                (str(session_id or "")[:120], label[:120], str(via or "")[:80], sid, raw_b, time.time()),
+                (str(session_id or "")[:120], label[:120], str(via or "")[:80], sid, raw_b, now_ts),
             )
+            corr_dna = str(dna_row["dna_name"]) if dna_row is not None else ""
+            if not corr_dna:
+                from .dna_telemetry import infer_dna_name_from_label
+
+                corr_dna = infer_dna_name_from_label(label)
+            if corr_dna:
+                conn.execute(
+                    "INSERT INTO dna_metrics (dna_name, outcome, raw_chars, out_chars, saved_chars, source_id, recoverable, reason, created_at) "
+                    "VALUES (?, 'reread', ?, 0, 0, ?, 1, ?, ?)",
+                    (corr_dna[:80], raw_b, sid, str(via or "")[:80], now_ts),
+                )
             return True
+
+    def record_dna_metric(
+        self,
+        dna_name: str,
+        outcome: str,
+        *,
+        raw_chars: int = 0,
+        out_chars: int = 0,
+        source_id: int | None = None,
+        recoverable: bool = False,
+        reason: str = "",
+    ) -> int:
+        """Record a per-DNA telemetry counter row ('applied', 'skipped', or 'reread')."""
+        eff_name = str(dna_name or "").strip()[:80]
+        eff_outcome = str(outcome or "").strip().lower()
+        if not eff_name or eff_outcome not in {"applied", "skipped", "reread"}:
+            return 0
+        raw_c = max(0, int(raw_chars))
+        out_c = max(0, int(out_chars))
+        saved_c = max(0, raw_c - out_c) if eff_outcome == "applied" else 0
+        sid_val = int(source_id) if isinstance(source_id, int) and source_id > 0 else None
+        rec_flag = 1 if (recoverable or sid_val is not None) else 0
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO dna_metrics "
+                "(dna_name, outcome, raw_chars, out_chars, saved_chars, source_id, recoverable, reason, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (eff_name, eff_outcome, raw_c, out_c, saved_c, sid_val, rec_flag, str(reason or "")[:80], time.time()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def dna_roi_summary(self, *, days: int = 7) -> dict[str, Any]:
+        """Aggregate per-DNA ROI counters: eligible, applied, skipped, net_saved_chars, and correlated rereads."""
+        if not self.db_path.exists():
+            return {
+                "window_days": int(days),
+                "by_dna": {},
+                "totals": {
+                    "eligible": 0,
+                    "applied": 0,
+                    "skipped": 0,
+                    "net_saved_chars": 0,
+                    "recoverable_applied": 0,
+                    "rereads": 0,
+                    "reread_raw_chars": 0,
+                },
+            }
+        cutoff = time.time() - max(1, int(days)) * 86400.0
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT dna_name, outcome, COUNT(*) AS cnt, "
+                "COALESCE(SUM(raw_chars), 0) AS raw_c, "
+                "COALESCE(SUM(out_chars), 0) AS out_c, "
+                "COALESCE(SUM(saved_chars), 0) AS saved_c, "
+                "COALESCE(SUM(CASE WHEN recoverable = 1 THEN 1 ELSE 0 END), 0) AS rec_cnt "
+                "FROM dna_metrics WHERE created_at >= ? "
+                "GROUP BY dna_name, outcome",
+                (cutoff,),
+            ).fetchall()
+        by_dna: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            name = str(r["dna_name"])
+            outc = str(r["outcome"])
+            entry = by_dna.setdefault(name, {
+                "eligible": 0,
+                "applied": 0,
+                "skipped": 0,
+                "apply_rate_pct": 0.0,
+                "raw_chars": 0,
+                "out_chars": 0,
+                "net_saved_chars": 0,
+                "recoverable_applied": 0,
+                "rereads": 0,
+                "reread_rate_pct": 0.0,
+                "reread_raw_chars": 0,
+            })
+            cnt = int(r["cnt"] or 0)
+            if outc == "applied":
+                entry["applied"] += cnt
+                entry["raw_chars"] += int(r["raw_c"] or 0)
+                entry["out_chars"] += int(r["out_c"] or 0)
+                entry["net_saved_chars"] += int(r["saved_c"] or 0)
+                entry["recoverable_applied"] += int(r["rec_cnt"] or 0)
+            elif outc == "skipped":
+                entry["skipped"] += cnt
+            elif outc == "reread":
+                entry["rereads"] += cnt
+                entry["reread_raw_chars"] += int(r["raw_c"] or 0)
+        tot = {
+            "eligible": 0,
+            "applied": 0,
+            "skipped": 0,
+            "net_saved_chars": 0,
+            "recoverable_applied": 0,
+            "rereads": 0,
+            "reread_raw_chars": 0,
+        }
+        for _name, e in by_dna.items():
+            e["eligible"] = e["applied"] + e["skipped"]
+            e["apply_rate_pct"] = round((e["applied"] / e["eligible"]) * 100.0, 1) if e["eligible"] > 0 else 0.0
+            e["reread_rate_pct"] = (
+                round((e["rereads"] / e["recoverable_applied"]) * 100.0, 1)
+                if e["recoverable_applied"] > 0
+                else 0.0
+            )
+            tot["eligible"] += e["eligible"]
+            tot["applied"] += e["applied"]
+            tot["skipped"] += e["skipped"]
+            tot["net_saved_chars"] += e["net_saved_chars"]
+            tot["recoverable_applied"] += e["recoverable_applied"]
+            tot["rereads"] += e["rereads"]
+            tot["reread_raw_chars"] += e["reread_raw_chars"]
+        return {"window_days": int(days), "by_dna": by_dna, "totals": tot}
 
     def regret_summary(self, *, days: int = 7) -> dict[str, Any]:
         """Summarize compression regret signals (ref expands + quick re-runs) over the last ``days``."""
@@ -1742,6 +1909,7 @@ class ContextStore:
                 "est_tokens_avoided": 0,
                 "cost_savings": estimate_cached_cost_savings(0),
                 "regret": self.regret_summary(),
+                "dna_roi": self.dna_roi_summary(),
                 "db_bytes": 0,
             }
         with self._connect() as conn:
@@ -1764,6 +1932,7 @@ class ContextStore:
                 "est_tokens_avoided": est_toks,
                 "cost_savings": estimate_cached_cost_savings(est_toks),
                 "regret": self.regret_summary(),
+                "dna_roi": self.dna_roi_summary(),
                 "db_bytes": self.db_path.stat().st_size if self.db_path.exists() else 0,
             }
 

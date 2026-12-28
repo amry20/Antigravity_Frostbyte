@@ -109,6 +109,37 @@ def _extract_response_plain_text(resp: Any) -> str:
     return ""
 
 
+def _record_dna_metric_safe(
+    context_store: Any,
+    dna_name: str,
+    outcome: str,
+    *,
+    raw_chars: int = 0,
+    out_chars: int = 0,
+    source_id: int | None = None,
+    recoverable: bool = False,
+    reason: str = "",
+) -> None:
+    """Fail-safe helper to record per-DNA ROI telemetry without ever breaking rewrites."""
+    if context_store is None:
+        return
+    rec_fn = getattr(context_store, "record_dna_metric", None)
+    if not callable(rec_fn):
+        return
+    try:
+        rec_fn(
+            dna_name,
+            outcome,
+            raw_chars=raw_chars,
+            out_chars=out_chars,
+            source_id=source_id,
+            recoverable=recoverable,
+            reason=reason,
+        )
+    except Exception:
+        pass
+
+
 def _sqz_compact_response_part(
     part: dict[str, Any],
     *,
@@ -154,12 +185,14 @@ def _sqz_compact_response_part(
     cur = txt
     any_changed = False
     archived_source_id: int | None = None
+    pending_metrics: list[dict[str, Any]] = []
 
     # Lossy dense-line elision is ONLY permitted when the raw payload is archived
     # into ContextStore with a valid recovery source_id (fail-safe lossless otherwise).
     if context_store is not None:
         dense_out, dense_cnt = elide_dense_lines(cur)
         if dense_cnt > 0:
+            before_len = len(cur)
             try:
                 idx_res = context_store.index_text(
                     label=f"sqz-dense:{tool_name or fr.get('name') or 'tool'}",
@@ -179,30 +212,136 @@ def _sqz_compact_response_part(
                     cur = candidate
                     any_changed = True
                     archived_source_id = sid
+                    pending_metrics.append({
+                        "dna_name": "sqz_dense_elision",
+                        "outcome": "applied",
+                        "raw_chars": before_len,
+                        "out_chars": len(candidate),
+                        "source_id": sid,
+                        "recoverable": True,
+                    })
+                else:
+                    pending_metrics.append({
+                        "dna_name": "sqz_dense_elision",
+                        "outcome": "skipped",
+                        "raw_chars": before_len,
+                        "out_chars": before_len,
+                        "reason": "net_win_gate",
+                    })
+            else:
+                pending_metrics.append({
+                    "dna_name": "sqz_dense_elision",
+                    "outcome": "skipped",
+                    "raw_chars": before_len,
+                    "out_chars": before_len,
+                    "reason": "archive_failed",
+                })
 
     cur_s = cur.strip()
     is_json_like = bool(cur_s and cur_s[0] in "{[" and cur_s[-1] in "}]")
 
     if is_json_like:
+        b_len = len(cur)
         json_out, json_ok = compact_json_bookkeeping(cur)
         if json_ok:
             cur = json_out
             any_changed = True
+            pending_metrics.append({
+                "dna_name": "sqz_json_compact",
+                "outcome": "applied",
+                "raw_chars": b_len,
+                "out_chars": len(json_out),
+            })
+        else:
+            pending_metrics.append({
+                "dna_name": "sqz_json_compact",
+                "outcome": "skipped",
+                "raw_chars": b_len,
+                "out_chars": b_len,
+                "reason": "no_match",
+            })
+        b_len = len(cur)
         csv_out, csv_ok, _ = densify_json_arrays(cur, allow_lossy=False, query_tokens=query_tokens)
         if csv_ok:
             cur = csv_out
             any_changed = True
+            pending_metrics.append({
+                "dna_name": "headroom_csv_array",
+                "outcome": "applied",
+                "raw_chars": b_len,
+                "out_chars": len(csv_out),
+            })
+        else:
+            pending_metrics.append({
+                "dna_name": "headroom_csv_array",
+                "outcome": "skipped",
+                "raw_chars": b_len,
+                "out_chars": b_len,
+                "reason": "no_match",
+            })
     else:
+        b_len = len(cur)
         fold_out, fold_ok = fold_repeated_blocks(cur)
         if fold_ok:
             cur = fold_out
             any_changed = True
+            pending_metrics.append({
+                "dna_name": "headroom_log_fold",
+                "outcome": "applied",
+                "raw_chars": b_len,
+                "out_chars": len(fold_out),
+            })
+        else:
+            pending_metrics.append({
+                "dna_name": "headroom_log_fold",
+                "outcome": "skipped",
+                "raw_chars": b_len,
+                "out_chars": b_len,
+                "reason": "no_match",
+            })
+        b_len = len(cur)
         tbl_out, tbl_ok = compact_aligned_table(cur)
         if tbl_ok:
             cur = tbl_out
             any_changed = True
+            pending_metrics.append({
+                "dna_name": "sqz_aligned_table",
+                "outcome": "applied",
+                "raw_chars": b_len,
+                "out_chars": len(tbl_out),
+            })
+        else:
+            pending_metrics.append({
+                "dna_name": "sqz_aligned_table",
+                "outcome": "skipped",
+                "raw_chars": b_len,
+                "out_chars": b_len,
+                "reason": "no_match",
+            })
 
-    if not any_changed or not meets_net_win_gate(len(txt.encode("utf-8")), len(cur.encode("utf-8"))):
+    passed_gate = bool(any_changed and meets_net_win_gate(len(txt.encode("utf-8")), len(cur.encode("utf-8"))))
+    for pm in pending_metrics:
+        if not passed_gate and pm["outcome"] == "applied":
+            _record_dna_metric_safe(
+                context_store,
+                pm["dna_name"],
+                "skipped",
+                raw_chars=pm["raw_chars"],
+                out_chars=pm["raw_chars"],
+                reason="net_win_gate",
+            )
+        else:
+            _record_dna_metric_safe(
+                context_store,
+                pm["dna_name"],
+                pm["outcome"],
+                raw_chars=pm["raw_chars"],
+                out_chars=pm["out_chars"],
+                source_id=pm.get("source_id"),
+                recoverable=bool(pm.get("recoverable")),
+                reason=str(pm.get("reason") or ""),
+            )
+    if not passed_gate:
         return None
     if field_key is None:
         new_resp: Any = cur
@@ -1266,7 +1405,22 @@ class PrefixRewriter:
                                         new_parts[part_idx] = new_part
                                         raw_chars += len(raw_rendered)
                                         out_chars += out_len
+                                        _record_dna_metric_safe(
+                                            self.context_store,
+                                            "reread_diff",
+                                            "applied",
+                                            raw_chars=len(raw_rendered),
+                                            out_chars=out_len,
+                                        )
                                         continue
+                                    _record_dna_metric_safe(
+                                        self.context_store,
+                                        "reread_diff",
+                                        "skipped",
+                                        raw_chars=len(raw_rendered),
+                                        out_chars=len(raw_rendered),
+                                        reason="min_savings_gate",
+                                    )
                             dedup_state.record(norm_path, rng, slice_items, sha16, eff_fr_name, resp, resp_rendered, idx)
                         continue
 
@@ -1330,7 +1484,22 @@ class PrefixRewriter:
                                     new_parts[part_idx] = _g_new_part
                                     raw_chars += _g_raw_len
                                     out_chars += _g_out_len
+                                    _record_dna_metric_safe(
+                                        self.context_store,
+                                        "generic_dedup",
+                                        "applied",
+                                        raw_chars=_g_raw_len,
+                                        out_chars=_g_out_len,
+                                    )
                                     continue
+                                _record_dna_metric_safe(
+                                    self.context_store,
+                                    "generic_dedup",
+                                    "skipped",
+                                    raw_chars=_g_raw_len,
+                                    out_chars=_g_raw_len,
+                                    reason="net_win_gate",
+                                )
                             dedup_state.record_generic(fr_name, _g_sha16, idx)
                 is_curated_cmd = False
                 cmd_text = ""
@@ -1890,7 +2059,22 @@ class PrefixRewriter:
                                         raw_chars += len(raw_rendered)
                                         out_chars += out_len
                                         mutated_now = True
+                                        _record_dna_metric_safe(
+                                            self.context_store,
+                                            "reread_diff",
+                                            "applied",
+                                            raw_chars=len(raw_rendered),
+                                            out_chars=out_len,
+                                        )
                                         continue
+                                    _record_dna_metric_safe(
+                                        self.context_store,
+                                        "reread_diff",
+                                        "skipped",
+                                        raw_chars=len(raw_rendered),
+                                        out_chars=len(raw_rendered),
+                                        reason="min_savings_gate",
+                                    )
                             dedup_state.record(norm_path, rng, slice_items, sha16, eff_fr_name, resp, resp_rendered, cur_pos)
                         continue
 
@@ -1958,7 +2142,22 @@ class PrefixRewriter:
                                     raw_chars += _g_raw_len
                                     out_chars += _g_out_len
                                     mutated_now = True
+                                    _record_dna_metric_safe(
+                                        self.context_store,
+                                        "generic_dedup",
+                                        "applied",
+                                        raw_chars=_g_raw_len,
+                                        out_chars=_g_out_len,
+                                    )
                                     continue
+                                _record_dna_metric_safe(
+                                    self.context_store,
+                                    "generic_dedup",
+                                    "skipped",
+                                    raw_chars=_g_raw_len,
+                                    out_chars=_g_raw_len,
+                                    reason="net_win_gate",
+                                )
                             dedup_state.record_generic(fr_name, _g_sha16, _g_cur_pos)
                 is_curated_cmd = False
                 if fr_name in _CURATED_CHECK_TOOL_NAMES:

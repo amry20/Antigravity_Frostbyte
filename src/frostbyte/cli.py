@@ -117,6 +117,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_stats = sub.add_parser("stats", help="Show token savings aggregated from ledger")
     p_stats.add_argument("--top", type=int, default=10, help="Number of top commands to list")
+    p_stats.add_argument("--dna", action="store_true", help="Show wire prefix stability and per-DNA ROI baseline")
+    p_stats.add_argument("--days", type=int, default=7, help="Lookback window in days for --dna ROI report")
     p_stats.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary")
 
     sub.add_parser("flush", help="Clear cached command outputs")
@@ -1068,6 +1070,52 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
 
     if args.subcommand == "stats":
+        if getattr(args, "dna", False):
+            from .context_store import ContextStore
+            from .dna_telemetry import summarize_wire_cache_stability
+
+            days = max(1, int(getattr(args, "days", 7) or 7))
+            from .state_store import resolve_mitm_dir
+
+            store = ContextStore(cfg.context_db_path)
+            report = {
+                "wire_cache": summarize_wire_cache_stability(resolve_mitm_dir() / "usage.jsonl"),
+                "dna_roi": store.dna_roi_summary(days=days),
+                "regret": store.regret_summary(days=days),
+            }
+            if args.as_json:
+                sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+            else:
+                wc = report["wire_cache"]
+                dr = report["dna_roi"]
+                lines_out = [
+                    f"=== FrostByte DNA ROI ({days}d) & Wire Cache (latest 2,000 usage rows) ===",
+                    f"Wire cache: observed={wc['observed_turns']} turns across {wc['sessions']} sessions | "
+                    f"prefix_drifts={wc['prefix_drifts']}/{wc['prefix_comparisons']} "
+                    f"(static={wc['static_drifts']}, root={wc['root_msg_drifts']}) | "
+                    f"reasoning_drifts={wc['reasoning_drifts']}/{wc['reasoning_comparisons']}",
+                ]
+                for prov, pstats in sorted((wc.get("by_provider") or {}).items()):
+                    lines_out.append(
+                        f"  [{prov}] turns={pstats['observed_turns']} "
+                        f"prefix_drifts={pstats['prefix_drifts']}/{pstats['prefix_comparisons']} "
+                        f"reasoning_drifts={pstats['reasoning_drifts']}/{pstats['reasoning_comparisons']} "
+                        f"efforts={pstats.get('reasoning_values', {})}"
+                    )
+                tot = dr.get("totals") or {}
+                lines_out.append(
+                    f"DNA ROI totals: eligible={tot.get('eligible', 0)} applied={tot.get('applied', 0)} "
+                    f"skipped={tot.get('skipped', 0)} net_saved={tot.get('net_saved_chars', 0):,}c "
+                    f"recoverable={tot.get('recoverable_applied', 0)} rereads={tot.get('rereads', 0)}"
+                )
+                for dname, drow in sorted((dr.get("by_dna") or {}).items()):
+                    lines_out.append(
+                        f"  - {dname}: eligible={drow['eligible']} applied={drow['applied']} "
+                        f"skipped={drow['skipped']} saved={drow['net_saved_chars']:,}c "
+                        f"rec={drow['recoverable_applied']} rereads={drow['rereads']} ({drow['reread_rate_pct']}%)"
+                    )
+                sys.stdout.write("\n".join(lines_out) + "\n")
+            return 0
         summary = SavingsLedger(cfg.ledger_path).summarize(top_n=args.top)
         if args.as_json:
             sys.stdout.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
