@@ -1071,6 +1071,183 @@ class McpAndCliTests(unittest.TestCase):
                 run_bounded_subprocess(["definitely_missing_binary_xyz"])
         self.assertTrue(closed[0])
 
+    def test_search_rrf_recency_timeline_and_session_scope(self) -> None:
+        import time
+
+        store = ContextStore(self.cfg.context_db_path)
+        s_old = store.index_text("old_doc", "# Old\nkalman filter convergence threshold note", session_id="sess-old")
+        time.sleep(0.02)
+        s_new = store.index_text("new_doc", "# New\nkalman filter convergence threshold updated", session_id="sess-new")
+
+        # 1. RRF combines BM25 + recency so newer equal-BM25 hit ranks first
+        rrf_hits = store.search("kalman convergence", scope="project", sort="relevance", recency_rrf=True)
+        self.assertEqual(len(rrf_hits), 2)
+        self.assertEqual(rrf_hits[0].source_id, s_new.source_id)
+
+        # 2. Timeline sort orders newest created_at first
+        tl_hits = store.search("kalman", sort="timeline")
+        self.assertEqual(tl_hits[0].source_id, s_new.source_id)
+        self.assertGreaterEqual(tl_hits[0].created_at, tl_hits[1].created_at)
+
+        # 3. Session scope filters strictly to session_id
+        sess_hits = store.search("kalman", scope="session", session_id="sess-old")
+        self.assertEqual(len(sess_hits), 1)
+        self.assertEqual(sess_hits[0].source_id, s_old.source_id)
+
+        # 4. MCP fb_search accepts scope/sort/recency_rrf cleanly
+        resp = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_search",
+                    "arguments": {"queries": ["kalman"], "scope": "project", "sort": "timeline", "recency_rrf": True},
+                },
+            },
+            self.cfg,
+        )
+        self.assertFalse(resp["result"].get("isError"))
+        self.assertIn("new_doc", resp["result"]["content"][0]["text"])
+
+    def test_bm25_chunk_replacement_post_tool_hook_and_mitm_presend(self) -> None:
+        from frostbyte.hook import handle_hook_stdin, handle_post_tool_use
+        from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
+
+        store = ContextStore(self.cfg.context_db_path)
+        big_log = "\n".join(
+            [f"# Section {i}\n" + (f"noise line {i} routine status ok\n" * 18) for i in range(1, 10)]
+            + [
+                "# GNSS Calibration\n"
+                "ERROR: nsi_crc16 checksum mismatch on SPI bus 2 baud=921600\n"
+                "sensor calibration offset drift=0.042\n"
+            ]
+            + [f"# Tail {i}\n" + (f"more routine log {i}\n" * 18) for i in range(1, 6)]
+        )
+        self.assertGreater(len(big_log.encode("utf-8")), 4096)
+
+        # 1. Direct ContextStore.replace_output_with_bm25_chunks picks the GNSS Calibration chunk
+        rep = store.replace_output_with_bm25_chunks(
+            big_log,
+            query_hint="check nsi_crc16 calibration mismatch",
+            label="test:cmd",
+            trigger_bytes=4096,
+            return_budget=1200,
+        )
+        self.assertIsNotNone(rep)
+        assert rep is not None
+        self.assertIn("source_id=", rep["text"])
+        self.assertIn("nsi_crc16", rep["text"])
+        self.assertLess(rep["out_bytes"], rep["raw_bytes"] // 3)
+
+        # Small output <= 4096 B is never replaced
+        self.assertIsNone(store.replace_output_with_bm25_chunks("short ok", trigger_bytes=4096))
+
+        # 2. PostToolUse hook replaces >4 KB non-MCP shell output & skips read_file / fb_*
+        hook_out = json.loads(
+            handle_hook_stdin(
+                json.dumps(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "sessionId": "sess-post",
+                        "tool_name": "run_command",
+                        "tool_input": {"command": "check calibration"},
+                        "prompt": "diagnose nsi_crc16 mismatch",
+                        "tool_response": {"output": big_log},
+                    }
+                ),
+                config=self.cfg,
+            )
+        )
+        hso = hook_out.get("hookSpecificOutput") or {}
+        self.assertEqual(hso.get("hookEventName"), "PostToolUse")
+        self.assertIn("nsi_crc16", hso.get("additionalContext", ""))
+        self.assertIn("source_id=", hso.get("additionalContext", ""))
+        # File reads and fb_* MCP tools must be skipped
+        self.assertEqual(
+            handle_post_tool_use(
+                {"tool_name": "read_file", "tool_input": {"path": "a.py"}, "tool_response": {"output": big_log}},
+                config=self.cfg,
+            ),
+            {},
+        )
+        self.assertEqual(
+            handle_post_tool_use(
+                {"tool_name": "fb_read_slices", "tool_input": {}, "tool_response": {"output": big_log}},
+                config=self.cfg,
+            ),
+            {},
+        )
+
+        # 3. MITM presend_condense with context_store archives verbatim and keeps BM25 chunk
+        #    (non-repetitive verbose output bypasses CLI template folding and triggers BM25 presend)
+        verbose_ok_log = "\n".join(
+            [f"# Batch {i}\n" + "\n".join(f"item_{i}_{j} uuid_{i*100+j} payload_alpha_{j*7} metric={i*j}" for j in range(1, 14)) for i in range(1, 10)]
+            + [
+                "# GNSS Calibration Report\n"
+                "INFO: nsi_crc16 calibration offset drift=0.042 on SPI bus 2 baud=921600\n"
+            ]
+            + [f"# Footer {i}\n" + "\n".join(f"post_{i}_{j} token_{i*50+j} checksum_beta_{j*3}" for j in range(1, 12)) for i in range(1, 6)]
+        )
+        rw = PrefixRewriter(
+            FrozenPrefixStore(self.cfg.data_dir / "prefix.json"),
+            context_store=store,
+            min_messages=20,
+            min_chars=240_000,
+            presend_condense_min_chars=2000,
+            tail_read_dedup=False,
+            model_condense_min_chars=0,
+        )
+        contents = [
+            {"role": "user", "parts": [{"text": "Inspect nsi_crc16 SPI calibration offset"}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "dump_telemetry.bat"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "run_command", "response": {"output": verbose_ok_log}}}]},
+        ]
+        res = rw.apply(contents)
+        resp_obj = res["contents"][2]["parts"][0]["functionResponse"]["response"]
+        self.assertTrue(resp_obj.get("frostbyte_mitm_summary"))
+        self.assertIn("source_id", resp_obj)
+        self.assertIn("nsi_crc16", resp_obj["output"])
+
+    def test_event_journal_search_and_2kb_post_compaction_resume(self) -> None:
+        from frostbyte.hook import handle_session_start
+
+        store = ContextStore(self.cfg.context_db_path)
+        sid = "sess-resume-test"
+        store.record_event("command", "ran initial build ok", session_id=sid, tool_name="fb_diagnose", target="pytest")
+        store.record_event("edit", "patched tail_condenser.py read-dedup guard", session_id=sid, tool_name="fb_apply_edits", target="tail_condenser.py")
+        store.record_event("decision", "keep adaptive_thinking=false to preserve 95% prefix cache", session_id=sid, target="shaping_config.json")
+        store.record_event("error", "AssertionError in test_mitm_summarizer line 5156", session_id=sid, tool_name="fb_diagnose", target="pytest tests/test_mitm_summarizer.py")
+
+        # 1. fb_search(scope="events") finds journal rows via FTS5 BM25
+        ev_hits = store.search("adaptive_thinking prefix cache", scope="events", session_id=sid)
+        self.assertEqual(len(ev_hits), 1)
+        self.assertEqual(ev_hits[0].label, "event:decision")
+        self.assertIn("adaptive_thinking=false", ev_hits[0].body)
+
+        # 2. build_resume_state respects <= 2048 B cap, prioritizes error/decision/edit, never cuts mid-row
+        for i in range(30):
+            store.record_event("command", f"bulk command output number {i} " + ("x" * 120), session_id=sid, target=f"cmd_{i}")
+        resume_txt = store.build_resume_state(sid, max_bytes=2048)
+        self.assertLessEqual(len(resume_txt.encode("utf-8")), 2048)
+        self.assertIn("<frostbyte_resume", resume_txt)
+        self.assertIn("</frostbyte_resume>", resume_txt)
+        self.assertIn("AssertionError", resume_txt)
+        self.assertIn("adaptive_thinking=false", resume_txt)
+        self.assertEqual(store.stats()["events"], 34)
+
+        # 3. SessionStart(source="compact") injects the compact resume block
+        ws = Path(self.cfg.data_dir) / "ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "README.md").write_text("# Demo\n", encoding="utf-8")
+        out = handle_session_start(
+            {"hookEventName": "SessionStart", "source": "compact", "sessionId": sid, "cwd": str(ws)},
+            config=self.cfg,
+        )
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<frostbyte_resume", msg)
+        self.assertIn("AssertionError", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

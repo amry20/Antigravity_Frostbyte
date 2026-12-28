@@ -941,14 +941,55 @@ class PrefixRewriter:
                 cached = self._tail_response_cache.get(cache_key)
                 presend_budget = max(self.response_budget, min(2000, max(600, len(raw_rendered) // 3)))
                 if cached is None:
-                    new_part = _summarize_part(
-                        part,
-                        text_threshold=self.text_threshold,
-                        response_budget=presend_budget,
-                        condense_fn=condense_fn,
-                        call_arg_budget=self.call_arg_budget,
-                        call_arg_tier=self.call_arg_tier,
-                    )
+                    new_part = None
+                    if self.context_store is not None:
+                        _raw_resp_obj = fr.get("response")
+                        _raw_resp_txt = (
+                            _raw_resp_obj
+                            if isinstance(_raw_resp_obj, str)
+                            else (
+                                _raw_resp_obj.get("output")
+                                if isinstance(_raw_resp_obj, dict) and isinstance(_raw_resp_obj.get("output"), str)
+                                else (
+                                    _raw_resp_obj.get("text")
+                                    if isinstance(_raw_resp_obj, dict) and isinstance(_raw_resp_obj.get("text"), str)
+                                    else ""
+                                )
+                            )
+                        )
+                        _q_hint = f"{_extract_prev_user_context(rewritten, idx)} {cmd_text}".strip()
+                        if _raw_resp_txt and _q_hint and "[frostbyte:" not in _raw_resp_txt[:160]:
+                            try:
+                                _bm25_res = self.context_store.replace_output_with_bm25_chunks(
+                                    _raw_resp_txt,
+                                    query_hint=_q_hint,
+                                    label=f"presend:{fr_name}",
+                                    trigger_bytes=min(4096, self.presend_condense_min_chars),
+                                    return_budget=presend_budget,
+                                )
+                            except Exception:
+                                _bm25_res = None
+                            if _bm25_res is not None:
+                                new_part = {
+                                    "functionResponse": {
+                                        **fr,
+                                        "response": {
+                                            "frostbyte_mitm_summary": True,
+                                            "source_id": _bm25_res["source_id"],
+                                            "original_bytes": _bm25_res["raw_bytes"],
+                                            "output": _bm25_res["text"],
+                                        },
+                                    }
+                                }
+                    if new_part is None:
+                        new_part = _summarize_part(
+                            part,
+                            text_threshold=self.text_threshold,
+                            response_budget=presend_budget,
+                            condense_fn=condense_fn,
+                            call_arg_budget=self.call_arg_budget,
+                            call_arg_tier=self.call_arg_tier,
+                        )
                     if new_part == part:
                         continue
                     out_len = len(_dumps(new_part))
@@ -1468,14 +1509,55 @@ class PrefixRewriter:
                 cached = self._tail_response_cache.get(cache_key)
                 presend_budget = max(self.response_budget, min(2000, max(600, len(raw_rendered) // 3)))
                 if cached is None:
-                    new_part = _summarize_part(
-                        part,
-                        text_threshold=self.text_threshold,
-                        response_budget=presend_budget,
-                        condense_fn=condense_fn,
-                        call_arg_budget=self.call_arg_budget,
-                        call_arg_tier=self.call_arg_tier,
-                    )
+                    new_part = None
+                    if self.context_store is not None:
+                        _raw_resp_obj = fr.get("response")
+                        _raw_resp_txt = (
+                            _raw_resp_obj
+                            if isinstance(_raw_resp_obj, str)
+                            else (
+                                _raw_resp_obj.get("output")
+                                if isinstance(_raw_resp_obj, dict) and isinstance(_raw_resp_obj.get("output"), str)
+                                else (
+                                    _raw_resp_obj.get("text")
+                                    if isinstance(_raw_resp_obj, dict) and isinstance(_raw_resp_obj.get("text"), str)
+                                    else ""
+                                )
+                            )
+                        )
+                        _q_hint = _extract_prev_user_context(rewritten, msg_idx).strip()
+                        if _raw_resp_txt and _q_hint and "[frostbyte:" not in _raw_resp_txt[:160]:
+                            try:
+                                _bm25_res = self.context_store.replace_output_with_bm25_chunks(
+                                    _raw_resp_txt,
+                                    query_hint=_q_hint,
+                                    label=f"presend:{fr_name}",
+                                    trigger_bytes=min(4096, self.presend_condense_min_chars),
+                                    return_budget=presend_budget,
+                                )
+                            except Exception:
+                                _bm25_res = None
+                            if _bm25_res is not None:
+                                new_part = {
+                                    "functionResponse": {
+                                        **fr,
+                                        "response": {
+                                            "frostbyte_mitm_summary": True,
+                                            "source_id": _bm25_res["source_id"],
+                                            "original_bytes": _bm25_res["raw_bytes"],
+                                            "output": _bm25_res["text"],
+                                        },
+                                    }
+                                }
+                    if new_part is None:
+                        new_part = _summarize_part(
+                            part,
+                            text_threshold=self.text_threshold,
+                            response_budget=presend_budget,
+                            condense_fn=condense_fn,
+                            call_arg_budget=self.call_arg_budget,
+                            call_arg_tier=self.call_arg_tier,
+                        )
                     if new_part == part:
                         continue
                     out_len = len(_dumps(new_part))

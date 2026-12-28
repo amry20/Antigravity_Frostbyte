@@ -3208,18 +3208,36 @@ def handle_session_start(
         workspace = _resolve_session_workspace(payload)
         if workspace is None:
             return {}
+        resume_block = ""
+        try:
+            from .context_store import ContextStore
+
+            _src_reason = str((payload or {}).get("source") or (payload or {}).get("reason") or "").strip().lower()
+            _sess_id = _extract_conversation_id(payload)
+            if _src_reason in {"compact", "resume"} or (_sess_id and _sess_id != "default"):
+                _store = ContextStore(cfg.context_db_path)
+                resume_block = _store.build_resume_state(
+                    "" if _sess_id == "default" else _sess_id,
+                    max_bytes=1600,
+                )
+        except Exception:
+            resume_block = ""
         reminder = _build_session_tool_reminder(cfg)
-        reminder_bytes = len(reminder.encode("utf-8")) + 1
+        extra_tail = f"{resume_block}\n{reminder}" if resume_block else reminder
+        extra_bytes = len(extra_tail.encode("utf-8")) + 1
         snapshot = session_snapshot(
             str(workspace),
-            max_bytes=max(256, SNAPSHOT_BYTE_CAP - reminder_bytes),
+            max_bytes=max(256, SNAPSHOT_BYTE_CAP - extra_bytes),
         )
         if not snapshot or not snapshot.strip():
-            return {}
-        combined, _ = truncate_head_tail_utf8(
-            f"{snapshot}\n{reminder}",
-            max_bytes=SNAPSHOT_BYTE_CAP,
-        )
+            if not resume_block:
+                return {}
+            combined, _ = truncate_head_tail_utf8(extra_tail, max_bytes=SNAPSHOT_BYTE_CAP)
+        else:
+            combined, _ = truncate_head_tail_utf8(
+                f"{snapshot}\n{extra_tail}",
+                max_bytes=SNAPSHOT_BYTE_CAP,
+            )
         if _is_codex_hook_payload(payload or {}):
             return {
                 "hookSpecificOutput": {
@@ -5111,6 +5129,97 @@ def handle_post_invocation(
         return {}
 
 
+_POST_TOOL_SKIP_REPLACE = frozenset({
+    "read_file", "view_file", "edit_file", "write_file", "write_to_file",
+    "replace_file_content", "multi_replace_file_content", "apply_patch",
+})
+
+
+def handle_post_tool_use(
+    payload: dict[str, Any] | None = None,
+    *,
+    config: Config | None = None,
+) -> dict[str, Any]:
+    """PostToolUse hook: journal events & BM25-chunk replace oversized (>4 KB) non-MCP tool output (fail-open -> {})."""
+    try:
+        from .context_store import ContextStore
+
+        cfg = config or Config.from_env()
+        if cfg.bypass or not isinstance(payload, dict):
+            return {}
+        tool_name = str(payload.get("tool_name") or payload.get("toolName") or "").strip()
+        short_tool = tool_name.rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
+        if not short_tool or short_tool.startswith(("fb_", "ctx_")):
+            return {}
+        tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
+        if not isinstance(tool_input, dict):
+            tool_input = {}
+        raw_resp = payload.get("tool_response")
+        if raw_resp is None:
+            raw_resp = payload.get("toolResponse")
+        if isinstance(raw_resp, dict):
+            raw_text = str(
+                raw_resp.get("output")
+                or raw_resp.get("stdout")
+                or raw_resp.get("text")
+                or raw_resp.get("content")
+                or ""
+            )
+        elif isinstance(raw_resp, str):
+            raw_text = raw_resp
+        else:
+            raw_text = ""
+
+        conv_id = _extract_conversation_id(payload)
+        sid = "" if conv_id == "default" else conv_id
+        cmd_hint = str(
+            tool_input.get("command")
+            or tool_input.get("CommandLine")
+            or tool_input.get("cmd")
+            or tool_input.get("url")
+            or tool_input.get("path")
+            or tool_input.get("file_path")
+            or ""
+        ).strip()
+        prompt_hint = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("intent") or "").strip()
+
+        store = ContextStore(cfg.context_db_path)
+        has_err = bool(re.search(r"(?i)\b(?:traceback|error:|failed|exception|fatal:)\b", raw_text[:1200]))
+        ev_kind = "error" if has_err else ("edit" if short_tool in _WRITE_TOOL_NAMES else "command")
+        first_ln = next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), "")[:220]
+        if first_ln or cmd_hint:
+            store.record_event(
+                ev_kind,
+                first_ln or f"ran {short_tool}",
+                session_id=sid,
+                tool_name=short_tool,
+                target=cmd_hint[:140],
+            )
+
+        if short_tool in _POST_TOOL_SKIP_REPLACE or not raw_text or "source_id=" in raw_text[:240]:
+            return {}
+        trigger_b = int(os.environ.get("FROSTBYTE_POST_TOOL_REPLACE_BYTES", "4096") or 4096)
+        rep = store.replace_output_with_bm25_chunks(
+            raw_text,
+            query_hint=f"{prompt_hint} {cmd_hint}".strip(),
+            label=f"post_tool:{short_tool}",
+            trigger_bytes=trigger_b,
+            return_budget=1200,
+            session_id=sid or None,
+        )
+        if rep is None:
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": rep["text"],
+                "updatedMCPToolOutput": rep["text"],
+            }
+        }
+    except Exception:
+        return {}
+
+
 def handle_hook_stdin(raw_input: str, *, config: Config | None = None) -> str:
     """Parse raw stdin JSON (stripping optional UTF-8 BOM) and return JSON output."""
     cleaned = raw_input.lstrip("\ufeff").strip()
@@ -5130,6 +5239,8 @@ def handle_hook_stdin(raw_input: str, *, config: Config | None = None) -> str:
         return json.dumps(handle_pre_invocation(payload, config=config), ensure_ascii=False)
     if event_name == "PostInvocation":
         return json.dumps(handle_post_invocation(payload, config=config), ensure_ascii=False)
+    if event_name == "PostToolUse":
+        return json.dumps(handle_post_tool_use(payload, config=config), ensure_ascii=False)
 
     try:
         response = process_hook_payload(payload, config=config)

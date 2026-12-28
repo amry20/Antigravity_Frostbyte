@@ -102,6 +102,7 @@ class SearchHit:
     body: str
     score: float
     raw_bytes: int
+    created_at: float = 0.0
 
 
 def _detect_source_type(text: str, hint: str = "auto") -> str:
@@ -319,8 +320,51 @@ class ContextStore:
                     latency_ms INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS session_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL,
+                    tool_name TEXT NOT NULL DEFAULT '',
+                    target TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL,
+                    source_id INTEGER,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_session_events_sid ON session_events(session_id, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_session_events_created ON session_events(created_at DESC);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(
+                    kind,
+                    target,
+                    summary,
+                    content='session_events',
+                    content_rowid='id',
+                    tokenize='porter unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS session_events_ai AFTER INSERT ON session_events BEGIN
+                    INSERT INTO session_events_fts(rowid, kind, target, summary)
+                    VALUES (new.id, new.kind, new.target, new.summary);
+                END;
+                CREATE TRIGGER IF NOT EXISTS session_events_ad AFTER DELETE ON session_events BEGIN
+                    INSERT INTO session_events_fts(session_events_fts, rowid, kind, target, summary)
+                    VALUES('delete', old.id, old.kind, old.target, old.summary);
+                END;
+                CREATE TRIGGER IF NOT EXISTS session_events_au AFTER UPDATE ON session_events BEGIN
+                    INSERT INTO session_events_fts(session_events_fts, rowid, kind, target, summary)
+                    VALUES('delete', old.id, old.kind, old.target, old.summary);
+                    INSERT INTO session_events_fts(rowid, kind, target, summary)
+                    VALUES (new.id, new.kind, new.target, new.summary);
+                END;
                 """
             )
+            # Idempotent migration for sources.session_id
+            try:
+                conn.execute("ALTER TABLE sources ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sources_session ON sources(session_id)")
 
     def get_slot_fill_cache(self, text_hash: str) -> dict[str, Any] | None:
         th = str(text_hash or "").strip()
@@ -588,22 +632,31 @@ class ContextStore:
         *,
         source_type: str = "auto",
         max_chunk_chars: int = 2800,
+        session_id: str | None = None,
     ) -> IndexResult:
         """Index text content into FTS5. Deduplicates by SHA-256 content hash."""
         encoded = content.encode("utf-8", errors="replace")
         raw_bytes = len(encoded)
         digest = hashlib.sha256(encoded).hexdigest()
         now = time.time()
+        sid_str = str(session_id or "").strip()
 
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT id, label, source_type, chunk_count, raw_bytes, last_accessed FROM sources WHERE content_hash = ?",
+                "SELECT id, label, source_type, chunk_count, raw_bytes, last_accessed, session_id FROM sources WHERE content_hash = ?",
                 (digest,),
             ).fetchone()
             if existing is not None:
-                if now - float(existing["last_accessed"] or 0.0) >= 300.0:
+                need_sid_update = bool(sid_str and not str(existing["session_id"] or ""))
+                if need_sid_update or (now - float(existing["last_accessed"] or 0.0) >= 300.0):
                     conn.execute("BEGIN IMMEDIATE")
-                    conn.execute("UPDATE sources SET last_accessed = ? WHERE id = ?", (now, existing["id"]))
+                    if need_sid_update:
+                        conn.execute(
+                            "UPDATE sources SET last_accessed = ?, session_id = ? WHERE id = ?",
+                            (now, sid_str, existing["id"]),
+                        )
+                    else:
+                        conn.execute("UPDATE sources SET last_accessed = ? WHERE id = ?", (now, existing["id"]))
                 return IndexResult(
                     source_id=int(existing["id"]),
                     label=str(existing["label"]),
@@ -632,10 +685,10 @@ class ContextStore:
 
             cur = conn.execute(
                 """
-                INSERT INTO sources(label, source_type, content_hash, raw_bytes, chunk_count, created_at, last_accessed)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sources(label, source_type, content_hash, raw_bytes, chunk_count, created_at, last_accessed, session_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (label, detected, digest, raw_bytes, len(chunks), now, now),
+                (label, detected, digest, raw_bytes, len(chunks), now, now, sid_str),
             )
             source_id = int(cur.lastrowid)
             conn.executemany(
@@ -727,12 +780,30 @@ class ContextStore:
         *,
         source_id: int | None = None,
         label_prefix: str | None = None,
+        session_id: str | None = None,
+        scope: str = "project",
+        sort: str = "relevance",
+        recency_rrf: bool = True,
         limit: int = 8,
         max_bytes: int = 6000,
     ) -> list[SearchHit]:
-        """Search indexed chunks with BM25 ranking within a strict byte budget."""
+        """Search indexed chunks with BM25 + optional Reciprocal Rank Fusion (recency) within a strict byte budget."""
+        eff_scope = str(scope or "project").strip().lower()
+        if eff_scope == "events":
+            return self.search_events(
+                queries,
+                session_id=str(session_id or "").strip(),
+                limit=limit,
+                max_bytes=max_bytes,
+                sort=sort,
+            )
+
         q_list = ([queries] if isinstance(queries, str) else list(queries))[:20]
         eff_limit = max(1, int(limit))
+        eff_sort = str(sort or "relevance").strip().lower()
+        sid_filter = str(session_id or "").strip() if eff_scope == "session" else ""
+        use_rrf = bool(recency_rrf) and source_id is None and eff_sort != "timeline"
+        fetch_limit = max(eff_limit * 4, 24) if use_rrf else eff_limit
         hits: list[SearchHit] = []
         seen_chunk_ids: set[int] = set()
         used_bytes = 0
@@ -746,7 +817,7 @@ class ContextStore:
                 if not match_expr:
                     continue
                 sql = [
-                    "SELECT c.id AS chunk_id, c.source_id, s.label, s.raw_bytes, c.title, c.body,",
+                    "SELECT c.id AS chunk_id, c.source_id, s.label, s.raw_bytes, s.created_at, c.title, c.body,",
                     "       snippet(chunks_fts, 1, '>>', '<<', '...', 24) AS snip,",
                     "       bm25(chunks_fts, 2.0, 1.0) AS rank",
                     "FROM chunks_fts",
@@ -761,10 +832,49 @@ class ContextStore:
                 if label_prefix:
                     sql.append("AND s.label LIKE ?")
                     params.append(f"{label_prefix}%")
-                sql.append("ORDER BY rank ASC LIMIT ?")
-                params.append(eff_limit)
+                if sid_filter:
+                    sql.append("AND s.session_id = ?")
+                    params.append(sid_filter)
+                if eff_sort == "timeline":
+                    sql.append("ORDER BY s.created_at DESC, c.id DESC LIMIT ?")
+                else:
+                    sql.append("ORDER BY rank ASC LIMIT ?")
+                params.append(fetch_limit)
 
-                rows = conn.execute("\n".join(sql), params).fetchall()
+                rows = list(conn.execute("\n".join(sql), params).fetchall())
+                if use_rrf and len(rows) > 1:
+                    # Reciprocal Rank Fusion (k=60): combine tied BM25 rank + recency rank
+                    bm25_pos: dict[int, int] = {}
+                    prev_rank_val: float | None = None
+                    cur_pos = 1
+                    for i, r in enumerate(rows):
+                        r_val = float(r["rank"])
+                        if prev_rank_val is None or abs(r_val - prev_rank_val) > 1e-9:
+                            cur_pos = i + 1
+                            prev_rank_val = r_val
+                        bm25_pos[int(r["chunk_id"])] = cur_pos
+                    by_recency = sorted(
+                        rows,
+                        key=lambda r: (float(r["created_at"] or 0.0), int(r["chunk_id"])),
+                        reverse=True,
+                    )
+                    rec_pos = {int(r["chunk_id"]): i + 1 for i, r in enumerate(by_recency)}
+                    rrf_scores = {
+                        int(r["chunk_id"]): (1.0 / (60.0 + bm25_pos[int(r["chunk_id"])]))
+                        + (1.0 / (60.0 + rec_pos[int(r["chunk_id"])]))
+                        for r in rows
+                    }
+                    rows.sort(
+                        key=lambda r: (
+                            rrf_scores[int(r["chunk_id"])],
+                            float(r["created_at"] or 0.0),
+                            int(r["chunk_id"]),
+                        ),
+                        reverse=True,
+                    )
+                else:
+                    rrf_scores = {}
+
                 for r in rows:
                     cid = int(r["chunk_id"])
                     if cid in seen_chunk_ids:
@@ -783,6 +893,7 @@ class ContextStore:
                     used_bytes += len(excerpt.encode("utf-8", errors="replace"))
                     sid = int(r["source_id"])
                     touched_sources[sid] = int(r["raw_bytes"])
+                    score_val = float(rrf_scores[cid]) if cid in rrf_scores else float(r["rank"])
                     hits.append(
                         SearchHit(
                             source_id=sid,
@@ -790,8 +901,9 @@ class ContextStore:
                             title=str(r["title"]),
                             snippet=snip_text,
                             body=excerpt,
-                            score=float(r["rank"]),
+                            score=score_val,
                             raw_bytes=int(r["raw_bytes"]),
+                            created_at=float(r["created_at"] or 0.0),
                         )
                     )
                     if len(hits) >= eff_limit:
@@ -805,6 +917,274 @@ class ContextStore:
             bytes_avoided_delta=avoided,
         )
         return hits
+
+    def replace_output_with_bm25_chunks(
+        self,
+        raw_text: str,
+        *,
+        query_hint: str = "",
+        label: str = "tool_output",
+        trigger_bytes: int = 4096,
+        return_budget: int = 1200,
+        session_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Archive oversized raw output verbatim and return top BM25 chunks matching ``query_hint``."""
+        if not isinstance(raw_text, str):
+            return None
+        raw_bytes = len(raw_text.encode("utf-8", errors="replace"))
+        if raw_bytes <= max(512, int(trigger_bytes)):
+            return None
+        idx_res = self.index_text(
+            label,
+            raw_text,
+            source_type="auto",
+            session_id=session_id,
+        )
+        sid = idx_res.source_id
+        eff_budget = max(320, int(return_budget))
+        hits: list[SearchHit] = []
+        if query_hint and query_hint.strip():
+            hits = self.search(
+                query_hint.strip()[:300],
+                source_id=sid,
+                limit=3,
+                max_bytes=eff_budget,
+                recency_rrf=False,
+            )
+        chunk_blocks: list[str] = []
+        if hits:
+            for h in hits:
+                chunk_blocks.append(f"[{h.title}]\n{h.body.strip()}")
+        else:
+            lines = raw_text.splitlines()
+            acc: list[str] = []
+            used = 0
+            for ln in lines[:40]:
+                lb = len((ln + "\n").encode("utf-8", errors="replace"))
+                if used + lb > eff_budget and acc:
+                    break
+                acc.append(ln)
+                used += lb
+            if acc:
+                chunk_blocks.append("\n".join(acc))
+        body = "\n---\n".join(chunk_blocks).strip()
+        err_line = ""
+        for ln in raw_text.splitlines():
+            if re.search(r"(?i)\b(?:traceback|error:|failed|exception|assertionerror|fatal:)\b", ln):
+                cand = ln.strip()[:220]
+                if cand and cand not in body:
+                    err_line = cand
+                break
+        parts = [f"[frostbyte: {raw_bytes:,} B archived verbatim -> source_id={sid}; top BM25 chunk(s)]"]
+        if err_line:
+            parts.append(f"[signal] {err_line}")
+        if body:
+            parts.append(body)
+        parts.append(
+            f'[more: fb_search(source_id={sid}, queries=["<keyword>"]) or '
+            f"fb_read_slices(requests=[{{'source_id': {sid}, 'start_line': 1, 'end_line': 120}}])]"
+        )
+        rendered = "\n".join(parts)
+        out_bytes = len(rendered.encode("utf-8", errors="replace"))
+        if out_bytes >= raw_bytes:
+            return None
+        return {
+            "source_id": sid,
+            "raw_bytes": raw_bytes,
+            "out_bytes": out_bytes,
+            "hits": len(hits),
+            "text": rendered,
+        }
+
+    def record_event(
+        self,
+        kind: str,
+        summary: str,
+        *,
+        session_id: str = "",
+        tool_name: str = "",
+        target: str = "",
+        source_id: int | None = None,
+        max_events_per_session: int = 500,
+    ) -> int:
+        """Append a structured session journal event to SQLite + FTS5 (fail-open)."""
+        k = str(kind or "command").strip().lower()[:24]
+        summ = re.sub(r"\s+", " ", str(summary or "").strip())[:400]
+        if not summ:
+            return 0
+        sid_str = str(session_id or "").strip()[:120]
+        tname = str(tool_name or "").strip()[:64]
+        tgt = str(target or "").strip()[:180]
+        now = time.time()
+        try:
+            with self._connect() as conn:
+                last = conn.execute(
+                    "SELECT id, kind, target, summary FROM session_events WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                    (sid_str,),
+                ).fetchone()
+                if last is not None and str(last["kind"]) == k and str(last["target"]) == tgt and str(last["summary"]) == summ:
+                    return int(last["id"])
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    """
+                    INSERT INTO session_events(session_id, kind, tool_name, target, summary, source_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (sid_str, k, tname, tgt, summ, int(source_id) if source_id is not None else None, now),
+                )
+                ev_id = int(cur.lastrowid)
+                if max_events_per_session > 0:
+                    conn.execute(
+                        """
+                        DELETE FROM session_events
+                        WHERE session_id = ?
+                          AND id NOT IN (
+                              SELECT id FROM session_events WHERE session_id = ? ORDER BY id DESC LIMIT ?
+                          )
+                        """,
+                        (sid_str, sid_str, int(max_events_per_session)),
+                    )
+                return ev_id
+        except sqlite3.OperationalError:
+            return 0
+
+    def search_events(
+        self,
+        queries: list[str] | str,
+        *,
+        session_id: str = "",
+        limit: int = 8,
+        max_bytes: int = 2048,
+        sort: str = "relevance",
+    ) -> list[SearchHit]:
+        """BM25 / timeline search over recorded session journal events."""
+        q_list = ([queries] if isinstance(queries, str) else list(queries))[:20]
+        eff_limit = max(1, int(limit))
+        eff_sort = str(sort or "relevance").strip().lower()
+        sid_str = str(session_id or "").strip()
+        hits: list[SearchHit] = []
+        seen_ids: set[int] = set()
+        used_bytes = 0
+        with self._connect() as conn:
+            for q in q_list:
+                if len(hits) >= eff_limit or (max_bytes - used_bytes <= 80 and hits):
+                    break
+                match_expr = _build_fts_match(q)
+                if not match_expr:
+                    continue
+                sql = [
+                    "SELECT e.id, e.kind, e.tool_name, e.target, e.summary, e.source_id, e.created_at,",
+                    "       bm25(session_events_fts, 1.5, 2.0, 1.0) AS rank",
+                    "FROM session_events_fts",
+                    "JOIN session_events e ON e.id = session_events_fts.rowid",
+                    "WHERE session_events_fts MATCH ?",
+                ]
+                params: list[Any] = [match_expr]
+                if sid_str:
+                    sql.append("AND e.session_id = ?")
+                    params.append(sid_str)
+                if eff_sort == "timeline":
+                    sql.append("ORDER BY e.created_at DESC, e.id DESC LIMIT ?")
+                else:
+                    sql.append("ORDER BY rank ASC LIMIT ?")
+                params.append(eff_limit)
+                rows = conn.execute("\n".join(sql), params).fetchall()
+                for r in rows:
+                    eid = int(r["id"])
+                    if eid in seen_ids:
+                        continue
+                    seen_ids.add(eid)
+                    tgt = str(r["target"] or "").strip()
+                    src_note = f" (source_id={int(r['source_id'])})" if r["source_id"] is not None else ""
+                    line = f"[{r['kind']}] {tgt}: {r['summary']}{src_note}" if tgt else f"[{r['kind']}] {r['summary']}{src_note}"
+                    lb = len(line.encode("utf-8", errors="replace"))
+                    if used_bytes + lb > max_bytes and hits:
+                        break
+                    used_bytes += lb
+                    hits.append(
+                        SearchHit(
+                            source_id=int(r["source_id"]) if r["source_id"] is not None else eid,
+                            label=f"event:{r['kind']}",
+                            title=f"ev#{eid}" + (f" {tgt}" if tgt else ""),
+                            snippet=line[:240],
+                            body=line,
+                            score=float(r["rank"]),
+                            raw_bytes=lb,
+                            created_at=float(r["created_at"] or 0.0),
+                        )
+                    )
+                    if len(hits) >= eff_limit:
+                        break
+        return hits
+
+    def build_resume_state(
+        self,
+        session_id: str = "",
+        *,
+        max_bytes: int = 2048,
+    ) -> str:
+        """Build a <=2 KB priority-scored post-compaction journal resume block (never cuts mid-row)."""
+        eff_max = max(256, int(max_bytes))
+        sid_str = str(session_id or "").strip()
+        with self._connect() as conn:
+            if sid_str:
+                rows = conn.execute(
+                    "SELECT id, kind, target, summary, source_id, created_at FROM session_events "
+                    "WHERE session_id = ? ORDER BY id DESC LIMIT 80",
+                    (sid_str,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, kind, target, summary, source_id, created_at FROM session_events "
+                    "ORDER BY id DESC LIMIT 80"
+                ).fetchall()
+        if not rows:
+            return ""
+
+        import math
+
+        weights = {
+            "error": 6.0,
+            "decision": 5.5,
+            "edit": 4.5,
+            "prompt": 3.5,
+            "command": 1.5,
+            "index": 1.0,
+        }
+        scored: list[tuple[float, int, Any]] = []
+        for age_rank, r in enumerate(rows):
+            w = weights.get(str(r["kind"] or "").lower(), 1.2)
+            score = w / (1.0 + math.log1p(age_rank) * 0.35)
+            scored.append((score, int(r["id"]), r))
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+        header = f'<frostbyte_resume session="{sid_str or "project"}" events="{len(rows)}">'
+        footer = 'more: fb_search(queries=["<topic>"], scope="events")\n</frostbyte_resume>'
+        overhead = len((header + "\n" + footer + "\n").encode("utf-8"))
+        budget = max(64, eff_max - overhead)
+
+        picked: list[tuple[int, str]] = []
+        used = 0
+        for _, eid, r in scored:
+            kind = str(r["kind"])
+            tgt = str(r["target"] or "").strip()
+            summ = str(r["summary"] or "").strip()
+            src_sfx = f" [src#{int(r['source_id'])}]" if r["source_id"] is not None else ""
+            full_line = f"- #{eid} [{kind}] {tgt}: {summ}{src_sfx}" if tgt else f"- #{eid} [{kind}] {summ}{src_sfx}"
+            full_b = len((full_line + "\n").encode("utf-8", errors="replace"))
+            if used + full_b <= budget:
+                picked.append((eid, full_line))
+                used += full_b
+            else:
+                ptr = f"- #{eid} [{kind}] {tgt[:48] or 'event'}{src_sfx} (search scope='events')"
+                ptr_b = len((ptr + "\n").encode("utf-8", errors="replace"))
+                if used + ptr_b <= budget:
+                    picked.append((eid, ptr))
+                    used += ptr_b
+        if not picked:
+            return ""
+        picked.sort(key=lambda x: x[0])
+        return "\n".join([header, *[ln for _, ln in picked], footer])
 
     def list_sources(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -962,12 +1342,14 @@ class ContextStore:
             s_row = conn.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(raw_bytes), 0) AS raw_b, COALESCE(SUM(chunk_count), 0) AS ch_cnt FROM sources"
             ).fetchone()
+            ev_row = conn.execute("SELECT COUNT(*) AS cnt FROM session_events").fetchone()
             meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
             meta = {str(r["key"]): int(r["value"]) for r in meta_rows}
             avoided = meta.get("total_bytes_avoided", 0)
             return {
                 "sources": int(s_row["cnt"]),
                 "chunks": int(s_row["ch_cnt"]),
+                "events": int(ev_row["cnt"]) if ev_row is not None else 0,
                 "raw_bytes_indexed": int(s_row["raw_b"]),
                 "searches": meta.get("total_searches", 0),
                 "bytes_returned": meta.get("total_bytes_returned", 0),

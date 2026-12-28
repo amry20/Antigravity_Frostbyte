@@ -195,12 +195,15 @@ _TOOLS = [
     },
     {
         "name": "fb_search",
-        "description": "Search indexed outputs/documents in SQLite FTS5 with BM25 ranking within a strict byte budget.",
+        "description": "Search indexed outputs/documents or session journal events in SQLite FTS5 with BM25+recency RRF ranking within a strict byte budget.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "queries": {"type": "array", "items": {"type": "string"}},
                 "source_id": {"type": "integer"},
+                "scope": {"type": "string", "enum": ["project", "session", "events"], "default": "project"},
+                "sort": {"type": "string", "enum": ["relevance", "timeline"], "default": "relevance"},
+                "recency_rrf": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "default": 6},
                 "max_bytes": {"type": "integer", "default": 6000},
             },
@@ -769,9 +772,17 @@ def handle_mcp_request(
                 raw_qs = args.get("queries")
                 if raw_qs is not None and not isinstance(raw_qs, list):
                     raise ValueError("queries must be a list")
+                search_scope = str(args.get("scope") or "project").strip().lower()
+                search_sort = str(args.get("sort") or "relevance").strip().lower()
+                use_rrf = bool(args.get("recency_rrf", True))
+                search_sid = _resolve_mcp_session_id(cfg, str(Path.cwd())) if search_scope in {"session", "events"} else ""
                 hits = _get_store().search(
                     [str(q) for q in (raw_qs or [])][:20],
                     source_id=sid_val,
+                    session_id=search_sid or None,
+                    scope=search_scope,
+                    sort=search_sort,
+                    recency_rrf=use_rrf,
                     limit=_opt_int(args, "limit", 6, minimum=1, maximum=50),
                     max_bytes=_opt_int(args, "max_bytes", 6000, minimum=256, maximum=8800),
                 )
@@ -825,6 +836,17 @@ def handle_mcp_request(
                     out_bytes=len(rendered_fetch.encode("utf-8", errors="replace")),
                     strategy="ctx_fetch",
                 )
+                try:
+                    _get_store().record_event(
+                        "index",
+                        f"fetched {res['url']} ({res['raw_bytes']:,} B -> {res['chunks']} chunks)",
+                        session_id=_resolve_mcp_session_id(cfg, str(Path.cwd())),
+                        tool_name="fb_fetch",
+                        target=str(res["url"])[:160],
+                        source_id=int(res["source_id"]),
+                    )
+                except Exception:
+                    pass
                 result = _tool_text(rendered_fetch)
             elif name == "fb_read_slices":
                 raw_reqs = args.get("requests")
@@ -960,6 +982,17 @@ def handle_mcp_request(
                         exit_code=edit_rc,
                         session_id=edit_sid,
                     )
+                    if not res.get("dry_run"):
+                        try:
+                            _get_store().record_event(
+                                "error" if edit_rc != 0 else "edit",
+                                f"applied {res['applied']} edit(s)" + (f" (verify exit={edit_rc})" if has_verify else ""),
+                                session_id=edit_sid,
+                                tool_name="fb_apply_edits",
+                                target=", ".join(str(f) for f in res.get("files", [])[:4]),
+                            )
+                        except Exception:
+                            pass
                     result = _tool_text(rendered_edit, max_bytes=12000 if has_verify else 8800)
             elif name == "fb_batch_search":
                 raw_qs = args.get("queries")
@@ -1006,6 +1039,7 @@ def handle_mcp_request(
                 )
                 diag_out_b = int(diag_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace"))))
                 default_read_tracker.record_search_output(text, base_root=Path(diag_cwd))
+                diag_rc = int(diag_telemetry.get("exit_code", 0))
                 _record_mcp_savings(
                     cfg,
                     cmd=f"fb_diagnose {str(args['command']).strip()[:80]}",
@@ -1013,9 +1047,20 @@ def handle_mcp_request(
                     raw_bytes=int(diag_telemetry.get("raw_bytes", diag_out_b)),
                     out_bytes=diag_out_b,
                     strategy="mcp_diagnose",
-                    exit_code=int(diag_telemetry.get("exit_code", 0)),
+                    exit_code=diag_rc,
                     session_id=diag_sid,
                 )
+                try:
+                    _diag_first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")[:220]
+                    _get_store().record_event(
+                        "error" if diag_rc != 0 else "command",
+                        f"exit={diag_rc}: {_diag_first}",
+                        session_id=diag_sid,
+                        tool_name="fb_diagnose",
+                        target=str(args["command"]).strip()[:120],
+                    )
+                except Exception:
+                    pass
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_impact":
                 raw_syms = args.get("symbols")
