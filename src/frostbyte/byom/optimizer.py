@@ -201,7 +201,7 @@ class BYOMRequestOptimizer:
                 os.environ.get("FROSTBYTE_MITM_TAIL_EAGER_MIN_CHARS", DEFAULT_TAIL_EAGER_MIN_CHARS)
             ),
             presend_condense_min_chars=int(
-                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "8000")
+                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "4096")
             ),
             tail_read_dedup=os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
             in {"1", "true", "yes", "on"},
@@ -229,7 +229,7 @@ class BYOMRequestOptimizer:
         self._shaping_cfg_mtime = mtime
         cfg = load_shaping_config(self.mitm_dir, defaults=self._shaping_defaults)
         self._cfg = cfg
-        self.rewriter.presend_condense_min_chars = max(0, int(cfg.get("presend_condense_min_chars", 8000)))
+        self.rewriter.presend_condense_min_chars = max(0, int(cfg.get("presend_condense_min_chars", 4096)))
         self.rewriter.tail_read_dedup = bool(cfg.get("tail_read_dedup", True))
         model_condense_enabled = bool(cfg.get("model_condense_enabled", True))
         self.rewriter.model_condense_min_chars = (

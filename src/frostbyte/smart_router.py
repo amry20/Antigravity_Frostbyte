@@ -3470,14 +3470,6 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         collab_blackboard.update_blackboard(
             session_key, {"pending_collab_job": {}}, base_dir=collab_dir
         )
-        collab_blackboard.add_advisory_note(
-            session_key,
-            source="reviewer",
-            purpose=purpose,
-            text=f"CostGovernor hard-stop ({dec_init.reason}): skipped {gov_phase} dispatch.",
-            ttl_sec=300.0,
-            base_dir=collab_dir,
-        )
         return {
             "ok": False,
             "session_key": session_key,

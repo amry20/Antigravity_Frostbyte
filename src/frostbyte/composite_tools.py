@@ -818,6 +818,43 @@ def _apply_single_edit(
     return None, "target not found"
 
 
+def _apply_line_range_edit(
+    content: str,
+    start_line: int,
+    end_line: int,
+    *,
+    target: str,
+    replacement: str,
+    replace_all: bool,
+) -> tuple[str | None, str | None]:
+    """Replace 1-based inclusive ``start_line..end_line`` directly or scope a ``target`` edit inside that range."""
+    file_nl = "\r\n" if "\r\n" in content else "\n"
+    lines = content.splitlines(keepends=True)
+    total = len(lines)
+    if start_line < 1 or end_line < start_line:
+        return None, f"invalid line range {start_line}-{end_line}"
+    if total == 0:
+        return None, f"line range {start_line}-{end_line} out of bounds for empty file"
+    if end_line > total:
+        return None, f"line range {start_line}-{end_line} out of bounds (file has {total} lines)"
+
+    span_text = "".join(lines[start_line - 1 : end_line])
+    if target:
+        updated_span, err = _apply_single_edit(span_text, target, replacement, replace_all)
+        if updated_span is None:
+            return None, f"{err} within lines {start_line}-{end_line}"
+        new_span = updated_span
+    else:
+        if replacement == "":
+            new_span = ""
+        else:
+            new_span = _normalize_newlines(replacement, file_nl)
+            if span_text.endswith(("\n", "\r")) and not new_span.endswith(("\n", "\r")):
+                new_span += file_nl
+
+    return "".join(lines[: start_line - 1]) + new_span + "".join(lines[end_line:]), None
+
+
 def _apply_symbol_edit(
     path: Path,
     content: str,
@@ -928,6 +965,27 @@ def apply_edits(
         replacement = str(item.get("replacement") if item.get("replacement") is not None else "")
         replace_all = bool(item.get("replace_all", False))
         create_if_missing = bool(item.get("create_if_missing", False))
+        raw_start = item.get("start_line")
+        raw_end = item.get("end_line")
+        has_line_range = raw_start is not None or raw_end is not None
+        start_line_i: int | None = None
+        end_line_i: int | None = None
+        if has_line_range:
+            if symbol_query or create_if_missing:
+                errors.append(f"Edit #{idx} ({raw_path}): start_line/end_line cannot be combined with symbol or create_if_missing")
+                continue
+            if raw_start is None:
+                errors.append(f"Edit #{idx} ({raw_path}): end_line requires start_line")
+                continue
+            if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                errors.append(f"Edit #{idx} ({raw_path}): start_line/end_line must be integers")
+                continue
+            try:
+                start_line_i = int(raw_start)
+                end_line_i = int(raw_end) if raw_end is not None else start_line_i
+            except (TypeError, ValueError):
+                errors.append(f"Edit #{idx} ({raw_path}): start_line/end_line must be integers")
+                continue
         if not raw_path:
             errors.append(f"Edit #{idx}: missing path")
             continue
@@ -952,7 +1010,20 @@ def apply_edits(
                 continue
         orig_text_for_span = originals[path].decode("utf-8", errors="replace")
         edit_span: tuple[int, int] | None = None
-        if symbol_query:
+        if has_line_range and start_line_i is not None and end_line_i is not None:
+            updated, range_err = _apply_line_range_edit(
+                staged[path],
+                start_line_i,
+                end_line_i,
+                target=target,
+                replacement=replacement,
+                replace_all=replace_all,
+            )
+            if updated is None:
+                errors.append(f"Edit #{idx} ({raw_path}:{start_line_i}-{end_line_i}): {range_err}")
+                continue
+            edit_span = (start_line_i, end_line_i)
+        elif symbol_query:
             span_box: list[tuple[int, int]] = []
             updated, sym_err = _apply_symbol_edit(
                 path,

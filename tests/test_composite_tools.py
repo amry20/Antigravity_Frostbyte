@@ -865,6 +865,69 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertNotIn("[PARTIAL discovery:", t2_explicit)
         _reset_turn_slice_budget(str(burst_cfg.data_dir))
 
+    def test_apply_edits_line_range_direct_scoped_and_read_gate(self) -> None:
+        from frostbyte.edit_guards import ReadTracker
+
+        target_file = self.root / "range_mod.py"
+        target_file.write_bytes(
+            b"def a():\r\n    x = 1\r\n    return x\r\n\r\ndef b():\r\n    x = 1\r\n    return x\r\n"
+        )
+        tracker = ReadTracker()
+
+        # 1. Read-Before-Edit gate blocks unread line-range edit when require_raw_read=True
+        blocked = apply_edits(
+            [{"path": str(target_file), "start_line": 2, "end_line": 3, "replacement": "    x = 99\n    return x"}],
+            root=self.root,
+            require_raw_read=True,
+            read_tracker=tracker,
+        )
+        self.assertEqual(blocked["applied"], 0)
+        self.assertIn("Read-before-edit", blocked["error"])
+
+        # Read lines 1-7 raw into tracker
+        read_slices([{"path": str(target_file), "start_line": 1, "end_line": 7}], root=self.root, read_tracker=tracker)
+
+        # 2. Scoped target inside start_line..end_line disambiguates duplicate 'x = 1' cleanly!
+        scoped = apply_edits(
+            [{"path": str(target_file), "start_line": 5, "end_line": 7, "target": "x = 1", "replacement": "x = 20"}],
+            root=self.root,
+            require_raw_read=True,
+            read_tracker=tracker,
+        )
+        self.assertEqual(scoped["applied"], 1)
+        raw_after_scoped = target_file.read_bytes()
+        self.assertIn(b"def a():\r\n    x = 1\r\n", raw_after_scoped)
+        self.assertIn(b"def b():\r\n    x = 20\r\n", raw_after_scoped)
+
+        # 3. Direct line-range replacement without target preserves CRLF and runs syntax guard
+        direct = apply_edits(
+            [{"path": str(target_file), "start_line": 2, "end_line": 3, "replacement": "    x = 10\n    return x + 1"}],
+            root=self.root,
+            require_raw_read=True,
+            read_tracker=tracker,
+        )
+        self.assertEqual(direct["applied"], 1)
+        self.assertIn(b"def a():\r\n    x = 10\r\n    return x + 1\r\n", target_file.read_bytes())
+
+        # 4. Syntax error in line-range edit is rejected atomically
+        bad_syn = apply_edits(
+            [{"path": str(target_file), "start_line": 2, "end_line": 2, "replacement": "    x = ("}],
+            root=self.root,
+            require_raw_read=True,
+            read_tracker=tracker,
+        )
+        self.assertEqual(bad_syn["applied"], 0)
+        self.assertIn("Syntax validation failed", bad_syn["error"])
+
+        # 5. Out-of-bounds line range is rejected cleanly
+        oob = apply_edits(
+            [{"path": str(target_file), "start_line": 50, "end_line": 55, "replacement": "pass"}],
+            root=self.root,
+            read_tracker=tracker,
+        )
+        self.assertEqual(oob["applied"], 0)
+        self.assertIn("out of bounds", oob["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

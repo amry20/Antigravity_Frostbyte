@@ -352,7 +352,7 @@ class MitmPipeline:
                 os.environ.get("FROSTBYTE_MITM_TAIL_EAGER_MIN_CHARS", DEFAULT_TAIL_EAGER_MIN_CHARS)
             ),
             presend_condense_min_chars=int(
-                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "8000")
+                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "4096")
             ),
             tail_read_dedup=os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
             in {"1", "true", "yes", "on"},
@@ -1037,7 +1037,7 @@ class MitmPipeline:
         self.minify_tool_schemas = new_minify
         self.compact_manifests = new_compact_manifests
         self.tool_desc_max_chars = new_td_max
-        self.rewriter.presend_condense_min_chars = max(0, int(cfg.get("presend_condense_min_chars", 8000)))
+        self.rewriter.presend_condense_min_chars = max(0, int(cfg.get("presend_condense_min_chars", 4096)))
         self.rewriter.tail_read_dedup = bool(cfg.get("tail_read_dedup", True))
         self.model_condense_enabled = bool(cfg.get("model_condense_enabled", True))
         self.model_condense_min_chars = max(

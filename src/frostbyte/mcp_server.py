@@ -265,7 +265,7 @@ _TOOLS = [
     },
     {
         "name": "fb_apply_edits",
-        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr & kwarg AST guards) and apply up to 50 literal, symbol-level, or create_if_missing edits across files, with optional diagnose-grade verify in 1 turn.",
+        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr & kwarg AST guards) and apply up to 50 literal, line-range (start_line/end_line), symbol-level, or create_if_missing edits across files, with optional diagnose-grade verify in 1 turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -276,7 +276,9 @@ _TOOLS = [
                         "properties": {
                             "path": {"type": "string"},
                             "symbol": {"type": "string", "description": "Optional symbol qualname for AST-checked full or scoped edit"},
-                            "target": {"type": "string", "description": "Literal snippet to replace (optional when symbol or create_if_missing is set)"},
+                            "start_line": {"type": "integer", "description": "Optional 1-based inclusive start line (omit target to replace start_line..end_line directly, or include target to scope replacement; for multiple line-range edits to one file, order highest start_line first)"},
+                            "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line (defaults to start_line when start_line is set)"},
+                            "target": {"type": "string", "description": "Literal snippet to replace (optional when start_line, symbol, or create_if_missing is set)"},
                             "replacement": {"type": "string"},
                             "replace_all": {"type": "boolean"},
                             "create_if_missing": {"type": "boolean", "description": "Create a brand-new file with 'replacement' (still runs syntax, import, and attr/kwarg AST guards)"},

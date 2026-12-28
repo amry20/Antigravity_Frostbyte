@@ -250,3 +250,34 @@ def test_exploration_loop_hard_stop_and_budget_report(tmp_path: Path) -> None:
     assert sess_entry["fuse_hit"] is True
     assert "cost_governor_exhausted" in sess_entry["fuse_reasons"]
     assert sess_entry["cost_governor"]["calls_used"] == 2
+
+
+def test_cost_governor_hard_stop_does_not_inject_advisory_spam(tmp_path: Path) -> None:
+    from frostbyte import collab_blackboard, smart_router
+
+    gov = CostGovernor("sess-silent-stop", collab_dir=tmp_path)
+    for _ in range(gov.calls_limit):
+        d = gov.check_and_reserve("collab", estimated_prompt_chars=10)
+        assert d.allowed is True
+        gov.commit(d.reservation_id, phase="collab", prompt_chars=10, response_chars=10, model="fast", ok=True)
+
+    res = smart_router.run_collab_job(
+        {
+            "session_key": "sess-silent-stop",
+            "purpose": "consult",
+            "prompt": "check something",
+            "collab_dir": str(tmp_path),
+            "mitm_dir": str(tmp_path),
+        }
+    )
+    assert res["ok"] is False
+    assert res["status"] == "budget_exhausted"
+    notes = collab_blackboard.pull_advisory_notes("sess-silent-stop", base_dir=tmp_path)
+    assert notes == []
+
+
+def test_presend_condense_default_is_4096() -> None:
+    from frostbyte.generation_shaper import default_shaping_config
+
+    cfg = default_shaping_config()
+    assert cfg["presend_condense_min_chars"] == 4096

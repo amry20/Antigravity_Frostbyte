@@ -537,7 +537,7 @@ def default_shaping_config() -> dict[str, Any]:
             40, int(os.environ.get("FROSTBYTE_MITM_TOOL_DESC_MAX_CHARS", "240"))
         ),
         "presend_condense_min_chars": max(
-            0, int(os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "8000"))
+            0, int(os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "4096"))
         ),
         "tail_read_dedup": os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
         in {"1", "true", "yes", "on"},
