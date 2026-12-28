@@ -254,11 +254,113 @@ def _extract_python_public_sigs(source: str) -> dict[str, dict[str, Any]]:
     return sigs
 
 
+_TS_JS_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+_C_CPP_EXTS = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"})
+_C_KEYWORDS = frozenset({
+    "if", "for", "while", "switch", "return", "sizeof", "else", "catch", "typedef", "struct", "enum", "union",
+})
+
+
+def _split_top_level_params(param_str: str) -> list[str]:
+    """Split a comma-separated parameter list respecting nested brackets/angles/parens."""
+    s = (param_str or "").strip()
+    if not s or s == "void":
+        return []
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(s):
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            item = s[start:i].strip()
+            if item:
+                parts.append(item)
+            start = i + 1
+    tail = s[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_ts_js_public_sigs(source: str) -> dict[str, dict[str, Any]]:
+    """Extract exported TS/JS function, arrow-const, and class/interface/type signatures."""
+    sigs: dict[str, dict[str, Any]] = {}
+    fn_re = re.compile(
+        r"^[ \t]*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}\n]*>)?\s*\(([^)]*)\)",
+        re.MULTILINE,
+    )
+    arrow_re = re.compile(
+        r"^[ \t]*export\s+(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:<[^>{}\n]*>)?\s*\(([^)]*)\)\s*(?::[^=>\n]+)?=>",
+        re.MULTILINE,
+    )
+    type_re = re.compile(
+        r"^[ \t]*export\s+(?:default\s+)?(?:abstract\s+)?(?:class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b",
+        re.MULTILINE,
+    )
+    for rx in (fn_re, arrow_re):
+        for m in rx.finditer(source):
+            name = m.group(1)
+            if name.startswith("_"):
+                continue
+            params = _split_top_level_params(m.group(2))
+            has_rest = any(p.lstrip().startswith("...") for p in params)
+            non_rest = [p for p in params if not p.lstrip().startswith("...")]
+            req_count = 0
+            for p in non_rest:
+                # Optional if default `=`, or TS optional `?` before `:` or end
+                head = p.split("=", 1)[0].split(":", 1)[0].strip()
+                if "=" in p or head.endswith("?"):
+                    continue
+                req_count += 1
+            sigs[name] = {
+                "kind": "fn",
+                "min_args": req_count,
+                "max_args": None if has_rest else len(non_rest),
+            }
+    for m in type_re.finditer(source):
+        name = m.group(1)
+        if not name.startswith("_") and name not in sigs:
+            sigs[name] = {"kind": "type"}
+    return sigs
+
+
+def _extract_c_cpp_public_sigs(source: str) -> dict[str, dict[str, Any]]:
+    """Extract non-static top-level C/C++ function signatures (headers and definitions)."""
+    sigs: dict[str, dict[str, Any]] = {}
+    # Strip block comments lightly to avoid false matches inside /* ... */
+    cleaned = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    fn_re = re.compile(
+        r"^(?![ \t]*(?:static\b|#|//))([A-Za-z_][A-Za-z0-9_:*&<>\s]{1,80}?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;{}()]*)\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:\{|;)",
+        re.MULTILINE,
+    )
+    for m in fn_re.finditer(cleaned):
+        ret_prefix = m.group(1).strip()
+        name = m.group(2)
+        if name.startswith("_") or name in _C_KEYWORDS or name == "main":
+            continue
+        if any(kw in ret_prefix.split() for kw in ("static", "return", "else", "typedef")):
+            continue
+        params = _split_top_level_params(m.group(3))
+        has_vararg = any(p.strip() == "..." for p in params)
+        non_var = [p for p in params if p.strip() != "..."]
+        req_count = sum(1 for p in non_var if "=" not in p)
+        sigs[name] = {
+            "kind": "fn",
+            "min_args": req_count,
+            "max_args": None if has_vararg else len(non_var),
+        }
+    return sigs
+
+
 def _find_external_callers(
     root: Path,
     symbol: str,
     *,
     exclude_paths: set[Path],
+    file_globs: list[str] | None = None,
     max_hits: int = 5,
     timeout_s: float = 0.25,
 ) -> list[str]:
@@ -267,10 +369,12 @@ def _find_external_callers(
     seen_files: set[str] = set()
     root_res = root.resolve()
     excl_norm = {p.resolve() for p in exclude_paths}
+    globs = file_globs or ["*.py"]
+    exts = tuple(g.lstrip("*") for g in globs)
 
     try:
         proc = subprocess.run(
-            ["git", "grep", "-n", "-w", "--", symbol, "*.py"],
+            ["git", "grep", "-n", "-w", "--", symbol, *globs],
             cwd=str(root_res),
             capture_output=True,
             text=True,
@@ -298,13 +402,13 @@ def _find_external_callers(
     except Exception:
         pass
 
-    # Non-git fallback: fast bounded scan of .py files
+    # Non-git fallback: fast bounded scan of matching language files
     word_re = re.compile(rf"\b{re.escape(symbol)}\b")
     deadline = time.perf_counter() + max(0.08, timeout_s)
     for rel in _list_repo_files(root_res, max_files=400, timeout_s=0.12):
         if time.perf_counter() >= deadline:
             break
-        if not rel.endswith(".py"):
+        if not rel.lower().endswith(exts):
             continue
         cand_path = (root_res / rel).resolve()
         if cand_path in excl_norm or not cand_path.is_file():
@@ -332,22 +436,34 @@ def detect_breaking_signature_changes(
     root: Path | None = None,
     display_names: dict[Path, str] | None = None,
 ) -> list[str]:
-    """Detect removed/renamed public Python symbols or breaking parameter changes with untouched callers."""
+    """Detect removed/renamed public symbols or breaking param changes (Python, TS/JS, C/C++) with untouched callers."""
     base_root = (root or Path.cwd()).resolve()
     edited_set = {p.resolve() for p in staged}
     warnings: list[str] = []
 
     for path, new_text in staged.items():
-        if path in created_files or path.suffix.lower() != ".py":
+        if path in created_files:
+            continue
+        ext = path.suffix.lower()
+        if ext == ".py":
+            extractor = _extract_python_public_sigs
+            globs = ["*.py"]
+        elif ext in _TS_JS_EXTS:
+            extractor = _extract_ts_js_public_sigs
+            globs = ["*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.cjs"]
+        elif ext in _C_CPP_EXTS:
+            extractor = _extract_c_cpp_public_sigs
+            globs = ["*.c", "*.cc", "*.cpp", "*.cxx", "*.h", "*.hh", "*.hpp", "*.hxx"]
+        else:
             continue
         old_bytes = originals.get(path)
         if not old_bytes:
             continue
         old_text = old_bytes.decode("utf-8", errors="replace")
-        old_sigs = _extract_python_public_sigs(old_text)
+        old_sigs = extractor(old_text)
         if not old_sigs:
             continue
-        new_sigs = _extract_python_public_sigs(new_text)
+        new_sigs = extractor(new_text)
         disp = (display_names or {}).get(path, path.name)
 
         breaking: list[tuple[str, str]] = []
@@ -366,14 +482,79 @@ def detect_breaking_signature_changes(
                     reasons.append(f"removed param(s): {', '.join(sorted(dropped_params))}")
                 if reasons:
                     breaking.append((name, "; ".join(reasons)))
+            elif osig.get("kind") == "fn" and nsig.get("kind") == "fn":
+                reasons = []
+                if int(nsig["min_args"]) > int(osig["min_args"]):
+                    reasons.append(f"required args increased {osig['min_args']}->{nsig['min_args']}")
+                omax, nmax = osig.get("max_args"), nsig.get("max_args")
+                if nmax is not None and (omax is None or int(nmax) < int(omax)):
+                    reasons.append(f"max args reduced {omax if omax is not None else 'vararg'}->{nmax}")
+                if reasons:
+                    breaking.append((name, "; ".join(reasons)))
 
         for sym, reason in breaking[:6]:
-            callers = _find_external_callers(base_root, sym, exclude_paths=edited_set, max_hits=5)
+            callers = _find_external_callers(
+                base_root, sym, exclude_paths=edited_set, file_globs=globs, max_hits=5
+            )
             if callers:
                 warnings.append(
                     f"[caller-risk] `{sym}` ({reason}) in {disp} — untouched caller(s): {', '.join(callers)}"
                 )
     return warnings
+
+
+_TEST_FILE_RE = re.compile(r"(?i)(?:^|/)(?:tests?/|__tests__/|spec/|test_[^/]+|[^/]+[._](?:test|spec)\.[^/]+$)")
+_RISKY_LOGIC_RE = re.compile(
+    r"\b(?:if|elif|else|for|while|switch|try|except|catch|raise|throw|auth|token|secret|hmac|sha256|sql|SELECT|DELETE|UPDATE|lock|mutex|timeout|parse|regex|re\.compile)\b"
+)
+
+
+def is_test_source_path(path_str: str) -> bool:
+    norm = str(path_str or "").replace("\\", "/")
+    return bool(_TEST_FILE_RE.search(norm))
+
+
+def detect_risky_edit_needs_test(
+    staged: dict[Path, str],
+    originals: dict[Path, bytes],
+    created_files: set[Path],
+    *,
+    verify_ran: bool = False,
+    display_names: dict[Path, str] | None = None,
+) -> list[str]:
+    """Ponytail risky-edit nudge: warn once when logic/security code changes without verify or test edits."""
+    if verify_ran:
+        return []
+    edited_test_file = any(
+        is_test_source_path((display_names or {}).get(p, str(p)))
+        for p in staged
+    )
+    if edited_test_file:
+        return []
+    risky_files: list[str] = []
+    for path, new_text in staged.items():
+        ext = path.suffix.lower()
+        if ext not in _SRC_EXTS:
+            continue
+        disp = (display_names or {}).get(path, path.name)
+        if is_test_source_path(disp):
+            continue
+        if path in created_files:
+            changed_text = new_text[:8192]
+        else:
+            old_text = (originals.get(path) or b"").decode("utf-8", errors="replace")
+            old_lines = set(old_text.splitlines())
+            added = [ln for ln in new_text.splitlines() if ln not in old_lines]
+            changed_text = "\n".join(added[:120])
+        if _RISKY_LOGIC_RE.search(changed_text):
+            risky_files.append(disp)
+    if not risky_files:
+        return []
+    shown = ", ".join(risky_files[:3])
+    extra = f" (+{len(risky_files) - 3})" if len(risky_files) > 3 else ""
+    return [
+        f"[test-nudge] Modified logic/risk path in {shown}{extra} without `verify` or test changes — run tests before finishing."
+    ]
 
 
 _SHORTCUT_COMMENT_RE = re.compile(

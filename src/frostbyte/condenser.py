@@ -58,7 +58,8 @@ _HIGH_PRIORITY_ERR_RE = re.compile(
     r"|(?:\(\d+(?:,\d+){0,3}\)|:\d+(?::\d+)?)\s*:\s*(?:fatal\s+)?error(?:\s+[A-Z0-9_]+)?\s*:"
     r"|:\s*(?:fatal\s+)?error(?:\s+[A-Z0-9_]+)?\s*:"
     r"|^Build FAILED\."
-    r"|\b[1-9]\d*\s+Error\(s\))"
+    r"|^Found\s+[1-9]\d*\s+errors?"
+    r"|\b[1-9]\d*\s+(?:Error\(s\)|problems?\b))"
 )
 
 _ERROR_KEY_RE = re.compile(
@@ -405,12 +406,195 @@ _SIZE_TABLE_REPORT_RE = re.compile(
 )
 
 
+_GIT_STATUS_DETECT_RE = re.compile(
+    r"(?:^On branch\s+\S|^HEAD detached at\s+|Changes to be committed:|Changes not staged for commit:|Untracked files:)",
+    re.MULTILINE,
+)
+_GIT_LOG_DETECT_RE = re.compile(
+    r"^commit\s+[0-9a-f]{7,40}\b.*\nAuthor:\s+.+\nDate:\s+.+",
+    re.MULTILINE,
+)
+_GIT_DIFF_DETECT_RE = re.compile(r"^diff --git a/\S+ b/\S+", re.MULTILINE)
+_RUFF_MYPY_DETECT_RE = re.compile(
+    r"(?:^[^\s:]+\.py:\d+(?::\d+)?:\s*(?:(?:error|warning|note):|[A-Z]{1,4}\d{3,4}\b)|^Found\s+\d+\s+errors?\s+(?:in\s+\d+\s+files?)?)",
+    re.MULTILINE,
+)
+_TSC_DETECT_RE = re.compile(r"^[^\s(]+\(\d+,\d+\):\s*(?:error|warning)\s+TS\d+:", re.MULTILINE)
+_ESLINT_DETECT_RE = re.compile(
+    r"^\s+\d+:\d+\s+(?:error|warning)\s+.+\s+[@a-z0-9_/-]+\s*$",
+    re.MULTILINE,
+)
+
+
+def _condense_git_output(lines: list[str]) -> tuple[list[str], str] | None:
+    """Deterministic sqz-style formatters for git status, git log, and git diff."""
+    sample = "\n".join(lines[:80])
+    # 1. git status: strip `(use "git ...")` hints & blank padding while keeping every file
+    if _GIT_STATUS_DETECT_RE.search(sample):
+        out: list[str] = []
+        for ln in lines:
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith('(use "git ') or s.startswith("nothing added to commit"):
+                continue
+            out.append(ln.rstrip())
+        if len(out) < len(lines) - 2 and out:
+            return out, "git_status"
+
+    # 2. git log: collapse multi-line commit/Author/Date blocks into crisp 1-line entries
+    if _GIT_LOG_DETECT_RE.search(sample):
+        out = []
+        i = 0
+        n = len(lines)
+        while i < n:
+            ln = lines[i]
+            m = re.match(r"^commit\s+([0-9a-f]{7,40})(.*)$", ln)
+            if not m:
+                if ln.strip():
+                    out.append(ln.rstrip())
+                i += 1
+                continue
+            sha = m.group(1)[:8]
+            ref_tail = m.group(2).strip()
+            author = ""
+            date_s = ""
+            subject = ""
+            i += 1
+            while i < n and not re.match(r"^commit\s+[0-9a-f]{7,40}\b", lines[i]):
+                cur = lines[i].strip()
+                if cur.startswith("Author:"):
+                    author = cur[7:].split("<", 1)[0].strip()
+                elif cur.startswith("Date:"):
+                    # Keep compact date portion
+                    date_parts = cur[5:].strip().split()
+                    date_s = " ".join(date_parts[:4]) if len(date_parts) >= 4 else cur[5:].strip()
+                elif cur and not subject and not cur.startswith("Merge:"):
+                    subject = cur
+                i += 1
+            meta = f"{sha}"
+            if ref_tail:
+                meta += f" {ref_tail}"
+            if date_s:
+                meta += f" ({date_s})"
+            if author:
+                meta += f" <{author}>"
+            out.append(f"{meta}: {subject}" if subject else meta)
+        if out and len(out) < len(lines):
+            return out, "git_log"
+
+    # 3. git diff: keep every file header, hunk header, and +/- line; collapse long unchanged runs
+    if _GIT_DIFF_DETECT_RE.search(sample):
+        out = []
+        unchanged_run: list[str] = []
+
+        def _flush_unchanged() -> None:
+            nonlocal unchanged_run
+            if not unchanged_run:
+                return
+            if len(unchanged_run) <= 2:
+                out.extend(unchanged_run)
+            else:
+                out.append(unchanged_run[0])
+                out.append(f"  ... ({len(unchanged_run) - 2} unchanged context lines)")
+                out.append(unchanged_run[-1])
+            unchanged_run = []
+
+        for ln in lines:
+            if ln.startswith(("diff --git ", "--- ", "+++ ", "@@ ", "+", "-", "index ", "new file", "deleted file", "rename ")):
+                _flush_unchanged()
+                if ln.startswith("index "):
+                    continue
+                out.append(ln)
+            else:
+                unchanged_run.append(ln)
+        _flush_unchanged()
+        if out and len(out) < len(lines) - 2:
+            return out, "git_diff"
+    return None
+
+
+def _condense_ruff_mypy_output(lines: list[str]) -> list[str] | None:
+    """Keep every ruff/mypy file:line diagnostic + summary; strip ASCII code-quote art."""
+    diag_re = re.compile(r"^[^\s:]+\.py:\d+(?::\d+)?:\s*")
+    summary_re = re.compile(r"^(?:Found\s+\d+|Success:\s+|All checks passed|Checked\s+\d+)", re.IGNORECASE)
+    art_re = re.compile(r"^\s*(?:\d*\s*\|\s*.*|\^+\s*.*|=\s*help:|-->\s+)")
+    out: list[str] = []
+    diag_count = 0
+    for ln in lines:
+        s = ln.rstrip()
+        if not s.strip():
+            continue
+        if diag_re.match(s):
+            out.append(s)
+            diag_count += 1
+        elif summary_re.match(s.strip()):
+            out.append(s.strip())
+        elif art_re.match(s):
+            continue
+        elif re.match(r"^[A-Z]{1,4}\d{3,4}\s+", s.strip()):
+            out.append(s.strip())
+            diag_count += 1
+    if diag_count > 0 and len(out) < len(lines) - 1:
+        return out
+    return None
+
+
+def _condense_tsc_eslint_output(lines: list[str]) -> tuple[list[str], str] | None:
+    """Keep every tsc/eslint diagnostic + summary; drop blank padding and repeated hint boilerplate."""
+    sample = "\n".join(lines[:100] + lines[-20:])
+    if _TSC_DETECT_RE.search(sample):
+        out: list[str] = []
+        summaries: list[str] = []
+        hint_counts: dict[str, int] = {}
+        err_count = 0
+        for ln in lines:
+            s = ln.rstrip()
+            if not s.strip():
+                continue
+            if _TSC_DETECT_RE.match(s):
+                out.append(s)
+                err_count += 1
+            elif s.startswith(("  ", "\t")):
+                key = s.strip()[:80]
+                hint_counts[key] = hint_counts.get(key, 0) + 1
+                if hint_counts[key] <= 2:
+                    out.append(s)
+            elif re.match(r"^Found\s+\d+\s+errors?", s.strip(), re.IGNORECASE):
+                summaries.append(s.strip())
+        if err_count > 0 and len(out) + len(summaries) < len(lines) - 1:
+            return (summaries + out), "tsc"
+
+    if _ESLINT_DETECT_RE.search(sample):
+        out = []
+        cur_file = ""
+        diag_count = 0
+        for ln in lines:
+            s = ln.rstrip()
+            st = s.strip()
+            if not st:
+                continue
+            if _ESLINT_DETECT_RE.match(s):
+                if cur_file:
+                    out.append(cur_file)
+                    cur_file = ""
+                out.append(re.sub(r"\s{2,}", "  ", st))
+                diag_count += 1
+            elif st.startswith(("✖", "×", "X ")) or re.search(r"\b\d+\s+problems?\b", st):
+                out.append(st)
+            elif not s.startswith(" ") and ("/" in st or "\\" in st or "." in st):
+                cur_file = st
+        if diag_count > 0 and len(out) < len(lines) - 1:
+            return out, "eslint"
+    return None
+
+
 def _try_condense_toolchain_output(
     lines: list[str],
     *,
     body_budget: int | None = None,
 ) -> tuple[list[str], str] | None:
-    """Detect and apply specialized condensation for .NET/MSBuild, pytest, or C/C++/CMake/ESP-IDF logs."""
+    """Detect and apply specialized condensation for .NET, pytest, C/C++, git, ruff/mypy, and tsc/eslint."""
     sample = "\n".join(lines[:120] + lines[-40:])
     if _DOTNET_DETECT_RE.search(sample):
         res = _condense_dotnet_output(lines, body_budget=body_budget)
@@ -424,6 +608,16 @@ def _try_condense_toolchain_output(
         res = _condense_cpp_build_output(lines)
         if res:
             return res, "cpp_cmake"
+    git_res = _condense_git_output(lines)
+    if git_res is not None:
+        return git_res
+    if _RUFF_MYPY_DETECT_RE.search(sample):
+        rm_res = _condense_ruff_mypy_output(lines)
+        if rm_res:
+            return rm_res, "ruff_mypy"
+    te_res = _condense_tsc_eslint_output(lines)
+    if te_res is not None:
+        return te_res
     return None
 
 

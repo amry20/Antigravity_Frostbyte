@@ -7,6 +7,7 @@ search snippets enter the model's context window.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -227,12 +228,35 @@ def _build_fts_match(query: str) -> str:
     return " OR ".join(f'"{t}"*' for t in terms)
 
 
+def _build_trigram_match(query: str) -> str:
+    """Build an FTS5 trigram MATCH expression for substring/path/symbol hits."""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for raw_tok in re.findall(r"[A-Za-z0-9_./:-]{3,}", query):
+        cleaned = raw_tok.strip(".:-").replace('"', "")
+        low = cleaned.lower()
+        if len(low) >= 3 and low not in seen:
+            seen.add(low)
+            terms.append(low)
+    for tok in _sanitize_fts_terms(query):
+        if len(tok) >= 3 and tok not in seen:
+            seen.add(tok)
+            terms.append(tok)
+    if not terms:
+        return ""
+    terms = terms[:10]
+    if len(terms) == 1:
+        return f'"{terms[0]}"'
+    return " OR ".join(f'"{t}"' for t in terms)
+
+
 class ContextStore:
     """Persistent SQLite FTS5 archive for large tool outputs & documents."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._has_trigram: bool = False
         self._init_schema()
 
     @contextmanager
@@ -381,6 +405,47 @@ class ContextStore:
             except sqlite3.OperationalError:
                 pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sources_session ON sources(session_id)")
+            # Optional FTS5 trigram mirror for substring, path, and partial-symbol matching.
+            try:
+                conn.executescript(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_trigram USING fts5(
+                        title,
+                        body,
+                        content='chunks',
+                        content_rowid='id',
+                        tokenize='trigram'
+                    );
+
+                    CREATE TRIGGER IF NOT EXISTS chunks_tri_ai AFTER INSERT ON chunks BEGIN
+                        INSERT INTO chunks_fts_trigram(rowid, title, body) VALUES (new.id, new.title, new.body);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS chunks_tri_ad AFTER DELETE ON chunks BEGIN
+                        INSERT INTO chunks_fts_trigram(chunks_fts_trigram, rowid, title, body)
+                        VALUES('delete', old.id, old.title, old.body);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS chunks_tri_au AFTER UPDATE ON chunks BEGIN
+                        INSERT INTO chunks_fts_trigram(chunks_fts_trigram, rowid, title, body)
+                        VALUES('delete', old.id, old.title, old.body);
+                        INSERT INTO chunks_fts_trigram(rowid, title, body) VALUES (new.id, new.title, new.body);
+                    END;
+                    """
+                )
+                self._has_trigram = True
+                bf_row = conn.execute(
+                    "SELECT value FROM meta WHERE key = 'trigram_backfilled'"
+                ).fetchone()
+                if bf_row is None or int(bf_row["value"]) != 1:
+                    if conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None:
+                        conn.execute(
+                            "INSERT INTO chunks_fts_trigram(chunks_fts_trigram) VALUES('rebuild')"
+                        )
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('trigram_backfilled', 1) "
+                        "ON CONFLICT(key) DO UPDATE SET value = 1"
+                    )
+            except sqlite3.OperationalError:
+                self._has_trigram = False
 
     def get_slot_fill_cache(self, text_hash: str) -> dict[str, Any] | None:
         th = str(text_hash or "").strip()
@@ -790,6 +855,66 @@ class ContextStore:
             # Never fail or stall a read-only search/slice call due to concurrent writer lock.
             pass
 
+    def _fuzzy_correct_query(
+        self,
+        conn: sqlite3.Connection,
+        query: str,
+        *,
+        source_id: int | None = None,
+        label_prefix: str | None = None,
+        sid_filter: str = "",
+    ) -> str:
+        """Best-effort spelling correction from indexed vocabulary when FTS returns 0 hits."""
+        q_terms = [t for t in _sanitize_fts_terms(query) if len(t) >= 4]
+        if not q_terms:
+            return ""
+        sql = [
+            "SELECT c.title, c.body FROM chunks c",
+            "JOIN sources s ON s.id = c.source_id",
+            "WHERE 1=1",
+        ]
+        params: list[Any] = []
+        if source_id is not None:
+            sql.append("AND c.source_id = ?")
+            params.append(int(source_id))
+        if label_prefix:
+            sql.append("AND s.label LIKE ?")
+            params.append(f"{label_prefix}%")
+        if sid_filter:
+            sql.append("AND s.session_id = ?")
+            params.append(sid_filter)
+        sql.append("ORDER BY c.id DESC LIMIT 120")
+        vocab: set[str] = set()
+        for r in conn.execute("\n".join(sql), params).fetchall():
+            blob = f"{r['title'] or ''} {r['body'] or ''}"
+            for tok in re.findall(r"[A-Za-z0-9_]{4,}", blob):
+                low = tok.lower()
+                vocab.add(low)
+                if "_" in low:
+                    for part in low.split("_"):
+                        if len(part) >= 4:
+                            vocab.add(part)
+                if len(vocab) >= 4000:
+                    break
+            if len(vocab) >= 4000:
+                break
+        if not vocab:
+            return ""
+        vocab_list = list(vocab)
+        corrected: list[str] = []
+        changed = False
+        for t in q_terms[:6]:
+            if t in vocab:
+                corrected.append(t)
+                continue
+            matches = difflib.get_close_matches(t, vocab_list, n=2, cutoff=0.72)
+            if matches:
+                corrected.extend(matches)
+                changed = True
+        if not changed:
+            return ""
+        return " ".join(dict.fromkeys(corrected))
+
     def search(
         self,
         queries: list[str] | str,
@@ -803,7 +928,7 @@ class ContextStore:
         limit: int = 8,
         max_bytes: int = 6000,
     ) -> list[SearchHit]:
-        """Search indexed chunks with BM25 + optional Reciprocal Rank Fusion (recency) within a strict byte budget."""
+        """Search indexed chunks with Porter+Trigram BM25, RRF fusion, and fuzzy fallback."""
         eff_scope = str(scope or "project").strip().lower()
         if eff_scope == "events":
             return self.search_events(
@@ -819,67 +944,126 @@ class ContextStore:
         eff_sort = str(sort or "relevance").strip().lower()
         sid_filter = str(session_id or "").strip() if eff_scope == "session" else ""
         use_rrf = bool(recency_rrf) and source_id is None and eff_sort != "timeline"
-        fetch_limit = max(eff_limit * 4, 24) if use_rrf else eff_limit
+        fetch_limit = max(eff_limit * 4, 24) if (use_rrf or self._has_trigram) else eff_limit
         hits: list[SearchHit] = []
         seen_chunk_ids: set[int] = set()
         used_bytes = 0
         touched_sources: dict[int, int] = {}
 
+        def _run_fts(
+            conn: sqlite3.Connection, table_name: str, match_expr: str
+        ) -> list[sqlite3.Row]:
+            if not match_expr:
+                return []
+            sql = [
+                "SELECT c.id AS chunk_id, c.source_id, s.label, s.raw_bytes, s.created_at, c.title, c.body,",
+                f"       snippet({table_name}, 1, '>>', '<<', '...', 24) AS snip,",
+                f"       bm25({table_name}, 2.0, 1.0) AS rank",
+                f"FROM {table_name}",
+                f"JOIN chunks c ON c.id = {table_name}.rowid",
+                "JOIN sources s ON s.id = c.source_id",
+                f"WHERE {table_name} MATCH ?",
+            ]
+            params: list[Any] = [match_expr]
+            if source_id is not None:
+                sql.append("AND c.source_id = ?")
+                params.append(int(source_id))
+            if label_prefix:
+                sql.append("AND s.label LIKE ?")
+                params.append(f"{label_prefix}%")
+            if sid_filter:
+                sql.append("AND s.session_id = ?")
+                params.append(sid_filter)
+            if eff_sort == "timeline":
+                sql.append("ORDER BY s.created_at DESC, c.id DESC LIMIT ?")
+            else:
+                sql.append("ORDER BY rank ASC LIMIT ?")
+            params.append(fetch_limit)
+            return list(conn.execute("\n".join(sql), params).fetchall())
+
+        def _rank_positions(seq: list[sqlite3.Row]) -> dict[int, int]:
+            pos_map: dict[int, int] = {}
+            prev_rank_val: float | None = None
+            cur_pos = 1
+            for i, r in enumerate(seq):
+                r_val = float(r["rank"])
+                if prev_rank_val is None or abs(r_val - prev_rank_val) > 1e-9:
+                    cur_pos = i + 1
+                    prev_rank_val = r_val
+                pos_map[int(r["chunk_id"])] = cur_pos
+            return pos_map
+
         with self._connect() as conn:
             for q in q_list:
                 if len(hits) >= eff_limit or (max_bytes - used_bytes <= 120 and hits):
                     break
-                match_expr = _build_fts_match(q)
-                if not match_expr:
+                porter_expr = _build_fts_match(q)
+                tri_expr = _build_trigram_match(q) if self._has_trigram else ""
+                if not porter_expr and not tri_expr:
                     continue
-                sql = [
-                    "SELECT c.id AS chunk_id, c.source_id, s.label, s.raw_bytes, s.created_at, c.title, c.body,",
-                    "       snippet(chunks_fts, 1, '>>', '<<', '...', 24) AS snip,",
-                    "       bm25(chunks_fts, 2.0, 1.0) AS rank",
-                    "FROM chunks_fts",
-                    "JOIN chunks c ON c.id = chunks_fts.rowid",
-                    "JOIN sources s ON s.id = c.source_id",
-                    "WHERE chunks_fts MATCH ?",
-                ]
-                params: list[Any] = [match_expr]
-                if source_id is not None:
-                    sql.append("AND c.source_id = ?")
-                    params.append(int(source_id))
-                if label_prefix:
-                    sql.append("AND s.label LIKE ?")
-                    params.append(f"{label_prefix}%")
-                if sid_filter:
-                    sql.append("AND s.session_id = ?")
-                    params.append(sid_filter)
-                if eff_sort == "timeline":
-                    sql.append("ORDER BY s.created_at DESC, c.id DESC LIMIT ?")
-                else:
-                    sql.append("ORDER BY rank ASC LIMIT ?")
-                params.append(fetch_limit)
+                porter_rows = _run_fts(conn, "chunks_fts", porter_expr)
+                tri_rows: list[sqlite3.Row] = []
+                if tri_expr:
+                    try:
+                        tri_rows = _run_fts(conn, "chunks_fts_trigram", tri_expr)
+                    except sqlite3.OperationalError:
+                        tri_rows = []
+                if not porter_rows and not tri_rows:
+                    corrected = self._fuzzy_correct_query(
+                        conn,
+                        q,
+                        source_id=source_id,
+                        label_prefix=label_prefix,
+                        sid_filter=sid_filter,
+                    )
+                    if corrected:
+                        porter_rows = _run_fts(conn, "chunks_fts", _build_fts_match(corrected))
+                        if self._has_trigram and not porter_rows:
+                            try:
+                                tri_rows = _run_fts(
+                                    conn, "chunks_fts_trigram", _build_trigram_match(corrected)
+                                )
+                            except sqlite3.OperationalError:
+                                tri_rows = []
 
-                rows = list(conn.execute("\n".join(sql), params).fetchall())
-                if use_rrf and len(rows) > 1:
-                    # Reciprocal Rank Fusion (k=60): combine tied BM25 rank + recency rank
-                    bm25_pos: dict[int, int] = {}
-                    prev_rank_val: float | None = None
-                    cur_pos = 1
-                    for i, r in enumerate(rows):
-                        r_val = float(r["rank"])
-                        if prev_rank_val is None or abs(r_val - prev_rank_val) > 1e-9:
-                            cur_pos = i + 1
-                            prev_rank_val = r_val
-                        bm25_pos[int(r["chunk_id"])] = cur_pos
-                    by_recency = sorted(
-                        rows,
+                merged_by_id: dict[int, sqlite3.Row] = {}
+                for r in porter_rows:
+                    merged_by_id[int(r["chunk_id"])] = r
+                for r in tri_rows:
+                    cid = int(r["chunk_id"])
+                    if cid not in merged_by_id:
+                        merged_by_id[cid] = r
+                rows = list(merged_by_id.values())
+
+                if eff_sort == "timeline":
+                    rows.sort(
                         key=lambda r: (float(r["created_at"] or 0.0), int(r["chunk_id"])),
                         reverse=True,
                     )
-                    rec_pos = {int(r["chunk_id"]): i + 1 for i, r in enumerate(by_recency)}
-                    rrf_scores = {
-                        int(r["chunk_id"]): (1.0 / (60.0 + bm25_pos[int(r["chunk_id"])]))
-                        + (1.0 / (60.0 + rec_pos[int(r["chunk_id"])]))
-                        for r in rows
-                    }
+                    rrf_scores: dict[int, float] = {}
+                elif len(rows) > 1 and (use_rrf or (porter_rows and tri_rows)):
+                    # Reciprocal Rank Fusion (k=60): Porter + Trigram + optional recency
+                    p_pos = _rank_positions(porter_rows)
+                    t_pos = _rank_positions(tri_rows)
+                    rec_pos: dict[int, int] = {}
+                    if use_rrf:
+                        by_recency = sorted(
+                            rows,
+                            key=lambda r: (float(r["created_at"] or 0.0), int(r["chunk_id"])),
+                            reverse=True,
+                        )
+                        rec_pos = {int(r["chunk_id"]): i + 1 for i, r in enumerate(by_recency)}
+                    rrf_scores = {}
+                    for r in rows:
+                        cid = int(r["chunk_id"])
+                        score = 0.0
+                        if cid in p_pos:
+                            score += 1.0 / (60.0 + p_pos[cid])
+                        if cid in t_pos:
+                            score += 1.0 / (60.0 + t_pos[cid])
+                        if cid in rec_pos:
+                            score += 1.0 / (60.0 + rec_pos[cid])
+                        rrf_scores[cid] = score
                     rows.sort(
                         key=lambda r: (
                             rrf_scores[int(r["chunk_id"])],

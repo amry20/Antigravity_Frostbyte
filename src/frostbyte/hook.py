@@ -625,6 +625,8 @@ def _load_session_guard(path: Path) -> dict[str, Any]:
         "no_diff_tool_turns": 0,
         "last_diff_hash": "",
         "last_user_marker": "",
+        "dirty_src_files": [],
+        "last_test_ts": 0.0,
     }
     if not path.is_file():
         return default_state
@@ -649,6 +651,12 @@ def _load_session_guard(path: Path) -> dict[str, Any]:
                 "no_diff_tool_turns": max(0, int(data.get("no_diff_tool_turns", 0) or 0)),
                 "last_diff_hash": str(data.get("last_diff_hash") or ""),
                 "last_user_marker": str(data.get("last_user_marker") or ""),
+                "dirty_src_files": (
+                    [str(p) for p in data["dirty_src_files"] if isinstance(p, str) and p.strip()][-25:]
+                    if isinstance(data.get("dirty_src_files"), list)
+                    else []
+                ),
+                "last_test_ts": float(data.get("last_test_ts", 0.0) or 0.0),
             }
             return _reset_stale_session_guard(_loaded)
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
@@ -1362,6 +1370,17 @@ def _record_session_edit_guard(
     state["discovery_streak"] = 0
     state["discovery_calls"] = {}
     state["no_diff_tool_turns"] = 0
+    if file_paths:
+        from .ponytail_tools import _SRC_EXTS, is_test_source_path
+
+        dirty = [str(p) for p in (state.get("dirty_src_files") or []) if str(p).strip()]
+        for fp in file_paths:
+            fps = str(fp).strip().replace("\\", "/")
+            if not fps or is_test_source_path(fps):
+                continue
+            if Path(fps).suffix.lower() in _SRC_EXTS and fps not in dirty:
+                dirty.append(fps)
+        state["dirty_src_files"] = dirty[-25:]
     _save_session_guard(path, state)
     try:
         from . import collab_blackboard
@@ -2480,6 +2499,84 @@ def _check_destructive_command(cfg: Config, cmd: str) -> dict[str, Any] | None:
     return None
 
 
+def _clear_dirty_src_files(cfg: Config, sid: str) -> None:
+    """Clear dirty-since-last-test source list once a test/verification command runs."""
+    if not sid:
+        return
+    path = _session_guard_cache_path(cfg, sid)
+    state = _load_session_guard(path)
+    if state.get("dirty_src_files"):
+        state["dirty_src_files"] = []
+        state["last_test_ts"] = time.time()
+        _save_session_guard(path, state)
+
+
+def get_dirty_untested_files(cfg: Config, sid: str) -> list[str]:
+    """Return source files edited since the last test command in this session."""
+    if not sid:
+        return []
+    state = _load_session_guard(_session_guard_cache_path(cfg, sid))
+    return [str(p) for p in (state.get("dirty_src_files") or []) if str(p).strip()]
+
+
+_WEB_FETCH_CMD_NAMES = frozenset({
+    "curl", "curl.exe", "wget", "wget.exe",
+    "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
+})
+_HTTP_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_LOCAL_HOST_RE = re.compile(
+    r"^https?://(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|::1|host\.docker\.internal|[^/:]+\.local)(?::\d+)?(?:/|$|\?)",
+    re.IGNORECASE,
+)
+_WEB_FETCH_SAFE_PIPE_RE = re.compile(
+    r"\|\s*(?:jq|python3?|py|head|tail|Select-Object|Select-String|rg|grep|findstr|ConvertFrom-Json|Measure-Object)\b",
+    re.IGNORECASE,
+)
+_WEB_FETCH_WRITE_OR_HEAD_RE = re.compile(
+    r"(?:(?:^|\s)(?:-o|--output|-O|--remote-name|-OutFile|-I|--head)(?:\s|$)|-Method\s+Head\b|-X\s+HEAD\b|(?:^|\s)>>?\s*\S)",
+    re.IGNORECASE,
+)
+
+
+def _is_local_url(url: str) -> bool:
+    return bool(_LOCAL_HOST_RE.match((url or "").strip()))
+
+
+def _check_web_fetch_bypass(cfg: Config, cmd: str) -> dict[str, Any] | None:
+    """Block raw external curl/wget/Invoke-WebRequest dumps in run_command; redirect to fb_fetch/fb_execute."""
+    if not cfg.guard_urls or not cmd.strip():
+        return None
+    for stmt in _split_shell_statements(cmd):
+        s = stmt.strip()
+        if not s:
+            continue
+        if _WEB_FETCH_SAFE_PIPE_RE.search(s) or _WEB_FETCH_WRITE_OR_HEAD_RE.search(s):
+            continue
+        try:
+            toks = shlex.split(s, posix=False)
+        except ValueError:
+            toks = s.split()
+        if not toks:
+            continue
+        head = _strip_outer_quotes(toks[0]).lower()
+        if head not in _WEB_FETCH_CMD_NAMES:
+            continue
+        urls = [u.rstrip("',;)") for u in _HTTP_URL_RE.findall(s)]
+        external = [u for u in urls if not _is_local_url(u)]
+        if not external:
+            continue
+        sample_url = external[0][:160]
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Blocked raw external web fetch (`{head}` -> {sample_url}) in `run_command` "
+                "(raw HTML/JSON floods context). Use `fb_fetch(url=..., query=...)` to index & search "
+                "cleanly, or parse in `fb_execute`."
+            ),
+        }
+    return None
+
+
 def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, Any] | None:
     """Block unbounded full-file shell dumps (cat/type/Get-Content) on oversized files."""
     if not cfg.guard_reads or not cmd.strip():
@@ -2697,6 +2794,7 @@ def process_hook_payload(
         _reset_discovery_streak(cfg, sid)
         cmd = str(args.get("command") or "")
         if sid and cmd and _looks_like_test_evidence_command(cmd):
+            _clear_dirty_src_files(cfg, sid)
             try:
                 from . import collab_blackboard
 
@@ -2726,6 +2824,7 @@ def process_hook_payload(
         _reset_discovery_streak(cfg, sid)
         cmd = str(args.get("CommandLine", ""))
         if sid and cmd and _looks_like_test_evidence_command(cmd):
+            _clear_dirty_src_files(cfg, sid)
             try:
                 from . import collab_blackboard
 
@@ -2743,6 +2842,9 @@ def process_hook_payload(
             shell_read_decision = _check_shell_read_bypass(cfg, cmd, cwd=cwd_arg)
             if shell_read_decision is not None:
                 return shell_read_decision
+            web_fetch_decision = _check_web_fetch_bypass(cfg, cmd)
+            if web_fetch_decision is not None:
+                return web_fetch_decision
         if cfg.guard_tool_loops and sid:
             guard_state = _load_session_guard(_session_guard_cache_path(cfg, sid))
             compact_ts = _get_compaction_epoch_ts(cfg)
@@ -3130,8 +3232,10 @@ def process_hook_payload(
         _record_session_edit_guard(cfg, sid, file_paths=[target_path] if target_path else None)
         return {"decision": "allow"}
 
-    if tool_name in _URL_TOOL_NAMES and cfg.guard_urls:
-        url = str(args.get("Url") or args.get("url") or "").strip()
+    if (tool_name in _URL_TOOL_NAMES or tool_name.lower() in _URL_TOOL_NAMES) and cfg.guard_urls:
+        url = str(args.get("Url") or args.get("url") or args.get("URL") or "").strip()
+        if url and _is_local_url(url):
+            return {"decision": "allow"}
         gh_match = _GITHUB_REPO_URL_RE.match(url)
         if gh_match:
             slug = gh_match.group(1)
@@ -5217,6 +5321,23 @@ def handle_post_tool_use(
             or "source_id=" in raw_text[:240]
             or (safe_match is not None and safe_match.matched)
         ):
+            if sid and short_tool in _WRITE_TOOL_NAMES and cmd_hint:
+                from .ponytail_tools import _SRC_EXTS, is_test_source_path
+
+                if Path(cmd_hint).suffix.lower() in _SRC_EXTS and not is_test_source_path(cmd_hint):
+                    _record_session_edit_guard(cfg, sid, file_paths=[cmd_hint])
+                    dirty = get_dirty_untested_files(cfg, sid)
+                    if dirty:
+                        shown = ", ".join(Path(p).name for p in dirty[:3])
+                        extra = f" (+{len(dirty) - 3})" if len(dirty) > 3 else ""
+                        return {
+                            "hookSpecificOutput": {
+                                "hookEventName": "PostToolUse",
+                                "additionalContext": (
+                                    f"[test-nudge] Dirty untested source file(s): {shown}{extra} — run tests before finishing."
+                                ),
+                            }
+                        }
             return {}
         trigger_b = int(os.environ.get("FROSTBYTE_POST_TOOL_REPLACE_BYTES", "4096") or 4096)
         rep = store.replace_output_with_bm25_chunks(

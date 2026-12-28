@@ -1247,7 +1247,10 @@ def apply_edits(
     caller_warnings: list[str] = []
     if not rolled_back:
         try:
-            from .ponytail_tools import detect_breaking_signature_changes
+            from .ponytail_tools import (
+                detect_breaking_signature_changes,
+                detect_risky_edit_needs_test,
+            )
 
             caller_warnings = detect_breaking_signature_changes(
                 staged,
@@ -1255,6 +1258,15 @@ def apply_edits(
                 created_files,
                 root=root,
                 display_names=display_names,
+            )
+            caller_warnings.extend(
+                detect_risky_edit_needs_test(
+                    staged,
+                    originals,
+                    created_files,
+                    verify_ran=bool(verify_res),
+                    display_names=display_names,
+                )
             )
         except Exception:
             caller_warnings = []

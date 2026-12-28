@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict
 import base64
+import difflib
 import hashlib
 import json
 import math
@@ -14,6 +15,7 @@ from typing import Any, Callable
 
 from frostbyte.condenser import condense
 from frostbyte.safe_mode import detect_safe_mode
+from .sqz_filters import compact_aligned_table, compact_json_bookkeeping, meets_net_win_gate
 from .turn_budget import budget_new_tool_batch
 
 from .checkpoint_compactor import *  # noqa: F401, F403
@@ -82,8 +84,61 @@ from .tail_condenser import (
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
+def _extract_response_plain_text(resp: Any) -> str:
+    """Extract primary text payload from a Gemini functionResponse.response object."""
+    if isinstance(resp, str):
+        return resp
+    if isinstance(resp, dict):
+        for key in ("output", "text", "content", "result"):
+            val = resp.get(key)
+            if isinstance(val, str):
+                return val
+    return ""
+
+
+def _sqz_compact_response_part(part: dict[str, Any]) -> dict[str, Any] | None:
+    """Apply lossless sqz JSON/table compactors to medium/large new-tail tool outputs."""
+    fr = part.get("functionResponse")
+    if not isinstance(fr, dict):
+        return None
+    resp = fr.get("response")
+    if isinstance(resp, str):
+        txt = resp
+        field_key: str | None = None
+    elif isinstance(resp, dict):
+        field_key = None
+        txt = ""
+        for k in ("output", "text"):
+            v = resp.get(k)
+            if isinstance(v, str) and len(v) >= 240:
+                field_key = k
+                txt = v
+                break
+        if field_key is None:
+            return None
+    else:
+        return None
+    if len(txt) < 240:
+        return None
+    head = txt[:160]
+    if "[frostbyte:" in head or "[deduped:" in head or "[reread-diff:" in head or "<SYSTEM_MESSAGE>" in txt:
+        return None
+    if detect_safe_mode(txt).matched:
+        return None
+    compacted, changed = compact_json_bookkeeping(txt)
+    if not changed:
+        compacted, changed = compact_aligned_table(txt)
+    if not changed or not meets_net_win_gate(len(txt.encode("utf-8")), len(compacted.encode("utf-8"))):
+        return None
+    if field_key is None:
+        new_resp: Any = compacted
+    else:
+        new_resp = {**resp, field_key: compacted}
+    return {"functionResponse": {**fr, "response": new_resp}}
+
+
 class _TailReadDedupState:
-    """Shared forward-stable read-dedup tracker for message-mode and parts-mode tail scanning."""
+    """Shared forward-stable read-dedup, reread-diff, and generic output dedup tracker."""
 
     def __init__(self) -> None:
         self.seen_full: dict[str, Any] = {}
@@ -91,10 +146,16 @@ class _TailReadDedupState:
         self.seen_ranges: dict[str, list[tuple[int, int, Any]]] = {}
         self.seen_sha: dict[tuple[str, str], Any] = {}
         self.seen_multi_sha: dict[str, tuple[Any, frozenset[str]]] = {}
+        self.seen_text: dict[str, tuple[Any, str]] = {}
+        self.edited_prior_text: dict[str, tuple[Any, str]] = {}
+        self.seen_generic_sha: dict[tuple[str, str], Any] = {}
 
     def invalidate(self, norm_path: str) -> None:
         if not norm_path:
             return
+        prior_text = self.seen_text.pop(norm_path, None)
+        if prior_text is not None:
+            self.edited_prior_text[norm_path] = prior_text
         self.seen_full.pop(norm_path, None)
         self.seen_ranges.pop(norm_path, None)
         for k in [k for k in self.seen_rng if k[0] == norm_path]:
@@ -103,6 +164,78 @@ class _TailReadDedupState:
             self.seen_sha.pop(k, None)
         for k in [k for k, (_, pset) in self.seen_multi_sha.items() if norm_path in pset]:
             self.seen_multi_sha.pop(k, None)
+
+    def try_reread_diff(
+        self,
+        norm_path: str,
+        rng: str,
+        resp: Any,
+        resp_rendered: str,
+        cur_pos: Any,
+    ) -> tuple[Any, str] | None:
+        """Return (prior_pos, unified_diff) when re-reading a full file after a small localized edit."""
+        if not norm_path or norm_path not in self.edited_prior_text:
+            return None
+        if not (rng == ":" or _is_confirmed_full_slice_response(resp_rendered)):
+            return None
+        if _is_non_verbatim_read_summary(resp, resp_rendered) or _is_partial_or_stub_read(resp, resp_rendered):
+            return None
+        cur_text = _extract_response_plain_text(resp)
+        if len(cur_text) < 600 or len(cur_text) > 131_072:
+            return None
+        if detect_safe_mode(cur_text).matched:
+            return None
+        prior_pos, old_text = self.edited_prior_text[norm_path]
+        if not (prior_pos < cur_pos) or not old_text:
+            return None
+        old_lines = old_text.splitlines()
+        new_lines = cur_text.splitlines()
+        if not old_lines or not new_lines:
+            return None
+        diff_lines = list(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile="prior",
+                tofile="current",
+                n=1,
+                lineterm="",
+            )
+        )
+        if not diff_lines:
+            self.edited_prior_text.pop(norm_path, None)
+            self.seen_text[norm_path] = (cur_pos, cur_text)
+            return prior_pos, "(no content changes since prior read)"
+        changed = sum(
+            1
+            for ln in diff_lines
+            if (ln.startswith("+") or ln.startswith("-"))
+            and not ln.startswith("+++")
+            and not ln.startswith("---")
+        )
+        diff_text = "\n".join(diff_lines)
+        max_changed = max(12, int(len(new_lines) * 0.25))
+        if (
+            changed <= max_changed
+            and len(diff_text) < int(len(cur_text) * 0.55)
+            and (len(cur_text) - len(diff_text)) >= 240
+        ):
+            self.edited_prior_text.pop(norm_path, None)
+            self.seen_text[norm_path] = (cur_pos, cur_text)
+            return prior_pos, diff_text
+        return None
+
+    def find_prior_generic(self, fr_name: str, sha16: str, cur_pos: Any) -> Any:
+        if not fr_name or not sha16:
+            return None
+        cand = self.seen_generic_sha.get((fr_name, sha16))
+        if cand is not None and cand < cur_pos:
+            return cand
+        return None
+
+    def record_generic(self, fr_name: str, sha16: str, cur_pos: Any) -> None:
+        if fr_name and sha16:
+            self.seen_generic_sha.setdefault((fr_name, sha16), cur_pos)
 
     def _prior_for_item(self, inorm: str, irng: str, cur_pos: Any) -> Any:
         allow_full = "bundle=1" not in irng
@@ -164,6 +297,10 @@ class _TailReadDedupState:
             if not is_non_verbatim:
                 if (rng == ":" or _is_confirmed_full_slice_response(resp_rendered)) and eff_fr_name != "get_code_snippet":
                     self.seen_full.setdefault(norm_path, cur_pos)
+                    plain_txt = _extract_response_plain_text(resp)
+                    if plain_txt and len(plain_txt) <= 131_072:
+                        self.seen_text[norm_path] = (cur_pos, plain_txt)
+                        self.edited_prior_text.pop(norm_path, None)
                 self.seen_rng.setdefault((norm_path, rng), cur_pos)
                 if verbatim_sections:
                     for snorm, ss, se, stot in verbatim_sections:
@@ -1005,6 +1142,24 @@ class PrefixRewriter:
                                     raw_chars += len(raw_rendered)
                                     out_chars += out_len
                                     continue
+                            elif prior_idx is None and can_mutate and norm_path:
+                                diff_hit = dedup_state.try_reread_diff(norm_path, rng, resp, resp_rendered, idx)
+                                if diff_hit is not None:
+                                    d_prior, diff_body = diff_hit
+                                    label = raw_path or eff_fr_name
+                                    stub = (
+                                        f"[reread-diff: {label} vs verbatim read at msg #{d_prior + 1} (small edit, ±1 context)]\n"
+                                        f"{diff_body}"
+                                    )
+                                    new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
+                                    out_len = len(_dumps(new_part))
+                                    if len(raw_rendered) - out_len >= 200:
+                                        if new_parts is None:
+                                            new_parts = list(msg["parts"])
+                                        new_parts[part_idx] = new_part
+                                        raw_chars += len(raw_rendered)
+                                        out_chars += out_len
+                                        continue
                             dedup_state.record(norm_path, rng, slice_items, sha16, eff_fr_name, resp, resp_rendered, idx)
                         continue
 
@@ -1018,8 +1173,51 @@ class PrefixRewriter:
                                 new_parts = list(msg["parts"])
                             new_parts[part_idx] = folded_part
                             part = folded_part
+                            fr = part["functionResponse"]
                             raw_chars += raw_len
                             out_chars += out_len
+                if can_mutate:
+                    sqz_part = _sqz_compact_response_part(part)
+                    if sqz_part is not None:
+                        raw_len = len(_dumps(part))
+                        out_len = len(_dumps(sqz_part))
+                        if meets_net_win_gate(raw_len, out_len):
+                            if new_parts is None:
+                                new_parts = list(msg["parts"])
+                            new_parts[part_idx] = sqz_part
+                            part = sqz_part
+                            fr = part["functionResponse"]
+                            raw_chars += raw_len
+                            out_chars += out_len
+
+                if self.tail_read_dedup and fr_name not in _WRITE_TOOL_NAMES:
+                    _g_resp = fr.get("response")
+                    if not _is_error_read_response(_g_resp):
+                        _g_rendered = _g_resp if isinstance(_g_resp, str) else _dumps(_g_resp)
+                        _g_head = _g_rendered[:160]
+                        if (
+                            len(_g_rendered) >= 320
+                            and "[deduped:" not in _g_head
+                            and "[reread-diff:" not in _g_head
+                            and "[frostbyte:" not in _g_head
+                            and "<SYSTEM_MESSAGE>" not in _g_rendered
+                            and not detect_safe_mode(_g_rendered).matched
+                        ):
+                            _g_sha16 = hashlib.sha256(_g_rendered.encode("utf-8")).hexdigest()[:16]
+                            _g_prior = dedup_state.find_prior_generic(fr_name, _g_sha16, idx)
+                            if _g_prior is not None and _g_prior < idx and can_mutate:
+                                _g_raw_len = len(_dumps(part))
+                                _g_stub = f"[deduped: {fr_name} output identical to msg #{_g_prior + 1} (sha:{_g_sha16[:8]})]"
+                                _g_new_part = {"functionResponse": {**fr, "response": {"output": _g_stub}}}
+                                _g_out_len = len(_dumps(_g_new_part))
+                                if _g_raw_len - _g_out_len >= 160 and meets_net_win_gate(_g_raw_len, _g_out_len):
+                                    if new_parts is None:
+                                        new_parts = list(msg["parts"])
+                                    new_parts[part_idx] = _g_new_part
+                                    raw_chars += _g_raw_len
+                                    out_chars += _g_out_len
+                                    continue
+                            dedup_state.record_generic(fr_name, _g_sha16, idx)
                 is_curated_cmd = False
                 cmd_text = ""
                 if fr_name in _CURATED_CHECK_TOOL_NAMES:
@@ -1551,6 +1749,25 @@ class PrefixRewriter:
                                     out_chars += out_len
                                     mutated_now = True
                                     continue
+                            elif can_mutate and prior_pos is None and norm_path:
+                                diff_hit = dedup_state.try_reread_diff(norm_path, rng, resp, resp_rendered, cur_pos)
+                                if diff_hit is not None:
+                                    (dm, dp), diff_body = diff_hit
+                                    label = raw_path or eff_fr_name
+                                    stub = (
+                                        f"[reread-diff: {label} vs verbatim read at msg #{dm + 1} part #{dp + 1} (small edit, ±1 context)]\n"
+                                        f"{diff_body}"
+                                    )
+                                    new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
+                                    out_len = len(_dumps(new_part))
+                                    if len(raw_rendered) - out_len >= 200:
+                                        if new_parts is None:
+                                            new_parts = list(eff_last_parts)
+                                        new_parts[part_idx] = new_part
+                                        raw_chars += len(raw_rendered)
+                                        out_chars += out_len
+                                        mutated_now = True
+                                        continue
                             dedup_state.record(norm_path, rng, slice_items, sha16, eff_fr_name, resp, resp_rendered, cur_pos)
                         continue
 
@@ -1564,9 +1781,58 @@ class PrefixRewriter:
                                 new_parts = list(eff_last_parts)
                             new_parts[part_idx] = folded_part
                             part = folded_part
+                            fr = part["functionResponse"]
                             raw_chars += raw_len
                             out_chars += out_len
                             mutated_now = True
+                if can_mutate:
+                    sqz_part = _sqz_compact_response_part(part)
+                    if sqz_part is not None:
+                        raw_len = len(_dumps(part))
+                        out_len = len(_dumps(sqz_part))
+                        if meets_net_win_gate(raw_len, out_len):
+                            if new_parts is None:
+                                new_parts = list(eff_last_parts)
+                            new_parts[part_idx] = sqz_part
+                            part = sqz_part
+                            fr = part["functionResponse"]
+                            raw_chars += raw_len
+                            out_chars += out_len
+                            mutated_now = True
+
+                if self.tail_read_dedup and fr_name not in _WRITE_TOOL_NAMES:
+                    _g_resp = fr.get("response")
+                    if not _is_error_read_response(_g_resp):
+                        _g_rendered = _g_resp if isinstance(_g_resp, str) else _dumps(_g_resp)
+                        _g_head = _g_rendered[:160]
+                        if (
+                            len(_g_rendered) >= 320
+                            and "[deduped:" not in _g_head
+                            and "[reread-diff:" not in _g_head
+                            and "[frostbyte:" not in _g_head
+                            and "<SYSTEM_MESSAGE>" not in _g_rendered
+                            and not detect_safe_mode(_g_rendered).matched
+                        ):
+                            _g_sha16 = hashlib.sha256(_g_rendered.encode("utf-8")).hexdigest()[:16]
+                            _g_cur_pos = (msg_idx, part_idx)
+                            _g_prior = dedup_state.find_prior_generic(fr_name, _g_sha16, _g_cur_pos)
+                            if can_mutate and _g_prior is not None and _g_prior < _g_cur_pos:
+                                _gm, _gp = _g_prior
+                                _g_raw_len = len(_dumps(part))
+                                _g_stub = (
+                                    f"[deduped: {fr_name} output identical to msg #{_gm + 1} part #{_gp + 1} (sha:{_g_sha16[:8]})]"
+                                )
+                                _g_new_part = {"functionResponse": {**fr, "response": {"output": _g_stub}}}
+                                _g_out_len = len(_dumps(_g_new_part))
+                                if _g_raw_len - _g_out_len >= 160 and meets_net_win_gate(_g_raw_len, _g_out_len):
+                                    if new_parts is None:
+                                        new_parts = list(eff_last_parts)
+                                    new_parts[part_idx] = _g_new_part
+                                    raw_chars += _g_raw_len
+                                    out_chars += _g_out_len
+                                    mutated_now = True
+                                    continue
+                            dedup_state.record_generic(fr_name, _g_sha16, _g_cur_pos)
                 is_curated_cmd = False
                 if fr_name in _CURATED_CHECK_TOOL_NAMES:
                     fr_id = fr.get("id")
