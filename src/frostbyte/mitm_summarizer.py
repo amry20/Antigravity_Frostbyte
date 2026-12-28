@@ -113,8 +113,10 @@ def _sqz_compact_response_part(
     part: dict[str, Any],
     *,
     query_tokens: set[str] | None = None,
+    context_store: Any = None,
+    tool_name: str = "",
 ) -> dict[str, Any] | None:
-    """Apply lossless sqz/headroom compactors to medium/large new-tail tool outputs."""
+    """Apply lossless sqz/headroom compactors (and recoverable archived dense elision) to tool outputs."""
     fr = part.get("functionResponse")
     if not isinstance(fr, dict):
         return None
@@ -151,11 +153,32 @@ def _sqz_compact_response_part(
 
     cur = txt
     any_changed = False
+    archived_source_id: int | None = None
 
-    dense_out, dense_cnt = elide_dense_lines(cur)
-    if dense_cnt > 0:
-        cur = dense_out
-        any_changed = True
+    # Lossy dense-line elision is ONLY permitted when the raw payload is archived
+    # into ContextStore with a valid recovery source_id (fail-safe lossless otherwise).
+    if context_store is not None:
+        dense_out, dense_cnt = elide_dense_lines(cur)
+        if dense_cnt > 0:
+            try:
+                idx_res = context_store.index_text(
+                    label=f"sqz-dense:{tool_name or fr.get('name') or 'tool'}",
+                    content=txt,
+                    source_type="text",
+                )
+                sid = getattr(idx_res, "source_id", None)
+            except Exception:
+                sid = None
+            if isinstance(sid, int) and sid > 0:
+                ptr = (
+                    f"[frostbyte: raw output archived in source_id={sid}; "
+                    f"recover elided lines with fb_search(source_id={sid}) or fb_read_slices(source_id={sid})]"
+                )
+                candidate = f"{dense_out.rstrip()}\n{ptr}"
+                if meets_net_win_gate(len(cur.encode("utf-8")), len(candidate.encode("utf-8"))):
+                    cur = candidate
+                    any_changed = True
+                    archived_source_id = sid
 
     cur_s = cur.strip()
     is_json_like = bool(cur_s and cur_s[0] in "{[" and cur_s[-1] in "}]")
@@ -185,6 +208,8 @@ def _sqz_compact_response_part(
         new_resp: Any = cur
     else:
         new_resp = {**resp, field_key: cur}
+        if archived_source_id is not None:
+            new_resp["source_id"] = archived_source_id
     return {"functionResponse": {**fr, "response": new_resp}}
 
 
@@ -1261,7 +1286,12 @@ class PrefixRewriter:
                 if can_mutate:
                     _prev_u = _extract_prev_user_context(rewritten, idx)
                     _q_toks = build_relevance_query(_prev_u, fr_name) if _prev_u else None
-                    sqz_part = _sqz_compact_response_part(part, query_tokens=_q_toks)
+                    sqz_part = _sqz_compact_response_part(
+                        part,
+                        query_tokens=_q_toks,
+                        context_store=self.context_store,
+                        tool_name=fr_name,
+                    )
                     if sqz_part is not None:
                         raw_len = len(_dumps(part))
                         out_len = len(_dumps(sqz_part))
@@ -1879,7 +1909,11 @@ class PrefixRewriter:
                             out_chars += out_len
                             mutated_now = True
                 if can_mutate:
-                    sqz_part = _sqz_compact_response_part(part)
+                    sqz_part = _sqz_compact_response_part(
+                        part,
+                        context_store=self.context_store,
+                        tool_name=fr_name,
+                    )
                     if sqz_part is not None:
                         raw_len = len(_dumps(part))
                         out_len = len(_dumps(sqz_part))

@@ -1109,3 +1109,20 @@ def test_byom_chatgpt_quota_syncs_codex_state_history_and_refresh(tmp_path: Path
     assert res["source"] == "byom_oauth"
     assert res["quota"]["five_hour"]["remaining_pct"] == 74.0
     assert load_codex_quota_history(tmp_path)[-1]["five_hour_rem"] == 74.0
+
+    # 5. P2-02: Out-of-order older observation must NEVER roll back cache, state, or history
+    t_newer = int(datetime(2026, 12, 28, 18, 13, 30, tzinfo=timezone.utc).timestamp())
+    t_older = int(datetime(2026, 12, 28, 18, 13, 20, tzinfo=timezone.utc).timestamp())
+    q_newer = dict(byom_q1, fetched_at=t_newer, primary={**byom_q1["primary"], "used_percent": 30.0, "remaining_percent": 70.0})
+    q_older = dict(byom_q1, fetched_at=t_older, primary={**byom_q1["primary"], "used_percent": 10.0, "remaining_percent": 90.0})
+    mgr.save_cached_quota(q_newer)
+    hist_count_before = len(load_codex_quota_history(tmp_path))
+
+    # Both save_cached_quota and direct force_overwrite=True sync must reject the older reading
+    mgr.save_cached_quota(q_older)
+    assert sync_codex_quota_from_byom(tmp_path, q_older, force_overwrite=True) is None
+    assert mgr.load_cached_quota()["primary"]["used_percent"] == 30.0
+    assert load_codex_quota_state(tmp_path)["five_hour"]["remaining_pct"] == 70.0
+    assert len(load_codex_quota_history(tmp_path)) == hist_count_before
+    assert load_codex_quota_history(tmp_path)[-1]["five_hour_rem"] == 70.0
+

@@ -1022,7 +1022,6 @@ def cold_recompact_prefix(
 
             if replacement is None and not is_read and len(txt) >= 1000:
                 cur_txt = txt
-                cur_txt, _ = elide_dense_lines(cur_txt)
                 cur_txt, _ = fold_repeated_blocks(cur_txt)
                 cur_txt, _, _ = densify_json_arrays(cur_txt, allow_lossy=False)
                 if len(txt) - len(cur_txt) >= 240:

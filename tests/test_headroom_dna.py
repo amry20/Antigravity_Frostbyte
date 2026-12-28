@@ -273,3 +273,35 @@ def test_fold_repeated_blocks_handles_real_traceback_logs_without_folding_code()
     folded, changed = fold_repeated_blocks(pytest_log, min_save_bytes=1)
     assert changed
     assert unfold_repeated_blocks(folded) == pytest_log
+
+
+def test_p1_03_sqz_dense_elision_requires_archive_source_id_or_passes_lossless(tmp_path):
+    """P1-03: Dense line elision in _sqz_compact_response_part must NEVER drop tail facts without recovery source_id."""
+    from frostbyte.context_store import ContextStore
+    from frostbyte.mitm_summarizer import _sqz_compact_response_part
+
+    dense_js = ("function a(b,c){return b+c;}" * 80) + "const VERDICT='DENY_SYNTHETIC';"
+    assert len(dense_js) > 1500
+    part = {"functionResponse": {"name": "read_file", "response": {"output": dense_js}}}
+
+    # 1. Without context_store -> fail-safe lossless (returns None; DENY_SYNTHETIC untouched)
+    assert _sqz_compact_response_part(part, context_store=None) is None
+
+    # 2. With broken context_store -> fail-safe lossless (returns None)
+    class _BrokenStore:
+        def index_text(self, *args, **kwargs):
+            raise RuntimeError("db unavailable")
+
+    assert _sqz_compact_response_part(part, context_store=_BrokenStore()) is None
+
+    # 3. With valid ContextStore -> elides dense line AND attaches recoverable source_id
+    store = ContextStore(tmp_path / "ctx.db")
+    compacted = _sqz_compact_response_part(part, context_store=store, tool_name="read_file")
+    assert compacted is not None
+    resp = compacted["functionResponse"]["response"]
+    sid = resp.get("source_id")
+    assert isinstance(sid, int) and sid > 0
+    assert f"source_id={sid}" in resp["output"]
+    hits = store.search("DENY_SYNTHETIC", source_id=sid)
+    assert hits and any("DENY_SYNTHETIC" in h.snippet for h in hits)
+

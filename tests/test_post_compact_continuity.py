@@ -750,3 +750,173 @@ def test_native_block_detection_handles_context_summary_mentions_and_nested_fenc
     sp_e = find_injected_epoch_memory_span(wrapped_e)
     assert sp_e == (len(orig) + 2, len(wrapped_e))
     assert "after_epoch_footer_marker" in wrapped_e[sp_e[0] : sp_e[1]]
+
+
+def test_p1_01_identical_summary_and_cwd_never_leaks_pin_across_tabs(tmp_path: Path) -> None:
+    """P1-01: Tab B with different fb_sid must NEVER receive Tab A's pin even with identical cwd & summary."""
+    import hashlib
+    import json
+    import time
+    from frostbyte.context_store import ContextStore
+    from frostbyte.mitm_pipeline import MitmPipeline
+    from frostbyte.post_compact_continuity import PostCompactContinuityStore
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+    store = ContextStore(tmp_path / "context.db")
+    pc = PostCompactContinuityStore(mitm_dir)
+
+    # Seed Tab A's memory + continuity snapshot
+    store.save_epoch_memory(
+        "native_cp:tab-A",
+        {
+            "workspace_cwd": str(ws),
+            "source_sid": "tab-A",
+            "decisions": ["TAB_A_SECRET_DECISION_ONLY"],
+        },
+    )
+    pc._save_snaps(
+        {
+            "native_cp:tab-A": {
+                "bundle": "[FROSTBYTE_CONTINUITY_BUNDLE digest=aaaaaa chars=42]\nTAB_A_BUNDLE_PAYLOAD\n[/FROSTBYTE_CONTINUITY_BUNDLE]",
+                "workspace_cwd": str(ws).lower().replace("\\", "/"),
+                "source_sid": "tab-A",
+                "ts": time.time(),
+            }
+        }
+    )
+
+    identical_summary = (
+        "<CONTEXT_SUMMARY>\n"
+        "This summary was generated at 2026-12-29T01:00:00+07:00.\n"
+        "# Previous Session Summary\n"
+        "Generic identical summary text.\n"
+        "</CONTEXT_SUMMARY>"
+    )
+
+    # Tab A injects and creates its v3 pin
+    tab_a_contents = [{"role": "user", "parts": [{"text": identical_summary}]}]
+    applied_a, _, _ = pc.apply_post_compact_injection(
+        tab_a_contents,
+        store=store,
+        fb_sid="tab-A",
+        truth_key="tk-A",
+        request_cwd=str(ws),
+    )
+    assert applied_a is True
+    assert "TAB_A_SECRET_DECISION_ONLY" in tab_a_contents[0]["parts"][0]["text"]
+
+    # Also plant a legacy unscoped v2 pin matching identical_summary on disk -> must NOT be used as cross-tab fallback
+    v2_seed = json.dumps(["workspace-pin-v2", str(ws).lower().replace("\\", "/"), identical_summary], ensure_ascii=False)
+    v2_id = "v2:" + hashlib.sha256(v2_seed.encode("utf-8")).hexdigest()[:24]
+    pc._save_pins({v2_id: "LEGACY_UNSCOPED_V2_LEAK"})
+
+    # Tab B with DIFFERENT fb_sid but IDENTICAL cwd + IDENTICAL summary must receive NOTHING from Tab A or legacy v2
+    tab_b_contents = [{"role": "user", "parts": [{"text": identical_summary}]}]
+    applied_b, _, _ = pc.apply_post_compact_injection(
+        tab_b_contents,
+        store=store,
+        fb_sid="tab-B",
+        truth_key="tk-B",
+        request_cwd=str(ws),
+    )
+    assert applied_b is False
+    assert "TAB_A_SECRET_DECISION_ONLY" not in tab_b_contents[0]["parts"][0]["text"]
+    assert "LEGACY_UNSCOPED_V2_LEAK" not in tab_b_contents[0]["parts"][0]["text"]
+
+    # Verify MitmPipeline Gemini path has the exact same session-bound pin isolation
+    pipe = MitmPipeline(mitm_dir)
+    pipe_a = [{"role": "user", "parts": [{"text": identical_summary}]}]
+    assert pipe._apply_native_compact_epoch_memory(
+        pipe_a,
+        fb_sid="tab-A",
+        truth_key="tk-A",
+        request_cwd=str(ws),
+        method="POST",
+        host="cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+    ) is True
+    pipe_b = [{"role": "user", "parts": [{"text": identical_summary}]}]
+    assert pipe._apply_native_compact_epoch_memory(
+        pipe_b,
+        fb_sid="tab-B",
+        truth_key="tk-B",
+        request_cwd=str(ws),
+        method="POST",
+        host="cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+    ) is False
+    assert "TAB_A_SECRET_DECISION_ONLY" not in pipe_b[0]["parts"][0]["text"]
+
+
+def test_p1_02_concurrent_pin_and_snapshot_writers_never_lose_updates(tmp_path: Path) -> None:
+    """P1-02: Two concurrent writers saving distinct pins/snapshots must preserve BOTH entries (no lost update)."""
+    import json
+    import threading
+    import time
+    from frostbyte.post_compact_continuity import PostCompactContinuityStore
+
+    s1 = PostCompactContinuityStore(tmp_path)
+    s2 = PostCompactContinuityStore(tmp_path)
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def _writer(store_obj: PostCompactContinuityStore, idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for n in range(10):
+                store_obj._save_pins({f"v3:writer{idx}_{n:02d}": f"pin_payload_{idx}_{n}"})
+                store_obj._save_snaps(
+                    {
+                        f"native_cp:w{idx}_{n:02d}": {
+                            "bundle": f"bundle_{idx}_{n}",
+                            "workspace_cwd": str(tmp_path),
+                            "source_sid": f"sid-{idx}",
+                            "ts": time.time(),
+                        }
+                    }
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_writer, args=(s1, 1))
+    t2 = threading.Thread(target=_writer, args=(s2, 2))
+    t1.start()
+    t2.start()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+    assert not errors
+
+    pins_disk = json.loads((tmp_path / "native_cp_pins.json").read_text(encoding="utf-8"))
+    for idx in (1, 2):
+        for n in range(10):
+            assert pins_disk.get(f"v3:writer{idx}_{n:02d}") == f"pin_payload_{idx}_{n}"
+    snaps_disk = json.loads((tmp_path / "continuity_snapshots.json").read_text(encoding="utf-8"))
+    assert len(snaps_disk) == 16  # capped cleanly at 16 without corruption or lost writes
+
+
+def test_p2_01_capture_working_set_snapshot_includes_staged_only_diffs(tmp_path: Path) -> None:
+    """P2-01: Staged-only git changes must appear in GIT STAGED DIFF STAT and ACTIVE STAGED DIFFS."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    mod = repo / "feature.py"
+    mod.write_text("enabled = False\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+
+    # Modify and stage (no unstaged diff remaining)
+    mod.write_text("enabled = True\nstaged_feature = 'READY'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.py"], cwd=repo, check=True, capture_output=True)
+
+    snap = capture_working_set_snapshot(str(repo), touched_files=["feature.py"], max_chars=6000)
+    assert "GIT STATUS:" in snap
+    assert "GIT HEAD (LIVE AT COMPACT):" in snap
+    assert "GIT STAGED DIFF STAT:" in snap
+    assert "ACTIVE STAGED DIFFS (READY TO COMMIT):" in snap
+    assert "+staged_feature = 'READY'" in snap
+

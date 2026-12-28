@@ -867,25 +867,40 @@ class ChatGPTAuthManager:
         return _refresh_window_countdowns(raw)
 
     def save_cached_quota(self, quota: dict[str, Any]) -> None:
-        self.mitm_dir.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(quota, ensure_ascii=False, indent=2) + "\n"
-        fd, tmp = tempfile.mkstemp(prefix=".byom_cgpt_quota_", suffix=".tmp", dir=str(self.mitm_dir))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            os.replace(tmp, self.quota_cache_path)
-        except Exception:
+        with self._lock:
+            existing = self.load_cached_quota()
+            if isinstance(existing, dict):
+                ex_ts = float(existing.get("fetched_at") or 0)
+                new_ts = float(quota.get("fetched_at") or 0)
+                ex_email = str(existing.get("email") or "").strip().lower()
+                new_email = str(quota.get("email") or "").strip().lower()
+                ex_plan = str(existing.get("plan_type") or "").strip().lower()
+                new_plan = str(quota.get("plan_type") or "").strip().lower()
+                same_acct = (
+                    (not ex_email or not new_email or ex_email == new_email)
+                    and (not ex_plan or not new_plan or ex_plan == new_plan)
+                )
+                if same_acct and ex_ts > 0 and new_ts > 0 and new_ts < ex_ts:
+                    return
+            self.mitm_dir.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(quota, ensure_ascii=False, indent=2) + "\n"
+            fd, tmp = tempfile.mkstemp(prefix=".byom_cgpt_quota_", suffix=".tmp", dir=str(self.mitm_dir))
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        try:
-            from frostbyte.quota_tracker import sync_codex_quota_from_byom
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp, self.quota_cache_path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            try:
+                from frostbyte.quota_tracker import sync_codex_quota_from_byom
 
-            sync_codex_quota_from_byom(self.mitm_dir, quota, force_overwrite=True)
-        except Exception:
-            pass
+                sync_codex_quota_from_byom(self.mitm_dir, quota, force_overwrite=True)
+            except Exception:
+                pass
     def update_quota_from_headers(self, headers: Any) -> dict[str, Any] | None:
         existing = self.load_cached_quota()
         updated = parse_codex_quota_headers(headers, existing=existing)

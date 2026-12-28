@@ -519,51 +519,47 @@ class MitmPipeline:
             return {}
         if not isinstance(raw, dict):
             return {}
+        from frostbyte.post_compact_continuity import is_valid_pin_key
+
         self._native_cp_pins_mtime = mtime
         return {
             str(k): str(v)
             for k, v in list(raw.items())[-64:]
-            if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip()
+            if is_valid_pin_key(k) and isinstance(v, str) and v.strip()
         }
 
     def _reload_native_cp_pins(self) -> dict[str, str]:
-        try:
-            mtime = float(self._native_cp_pins_path.stat().st_mtime)
-        except OSError:
+        from frostbyte.post_compact_continuity import _stat_sig
+
+        sig = _stat_sig(self._native_cp_pins_path)
+        if sig is None:
             return self._native_cp_pins
-        if mtime == self._native_cp_pins_mtime:
+        if sig == getattr(self, "_native_cp_pins_sig", None):
             return self._native_cp_pins
         disk = self._load_native_cp_pins()
         if disk:
             self._native_cp_pins = {**self._native_cp_pins, **disk}
+            self._native_cp_pins_sig = sig
         return self._native_cp_pins
 
     def _save_native_cp_pins(self, updates: dict[str, str] | None = None) -> None:
         try:
-            merged: dict[str, str] = {}
-            try:
-                raw = json.loads(self._native_cp_pins_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip():
-                            merged[k] = v
-            except Exception:
-                pass
-            src = updates if updates is not None else self._native_cp_pins
-            for k, v in src.items():
-                if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip():
-                    merged[k] = v
-            if len(merged) > 64:
-                keys = list(merged.keys())[-64:]
-                merged = {k: merged[k] for k in keys}
-            self._native_cp_pins = merged
-            self._native_cp_pins_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._native_cp_pins_path.with_name(
-                f"{self._native_cp_pins_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            from frostbyte.post_compact_continuity import (
+                _is_valid_pin_entry,
+                _stat_sig,
+                merge_save_json_dict,
             )
-            tmp.write_text(json.dumps(self._native_cp_pins, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self._native_cp_pins_path)
-            self._native_cp_pins_mtime = float(self._native_cp_pins_path.stat().st_mtime)
+
+            src = updates if updates is not None else self._native_cp_pins
+            merged, mtime = merge_save_json_dict(
+                self._native_cp_pins_path,
+                src,
+                is_valid_entry=_is_valid_pin_entry,
+                max_items=64,
+            )
+            self._native_cp_pins = merged
+            self._native_cp_pins_mtime = mtime
+            self._native_cp_pins_sig = _stat_sig(self._native_cp_pins_path)
         except Exception:
             pass
 
@@ -583,43 +579,37 @@ class MitmPipeline:
         return out
 
     def _reload_continuity_snapshots(self) -> dict[str, dict[str, Any]]:
-        try:
-            mtime = float(self._continuity_snapshots_path.stat().st_mtime)
-        except OSError:
+        from frostbyte.post_compact_continuity import _stat_sig
+
+        sig = _stat_sig(self._continuity_snapshots_path)
+        if sig is None:
             return self._continuity_snapshots
-        if mtime == self._continuity_snapshots_mtime:
+        if sig == getattr(self, "_continuity_snapshots_sig", None):
             return self._continuity_snapshots
         disk = self._load_continuity_snapshots()
         if disk:
             self._continuity_snapshots = {**self._continuity_snapshots, **disk}
+            self._continuity_snapshots_sig = sig
         return self._continuity_snapshots
 
     def _save_continuity_snapshots(self, updates: dict[str, dict[str, Any]] | None = None) -> None:
         try:
-            merged: dict[str, dict[str, Any]] = {}
-            try:
-                raw = json.loads(self._continuity_snapshots_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
-                            merged[k] = v
-            except Exception:
-                pass
-            src = updates if updates is not None else self._continuity_snapshots
-            for k, v in src.items():
-                if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
-                    merged[k] = v
-            if len(merged) > 16:
-                keys = list(merged.keys())[-16:]
-                merged = {k: merged[k] for k in keys}
-            self._continuity_snapshots = merged
-            self._continuity_snapshots_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._continuity_snapshots_path.with_name(
-                f"{self._continuity_snapshots_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            from frostbyte.post_compact_continuity import (
+                _is_valid_snap_entry,
+                _stat_sig,
+                merge_save_json_dict,
             )
-            tmp.write_text(json.dumps(self._continuity_snapshots, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self._continuity_snapshots_path)
-            self._continuity_snapshots_mtime = float(self._continuity_snapshots_path.stat().st_mtime)
+
+            src = updates if updates is not None else self._continuity_snapshots
+            merged, mtime = merge_save_json_dict(
+                self._continuity_snapshots_path,
+                src,
+                is_valid_entry=_is_valid_snap_entry,
+                max_items=16,
+            )
+            self._continuity_snapshots = merged
+            self._continuity_snapshots_mtime = mtime
+            self._continuity_snapshots_sig = _stat_sig(self._continuity_snapshots_path)
         except Exception:
             pass
 
@@ -1034,8 +1024,14 @@ class MitmPipeline:
             cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
             if not cur_cwd:
                 return False
-            pin_seed = json.dumps(["workspace-pin-v2", cur_cwd, orig_text], ensure_ascii=False)
-            pin_id = "v2:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+            from frostbyte.post_compact_continuity import build_post_compact_pin_id
+
+            pin_id = build_post_compact_pin_id(
+                cwd_norm=cur_cwd,
+                orig_text=orig_text,
+                fb_sid=fb_sid,
+                truth_key=truth_key,
+            )
             self._reload_native_cp_pins()
             pinned = self._native_cp_pins.get(pin_id)
             if pinned:

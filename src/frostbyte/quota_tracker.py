@@ -1427,15 +1427,22 @@ def sync_codex_quota_from_byom(
         now_dt = datetime.now(timezone.utc)
 
     existing = load_codex_quota_state(mitm_dir)
-    if not force_overwrite and isinstance(existing, dict):
+    existing_tier_id = str((existing.get("tier") or {}).get("id") or "").strip().lower() if isinstance(existing, dict) else ""
+    incoming_tier_id = str(byom_quota.get("plan_type") or "").strip().lower()
+    same_tier = not (existing_tier_id and incoming_tier_id and existing_tier_id != incoming_tier_id)
+    if isinstance(existing, dict) and same_tier:
         existing_dt = _parse_rfc3339(existing.get("updated_at"))
         has_existing_data = bool(
             (existing.get("five_hour") or {}).get("available")
             or (existing.get("one_week") or {}).get("available")
         )
-        # No-op if stored state is already at least as fresh as the cached BYOM reading.
-        if has_existing_data and existing_dt is not None and existing_dt >= now_dt:
-            return None
+        if has_existing_data and existing_dt is not None:
+            # Strict monotonic freshness: NEVER regress to a strictly older observation,
+            # even when force_overwrite=True (prevents out-of-order HTTP/header rollback).
+            if now_dt < existing_dt:
+                return None
+            if not force_overwrite and now_dt == existing_dt:
+                return None
 
     rate_limit: dict[str, Any] = {}
     for src_key, dst_key in (("primary", "primary_window"), ("secondary", "secondary_window")):

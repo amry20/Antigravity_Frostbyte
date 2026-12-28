@@ -14,14 +14,16 @@ turn gets a 100% KV prefix cache hit.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 CONTINUITY_BUNDLE_MARKER = "[FROSTBYTE_CONTINUITY_BUNDLE"
 CONTINUITY_BUNDLE_END_MARKER = "[/FROSTBYTE_CONTINUITY_BUNDLE]"
@@ -511,17 +513,29 @@ def capture_working_set_snapshot(
         sections.append(ds_block)
         used += len(ds_block) + 2
 
-    # Collect modified tracked files for focused unified diff hunks
+    staged_stat = _run_git_capture(root, ["diff", "--cached", "--stat"])
+    if staged_stat.strip() and used < max_chars - 500:
+        ss_block = "GIT STAGED DIFF STAT:\n" + _trim_lines_head_tail(staged_stat.strip(), min(1400, max_chars // 4))
+        sections.append(ss_block)
+        used += len(ss_block) + 2
+
+    # Collect unstaged & staged tracked files for focused unified diff hunks
     changed_names_raw = _run_git_capture(root, ["diff", "--name-only"])
     changed_files = [
         ln.strip()
         for ln in changed_names_raw.splitlines()
         if ln.strip() and not _is_ignored_diff_path(ln.strip())
     ]
+    staged_names_raw = _run_git_capture(root, ["diff", "--cached", "--name-only"])
+    staged_files = [
+        ln.strip()
+        for ln in staged_names_raw.splitlines()
+        if ln.strip() and not _is_ignored_diff_path(ln.strip())
+    ]
 
     # Prioritize files recently touched in the conversation
     touched_norm = [f.replace("\\", "/").lstrip("./") for f in (touched_files or [])]
-    if changed_files and touched_norm:
+    if touched_norm:
         def _rank(p: str) -> tuple[int, str]:
             pn = p.replace("\\", "/").lstrip("./")
             for idx, t in enumerate(touched_norm):
@@ -529,31 +543,48 @@ def capture_working_set_snapshot(
                     return (idx, pn)
             return (999, pn)
 
-        changed_files.sort(key=_rank)
+        if changed_files:
+            changed_files.sort(key=_rank)
+        if staged_files:
+            staged_files.sort(key=_rank)
 
-    if changed_files and used < max_chars - 600:
-        diff_budget = max_chars - used - 32
-        diff_parts: list[str] = []
-        diff_used = 0
-        for rel in changed_files[:6]:
-            if diff_used >= diff_budget - 200:
+    def _collect_diff_hunks(files: list[str], *, cached: bool, budget: int) -> list[str]:
+        parts: list[str] = []
+        sub_used = 0
+        git_args_base = ["diff", "--cached", "-U2", "--no-color", "--"] if cached else ["diff", "-U2", "--no-color", "--"]
+        for rel in files[:6]:
+            if sub_used >= budget - 200:
                 break
-            raw_diff = _run_git_capture(root, ["diff", "-U2", "--no-color", "--", rel])
+            raw_diff = _run_git_capture(root, [*git_args_base, rel])
             if not raw_diff.strip():
                 continue
             safe_diff = redact_secrets(raw_diff.strip())
-            per_file_cap = min(max(900, diff_budget // min(len(changed_files[:6]), 4)), diff_budget - diff_used)
+            per_file_cap = min(max(900, budget // min(len(files[:6]), 4)), budget - sub_used)
             if len(safe_diff) > per_file_cap:
                 safe_diff = _trim_lines_head_tail(safe_diff, per_file_cap)
-            diff_parts.append(safe_diff)
-            diff_used += len(safe_diff) + 2
-        if diff_parts:
-            block = "ACTIVE WORKING DIFFS (UNCOMMITTED):\n" + "\n\n".join(diff_parts)
-            sections.append(block)
-            used += len(block) + 2
+            parts.append(safe_diff)
+            sub_used += len(safe_diff) + 2
+        return parts
 
-    # Fallback when working tree has no tracked diffs: compact skeletons of recently touched files
-    if not changed_files and touched_files and used < max_chars - 600:
+    if (staged_files or changed_files) and used < max_chars - 600:
+        total_diff_budget = max_chars - used - 32
+        if staged_files:
+            staged_budget = (total_diff_budget // 2) if changed_files else total_diff_budget
+            staged_parts = _collect_diff_hunks(staged_files, cached=True, budget=staged_budget)
+            if staged_parts:
+                sblock = "ACTIVE STAGED DIFFS (READY TO COMMIT):\n" + "\n\n".join(staged_parts)
+                sections.append(sblock)
+                used += len(sblock) + 2
+        if changed_files and used < max_chars - 600:
+            unstaged_budget = max_chars - used - 32
+            diff_parts = _collect_diff_hunks(changed_files, cached=False, budget=unstaged_budget)
+            if diff_parts:
+                block = "ACTIVE WORKING DIFFS (UNCOMMITTED):\n" + "\n\n".join(diff_parts)
+                sections.append(block)
+                used += len(block) + 2
+
+    # Fallback when working tree has no tracked diffs (staged or unstaged): compact skeletons of recently touched files
+    if not changed_files and not staged_files and touched_files and used < max_chars - 600:
         try:
             from frostbyte.skeleton import format_skeleton
         except Exception:
@@ -722,6 +753,153 @@ def is_native_compaction_summary_msg(msg: Any) -> bool:
     return False
 
 
+_JSON_LOCK_GUARD = threading.Lock()
+_JSON_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def is_valid_pin_key(key: Any) -> bool:
+    return isinstance(key, str) and key.startswith(("v2:", "v3:"))
+
+
+def build_post_compact_pin_id(
+    *,
+    cwd_norm: str,
+    orig_text: str,
+    fb_sid: str = "",
+    truth_key: str = "",
+) -> str:
+    """Build a session- and workspace-bound v3 pin key so identical summaries never leak across tabs."""
+    req_sid = str(fb_sid or "").strip()
+    req_tk = str(truth_key or "").strip()
+    if req_sid:
+        scope = f"sid:{req_sid}"
+    elif req_tk:
+        scope = f"tk:{req_tk}"
+    else:
+        scope = "anon"
+    pin_seed = json.dumps(["workspace-pin-v3", cwd_norm, scope, orig_text], ensure_ascii=False)
+    return "v3:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+@contextlib.contextmanager
+def _locked_json_store(path: Path, timeout: float = 5.0):
+    """Serialize read-merge-write on ``path`` across both threads and OS processes."""
+    key = str(path.resolve())
+    with _JSON_LOCK_GUARD:
+        tlock = _JSON_THREAD_LOCKS.setdefault(key, threading.Lock())
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with tlock:
+        fh = None
+        locked = False
+        try:
+            fh = open(lock_path, "a+b")
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring lock for {path}")
+                    time.sleep(0.01)
+            yield
+        finally:
+            if fh is not None:
+                if locked:
+                    try:
+                        fh.seek(0)
+                        if os.name == "nt":
+                            import msvcrt
+
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
+def merge_save_json_dict(
+    path: Path,
+    updates: dict[str, Any],
+    *,
+    is_valid_entry: Callable[[Any, Any], bool],
+    max_items: int,
+) -> tuple[dict[str, Any], float]:
+    """Cross-process locked read-merge-write for small JSON dict stores (pins / snapshots)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked_json_store(path):
+        merged: dict[str, Any] = {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if is_valid_entry(k, v):
+                        merged[str(k)] = v
+        except Exception:
+            pass
+        for k, v in updates.items():
+            if is_valid_entry(k, v):
+                merged[str(k)] = v
+        if len(merged) > max_items:
+            keys = list(merged.keys())[-max_items:]
+            merged = {k: merged[k] for k in keys}
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+        try:
+            for attempt in range(4):
+                try:
+                    tmp.replace(path)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        mtime = float(path.stat().st_mtime)
+        return merged, mtime
+
+
+def _is_valid_pin_entry(k: Any, v: Any) -> bool:
+    return is_valid_pin_key(k) and isinstance(v, str) and bool(v.strip())
+
+
+def _is_valid_snap_entry(k: Any, v: Any) -> bool:
+    return isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and bool(v["bundle"].strip())
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))), int(st.st_size))
+    except OSError:
+        return None
+
+
 class PostCompactContinuityStore:
     """Shared workspace-isolated Post-Compact Continuity & Epoch Memory coordinator.
 
@@ -752,12 +930,10 @@ class PostCompactContinuityStore:
         return f"native_cp:ws:{hashlib.sha256(cwd_norm.encode('utf-8', errors='replace')).hexdigest()[:12]}"
 
     def _reload_pins(self) -> dict[str, str]:
-        try:
-            st = self._pins_path.stat()
-            mtime = float(st.st_mtime)
-        except OSError:
+        sig = _stat_sig(self._pins_path)
+        if sig is None:
             return self._pins
-        if mtime == self._pins_mtime:
+        if sig == getattr(self, "_pins_sig", None):
             return self._pins
         try:
             raw = json.loads(self._pins_path.read_text(encoding="utf-8"))
@@ -767,45 +943,32 @@ class PostCompactContinuityStore:
             self._pins = {
                 str(k): str(v)
                 for k, v in list(raw.items())[-64:]
-                if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip()
+                if _is_valid_pin_entry(k, v)
             }
-            self._pins_mtime = mtime
+            self._pins_sig = sig
+            self._pins_mtime = sig[0] / 1_000_000_000.0
         return self._pins
 
     def _save_pins(self, updates: dict[str, str] | None = None) -> None:
         try:
-            merged: dict[str, str] = {}
-            try:
-                raw = json.loads(self._pins_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip():
-                            merged[k] = v
-            except Exception:
-                pass
             src = updates if updates is not None else self._pins
-            for k, v in src.items():
-                if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip():
-                    merged[k] = v
-            if len(merged) > 64:
-                keys = list(merged.keys())[-64:]
-                merged = {k: merged[k] for k in keys}
+            merged, mtime = merge_save_json_dict(
+                self._pins_path,
+                src,
+                is_valid_entry=_is_valid_pin_entry,
+                max_items=64,
+            )
             self._pins = merged
-            self._pins_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._pins_path.with_name(f"{self._pins_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps(self._pins, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self._pins_path)
-            self._pins_mtime = float(self._pins_path.stat().st_mtime)
+            self._pins_mtime = mtime
+            self._pins_sig = _stat_sig(self._pins_path)
         except Exception:
             pass
 
     def _reload_snaps(self) -> dict[str, dict[str, Any]]:
-        try:
-            st = self._snaps_path.stat()
-            mtime = float(st.st_mtime)
-        except OSError:
+        sig = _stat_sig(self._snaps_path)
+        if sig is None:
             return self._snaps
-        if mtime == self._snaps_mtime:
+        if sig == getattr(self, "_snaps_sig", None):
             return self._snaps
         try:
             raw = json.loads(self._snaps_path.read_text(encoding="utf-8"))
@@ -815,35 +978,24 @@ class PostCompactContinuityStore:
             self._snaps = {
                 str(k): v
                 for k, v in list(raw.items())[-16:]
-                if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip()
+                if _is_valid_snap_entry(k, v)
             }
-            self._snaps_mtime = mtime
+            self._snaps_sig = sig
+            self._snaps_mtime = sig[0] / 1_000_000_000.0
         return self._snaps
 
     def _save_snaps(self, updates: dict[str, dict[str, Any]] | None = None) -> None:
         try:
-            merged: dict[str, dict[str, Any]] = {}
-            try:
-                raw = json.loads(self._snaps_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
-                            merged[k] = v
-            except Exception:
-                pass
             src = updates if updates is not None else self._snaps
-            for k, v in src.items():
-                if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("bundle"), str) and v["bundle"].strip():
-                    merged[k] = v
-            if len(merged) > 16:
-                keys = list(merged.keys())[-16:]
-                merged = {k: merged[k] for k in keys}
+            merged, mtime = merge_save_json_dict(
+                self._snaps_path,
+                src,
+                is_valid_entry=_is_valid_snap_entry,
+                max_items=16,
+            )
             self._snaps = merged
-            self._snaps_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._snaps_path.with_name(f"{self._snaps_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps(self._snaps, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self._snaps_path)
-            self._snaps_mtime = float(self._snaps_path.stat().st_mtime)
+            self._snaps_mtime = mtime
+            self._snaps_sig = _stat_sig(self._snaps_path)
         except Exception:
             pass
 
@@ -1016,8 +1168,12 @@ class PostCompactContinuityStore:
         if not cur_cwd:
             return False, 0, 0
 
-        pin_seed = json.dumps(["workspace-pin-v2", cur_cwd, orig_text], ensure_ascii=False)
-        pin_id = "v2:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+        pin_id = build_post_compact_pin_id(
+            cwd_norm=cur_cwd,
+            orig_text=orig_text,
+            fb_sid=fb_sid,
+            truth_key=truth_key,
+        )
         pins = self._reload_pins()
         pinned = pins.get(pin_id)
         if pinned:
