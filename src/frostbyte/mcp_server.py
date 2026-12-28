@@ -258,7 +258,7 @@ _TOOLS = [
                         },
                     },
                 },
-                "max_bytes": {"type": "integer", "description": "Total response byte budget (default 8192, max 32768). Prefer skeleton=true, query, or targeted ranges/symbols; large overrides may spill to disk."},
+                "max_bytes": {"type": "integer", "description": "Total response byte budget (default 6144, max 32768). Prefer skeleton=true, query, or targeted ranges/symbols; large overrides may spill to disk."},
             },
             "required": ["requests"],
         },
@@ -888,7 +888,7 @@ def handle_mcp_request(
                         )
                         text = (
                             f"[PARTIAL discovery: {full_size:,} bytes archived verbatim under "
-                            f"{int(getattr(cfg, 'guard_read_turn_max_bytes', 20480)):,} B per-turn read guard; "
+                            f"{int(getattr(cfg, 'guard_read_turn_max_bytes', 16384)):,} B per-turn read guard; "
                             f"not complete evidence. source_id={arch.source_id}. "
                             f'Use fb_search(source_id={arch.source_id}, queries=["<needed symbol or fact>"]) '
                             f"or fb_read_slices(requests=[{{'source_id': {arch.source_id}, 'start_line': 1, 'end_line': 120}}]). "
@@ -999,7 +999,7 @@ def handle_mcp_request(
                 if raw_qs is not None and not isinstance(raw_qs, list):
                     raise ValueError("queries must be a list")
                 ctx_lines = _opt_int(args, "context_lines", 0, minimum=0, maximum=12)
-                default_search_bytes = 6400
+                default_search_bytes = 5120
                 req_max_bytes = _opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=24576)
                 search_telemetry: dict[str, int] = {}
                 text = batch_search(

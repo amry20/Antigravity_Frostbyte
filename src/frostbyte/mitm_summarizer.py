@@ -55,17 +55,23 @@ from .tail_condenser import (
     _extract_read_meta_from_response,
     _extract_read_range_from_args,
     _extract_response_text,
+    _extract_slice_request_items,
+    _extract_verbatim_slice_sections,
     _extract_write_paths_from_args,
+    _find_covering_range,
     _has_thought_signature,
     _is_confirmed_full_slice_response,
     _is_droppable_unsigned_thought,
     _is_error_read_response,
     _is_immutable_part,
+    _is_mode_tagged_rng,
     _is_non_verbatim_read_summary,
+    _is_partial_or_stub_read,
     _is_valid_cached_model_summary,
     _make_semantic_arg_stub,
     _norm_dedup_path,
     _normalize_template,
+    _parse_plain_line_range,
     _plan_dedup_targets,
     _resolve_mcp_tool,
     _rewritable_chars,
@@ -74,6 +80,116 @@ from .tail_condenser import (
 )
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+class _TailReadDedupState:
+    """Shared forward-stable read-dedup tracker for message-mode and parts-mode tail scanning."""
+
+    def __init__(self) -> None:
+        self.seen_full: dict[str, Any] = {}
+        self.seen_rng: dict[tuple[str, str], Any] = {}
+        self.seen_ranges: dict[str, list[tuple[int, int, Any]]] = {}
+        self.seen_sha: dict[tuple[str, str], Any] = {}
+        self.seen_multi_sha: dict[str, tuple[Any, frozenset[str]]] = {}
+
+    def invalidate(self, norm_path: str) -> None:
+        if not norm_path:
+            return
+        self.seen_full.pop(norm_path, None)
+        self.seen_ranges.pop(norm_path, None)
+        for k in [k for k in self.seen_rng if k[0] == norm_path]:
+            self.seen_rng.pop(k, None)
+        for k in [k for k in self.seen_sha if k[0] == norm_path]:
+            self.seen_sha.pop(k, None)
+        for k in [k for k, (_, pset) in self.seen_multi_sha.items() if norm_path in pset]:
+            self.seen_multi_sha.pop(k, None)
+
+    def _prior_for_item(self, inorm: str, irng: str, cur_pos: Any) -> Any:
+        allow_full = "bundle=1" not in irng
+        pr = _parse_plain_line_range(irng) if allow_full else None
+        for cand in (
+            self.seen_full.get(inorm) if allow_full else None,
+            self.seen_rng.get((inorm, irng)),
+            _find_covering_range(self.seen_ranges.get(inorm, []), pr[0], pr[1]) if pr is not None else None,
+        ):
+            if cand is not None and cand < cur_pos:
+                return cand
+        return None
+
+    def find_prior(
+        self,
+        norm_path: str,
+        rng: str,
+        slice_items: list[tuple[str, str, str]],
+        sha16: str,
+        cur_pos: Any,
+    ) -> tuple[Any, list[Any]]:
+        if norm_path:
+            prior = self._prior_for_item(norm_path, rng, cur_pos)
+            if prior is None:
+                cand = self.seen_sha.get((norm_path, sha16))
+                if cand is not None and cand < cur_pos:
+                    prior = cand
+            return prior, []
+        if slice_items:
+            priors = [self._prior_for_item(inorm, irng, cur_pos) for inorm, _iraw, irng in slice_items]
+            if priors and all(p is not None for p in priors):
+                uniq = sorted(set(priors))
+                return uniq[-1], uniq
+            msha = self.seen_multi_sha.get(sha16)
+            if msha is not None and msha[0] < cur_pos:
+                return msha[0], []
+            return None, []
+        if sha16:
+            cand = self.seen_sha.get(("", sha16))
+            if cand is not None and cand < cur_pos:
+                return cand, []
+        return None, []
+
+    def record(
+        self,
+        norm_path: str,
+        rng: str,
+        slice_items: list[tuple[str, str, str]],
+        sha16: str,
+        eff_fr_name: str,
+        resp: Any,
+        resp_rendered: str,
+        cur_pos: Any,
+    ) -> None:
+        is_partial_stub = _is_partial_or_stub_read(resp, resp_rendered)
+        is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
+        verbatim_sections = _extract_verbatim_slice_sections(resp, resp_rendered)
+        if norm_path:
+            if not is_non_verbatim:
+                if (rng == ":" or _is_confirmed_full_slice_response(resp_rendered)) and eff_fr_name != "get_code_snippet":
+                    self.seen_full.setdefault(norm_path, cur_pos)
+                self.seen_rng.setdefault((norm_path, rng), cur_pos)
+                if verbatim_sections:
+                    for snorm, ss, se, stot in verbatim_sections:
+                        self.seen_ranges.setdefault(snorm, []).append((ss, se, cur_pos))
+                        if ss == 1 and se >= stot and stot > 0 and eff_fr_name != "get_code_snippet":
+                            self.seen_full.setdefault(snorm, cur_pos)
+                else:
+                    pr = _parse_plain_line_range(rng)
+                    if pr is not None and "bundle=1" not in rng:
+                        self.seen_ranges.setdefault(norm_path, []).append((pr[0], pr[1], cur_pos))
+            elif not is_partial_stub and _is_mode_tagged_rng(rng):
+                self.seen_rng.setdefault((norm_path, rng), cur_pos)
+            self.seen_sha.setdefault((norm_path, sha16), cur_pos)
+        else:
+            for snorm, ss, se, stot in verbatim_sections:
+                self.seen_ranges.setdefault(snorm, []).append((ss, se, cur_pos))
+                if ss == 1 and se >= stot and stot > 0 and eff_fr_name != "get_code_snippet":
+                    self.seen_full.setdefault(snorm, cur_pos)
+            if slice_items and not is_partial_stub:
+                for inorm, _iraw, irng in slice_items:
+                    if not is_non_verbatim or _is_mode_tagged_rng(irng):
+                        self.seen_rng.setdefault((inorm, irng), cur_pos)
+            if slice_items:
+                self.seen_multi_sha.setdefault(sha16, (cur_pos, frozenset(it[0] for it in slice_items)))
+            else:
+                self.seen_sha.setdefault(("", sha16), cur_pos)
 _CLI_NOISY_PROGRESS_LINE_RE = re.compile(
     r"^\s*(?:Compiling|Downloading|Downloaded|Checking|Fetching|Resolving|Installing|Updating|Building|Linking|PASSED\b|\.{3,}|\[[0-9/ ]+\]\s+(?:Compiling|Building|CC|CXX|LD)\b)"
 )
@@ -698,13 +814,11 @@ class PrefixRewriter:
         raw_chars = out_chars = 0
         condense_fn = self.condense_fn or _default_condense
 
-        pending_by_id: dict[str, tuple[str, str, str, str]] = {}
-        pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+        pending_by_id: dict[str, tuple[str, str, str, str, list[tuple[str, str, str]]]] = {}
+        pending_by_name: dict[str, list[Any]] = {}
         pending_curated_by_id: dict[str, tuple[bool, str]] = {}
         pending_curated_by_name: dict[str, list[tuple[bool, str]]] = {}
-        seen_full: dict[str, int] = {}
-        seen_rng: dict[tuple[str, str], int] = {}
-        seen_sha: dict[tuple[str, str], int] = {}
+        dedup_state = _TailReadDedupState()
 
         for idx in range(start, len(rewritten)):
             can_mutate = freeze_until is None or idx >= freeze_until
@@ -734,24 +848,19 @@ class PrefixRewriter:
                         )
                         if eff_name in _WRITE_TOOL_NAMES and not is_dry_run:
                             for wp in _extract_write_paths_from_args(eff_args):
-                                wn = _norm_dedup_path(wp)
-                                if wn:
-                                    seen_full.pop(wn, None)
-                                    for k_rng in [k for k in seen_rng if k[0] == wn]:
-                                        seen_rng.pop(k_rng, None)
-                                    for k_sha in [k for k in seen_sha if k[0] == wn]:
-                                        seen_sha.pop(k_sha, None)
+                                dedup_state.invalidate(_norm_dedup_path(wp))
                             if fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
                                 pending_by_name.setdefault(fc_name, []).append(None)
                         elif eff_name in _READ_TOOL_NAMES:
                             raw_path = _extract_path_from_args(eff_args)
                             norm_path = _norm_dedup_path(raw_path)
                             rng = _extract_read_range_from_args(eff_args)
+                            slice_items = _extract_slice_request_items(eff_args) if eff_name == "fb_read_slices" else []
                             fc_id = fc.get("id")
                             if isinstance(fc_id, str) and fc_id:
-                                pending_by_id[fc_id] = (eff_name, norm_path, raw_path, rng)
+                                pending_by_id[fc_id] = (eff_name, norm_path, raw_path, rng, slice_items)
                             else:
-                                pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
+                                pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng, slice_items))
                         elif fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
                             pending_by_name.setdefault(fc_name, []).append(None)
                     continue
@@ -847,14 +956,15 @@ class PrefixRewriter:
                     raw_path = ""
                     rng = ":"
                     eff_fr_name = fr_name
+                    slice_items: list[tuple[str, str, str]] = []
                     if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
-                        eff_fr_name, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                        eff_fr_name, norm_path, raw_path, rng, slice_items = pending_by_id.pop(fr_id)
                     elif pending_by_name.get(fr_name):
                         item = pending_by_name[fr_name].pop(0)
                         if item is None:
                             is_mcp_read = False
                         else:
-                            norm_path, raw_path, rng = item
+                            norm_path, raw_path, rng, slice_items = item
                     if fr_name in _READ_TOOL_NAMES or is_mcp_read:
                         resp = fr.get("response")
                         if _is_error_read_response(resp):
@@ -869,27 +979,23 @@ class PrefixRewriter:
                         resp_rendered = resp if isinstance(resp, str) else _dumps(resp)
                         if len(resp_rendered) >= 400 and "[deduped" not in resp_rendered[:80]:
                             sha16 = hashlib.sha256(resp_rendered.encode("utf-8")).hexdigest()[:16]
-                            prior_idx: int | None = None
-                            if norm_path:
-                                prior_idx = next(
-                                    (
-                                        cand
-                                        for cand in (
-                                            seen_full.get(norm_path) if "bundle=1" not in rng else None,
-                                            seen_rng.get((norm_path, rng)),
-                                            seen_sha.get((norm_path, sha16)),
-                                        )
-                                        if cand is not None
-                                    ),
-                                    None,
-                                )
-                            elif sha16:
-                                prior_idx = seen_sha.get(("", sha16))
+                            prior_idx, multi_refs = dedup_state.find_prior(norm_path, rng, slice_items, sha16, idx)
                             if prior_idx is not None and prior_idx < idx and can_mutate:
-                                label = raw_path or eff_fr_name
-                                if rng and rng != ":":
-                                    label = f"{label}:{rng}"
-                                stub = f"[deduped: {label} identical to verbatim read at msg #{prior_idx + 1}]"
+                                if norm_path or not slice_items:
+                                    label = raw_path or eff_fr_name
+                                    if rng and rng != ":":
+                                        label = f"{label}:{rng}"
+                                    ref_txt = f"msg #{prior_idx + 1}"
+                                else:
+                                    label = ", ".join(f"{iraw}:{irng}" for _inorm, iraw, irng in slice_items[:3])
+                                    if len(slice_items) > 3:
+                                        label += f" (+{len(slice_items) - 3})"
+                                    ref_txt = (
+                                        "msgs " + ", ".join(f"#{r + 1}" for r in multi_refs[:4])
+                                        if len(multi_refs) > 1
+                                        else f"msg #{prior_idx + 1}"
+                                    )
+                                stub = f"[deduped: {label} identical to verbatim read at {ref_txt}]"
                                 new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
                                 out_len = len(_dumps(new_part))
                                 if len(raw_rendered) - out_len >= 200:
@@ -899,15 +1005,7 @@ class PrefixRewriter:
                                     raw_chars += len(raw_rendered)
                                     out_chars += out_len
                                     continue
-                            if norm_path:
-                                is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
-                                if not is_non_verbatim:
-                                    if (rng == ":" or _is_confirmed_full_slice_response(resp_rendered)) and eff_fr_name != "get_code_snippet":
-                                        seen_full.setdefault(norm_path, idx)
-                                    seen_rng.setdefault((norm_path, rng), idx)
-                                seen_sha.setdefault((norm_path, sha16), idx)
-                            else:
-                                seen_sha.setdefault(("", sha16), idx)
+                            dedup_state.record(norm_path, rng, slice_items, sha16, eff_fr_name, resp, resp_rendered, idx)
                         continue
 
                 if can_mutate and (fr_name in _CURATED_CHECK_TOOL_NAMES or fr_name in {"run_command", "command_status", "read_terminal"}):
@@ -1210,13 +1308,11 @@ class PrefixRewriter:
             return rewritten, False, 0, 0
 
         condense_fn = self.condense_fn or _default_condense
-        pending_by_id: dict[str, tuple[str, str, str, str]] = {}
-        pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+        pending_by_id: dict[str, tuple[str, str, str, str, list[tuple[str, str, str]]]] = {}
+        pending_by_name: dict[str, list[Any]] = {}
         pending_curated_by_id: dict[str, bool] = {}
         pending_curated_by_name: dict[str, list[bool]] = {}
-        seen_full: dict[str, tuple[int, int]] = {}
-        seen_rng: dict[tuple[str, str], tuple[int, int]] = {}
-        seen_sha: dict[tuple[str, str], tuple[int, int]] = {}
+        dedup_state = _TailReadDedupState()
 
         raw_chars = out_chars = 0
         last_msg_idx = len(rewritten) - 1
@@ -1294,24 +1390,19 @@ class PrefixRewriter:
                         )
                         if eff_name in _WRITE_TOOL_NAMES and not is_dry_run:
                             for wp in _extract_write_paths_from_args(eff_args):
-                                wn = _norm_dedup_path(wp)
-                                if wn:
-                                    seen_full.pop(wn, None)
-                                    for k_rng in [k for k in seen_rng if k[0] == wn]:
-                                        seen_rng.pop(k_rng, None)
-                                    for k_sha in [k for k in seen_sha if k[0] == wn]:
-                                        seen_sha.pop(k_sha, None)
+                                dedup_state.invalidate(_norm_dedup_path(wp))
                             if fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
                                 pending_by_name.setdefault(fc_name, []).append(None)
                         elif eff_name in _READ_TOOL_NAMES:
                             raw_path = _extract_path_from_args(eff_args)
                             norm_path = _norm_dedup_path(raw_path)
                             rng = _extract_read_range_from_args(eff_args)
+                            slice_items = _extract_slice_request_items(eff_args) if eff_name == "fb_read_slices" else []
                             fc_id = fc.get("id")
                             if isinstance(fc_id, str) and fc_id:
-                                pending_by_id[fc_id] = (eff_name, norm_path, raw_path, rng)
+                                pending_by_id[fc_id] = (eff_name, norm_path, raw_path, rng, slice_items)
                             else:
-                                pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
+                                pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng, slice_items))
                         elif fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
                             pending_by_name.setdefault(fc_name, []).append(None)
                     continue
@@ -1408,14 +1499,15 @@ class PrefixRewriter:
                     raw_path = ""
                     rng = ":"
                     eff_fr_name = fr_name
+                    slice_items: list[tuple[str, str, str]] = []
                     if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
-                        eff_fr_name, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                        eff_fr_name, norm_path, raw_path, rng, slice_items = pending_by_id.pop(fr_id)
                     elif pending_by_name.get(fr_name):
                         item = pending_by_name[fr_name].pop(0)
                         if item is None:
                             is_mcp_read = False
                         else:
-                            norm_path, raw_path, rng = item
+                            norm_path, raw_path, rng, slice_items = item
                     if fr_name in _READ_TOOL_NAMES or is_mcp_read:
                         resp = fr.get("response")
                         if _is_error_read_response(resp):
@@ -1430,29 +1522,25 @@ class PrefixRewriter:
                         resp_rendered = resp if isinstance(resp, str) else _dumps(resp)
                         if len(resp_rendered) >= 400 and "[deduped" not in resp_rendered[:80]:
                             sha16 = hashlib.sha256(resp_rendered.encode("utf-8")).hexdigest()[:16]
-                            prior_pos: tuple[int, int] | None = None
-                            if norm_path:
-                                prior_pos = next(
-                                    (
-                                        cand
-                                        for cand in (
-                                            seen_full.get(norm_path) if "bundle=1" not in rng else None,
-                                            seen_rng.get((norm_path, rng)),
-                                            seen_sha.get((norm_path, sha16)),
-                                        )
-                                        if cand is not None
-                                    ),
-                                    None,
-                                )
-                            elif sha16:
-                                prior_pos = seen_sha.get(("", sha16))
                             cur_pos = (msg_idx, part_idx)
+                            prior_pos, multi_refs = dedup_state.find_prior(norm_path, rng, slice_items, sha16, cur_pos)
                             if can_mutate and prior_pos is not None and prior_pos < cur_pos:
-                                label = raw_path or eff_fr_name
-                                if rng and rng != ":":
-                                    label = f"{label}:{rng}"
                                 prior_m, prior_p = prior_pos
-                                stub = f"[deduped: {label} identical to verbatim read at msg #{prior_m + 1} part #{prior_p + 1}]"
+                                if norm_path or not slice_items:
+                                    label = raw_path or eff_fr_name
+                                    if rng and rng != ":":
+                                        label = f"{label}:{rng}"
+                                    ref_txt = f"msg #{prior_m + 1} part #{prior_p + 1}"
+                                else:
+                                    label = ", ".join(f"{iraw}:{irng}" for _inorm, iraw, irng in slice_items[:3])
+                                    if len(slice_items) > 3:
+                                        label += f" (+{len(slice_items) - 3})"
+                                    ref_txt = (
+                                        "msgs " + ", ".join(f"#{rm + 1}#{rp + 1}" for rm, rp in multi_refs[:4])
+                                        if len(multi_refs) > 1
+                                        else f"msg #{prior_m + 1} part #{prior_p + 1}"
+                                    )
+                                stub = f"[deduped: {label} identical to verbatim read at {ref_txt}]"
                                 new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
                                 out_len = len(_dumps(new_part))
                                 if len(raw_rendered) - out_len >= 200:
@@ -1463,15 +1551,7 @@ class PrefixRewriter:
                                     out_chars += out_len
                                     mutated_now = True
                                     continue
-                            if norm_path:
-                                is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
-                                if not is_non_verbatim:
-                                    if (rng == ":" or _is_confirmed_full_slice_response(resp_rendered)) and eff_fr_name != "get_code_snippet":
-                                        seen_full.setdefault(norm_path, cur_pos)
-                                    seen_rng.setdefault((norm_path, rng), cur_pos)
-                                seen_sha.setdefault((norm_path, sha16), cur_pos)
-                            else:
-                                seen_sha.setdefault(("", sha16), cur_pos)
+                            dedup_state.record(norm_path, rng, slice_items, sha16, eff_fr_name, resp, resp_rendered, cur_pos)
                         continue
 
                 if can_mutate and (fr_name in _CURATED_CHECK_TOOL_NAMES or fr_name in {"run_command", "command_status", "read_terminal"}):

@@ -110,8 +110,8 @@ def _resolve_path(raw_path: str, root: Path | None) -> Path:
     return p.resolve()
 
 
-SAFE_INLINE_OUTLINE_MAX_BYTES = 8192
-DEFAULT_SLICE_MAX_BYTES = 8192
+SAFE_INLINE_OUTLINE_MAX_BYTES = 6144
+DEFAULT_SLICE_MAX_BYTES = 6144
 
 
 def _is_outline_only_requests(requests: list[Any]) -> bool:

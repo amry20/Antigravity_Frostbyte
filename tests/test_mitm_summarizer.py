@@ -5408,6 +5408,165 @@ class TestSmartTailCondensation(unittest.TestCase):
             res_small = rw_small.apply(contents_small)
             self.assertIn("[deduped:", res_small["contents"][4]["parts"][0]["functionResponse"]["response"]["output"])
 
+    def test_safe_fb_read_slices_subrange_multifile_and_mode_dedup(self) -> None:
+        def _mk_call(cid: str, reqs: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "role": "model",
+                "parts": [{
+                    "functionCall": {
+                        "id": cid,
+                        "name": "call_mcp_tool",
+                        "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": {"requests": reqs}},
+                    }
+                }],
+            }
+
+        def _mk_resp(cid: str, text: str) -> dict[str, Any]:
+            return {"role": "user", "parts": [{"functionResponse": {"id": cid, "name": "call_mcp_tool", "response": {"output": text}}}]}
+
+        def _mk_edit(cid: str, path: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "id": cid,
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_apply_edits",
+                                "Arguments": {"edits": [{"path": path, "target": "old", "replacement": "new"}]},
+                            },
+                        }
+                    }],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"id": cid, "name": "call_mcp_tool", "response": {"output": f"Applied 1 edit to {path}"}}}]},
+            ]
+
+        big_1_200 = "### src/big.py:1-200 (of 500)\n" + "\n".join(f"{i}: line_{i} = 'big_body'" for i in range(1, 201))
+        big_80_140 = "### src/big.py:80-140 (of 500)\n" + "\n".join(f"{i}: line_{i} = 'big_body'" for i in range(80, 141))
+        big_180_260 = "### src/big.py:180-260 (of 500)\n" + "\n".join(f"{i}: line_{i} = 'big_body'" for i in range(180, 261))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "p1.json"),
+                min_messages=30,
+                min_chars=240_000,
+                presend_condense_min_chars=0,
+                tail_read_dedup=True,
+                model_condense_min_chars=0,
+            )
+            # 1 & 2: Sub-range containment + partial overlap safety + write invalidation
+            contents_sub = [
+                {"role": "user", "parts": [{"text": "Inspect big.py"}]},
+                _mk_call("c1", [{"path": "src/big.py", "start_line": 1, "end_line": 200}]),
+                _mk_resp("c1", big_1_200),
+                _mk_call("c2", [{"path": "src/big.py", "start_line": 80, "end_line": 140}]),
+                _mk_resp("c2", big_80_140),
+                _mk_call("c3", [{"path": "src/big.py", "start_line": 180, "end_line": 260}]),
+                _mk_resp("c3", big_180_260),
+                *_mk_edit("e1", "src/big.py"),
+                _mk_call("c4", [{"path": "src/big.py", "start_line": 80, "end_line": 140}]),
+                _mk_resp("c4", big_80_140),
+            ]
+            res = rw.apply(contents_sub)
+            self.assertIn("[deduped:", res["contents"][4]["parts"][0]["functionResponse"]["response"]["output"])
+            self.assertEqual(res["contents"][6]["parts"][0]["functionResponse"]["response"]["output"], big_180_260)
+            self.assertEqual(res["contents"][10]["parts"][0]["functionResponse"]["response"]["output"], big_80_140)
+
+            # 3 & 4: Multi-file batch extraction, all-covered dedup, partial-section safety, write invalidation
+            rw2 = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "p2.json"),
+                min_messages=30,
+                min_chars=240_000,
+                presend_condense_min_chars=0,
+                tail_read_dedup=True,
+                model_condense_min_chars=0,
+            )
+            a_full = "### src/a.py:1-30 (of 30)\n" + "\n".join(f"{i}: a_{i} = 'alpha_val'" for i in range(1, 31))
+            b_slice = "### src/b.py:10-90 (of 200)\n" + "\n".join(f"{i}: b_{i} = 'beta_val'" for i in range(10, 91))
+            cut_part = "### src/cut.py:1-120 (of 300)\n" + "\n".join(f"{i}: c_{i} = 'cut'" for i in range(1, 30)) + "\n[PARTIAL: capped at 1,200 B]"
+            a_sub = "### src/a.py:5-25 (of 30)\n" + "\n".join(f"{i}: a_{i} = 'alpha_val'" for i in range(5, 26))
+            b_sub = "### src/b.py:20-60 (of 200)\n" + "\n".join(f"{i}: b_{i} = 'beta_val'" for i in range(20, 61))
+            cut_sub = "### src/cut.py:10-40 (of 300)\n" + "\n".join(f"{i}: c_{i} = 'cut_full_body'" for i in range(10, 41))
+            c_new = "### src/c.py:1-30 (of 30)\n" + "\n".join(f"{i}: z_{i} = 'gamma_val'" for i in range(1, 31))
+            contents_multi = [
+                {"role": "user", "parts": [{"text": "Batch read"}]},
+                _mk_call("m1", [
+                    {"path": "src/a.py", "start_line": 1, "end_line": 30},
+                    {"path": "src/b.py", "start_line": 10, "end_line": 90},
+                    {"path": "src/cut.py", "start_line": 1, "end_line": 120},
+                ]),
+                _mk_resp("m1", f"{a_full}\n{b_slice}\n{cut_part}"),
+                _mk_call("m2", [{"path": "src/a.py", "start_line": 5, "end_line": 25}]),
+                _mk_resp("m2", a_sub),
+                _mk_call("m3", [
+                    {"path": "src/b.py", "start_line": 20, "end_line": 60},
+                    {"path": "src/a.py", "start_line": 5, "end_line": 25},
+                ]),
+                _mk_resp("m3", f"{b_sub}\n{a_sub}"),
+                _mk_call("m4", [
+                    {"path": "src/b.py", "start_line": 20, "end_line": 60},
+                    {"path": "src/c.py", "start_line": 1, "end_line": 30},
+                ]),
+                _mk_resp("m4", f"{b_sub}\n{c_new}"),
+                _mk_call("m5", [{"path": "src/cut.py", "start_line": 10, "end_line": 40}]),
+                _mk_resp("m5", cut_sub),
+                *_mk_edit("e2", "src/a.py"),
+                _mk_call("m6", [{"path": "src/a.py", "start_line": 5, "end_line": 25}]),
+                _mk_resp("m6", a_sub),
+            ]
+            res2 = rw2.apply(contents_multi)
+            self.assertIn("[deduped:", res2["contents"][4]["parts"][0]["functionResponse"]["response"]["output"])
+            self.assertIn("[deduped:", res2["contents"][6]["parts"][0]["functionResponse"]["response"]["output"])
+            self.assertEqual(res2["contents"][8]["parts"][0]["functionResponse"]["response"]["output"], f"{b_sub}\n{c_new}")
+            self.assertEqual(res2["contents"][10]["parts"][0]["functionResponse"]["response"]["output"], cut_sub)
+            self.assertEqual(res2["contents"][14]["parts"][0]["functionResponse"]["response"]["output"], a_sub)
+
+            # 5: Complete skeleton=True dedups identical skeleton=True (not verbatim!), partial skeleton=True never anchors
+            rw3 = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "p3.json"),
+                min_messages=30,
+                min_chars=240_000,
+                presend_condense_min_chars=0,
+                tail_read_dedup=True,
+                model_condense_min_chars=0,
+            )
+            skel_ok = "### src/mod.py (skeleton)\n[SKELETON — NAVIGATION ONLY]\n" + "\n".join(f"L{i}: def f{i}(): ..." for i in range(1, 35))
+            skel_ok_2 = skel_ok + "\n# minor trailing note"
+            raw_mod = "### src/mod.py:1-60 (of 60)\n" + "\n".join(f"{i}: def f{i}(): return {i}" for i in range(1, 61))
+            skel_part = "### src/p.py (skeleton)\n[SKELETON — NAVIGATION ONLY]\n" + "\n".join(f"L{i}: def p{i}(): ..." for i in range(1, 25)) + "\n[PARTIAL: capped at 900 B]"
+            skel_part_full = "### src/p.py (skeleton)\n[SKELETON — NAVIGATION ONLY]\n" + "\n".join(f"L{i}: def p{i}(): ..." for i in range(1, 45))
+            contents_mode = [
+                {"role": "user", "parts": [{"text": "Skeleton check"}]},
+                _mk_call("s1", [{"path": "src/mod.py", "skeleton": True}]),
+                _mk_resp("s1", skel_ok),
+                _mk_call("s2", [{"path": "src/mod.py", "skeleton": True}]),
+                _mk_resp("s2", skel_ok_2),
+                _mk_call("s3", [{"path": "src/mod.py", "start_line": 1, "end_line": 60}]),
+                _mk_resp("s3", raw_mod),
+                _mk_call("s4", [{"path": "src/p.py", "skeleton": True}]),
+                _mk_resp("s4", skel_part),
+                _mk_call("s5", [{"path": "src/p.py", "skeleton": True}]),
+                _mk_resp("s5", skel_part_full),
+            ]
+            res3 = rw3.apply(contents_mode)
+            self.assertIn("[deduped:", res3["contents"][4]["parts"][0]["functionResponse"]["response"]["output"])
+            self.assertEqual(res3["contents"][6]["parts"][0]["functionResponse"]["response"]["output"], raw_mod)
+            self.assertEqual(res3["contents"][10]["parts"][0]["functionResponse"]["response"]["output"], skel_part_full)
+
+        # 6: Backward _plan_dedup_targets also dedups sub-ranges superseded by later broader read
+        from frostbyte.tail_condenser import _plan_dedup_targets
+
+        back_msgs = [
+            _mk_call("b1", [{"path": "src/big.py", "start_line": 80, "end_line": 140}]),
+            _mk_resp("b1", big_80_140),
+            _mk_call("b2", [{"path": "src/big.py", "start_line": 1, "end_line": 200}]),
+            _mk_resp("b2", big_1_200),
+        ]
+        targets, _ = _plan_dedup_targets(back_msgs)
+        self.assertIn((1, 0), targets)
+
 
 if __name__ == "__main__":
     unittest.main()

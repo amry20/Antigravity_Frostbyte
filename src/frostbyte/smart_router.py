@@ -2047,7 +2047,7 @@ def pack_zero_turn_prefetch(
     *,
     hints: list[str] | None = None,
     cwd: Path | None = None,
-    max_total_bytes: int = 3600,
+    max_total_bytes: int = 1600,
     index_dir: Path | None = None,
     require_symbol: bool = False,
 ) -> str:
@@ -2215,7 +2215,7 @@ def pack_tools_gather_brief(
     *,
     decision: dict[str, Any],
     cwd: Path | None = None,
-    max_total_bytes: int = 2000,
+    max_total_bytes: int = 1400,
     include_workspace_header: bool = True,
 ) -> str:
     """Gather concise Helper orientation (workspace state + exact zero-turn symbol/file prefetch) for tools turns."""

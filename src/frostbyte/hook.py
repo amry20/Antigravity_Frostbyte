@@ -4283,7 +4283,7 @@ def handle_pre_invocation(
                     prompt,
                     hints=decision.get("target_hints"),
                     cwd=ws_cwd,
-                    max_total_bytes=3400,
+                    max_total_bytes=1600,
                 )
             if helper_note_tools or prefetch_txt:
                 sections_t: list[str] = []

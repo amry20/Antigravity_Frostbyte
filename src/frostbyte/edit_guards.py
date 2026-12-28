@@ -22,7 +22,7 @@ import re
 import threading
 from typing import Any
 
-SNAP_FUNCTION_SLACK_BYTES = 3072
+SNAP_FUNCTION_SLACK_BYTES = 1536
 
 _SEARCH_HIT_LINE_RE = re.compile(r"^(?P<path>[^:\n]+?)[:\-](?P<line>\d+)[:\-]")
 _DIAG_SLICE_HDR_RE = re.compile(r"^###\s+(?P<path>.+?):(?P<start>\d+)-(?P<end>\d+)\b")
