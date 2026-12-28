@@ -33,7 +33,7 @@ from .edit_guards import (
 )
 from .collab_blackboard import file_flock
 from .sandbox import run_bounded_subprocess
-from .serena_tools import compact_search_lines, degrade_to_budget, summarize_search_by_file
+from .serena_tools import compact_search_lines, degrade_to_budget, normalize_name_path, summarize_search_by_file
 
 
 _SKIP_DIRS = {
@@ -155,7 +155,7 @@ def _locate_symbol_file(
     index_dir: Path | None = None,
 ) -> tuple[Path | None, list[str]]:
     """Auto-locate the workspace source file defining ``symbol_query`` (fast byte pre-filter + symbol index)."""
-    query = symbol_query.strip()
+    query = normalize_name_path(symbol_query)
     if not query:
         return None, []
     short_name = query.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
@@ -541,7 +541,12 @@ def read_slices(
                 )
             elif symbol_query:
                 eff_sigs_only = signatures_only or (include_body is False)
-                hdr_overhead = len(f"### {raw_path}::{symbol_query}\n\n".encode("utf-8", errors="replace")) + 16
+                nav_banner = (
+                    "[SIGNATURES — NAVIGATION ONLY; read raw lines before editing]\n"
+                    if eff_sigs_only
+                    else ""
+                )
+                hdr_overhead = len(f"### {raw_path}::{symbol_query}\n{nav_banner}\n".encode("utf-8", errors="replace")) + 16
                 code, sym_out, sym_raw_b, _, sym_hit = extract_symbol(
                     path,
                     symbol_query,
@@ -564,7 +569,11 @@ def read_slices(
                         if sym_lns:
                             tracker.record_raw(path, min(sym_lns), max(sym_lns))
                 alt_note = f"\n[other definitions: {', '.join(alt_matches)}]" if alt_matches else ""
-                block = f"### {raw_path}::{symbol_query}\n{sym_out}{alt_note}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
+                block = (
+                    f"### {raw_path}::{symbol_query}\n{nav_banner}{sym_out}{alt_note}\n"
+                    if code == 0
+                    else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
+                )
             elif slice_query:
                 hdr_overhead = len(f"### {raw_path} (query)\n\n".encode("utf-8", errors="replace")) + 16
                 code, q_out, q_raw_b, _ = filter_by_query(

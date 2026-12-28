@@ -806,6 +806,22 @@ def _append_mitm_truncation_signal(
     return trimmed + note, trunc_desc
 
 
+def _is_protected_summary_text(text: str) -> bool:
+    """Return True for pinned post-compact / epoch-memory / continuity summary text that must stay verbatim."""
+    if (
+        "[FROSTBYTE_CONTINUITY_BUNDLE" in text
+        or "[FROSTBYTE_EPOCH_MEMORY" in text
+        or "<CONTEXT_SUMMARY>" in text
+    ):
+        return True
+    low = text[:600].lower()
+    return (
+        "# resuming from a compaction" in low
+        or "this summary was generated at " in low
+        or "summary of the conversation history that has been truncated" in low
+    )
+
+
 def _summarize_part(
     part: dict[str, Any],
     *,
@@ -885,6 +901,7 @@ def _summarize_part(
         and len(text) > text_threshold
         and "<SYSTEM_MESSAGE>" not in text
         and "<USER_REQUEST>" not in text
+        and not _is_protected_summary_text(text)
     ):
         condensed = condense_fn(text, text_threshold)
         if condensed and len(condensed) < int(len(text) * 0.85):
@@ -904,7 +921,7 @@ _NON_VERBATIM_SLICE_HDR_RE = re.compile(
     r"### [^\r\n\"]+ \((?:query|skeleton|outline|signatures)\)(?:(?:\\r)?\\n|\r?\n)"
 )
 _PLAIN_LINE_RANGE_RE = re.compile(r"^(\d+):(\d+)$")
-_MODE_TAG_RE = re.compile(r"(?:^|[|;])(?:skeleton=1|outline=1|sigs=1|q=)")
+_MODE_TAG_RE = re.compile(r"(?:^|[|;])(?:skeleton=1|outline=1|sigs=1|body=0|q=)")
 _VERBATIM_SECTION_HDR_RE = re.compile(
     r"(?:^|\r?\n)### ([^\r\n]+?):(\d+)-(\d+) \(of (\d+)\)\r?\n"
 )
@@ -919,6 +936,7 @@ _PARTIAL_OR_STUB_MARKERS = (
 _NON_VERBATIM_VIEW_MARKERS = (
     "[SKELETON",
     "[OUTLINE",
+    "[frostbyte signatures:",
     "NAVIGATION ONLY",
     "[query=",
     "[no sections matching query=",
@@ -1050,6 +1068,13 @@ def _extract_slice_request_items(args: dict[str, Any]) -> list[tuple[str, str, s
         want_skeleton = bool(item.get("skeleton", False))
         sigs_only = bool(item.get("signatures_only", False))
         want_bundle = bool(item.get("bundle", False))
+        include_info = bool(item.get("include_info", False))
+        include_body = item.get("include_body")
+        raw_depth = item.get("depth")
+        try:
+            sym_depth: int | None = max(0, int(raw_depth)) if raw_depth is not None and not isinstance(raw_depth, bool) else None
+        except (TypeError, ValueError):
+            sym_depth = None
         slice_query = str(item.get("query") or "").strip()
         sym_off = _parse_pos_int(item.get("offset"))
         sym_lim = _parse_pos_int(item.get("limit"))
@@ -1062,6 +1087,12 @@ def _extract_slice_request_items(args: dict[str, Any]) -> list[tuple[str, str, s
             mode_parts.append("skeleton=1")
         if sigs_only:
             mode_parts.append("sigs=1")
+        if include_body is False:
+            mode_parts.append("body=0")
+        if include_info:
+            mode_parts.append("info=1")
+        if sym_depth is not None:
+            mode_parts.append(f"depth={sym_depth}")
         if want_bundle:
             mode_parts.append("bundle=1")
         if slice_query:
@@ -1278,6 +1309,33 @@ def _extract_path_from_args(args: dict[str, Any]) -> str:
     return ""
 
 
+def _is_dry_run_edit(args: dict[str, Any]) -> bool:
+    """Return True if an edit/batch_replace call has dry_run enabled at top-level or nested."""
+    if bool(args.get("dry_run")):
+        return True
+    br = args.get("batch_replace")
+    if isinstance(br, dict) and bool(br.get("dry_run")):
+        return True
+    inner = args.get("Arguments")
+    if isinstance(inner, dict):
+        if bool(inner.get("dry_run")):
+            return True
+        inner_br = inner.get("batch_replace")
+        if isinstance(inner_br, dict) and bool(inner_br.get("dry_run")):
+            return True
+    return False
+
+
+def _is_batch_replace_write(args: dict[str, Any]) -> bool:
+    """Return True if args represents a non-dry-run fb_apply_edits batch_replace call."""
+    if _is_dry_run_edit(args):
+        return False
+    br = args.get("batch_replace")
+    if not isinstance(br, dict) and isinstance(args.get("Arguments"), dict):
+        br = args["Arguments"].get("batch_replace")
+    return isinstance(br, dict) and bool(br)
+
+
 def _extract_write_paths_from_args(args: dict[str, Any]) -> list[str]:
     """Return all file paths targeted by a write/edit tool call (including fb_apply_edits)."""
     out: list[str] = []
@@ -1347,9 +1405,7 @@ def _plan_dedup_targets(
                     else:
                         pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng, slice_items))
                 else:
-                    is_dry_run = bool(eff_args.get("dry_run")) or (
-                        isinstance(eff_args.get("Arguments"), dict) and bool(eff_args["Arguments"].get("dry_run"))
-                    )
+                    is_dry_run = _is_dry_run_edit(eff_args)
                     w_evs: list[dict[str, Any]] = []
                     if eff_name in _WRITE_TOOL_NAMES and not is_dry_run:
                         for wp in _extract_write_paths_from_args(eff_args):
@@ -1671,6 +1727,7 @@ def summarize_segment(
                 and not cur_part.get("thought")
                 and not _has_thought_signature(cur_part)
                 and isinstance(cur_part.get("text"), str)
+                and not _is_protected_summary_text(cur_part["text"])
             ):
                 deduped_text = _apply_text_block_dedups(cur_part["text"], m_idx, p_idx, text_block_targets)
                 if deduped_text != cur_part["text"]:

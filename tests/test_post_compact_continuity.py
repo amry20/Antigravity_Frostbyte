@@ -464,3 +464,50 @@ def test_epoch_memory_ignores_url_encoded_file_uri_fragments() -> None:
     assert "tool_policy.py" in files
     assert "src/frostbyte/condenser.py" in files
     assert not any("20RTK" in f for f in files)
+
+
+def test_prefix_rewriter_preserves_post_compact_continuity_bundle_verbatim(tmp_path: Path) -> None:
+    """Regression: PrefixRewriter on n==2 post-compact turn must NEVER shred Continuity Bundle to 7k."""
+    from frostbyte.mitm_summarizer import PrefixRewriter
+    from frostbyte.tail_condenser import FrozenPrefixStore, prefix_hashes
+
+    summary_body = (
+        "# Resuming from a compaction\n"
+        "This summary was generated at 2026-12-28T23:00:32+07:00.\n\n"
+        "[FROSTBYTE_EPOCH_MEMORY rev=9 digest=abc123]\n"
+        "DECISIONS:\n"
+        + "\n".join(f"- Decision {i}: keep deterministic prefix stability and AST guards." for i in range(60))
+        + "\n[/FROSTBYTE_EPOCH_MEMORY]\n\n"
+        + f"{CONTINUITY_BUNDLE_MARKER} digest=feedbeef chars=40000]\n"
+        + "\n".join(f"TURN_DETAIL_{i}: verified implementation details for module_{i}.py" for i in range(420))
+        + f"\n{CONTINUITY_BUNDLE_END_MARKER}"
+    )
+    assert len(summary_body) > 30_000
+
+    turn1 = [
+        {"role": "user", "parts": [{"text": summary_body}]},
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\ndouble check Serena DNA\n</USER_REQUEST>"}]},
+    ]
+
+    store = FrozenPrefixStore(tmp_path / "frozen_prefixes.json")
+    rw = PrefixRewriter(store, min_messages=20, min_chars=20_000, text_threshold=400)
+    res = rw.apply(turn1)
+
+    out_text = res["contents"][0]["parts"][0]["text"]
+    assert out_text == summary_body
+    assert "lines omitted]" not in out_text
+    assert CONTINUITY_BUNDLE_MARKER in out_text
+    assert "[FROSTBYTE_EPOCH_MEMORY" in out_text
+
+    # Also verify self-healing if a stale poisoned frozen_prefixes entry exists from an older proxy build
+    poison_hash = prefix_hashes(turn1[:1])[0]
+    store.put(
+        poison_hash,
+        1,
+        [{"role": "user", "parts": [{"text": "   - **Constraints:** truncated\n[+691 lines omitted]"}]}],
+        raw_chars=len(summary_body),
+        out_chars=393,
+    )
+    res_healed = rw.apply(turn1)
+    assert res_healed["contents"][0]["parts"][0]["text"] == summary_body
+    assert "lines omitted]" not in res_healed["contents"][0]["parts"][0]["text"]

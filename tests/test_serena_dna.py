@@ -346,6 +346,115 @@ class TestSerenaDNA5ContractPreview(unittest.TestCase):
                 root=root,
             )
             self.assertIn("Format latency duration into compact milliseconds string.", ts_preview)
+            # Gate #4 NAVIGATION ONLY banner must be emitted for symbol + include_body=False
+            self.assertIn("NAVIGATION ONLY", py_preview)
+
+
+class TestSerenaDNADoubleCheckRegressions(unittest.TestCase):
+    def test_slash_name_path_in_auto_locate_and_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "engine.py").write_text(
+                "class Pipeline:\n"
+                "    def execute(self, n: int) -> int:\n"
+                "        return n * 3\n",
+                encoding="utf-8",
+            )
+            (root / "caller.py").write_text(
+                "from engine import Pipeline\n"
+                "def go(p: Pipeline) -> int:\n"
+                "    return p.execute(5)\n",
+                encoding="utf-8",
+            )
+            # Auto-locate symbol without explicit path using Serena slash syntax
+            located = read_slices([{"symbol": "Pipeline/execute"}], root=root)
+            self.assertIn("return n * 3", located)
+            self.assertNotIn("not found in workspace", located)
+
+            # fb_refs accepts Serena slash name_path
+            rc, out, _, _, cnt = find_references("Pipeline/execute", root, code_only=True)
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(cnt, 2)
+            self.assertIn("[def] engine.py:2|", out)
+            self.assertIn("[ref] caller.py:3|[in go] return p.execute(5)", out)
+
+    def test_tail_condenser_dedup_keys_distinguish_serena_params_and_batch_replace(self) -> None:
+        from frostbyte.mitm_summarizer import _TailReadDedupState
+        from frostbyte.tail_condenser import (
+            _extract_slice_request_items,
+            _is_batch_replace_write,
+            _is_dry_run_edit,
+            _is_mode_tagged_rng,
+        )
+
+        # Contract preview (include_body=False) must NOT collide with full symbol body
+        preview_items = _extract_slice_request_items(
+            {"requests": [{"path": "calc.py", "symbol": "Calc", "include_body": False, "include_info": True}]}
+        )
+        full_items = _extract_slice_request_items({"requests": [{"path": "calc.py", "symbol": "Calc"}]})
+        self.assertNotEqual(preview_items[0][2], full_items[0][2])
+        self.assertTrue(_is_mode_tagged_rng(preview_items[0][2]))
+
+        # Outline depth=0 must NOT collide with full outline or depth=1
+        d0 = _extract_slice_request_items({"requests": [{"path": "calc.py", "outline": True, "depth": 0}]})
+        d1 = _extract_slice_request_items({"requests": [{"path": "calc.py", "outline": True, "depth": 1}]})
+        dall = _extract_slice_request_items({"requests": [{"path": "calc.py", "outline": True}]})
+        self.assertEqual(len({d0[0][2], d1[0][2], dall[0][2]}), 3)
+
+        # Nested batch_replace.dry_run must be recognized as dry-run (not a write)
+        self.assertTrue(_is_dry_run_edit({"batch_replace": {"needle": "a", "repl": "b", "dry_run": True}}))
+        self.assertFalse(_is_batch_replace_write({"batch_replace": {"needle": "a", "repl": "b", "dry_run": True}}))
+        self.assertTrue(_is_batch_replace_write({"batch_replace": {"needle": "a", "repl": "b"}}))
+
+        # invalidate_all clears cached reads after batch_replace
+        st = _TailReadDedupState()
+        st.seen_full["calc.py"] = (0, 0)
+        st.seen_rng[("calc.py", "1:10")] = (0, 0)
+        st.invalidate_all()
+        self.assertEqual(st.seen_full, {})
+        self.assertEqual(st.seen_rng, {})
+
+    def test_replace_in_files_safety_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Non-UTF-8 file must be skipped, never corrupted with U+FFFD
+            latin1_fp = root / "legacy.txt"
+            latin1_bytes = b"caf\xe9 old_tok\n"
+            latin1_fp.write_bytes(latin1_bytes)
+            utf8_fp = root / "ok.py"
+            utf8_fp.write_text("x = 'old_tok'\n", encoding="utf-8")
+
+            res = replace_in_files("old_tok", "new_tok", root=root)
+            self.assertIsNone(res.get("error"))
+            self.assertEqual(res["files"], ["ok.py"])
+            self.assertEqual(latin1_fp.read_bytes(), latin1_bytes)
+            self.assertEqual(utf8_fp.read_text(encoding="utf-8"), "x = 'new_tok'\n")
+
+            # Negative expected_count must be rejected consistently
+            neg = replace_in_files("new_tok", "x", root=root, expected_count=-1)
+            self.assertIn("expected_count must be >= 0", str(neg.get("error")))
+
+            # max_files cap reports truncated_files=True and aborts expected_count
+            for i in range(4):
+                (root / f"m{i}.py").write_text("k = 'needle_cap'\n", encoding="utf-8")
+            capped = replace_in_files("needle_cap", "repl_cap", root=root, max_files=2, expected_count=2)
+            self.assertTrue(capped.get("truncated_files"))
+            self.assertIn("scan truncated at max_files=2", str(capped.get("error")))
+            # Preview respects tight max_bytes cap even with many files
+            dry_cap = replace_in_files("needle_cap", "repl_cap", root=root, dry_run=True, max_bytes=260)
+            self.assertIsNone(dry_cap.get("error"))
+            self.assertLessEqual(len(dry_cap["preview"].encode("utf-8")), 300)
+
+            # Multiline regex preview renders single-line per occurrence and preserves CRLF on Windows
+            ml_fp = root / "ml.py"
+            ml_fp.write_bytes(b"a = 1\r\nb = 2\r\n")
+            ml_dry = replace_in_files(r"a = 1\nb = 2", "a = 10\nb = 20", mode="regex", root=root, dry_run=True)
+            self.assertIsNone(ml_dry.get("error"))
+            self.assertEqual(ml_dry["total_occurrences"], 1)
+            self.assertEqual(len(ml_dry["preview"].splitlines()), 2)
+            ml_apply = replace_in_files(r"a = 1\nb = 2", "a = 10\nb = 20", mode="regex", root=root)
+            self.assertIsNone(ml_apply.get("error"))
+            self.assertEqual(ml_fp.read_bytes(), b"a = 10\r\nb = 20\r\n")
 
 
 if __name__ == "__main__":

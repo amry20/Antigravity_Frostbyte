@@ -62,12 +62,15 @@ from .tail_condenser import (
     _extract_write_paths_from_args,
     _find_covering_range,
     _has_thought_signature,
+    _is_batch_replace_write,
     _is_confirmed_full_slice_response,
     _is_droppable_unsigned_thought,
+    _is_dry_run_edit,
     _is_error_read_response,
     _is_immutable_part,
     _is_mode_tagged_rng,
     _is_non_verbatim_read_summary,
+    _is_protected_summary_text,
     _is_partial_or_stub_read,
     _is_valid_cached_model_summary,
     _make_semantic_arg_stub,
@@ -212,6 +215,15 @@ class _TailReadDedupState:
             self.seen_sha.pop(k, None)
         for k in [k for k, (_, pset) in self.seen_multi_sha.items() if norm_path in pset]:
             self.seen_multi_sha.pop(k, None)
+
+    def invalidate_all(self) -> None:
+        self.seen_full.clear()
+        self.seen_ranges.clear()
+        self.seen_rng.clear()
+        self.seen_sha.clear()
+        self.seen_multi_sha.clear()
+        self.seen_text.clear()
+        self.edited_prior_text.clear()
 
     def try_reread_diff(
         self,
@@ -712,10 +724,40 @@ class PrefixRewriter:
         )
         return rewritten, raw_orig, out_chars
 
-    def _find_best(self, hashes: list[str], limit: int) -> dict | None:
+    @staticmethod
+    def _is_poisoned_compact_entry(entry: dict[str, Any] | None, contents: list[Any]) -> bool:
+        """Detect stale frozen_prefixes entries that previously shredded a protected post-compact summary."""
+        if not isinstance(entry, dict) or not contents or not isinstance(contents[0], dict):
+            return False
+        orig_parts = contents[0].get("parts")
+        cached_msgs = entry.get("messages")
+        if not isinstance(orig_parts, list) or not isinstance(cached_msgs, list) or not cached_msgs:
+            return False
+        cached_parts = cached_msgs[0].get("parts") if isinstance(cached_msgs[0], dict) else None
+        if not isinstance(cached_parts, list):
+            return False
+        orig_texts = [p["text"] for p in orig_parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
+        protected = [t for t in orig_texts if _is_protected_summary_text(t)]
+        if not protected:
+            return False
+        cached_joined = "\n".join(
+            p["text"] for p in cached_parts if isinstance(p, dict) and isinstance(p.get("text"), str)
+        )
+        for ot in protected:
+            if "[FROSTBYTE_CONTINUITY_BUNDLE" in ot and "[FROSTBYTE_CONTINUITY_BUNDLE" not in cached_joined:
+                return True
+            if "[FROSTBYTE_EPOCH_MEMORY" in ot and "[FROSTBYTE_EPOCH_MEMORY" not in cached_joined:
+                return True
+            if len(cached_joined) < int(len(ot) * 0.5) and "lines omitted]" in cached_joined:
+                return True
+        return False
+
+    def _find_best(self, hashes: list[str], limit: int, *, contents: list[Any] | None = None) -> dict | None:
         for entry in self.store.entries():
             k = entry["len"]
             if 0 < k <= limit and entry.get("hash") == hashes[k - 1]:
+                if contents is not None and self._is_poisoned_compact_entry(entry, contents):
+                    continue
                 h = entry.get("hash")
                 if isinstance(h, str):
                     self.store.touch(h)
@@ -772,6 +814,7 @@ class PrefixRewriter:
                 and not cur_part.get("thought")
                 and not _has_thought_signature(cur_part)
                 and isinstance(cur_part.get("text"), str)
+                and not _is_protected_summary_text(cur_part["text"])
             ):
                 deduped_text = _apply_text_block_dedups(cur_part["text"], 0, p_idx, text_block_targets)
                 if deduped_text != cur_part["text"]:
@@ -1028,10 +1071,10 @@ class PrefixRewriter:
                             pending_curated_by_name.setdefault(fc_name, []).append((is_curated, cmd_str))
                     if self.tail_read_dedup:
                         eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
-                        is_dry_run = bool(eff_args.get("dry_run")) or (
-                            isinstance(eff_args.get("Arguments"), dict) and bool(eff_args["Arguments"].get("dry_run"))
-                        )
+                        is_dry_run = _is_dry_run_edit(eff_args)
                         if eff_name in _WRITE_TOOL_NAMES and not is_dry_run:
+                            if _is_batch_replace_write(eff_args):
+                                dedup_state.invalidate_all()
                             for wp in _extract_write_paths_from_args(eff_args):
                                 dedup_state.invalidate(_norm_dedup_path(wp))
                             if fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
@@ -1642,10 +1685,10 @@ class PrefixRewriter:
                             pending_curated_by_name.setdefault(fc_name, []).append(is_curated)
                     if self.tail_read_dedup:
                         eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
-                        is_dry_run = bool(eff_args.get("dry_run")) or (
-                            isinstance(eff_args.get("Arguments"), dict) and bool(eff_args["Arguments"].get("dry_run"))
-                        )
+                        is_dry_run = _is_dry_run_edit(eff_args)
                         if eff_name in _WRITE_TOOL_NAMES and not is_dry_run:
+                            if _is_batch_replace_write(eff_args):
+                                dedup_state.invalidate_all()
                             for wp in _extract_write_paths_from_args(eff_args):
                                 dedup_state.invalidate(_norm_dedup_path(wp))
                             if fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
@@ -3185,15 +3228,19 @@ class PrefixRewriter:
 
             # n == 2: freeze message 0 via message-level hash + freeze message 1 parts prefix
             m0_hashes = prefix_hashes(contents[:1])
-            best0 = self._find_best(m0_hashes, 1)
+            best0 = self._find_best(m0_hashes, 1, contents=contents)
             raw0 = out0 = 0
             saved0 = 0
             p_raw0 = p_out0 = 0
             fresh0 = False
             if best0 is None:
                 head0, raw0, out0 = self._rewrite(contents[:1], drop_old_thoughts=drop_old_thoughts)
-                self.store.put(m0_hashes[0], 1, head0, raw_chars=raw0, out_chars=out0)
-                fresh0 = True
+                if out0 < raw0:
+                    self.store.put(m0_hashes[0], 1, head0, raw_chars=raw0, out_chars=out0)
+                    fresh0 = True
+                else:
+                    head0 = contents[:1]
+                    raw0 = out0 = 0
             else:
                 head0 = best0["messages"]
                 p_raw0 = int(best0.get("raw_chars", 0))
@@ -3203,8 +3250,11 @@ class PrefixRewriter:
             new_m1, pstats = self._apply_parts_frozen(
                 contents[1], protect_latest_response=True, drop_old_thoughts=drop_old_thoughts
             )
+            if not fresh0 and saved0 == 0 and not pstats["fresh"] and not pstats["extended"] and pstats["boundary"] == 0:
+                stats["skipped"] = True
+                return {"contents": contents, **stats}
             stats.update(
-                boundary=max(1, int(pstats["boundary"])),
+                boundary=max(1 if (fresh0 or saved0 > 0) else 0, int(pstats["boundary"])),
                 fresh=fresh0 or pstats["fresh"],
                 extended=pstats["extended"],
                 raw_chars=raw0 + pstats["raw_chars"],
@@ -3225,7 +3275,7 @@ class PrefixRewriter:
 
         # Longest stored rewrite whose key equals the chain hash of this
         # history's prefix of the same length (content-anchored match).
-        best = self._find_best(hashes, n)
+        best = self._find_best(hashes, n, contents=contents)
 
         if best is None:
             rewritten, raw, out = self._rewrite(

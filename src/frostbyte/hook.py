@@ -385,6 +385,14 @@ def _invalidate_session_reads(cfg: Config, sid: str, raw_path: str) -> None:
         _save_session_reads(cache_path, kept)
 
 
+def _invalidate_all_session_reads(cfg: Config, sid: str) -> None:
+    if not sid:
+        return
+    cache_path = _session_read_cache_path(cfg, sid)
+    if _load_session_reads(cache_path):
+        _save_session_reads(cache_path, {})
+
+
 def _check_and_record_turn_read_budget(
     cfg: Config,
     *,
@@ -1572,7 +1580,10 @@ def _check_consecutive_tool_and_diff_circuit(
                 ),
             }
 
-    is_write_tool = (tool_name in _WRITE_TOOL_NAMES) or (tool_name == "fb_apply_edits" and not args.get("dry_run"))
+    is_fb_apply_dry = bool(args.get("dry_run")) or (
+        isinstance(args.get("batch_replace"), dict) and bool(args["batch_replace"].get("dry_run"))
+    )
+    is_write_tool = (tool_name in _WRITE_TOOL_NAMES) or (tool_name == "fb_apply_edits" and not is_fb_apply_dry)
     is_exempt_poll = tool_name in _CONSECUTIVE_DEDUP_EXEMPT_TOOLS
     cmd_str = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "").strip() if tool_name == "run_command" else ""
     is_publish_cmd = bool(
@@ -2777,7 +2788,9 @@ def process_hook_payload(
         return {"decision": "allow"}
 
     if is_mcp and tool_name == "fb_apply_edits":
-        if not args.get("dry_run"):
+        br_arg = args.get("batch_replace")
+        is_dry_apply = bool(args.get("dry_run")) or (isinstance(br_arg, dict) and bool(br_arg.get("dry_run")))
+        if not is_dry_apply:
             lock_decision = _check_collab_write_lock(_resolve_gate_sid(payload, sid, tool_name))
             if lock_decision is not None:
                 return lock_decision
@@ -2787,6 +2800,10 @@ def process_hook_payload(
                     ep = str(ed["path"])
                     edited_paths.append(ep)
                     _invalidate_session_reads(cfg, sid, ep)
+            if isinstance(br_arg, dict) and br_arg:
+                _invalidate_all_session_reads(cfg, sid)
+                if br_arg.get("path"):
+                    edited_paths.append(str(br_arg["path"]))
             _record_session_edit_guard(cfg, sid, file_paths=edited_paths)
         return {"decision": "allow"}
 

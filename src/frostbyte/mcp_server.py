@@ -1014,6 +1014,14 @@ def handle_mcp_request(
                                 except OSError:
                                     pass
                             res["rolled_back"] = True
+                    if not res.get("error") and not res.get("dry_run") and not res.get("rolled_back"):
+                        for fpath in (res.get("backups") or {}):
+                            try:
+                                p_obj = Path(fpath)
+                                n_lines = p_obj.read_text(encoding="utf-8", errors="replace").count("\n") + 1
+                                default_read_tracker.record_written(p_obj, n_lines)
+                            except OSError:
+                                pass
                 else:
                     res = apply_edits(
                         list(raw_edits or []),
@@ -1044,7 +1052,10 @@ def handle_mcp_request(
                     result = {**_tool_text(err_text), "isError": True}
                 else:
                     if res.get("preview"):
-                        lines = [str(res["preview"])]
+                        prev_str = str(res["preview"])
+                        if res.get("rolled_back"):
+                            prev_str = prev_str.replace("[replace_in_files APPLIED:", "[replace_in_files ROLLED-BACK:", 1)
+                        lines = [prev_str]
                         if res.get("rolled_back"):
                             lines.append("[rolled back on verify fail]")
                     else:

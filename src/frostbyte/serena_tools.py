@@ -334,6 +334,8 @@ def replace_in_files(
     """
     if not needle:
         return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": "needle cannot be empty"}
+    if expected_count is not None and int(expected_count) < 0:
+        return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": f"expected_count must be >= 0 (got {expected_count})"}
     norm_mode = (mode or "literal").strip().lower()
     if norm_mode not in {"literal", "regex"}:
         return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": f"invalid mode '{mode}'; use 'literal' or 'regex'"}
@@ -346,13 +348,15 @@ def replace_in_files(
     if not scan_root.exists():
         return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": f"path not found: {relative_path or scan_root}"}
 
+    norm_needle = needle.replace("\r\n", "\n")
+    norm_repl = repl.replace("\r\n", "\n")
     if norm_mode == "regex":
         try:
-            rx = re.compile(needle, re.MULTILINE)
+            rx = re.compile(norm_needle, re.MULTILINE)
         except re.error as exc:
             return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": f"invalid regex: {exc}"}
     else:
-        rx = re.compile(re.escape(needle))
+        rx = re.compile(re.escape(norm_needle))
 
     from .refs import _iter_source_files
 
@@ -360,8 +364,10 @@ def replace_in_files(
     occurrences: list[ReplaceOccurrence] = []
     file_texts: dict[Path, str] = {}
     file_raws: dict[Path, bytes] = {}
+    file_crlf: dict[Path, bool] = {}
     rel_map: dict[Path, str] = {}
     occ_seq = 0
+    truncated_files = False
 
     for fpath in files:
         try:
@@ -378,12 +384,21 @@ def replace_in_files(
             continue
         if not raw or len(raw) > 2_000_000 or b"\x00" in raw[:1024]:
             continue
-        text = raw.decode("utf-8", errors="replace")
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        has_crlf = "\r\n" in decoded
+        text = decoded.replace("\r\n", "\n") if has_crlf else decoded
         matches = list(rx.finditer(text))
         if not matches:
             continue
+        if len(file_texts) >= max_files:
+            truncated_files = True
+            break
         file_texts[fpath] = text
         file_raws[fpath] = raw
+        file_crlf[fpath] = has_crlf
         rel_map[fpath] = rel_posix
         for m in matches:
             occ_seq += 1
@@ -395,7 +410,7 @@ def replace_in_files(
                 le = len(text)
             line_before = text[ls:le].rstrip("\r")
             try:
-                rep_val = m.expand(repl) if norm_mode == "regex" else repl
+                rep_val = m.expand(norm_repl) if norm_mode == "regex" else norm_repl
             except re.error as exc:
                 return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": f"invalid regex replacement: {exc}"}
             line_after = (text[ls:s_idx] + rep_val + text[e_idx:le]).rstrip("\r")
@@ -413,8 +428,6 @@ def replace_in_files(
                     line_after=line_after,
                 )
             )
-        if len(file_texts) >= max_files:
-            break
 
     if not occurrences:
         return {
@@ -450,7 +463,9 @@ def replace_in_files(
             by_file.setdefault(o.rel_path, []).append(o)
         header = (
             f"[replace_in_files {'DRY-RUN' if dry_run else 'APPLIED'}: "
-            f"{len(items)} occurrence(s) across {len(by_file)} file(s)]"
+            f"{len(items)} occurrence(s) across {len(by_file)} file(s)"
+            + (f" (scan capped at max_files={max_files})" if truncated_files else "")
+            + "]"
         )
         if compact:
             rows = [header]
@@ -462,8 +477,8 @@ def replace_in_files(
             return "\n".join(rows)
         rows = [header]
         for o in items:
-            b = o.line_before.strip()
-            a = o.line_after.strip()
+            b = "\\n".join(ln.strip() for ln in o.line_before.splitlines()).strip()
+            a = "\\n".join(ln.strip() for ln in o.line_after.splitlines()).strip()
             if len(b) > 72:
                 b = b[:71] + "…"
             if len(a) > 72:
@@ -471,18 +486,57 @@ def replace_in_files(
             rows.append(f"  {o.occ_id:6s} {o.rel_path}:{o.line_no} | {b}  =>  {a}")
         return "\n".join(rows)
 
+    def _cap_preview(text_val: str, budget_b: int) -> str:
+        eff_b = max(256, int(budget_b))
+        if len(text_val.encode("utf-8", errors="replace")) <= eff_b:
+            return text_val
+        lines = text_val.splitlines()
+        if not lines:
+            return text_val[:eff_b]
+        kept = [lines[0]]
+        used = len((lines[0] + "\n").encode("utf-8", errors="replace"))
+        reserve = 84
+        for ln in lines[1:]:
+            ln_b = len((ln + "\n").encode("utf-8", errors="replace"))
+            if used + ln_b > eff_b - reserve:
+                break
+            kept.append(ln)
+            used += ln_b
+        omitted = len(lines) - len(kept)
+        if omitted > 0:
+            kept.append(f"  … (+{omitted} more preview line(s) omitted; narrow path or include_glob)")
+        return "\n".join(kept)
+
     preview_text, _ = degrade_to_budget(
         _render_preview(selected, compact=False),
         max_bytes=max_bytes,
         factories=[("compact", lambda: _render_preview(selected, compact=True))],
     )
+    preview_text = _cap_preview(preview_text, max_bytes)
 
-    if expected_count is not None and int(expected_count) >= 0 and len(selected) != int(expected_count):
+    if expected_count is not None and truncated_files:
         return {
             "applied": 0,
             "occurrences_replaced": 0,
             "total_occurrences": len(occurrences),
             "selected_occurrences": len(selected),
+            "truncated_files": True,
+            "files": sorted({o.rel_path for o in selected}),
+            "dry_run": bool(dry_run),
+            "preview": preview_text,
+            "error": (
+                f"scan truncated at max_files={max_files} while expected_count={int(expected_count)} was requested "
+                f"(no files modified); narrow 'path' or 'include_glob'.\n{preview_text}"
+            ),
+        }
+
+    if expected_count is not None and len(selected) != int(expected_count):
+        return {
+            "applied": 0,
+            "occurrences_replaced": 0,
+            "total_occurrences": len(occurrences),
+            "selected_occurrences": len(selected),
+            "truncated_files": truncated_files,
             "files": sorted({o.rel_path for o in selected}),
             "dry_run": bool(dry_run),
             "preview": preview_text,
@@ -498,6 +552,7 @@ def replace_in_files(
             "occurrences_replaced": 0,
             "total_occurrences": len(occurrences),
             "selected_occurrences": len(selected),
+            "truncated_files": truncated_files,
             "files": sorted({o.rel_path for o in selected}),
             "dry_run": True,
             "preview": preview_text,
@@ -573,18 +628,38 @@ def replace_in_files(
                     "error": "Member/kwarg validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in mem_errors),
                 }
 
-    # Commit atomically
+    # Commit atomically with rollback on write failure
     backups: dict[Path, bytes] = {}
+    written_paths: list[Path] = []
     written_files: list[str] = []
-    for fpath, new_text in staged.items():
-        backups[fpath] = file_raws[fpath]
-        fpath.write_bytes(new_text.encode("utf-8"))
-        written_files.append(rel_map[fpath])
+    try:
+        for fpath, new_text in staged.items():
+            backups[fpath] = file_raws[fpath]
+            out_text = new_text.replace("\n", "\r\n") if file_crlf.get(fpath) else new_text
+            fpath.write_bytes(out_text.encode("utf-8"))
+            written_paths.append(fpath)
+            written_files.append(rel_map[fpath])
+    except OSError as exc:
+        for prev_path in reversed(written_paths):
+            try:
+                prev_path.write_bytes(backups[prev_path])
+            except OSError:
+                pass
+        return {
+            "applied": 0,
+            "occurrences_replaced": 0,
+            "total_occurrences": len(occurrences),
+            "truncated_files": truncated_files,
+            "files": [],
+            "dry_run": False,
+            "error": f"Write failed (rolled back {len(written_paths)} file(s)): {exc}",
+        }
 
     return {
         "applied": len(written_files),
         "occurrences_replaced": len(selected),
         "total_occurrences": len(occurrences),
+        "truncated_files": truncated_files,
         "files": written_files,
         "dry_run": False,
         "preview": preview_text,

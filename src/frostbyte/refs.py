@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .composite_tools import _IgnoreMatcher, _ancestor_chain, _find_ignore_root, is_vendored_or_backup_dir
-from .serena_tools import find_enclosing_symbol
+from .serena_tools import find_enclosing_symbol, normalize_name_path
 from .symbol_reader import _CODE_EXT_LANG, get_or_build_index
 
 SKIP_DIRS = frozenset(
@@ -123,7 +123,7 @@ def _iter_source_files(root: Path, *, code_only: bool = False) -> list[Path]:
 
 
 def _build_symbol_pattern(symbol: str) -> tuple[re.Pattern[str], str, str]:
-    clean = symbol.strip()
+    clean = normalize_name_path(symbol)
     if "." in clean:
         leaf = clean.rsplit(".", 1)[-1]
         pat = re.compile(rf"\b(?:{re.escape(clean)}|{re.escape(leaf)})\b")
@@ -445,7 +445,7 @@ def find_references(
     file_cache: dict[Path, bytes] | None = None,
 ) -> tuple[int, str, int, int, int]:
     """Find bounded [def]/[ref] occurrences of symbol in file or directory."""
-    query = symbol.strip()
+    query = normalize_name_path(symbol)
     if not query:
         msg = "frostbyte refs: symbol cannot be empty"
         return 2, msg, 0, len(msg.encode("utf-8")), 0
