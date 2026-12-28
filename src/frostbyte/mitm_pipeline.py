@@ -154,11 +154,14 @@ from frostbyte.state_store import (
 #   - gemini-4-helium: <=88s survived 11/11 (100.0%), >=105s 0/9 (0.0%, all upstream_eviction
 #     with conn_changed=True, e.g. 2026-12-23T01:54:04Z idle=141.8s pt=146504 -> ct=0).
 #   - gemini-4-hydrogen (n=11,081): 180-300s 81%, 300-600s 62%, 600-1800s 87%, >1800s 13%.
+#   - gemini-4-neon (n=3,232, 2026-12-22..2026-12-28): 0-60s 99.5%, 60-180s 91.2%,
+#     180-300s 80.0%, 300-600s 55.0%, 600-1800s 43.5%, >1800s 0.0% (0/7).
 #   - unknown models: conservative 1800s default so we never prune a live server cache.
 # Can be refreshed via <mitm_dir>/model_cache_ttl.json without code changes.
 DEFAULT_MODEL_CACHE_TTL_SEC: dict[str, float] = {
     "helium": 105.0,
     "hydrogen": 1800.0,
+    "neon": 1800.0,
 }
 DEFAULT_UNKNOWN_MODEL_CACHE_TTL_SEC = 1800.0
 
@@ -1107,10 +1110,10 @@ class MitmPipeline:
             0, int(os.environ.get("FROSTBYTE_REACTIVE_COMPACT_MIN_PROMPT_TOKENS", "100000"))
         )
         self.reactive_compact_min_saved_tokens = max(
-            0, int(os.environ.get("FROSTBYTE_REACTIVE_COMPACT_MIN_SAVED_TOKENS", "25000"))
+            0, int(os.environ.get("FROSTBYTE_REACTIVE_COMPACT_MIN_SAVED_TOKENS", "45000"))
         )
         self.reactive_compact_min_ratio = max(
-            0.0, min(1.0, float(os.environ.get("FROSTBYTE_REACTIVE_COMPACT_MIN_RATIO", "0.25")))
+            0.0, min(1.0, float(os.environ.get("FROSTBYTE_REACTIVE_COMPACT_MIN_RATIO", "0.40")))
         )
         # Hard prompt-size cap (tokens) triggering high-reduction compaction independent
         # of idle time (still gated by min_saved_tokens & min_ratio).

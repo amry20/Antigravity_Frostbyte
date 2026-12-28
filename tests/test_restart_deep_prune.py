@@ -774,6 +774,28 @@ def test_reactive_eviction_small_reduction_rejected_and_logged(
     assert "EXPIRY-COMPACT-SKIP reason=reactive_breakeven_rejected" in dbg
 
 
+def test_neon_empirical_ttl_and_tightened_reactive_breakeven_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gemini-4-neon must resolve empirical 1800s TTL and default reactive compaction
+    gate must require >=45k saved tokens & >=40% ratio to prevent double cache drops
+    after a transient upstream_eviction.
+    """
+    from frostbyte.mitm_pipeline import DEFAULT_MODEL_CACHE_TTL_SEC
+
+    monkeypatch.delenv("FROSTBYTE_REACTIVE_COMPACT_MIN_SAVED_TOKENS", raising=False)
+    monkeypatch.delenv("FROSTBYTE_REACTIVE_COMPACT_MIN_RATIO", raising=False)
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    assert DEFAULT_MODEL_CACHE_TTL_SEC.get("neon") == 1800.0
+    ttl_val, ttl_src = pipe._resolve_model_cache_ttl_sec("gemini-4-neon-high")
+    assert ttl_val == 1800.0
+    assert ttl_src == "empirical:neon"
+    assert pipe.reactive_compact_min_saved_tokens == 45000
+    assert pipe.reactive_compact_min_ratio == 0.40
+
+
 def test_hard_size_cap_compacts_large_prompt_with_breakeven_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

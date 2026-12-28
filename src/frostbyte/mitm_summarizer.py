@@ -57,6 +57,7 @@ from .tail_condenser import (
     _extract_response_text,
     _extract_write_paths_from_args,
     _has_thought_signature,
+    _is_confirmed_full_slice_response,
     _is_droppable_unsigned_thought,
     _is_error_read_response,
     _is_immutable_part,
@@ -901,7 +902,7 @@ class PrefixRewriter:
                             if norm_path:
                                 is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
                                 if not is_non_verbatim:
-                                    if rng == ":" and eff_fr_name != "get_code_snippet":
+                                    if (rng == ":" or _is_confirmed_full_slice_response(resp_rendered)) and eff_fr_name != "get_code_snippet":
                                         seen_full.setdefault(norm_path, idx)
                                     seen_rng.setdefault((norm_path, rng), idx)
                                 seen_sha.setdefault((norm_path, sha16), idx)
@@ -1424,7 +1425,7 @@ class PrefixRewriter:
                             if norm_path:
                                 is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
                                 if not is_non_verbatim:
-                                    if rng == ":" and eff_fr_name != "get_code_snippet":
+                                    if (rng == ":" or _is_confirmed_full_slice_response(resp_rendered)) and eff_fr_name != "get_code_snippet":
                                         seen_full.setdefault(norm_path, cur_pos)
                                     seen_rng.setdefault((norm_path, rng), cur_pos)
                                 seen_sha.setdefault((norm_path, sha16), cur_pos)

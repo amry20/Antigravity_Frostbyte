@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +26,61 @@ from frostbyte.composite_tools import (
 )
 from frostbyte.context_store import ContextStore, fetch_and_index
 from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_command
-from frostbyte.edit_guards import SNAP_FUNCTION_SLACK_BYTES, default_read_tracker
+from frostbyte.edit_guards import ReadTracker, SNAP_FUNCTION_SLACK_BYTES, default_read_tracker
 from frostbyte.ledger import SavingsLedger
 from frostbyte.refs import find_references
 from frostbyte.repo_map import build_repo_map, default_map_path
 from frostbyte.sandbox import execute_batch, execute_code
+
+
+_TURN_SLICE_BUDGET_LOCK = threading.Lock()
+_TURN_SLICE_BUDGET_WINDOW_SEC = 4.0
+_TURN_SLICE_BUDGET_STATE: dict[str, dict[str, float | int]] = {}
+
+
+def _reset_turn_slice_budget(scope_key: str | None = None) -> None:
+    """Reset per-turn cumulative fb_read_slices budget state (used in tests)."""
+    with _TURN_SLICE_BUDGET_LOCK:
+        if scope_key is None:
+            _TURN_SLICE_BUDGET_STATE.clear()
+        else:
+            _TURN_SLICE_BUDGET_STATE.pop(scope_key, None)
+
+
+def _check_turn_slice_budget(cfg: Config, req_max_bytes: int, *, exempt: bool) -> tuple[int, bool]:
+    """Return ``(effective_max_bytes, should_archive_stub)`` under cfg.guard_read_turn_max_bytes."""
+    budget = int(getattr(cfg, "guard_read_turn_max_bytes", 0) or 0)
+    if budget <= 0 or exempt:
+        return req_max_bytes, False
+    scope_key = str(cfg.data_dir)
+    now = time.monotonic()
+    with _TURN_SLICE_BUDGET_LOCK:
+        st = _TURN_SLICE_BUDGET_STATE.get(scope_key)
+        if st is None or (now - float(st.get("ts", 0.0))) > _TURN_SLICE_BUDGET_WINDOW_SEC:
+            return req_max_bytes, False
+        used = int(st.get("bytes", 0))
+        if used <= 0:
+            return req_max_bytes, False
+        remaining = max(0, budget - used)
+        if remaining >= req_max_bytes:
+            return req_max_bytes, False
+        if remaining >= 2048:
+            return remaining, False
+        return req_max_bytes, True
+
+
+def _record_turn_slice_bytes(cfg: Config, out_bytes: int) -> None:
+    if out_bytes <= 0:
+        return
+    scope_key = str(cfg.data_dir)
+    now = time.monotonic()
+    with _TURN_SLICE_BUDGET_LOCK:
+        st = _TURN_SLICE_BUDGET_STATE.get(scope_key)
+        if st is None or (now - float(st.get("ts", 0.0))) > _TURN_SLICE_BUDGET_WINDOW_SEC:
+            _TURN_SLICE_BUDGET_STATE[scope_key] = {"ts": now, "bytes": int(out_bytes)}
+        else:
+            st["ts"] = now
+            st["bytes"] = int(st.get("bytes", 0)) + int(out_bytes)
 
 
 def _resolve_mcp_session_id(
@@ -787,25 +839,63 @@ def handle_mcp_request(
                     if _is_outline_only_requests(raw_reqs or [])
                     else DEFAULT_SLICE_MAX_BYTES
                 )
+                explicit_max = args.get("max_bytes") is not None
                 req_max_bytes = _opt_int(args, "max_bytes", default_slice_bytes, minimum=256, maximum=32768)
-                slice_telemetry: dict[str, int] = {}
-                text = read_slices(
-                    list(raw_reqs or []),
-                    max_bytes=req_max_bytes,
-                    context_store=_get_store() if needs_store else None,
-                    index_dir=cfg.data_dir / "symbol_index",
-                    telemetry=slice_telemetry,
+                eff_max_bytes, archive_turn_overflow = _check_turn_slice_budget(
+                    cfg,
+                    req_max_bytes,
+                    exempt=(explicit_max or needs_store),
                 )
+                slice_telemetry: dict[str, int] = {}
+                if archive_turn_overflow:
+                    # Do NOT record archived lines in default_read_tracker so Gate #1 stays exact.
+                    full_text = read_slices(
+                        list(raw_reqs or []),
+                        max_bytes=req_max_bytes,
+                        context_store=_get_store() if needs_store else None,
+                        index_dir=cfg.data_dir / "symbol_index",
+                        telemetry=slice_telemetry,
+                        read_tracker=ReadTracker(),
+                    )
+                    full_size = len(full_text.encode("utf-8", errors="replace"))
+                    try:
+                        arch = _get_store().index_text(
+                            f"turn-read-budget:fb_read_slices ({len(raw_reqs or [])} reqs)",
+                            full_text,
+                            source_type="text",
+                        )
+                        text = (
+                            f"[PARTIAL discovery: {full_size:,} bytes archived verbatim under "
+                            f"{int(getattr(cfg, 'guard_read_turn_max_bytes', 20480)):,} B per-turn read guard; "
+                            f"not complete evidence. source_id={arch.source_id}. "
+                            f'Use fb_search(source_id={arch.source_id}, queries=["<needed symbol or fact>"]) '
+                            f"or fb_read_slices(requests=[{{'source_id': {arch.source_id}, 'start_line': 1, 'end_line': 120}}]). "
+                            "Retrieve omitted evidence before editing or exhaustive claims.]"
+                        )
+                    except Exception:
+                        text = full_text
+                        eff_max_bytes = req_max_bytes
+                else:
+                    text = read_slices(
+                        list(raw_reqs or []),
+                        max_bytes=eff_max_bytes,
+                        context_store=_get_store() if needs_store else None,
+                        index_dir=cfg.data_dir / "symbol_index",
+                        telemetry=slice_telemetry,
+                    )
+                out_bytes = len(text.encode("utf-8", errors="replace"))
+                if not archive_turn_overflow and not needs_store:
+                    _record_turn_slice_bytes(cfg, out_bytes)
                 _record_mcp_savings(
                     cfg,
                     cmd=f"fb_read_slices ({len(raw_reqs or [])} reqs)",
                     cwd=str(Path.cwd()),
                     raw_bytes=slice_telemetry.get("raw_bytes", 0),
-                    out_bytes=slice_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace"))),
+                    out_bytes=out_bytes,
                     strategy="mcp_read_slices",
                     cached=bool(slice_telemetry.get("cache_hits")),
                 )
-                result = _tool_text(text, max_bytes=req_max_bytes + SNAP_FUNCTION_SLACK_BYTES)
+                result = _tool_text(text, max_bytes=eff_max_bytes + SNAP_FUNCTION_SLACK_BYTES)
             elif name == "fb_apply_edits":
                 raw_edits = args.get("edits")
                 if raw_edits is not None and not isinstance(raw_edits, list):

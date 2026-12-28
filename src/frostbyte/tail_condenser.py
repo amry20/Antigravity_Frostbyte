@@ -899,9 +899,22 @@ _FILE_BLOCK_RE = re.compile(
 )
 _SHOWING_LINES_RE = re.compile(r"Showing lines\s+(\d+)-(\d+)")
 _SLICE_HEADER_RE = re.compile(r"### [^\r\n\"]+?:(\d+)-(\d+) \(of \d+\+?\)")
+_SLICE_FULL_FILE_RE = re.compile(r"### [^\r\n\"]+?:1-(\d+) \(of (\d+)\)(?:(?:\\r)?\\n|\r?\n)")
 _NON_VERBATIM_SLICE_HDR_RE = re.compile(
     r"### [^\r\n\"]+ \((?:query|skeleton|outline|signatures)\)(?:(?:\\r)?\\n|\r?\n)"
 )
+
+
+def _is_confirmed_full_slice_response(resp_rendered: str) -> bool:
+    """Return True when a single-file verbatim fb_read_slices response confirms lines 1..EOF."""
+    if not resp_rendered or "\n### " in resp_rendered or "\\n### " in resp_rendered:
+        return False
+    m = _SLICE_FULL_FILE_RE.search(resp_rendered[:320])
+    if not m:
+        return False
+    end_ln = int(m.group(1))
+    total_ln = int(m.group(2))
+    return total_ln > 0 and end_ln >= total_ln
 
 
 def _parse_pos_int(val: Any) -> int | None:
@@ -1365,6 +1378,7 @@ def _plan_dedup_targets(
                         "raw_len": len(raw_rendered),
                         "raw_bytes": len(raw_rendered.encode("utf-8")),
                         "non_verbatim": _is_non_verbatim_read_summary(resp, raw_rendered),
+                        "confirmed_full": _is_confirmed_full_slice_response(raw_rendered),
                     }
                 )
                 continue
@@ -1444,7 +1458,7 @@ def _plan_dedup_targets(
 
             if norm_path and not ev.get("non_verbatim"):
                 latest_read_by_path_rng.setdefault((norm_path, ev["rng"]), ref_num)
-                if ev["rng"] == ":" and ev.get("eff_name") != "get_code_snippet":
+                if (ev["rng"] == ":" or ev.get("confirmed_full")) and ev.get("eff_name") != "get_code_snippet":
                     latest_full_read_by_path.setdefault(norm_path, ref_num)
             latest_read_by_sha.setdefault(ev["sha"], ref_num)
             continue

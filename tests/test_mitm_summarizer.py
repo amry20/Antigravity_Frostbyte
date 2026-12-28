@@ -5360,6 +5360,54 @@ class TestSmartTailCondensation(unittest.TestCase):
         resp_targets_b, _ = _plan_dedup_targets(contents_bundle)
         self.assertNotIn((4, 0), resp_targets_b)
 
+        # 9. Small file confirmed complete (1-N of N) DOES promote to seen_full and dedup later sub-range
+        with tempfile.TemporaryDirectory() as tmp2:
+            rw_small = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp2) / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=0,
+                tail_read_dedup=True,
+                model_condense_min_chars=0,
+            )
+            small_full = "### src/small.py:1-40 (of 40)\n" + "\n".join(f"{i}: val_{i} = 'small_file_line'" for i in range(1, 41))
+            small_sub = "### src/small.py:10-30 (of 40)\n" + "\n".join(f"{i}: val_{i} = 'small_file_line'" for i in range(10, 31))
+            contents_small = [
+                {"role": "user", "parts": [{"text": "Read small file"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "sm1",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": {"requests": [{"path": "src/small.py"}]}},
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"id": "sm1", "name": "call_mcp_tool", "response": {"output": small_full}}}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "sm2",
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "frostbyte",
+                                    "ToolName": "fb_read_slices",
+                                    "Arguments": {"requests": [{"path": "src/small.py", "start_line": 10, "end_line": 30}]},
+                                },
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"id": "sm2", "name": "call_mcp_tool", "response": {"output": small_sub}}}]},
+            ]
+            res_small = rw_small.apply(contents_small)
+            self.assertIn("[deduped:", res_small["contents"][4]["parts"][0]["functionResponse"]["response"]["output"])
+
 
 if __name__ == "__main__":
     unittest.main()

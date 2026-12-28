@@ -816,6 +816,55 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertNotIn("remaining slices omitted", out)
         self.assertLessEqual(len(out.encode("utf-8")), 8192)
 
+    def test_mcp_read_slices_enforces_20kb_per_turn_budget_across_parallel_burst(self) -> None:
+        from dataclasses import replace as dc_replace
+        from frostbyte.mcp_server import _reset_turn_slice_budget
+        from frostbyte.edit_guards import default_read_tracker
+
+        burst_cfg = dc_replace(self.cfg, guard_read_turn_max_bytes=12000)
+        _reset_turn_slice_budget(str(burst_cfg.data_dir))
+        for idx in range(3):
+            p = self.root / f"burst_{idx}.py"
+            p.write_text("\n".join(f"line_{i} = '{'x' * 90}'" for i in range(1, 100)), encoding="utf-8")
+
+        def _call(idx: int, extra: dict | None = None) -> str:
+            arg = {"requests": [{"path": str(self.root / f"burst_{idx}.py"), "start_line": 1, "end_line": 90}]}
+            if extra:
+                arg.update(extra)
+            resp = handle_mcp_request(
+                {"jsonrpc": "2.0", "id": 900 + idx, "method": "tools/call", "params": {"name": "fb_read_slices", "arguments": arg}},
+                burst_cfg,
+            )
+            return resp["result"]["content"][0]["text"]
+
+        # Call 1: full verbatim (~8 KB)
+        t0 = _call(0)
+        self.assertIn("### ", t0)
+        self.assertNotIn("[PARTIAL discovery:", t0)
+        # Call 2: dynamically trimmed to remaining ~4 KB (< 8 KB)
+        t1 = _call(1)
+        self.assertIn("### ", t1)
+        self.assertLessEqual(len(t1.encode("utf-8")), 6000)
+        # Call 3: remaining < 2 KB -> archived verbatim to ContextStore with source_id
+        t2 = _call(2)
+        self.assertIn("[PARTIAL discovery:", t2)
+        self.assertIn("source_id=", t2)
+        # Archived file must NOT be marked as raw-read in default_read_tracker
+        self.assertIsNotNone(
+            default_read_tracker.check_edit(
+                self.root / "burst_2.py",
+                display_path="burst_2.py",
+                target_start=1,
+                target_end=5,
+                require_raw_read=True,
+            )
+        )
+        # Explicit max_bytes (precision read) bypasses turn guard
+        t2_explicit = _call(2, {"max_bytes": 4096})
+        self.assertIn("### ", t2_explicit)
+        self.assertNotIn("[PARTIAL discovery:", t2_explicit)
+        _reset_turn_slice_budget(str(burst_cfg.data_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
