@@ -540,3 +540,52 @@ def test_edited_ranges_allow_followup_without_promoting_unread_lines(tmp_path):
         read_tracker=rt,
     )
     assert r5["applied"] == 1 and not r5.get("error")
+
+
+def test_read_tracker_line_shift_and_verify_rollback_keep_unseen_lines_blocked(tmp_path):
+    from frostbyte.composite_tools import apply_edits
+    from frostbyte.edit_guards import ReadTracker
+
+    fp = tmp_path / "shifted.py"
+    fp.write_text("\n".join(f"v{i} = {i}" for i in range(1, 11)) + "\n", encoding="utf-8")
+    rt = ReadTracker()
+    # Read lines 1-2 and 8-10; leave lines 3-7 unseen
+    rt.record_raw(fp, 1, 2)
+    rt.record_raw(fp, 8, 10)
+
+    # Insert 3 extra lines at line 2 (shifts lines below downward)
+    r_ins = apply_edits(
+        [{"path": "shifted.py", "target": "v2 = 2", "replacement": "v2 = 20\na = 1\nb = 2\nc = 3"}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+    )
+    assert r_ins["applied"] == 1 and not r_ins.get("error")
+
+    # Previously unseen line v5 (now shifted down) AND shifted line v9 must stay blocked
+    for target in ("v5 = 5", "v9 = 9"):
+        r_blk = apply_edits(
+            [{"path": "shifted.py", "target": target, "replacement": target + "0"}],
+            root=tmp_path,
+            require_raw_read=True,
+            read_tracker=rt,
+        )
+        assert r_blk["applied"] == 0 and "Read-before-edit gate" in str(r_blk.get("error"))
+
+    # Failed verify with rollback must NOT promote unseen lines
+    r_rb = apply_edits(
+        [{"path": "shifted.py", "target": "v2 = 20", "replacement": "v2 = 99"}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+        verify="python -c \"import sys; sys.exit(1)\"",
+        rollback_on_verify_fail=True,
+    )
+    assert r_rb.get("rolled_back") is True
+    r_after_rb = apply_edits(
+        [{"path": "shifted.py", "target": "v6 = 6", "replacement": "v6 = 60"}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+    )
+    assert r_after_rb["applied"] == 0 and "Read-before-edit gate" in str(r_after_rb.get("error"))

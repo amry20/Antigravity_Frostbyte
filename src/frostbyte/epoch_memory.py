@@ -669,7 +669,10 @@ def render_epoch_memory_block(
             rendered_sections.append(block)
             used += len(block) + 1
 
-    return "\n".join([header, *rendered_sections, footer])
+    from frostbyte.native_summary import escape_native_footer_lines
+
+    body = escape_native_footer_lines("\n".join(rendered_sections), footer)
+    return f"{header}\n{body}\n{footer}"
 
 
 _SLOT_FILL_FIELDS = ("ideas", "decisions", "open_tasks", "constraints", "risks", "unverified")

@@ -8,6 +8,19 @@ _SUMMARY_OPEN = re.compile(r"^\s*<CONTEXT_SUMMARY>\s*$", re.IGNORECASE)
 _SUMMARY_CLOSE = re.compile(r"^\s*</CONTEXT_SUMMARY>\s*$", re.IGNORECASE)
 
 
+def escape_native_footer_lines(body: str, footer: str) -> str:
+    """Indent any body line equal to ``footer`` so a rendered block never closes early."""
+    if not body or footer not in body:
+        return body
+    out: list[str] = []
+    for line in body.splitlines(keepends=True):
+        if line.rstrip("\r\n") == footer:
+            out.append("  " + line)
+        else:
+            out.append(line)
+    return "".join(out)
+
+
 def find_native_block_span(text: str, header: re.Pattern[str], footer: str) -> tuple[int, int] | None:
     """Return ``(start, end)`` of a complete injected block outside summary text and code fences.
 

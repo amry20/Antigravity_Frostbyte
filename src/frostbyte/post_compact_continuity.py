@@ -636,7 +636,9 @@ def build_continuity_bundle(
     if not rendered_parts:
         return ""
 
-    body_joined = "\n\n".join(rendered_parts)
+    from frostbyte.native_summary import escape_native_footer_lines
+
+    body_joined = escape_native_footer_lines("\n\n".join(rendered_parts), CONTINUITY_BUNDLE_END_MARKER)
     digest = hashlib.sha256(body_joined.encode("utf-8", errors="replace")).hexdigest()[:16]
     header = f"{CONTINUITY_BUNDLE_MARKER} digest={digest} chars={len(body_joined)}]"
     return f"{header}\n{body_joined}\n{CONTINUITY_BUNDLE_END_MARKER}"
