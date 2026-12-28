@@ -13,12 +13,14 @@ import ast
 import fnmatch
 import json
 import re
+import shutil
+import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from .edit_guards import check_python_local_imports, check_python_members_and_kwargs
+from .edit_guards import ReadTracker, check_python_local_imports, check_python_members_and_kwargs, default_read_tracker
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +313,30 @@ def _matches_glob(rel_posix: str, pattern: str) -> bool:
     return False
 
 
+def atomic_replace_bytes(path: Path, data: bytes) -> None:
+    """Stage a complete sibling before replacing a target."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".fb-edit-", delete=False) as handle:
+        staging = Path(handle.name)
+    try:
+        if staging.write_bytes(data) != len(data):
+            raise OSError(f"short write while staging {path}")
+        if path.exists():
+            shutil.copymode(path, staging)
+        staging.replace(path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def restore_replacements(backups: dict[Path, bytes]) -> list[str]:
+    failures = []
+    for path, data in reversed(list(backups.items())):
+        try:
+            atomic_replace_bytes(path, data)
+        except OSError as exc:
+            failures.append(f"{path}: {exc}")
+    return failures
+
+
 def replace_in_files(
     needle: str,
     repl: str,
@@ -328,6 +354,8 @@ def replace_in_files(
     check_members: bool = True,
     max_bytes: int = 6144,
     max_files: int = 200,
+    require_raw_read: bool = False,
+    read_tracker: ReadTracker | None = None,
 ) -> dict[str, Any]:
     """Safely replace occurrences across multiple files with dry-run preview,
     selective ``occurrence_ids``, ``expected_count`` abort, and atomic AST guards.
@@ -487,7 +515,7 @@ def replace_in_files(
         return "\n".join(rows)
 
     def _cap_preview(text_val: str, budget_b: int) -> str:
-        eff_b = max(256, int(budget_b))
+        eff_b = max(0, int(budget_b))
         if len(text_val.encode("utf-8", errors="replace")) <= eff_b:
             return text_val
         lines = text_val.splitlines()
@@ -505,7 +533,7 @@ def replace_in_files(
         omitted = len(lines) - len(kept)
         if omitted > 0:
             kept.append(f"  … (+{omitted} more preview line(s) omitted; narrow path or include_glob)")
-        return "\n".join(kept)
+        return "\n".join(kept).encode("utf-8")[:eff_b].decode("utf-8", errors="ignore")
 
     preview_text, _ = degrade_to_budget(
         _render_preview(selected, compact=False),
@@ -558,6 +586,17 @@ def replace_in_files(
             "preview": preview_text,
             "error": None,
         }
+
+    tracker = read_tracker if read_tracker is not None else default_read_tracker
+    if require_raw_read or read_tracker is not None:
+        for occurrence in selected:
+            end_line = occurrence.line_no + occurrence.matched_text.rstrip("\n").count("\n")
+            error = tracker.check_edit(
+                occurrence.path, display_path=occurrence.rel_path, target_start=occurrence.line_no,
+                target_end=end_line, require_raw_read=require_raw_read,
+            )
+            if error:
+                return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": error}
 
     # Stage all replacements atomically in reverse offset order per file
     by_path: OrderedDict[Path, list[ReplaceOccurrence]] = OrderedDict()
@@ -636,15 +675,14 @@ def replace_in_files(
         for fpath, new_text in staged.items():
             backups[fpath] = file_raws[fpath]
             out_text = new_text.replace("\n", "\r\n") if file_crlf.get(fpath) else new_text
-            fpath.write_bytes(out_text.encode("utf-8"))
+            if fpath.read_bytes() != backups[fpath]:
+                raise OSError(f"concurrent modification detected for {fpath}; aborting")
+            atomic_replace_bytes(fpath, out_text.encode("utf-8"))
             written_paths.append(fpath)
             written_files.append(rel_map[fpath])
     except OSError as exc:
-        for prev_path in reversed(written_paths):
-            try:
-                prev_path.write_bytes(backups[prev_path])
-            except OSError:
-                pass
+        rollback_errors = restore_replacements({path: backups[path] for path in written_paths})
+        detail = "; ".join(rollback_errors) if rollback_errors else "complete"
         return {
             "applied": 0,
             "occurrences_replaced": 0,
@@ -652,7 +690,7 @@ def replace_in_files(
             "truncated_files": truncated_files,
             "files": [],
             "dry_run": False,
-            "error": f"Write failed (rolled back {len(written_paths)} file(s)): {exc}",
+            "error": f"Write failed: {exc}; rollback: {detail}",
         }
 
     return {

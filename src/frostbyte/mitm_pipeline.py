@@ -519,7 +519,7 @@ class MitmPipeline:
         return {
             str(k): str(v)
             for k, v in list(raw.items())[-64:]
-            if isinstance(k, str) and isinstance(v, str) and v.strip()
+            if isinstance(k, str) and k.startswith("v2:") and isinstance(v, str) and v.strip()
         }
 
     def _save_native_cp_pins(self) -> None:
@@ -706,7 +706,7 @@ class MitmPipeline:
                 if not bundle:
                     continue
                 snap_cwd = str(snap.get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
-                if snap_cwd and cur_cwd and snap_cwd != cur_cwd:
+                if not cur_cwd or snap_cwd != cur_cwd:
                     continue
                 if cand == fallback_key and (snap_cwd or cur_cwd) and snap_cwd != cur_cwd and not sid_exact_fallback:
                     continue
@@ -729,7 +729,7 @@ class MitmPipeline:
                 if (time.time() - prev_ts) > 1800.0:
                     continue
                 prev_cwd_norm = str(prev_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-                if prev_cwd_norm and cur_cwd and prev_cwd_norm != cur_cwd:
+                if not cur_cwd or prev_cwd_norm != cur_cwd:
                     continue
                 from frostbyte.post_compact_continuity import capture_continuity_snapshot
 
@@ -933,52 +933,23 @@ class MitmPipeline:
             parts = msg0.get("parts")
             if not isinstance(parts, list):
                 return False
-            target_part: dict[str, Any] | None = None
-            for p in parts:
-                if isinstance(p, dict) and p.get("thought") is not True and isinstance(p.get("text"), str):
-                    if has_injected_epoch_memory(p["text"]) or has_injected_continuity_bundle(p["text"]):
-                        self._debug_req(
-                            method,
-                            host,
-                            path,
-                            "NATIVE-COMPACT-EPOCH-MEM skipped reason=already_injected",
-                        )
-                        return False
-                    if target_part is None and p["text"].strip():
-                        target_part = p
-            if target_part is None:
+            text_parts = [p for p in parts if isinstance(p, dict) and p.get("thought") is not True
+                          and isinstance(p.get("text"), str) and p["text"].strip()]
+            if not text_parts:
                 return False
-
+            target_part = text_parts[0]
+            has_epoch = any(has_injected_epoch_memory(p["text"]) for p in text_parts)
+            has_bundle = any(has_injected_continuity_bundle(p["text"]) for p in text_parts)
+            if has_epoch and has_bundle:
+                return False
             orig_text = target_part["text"]
             cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-            ws_scope = (
-                f"ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
-                if cur_cwd
-                else ""
-            )
-            scope = fb_sid or truth_key or ws_scope or "default"
-            pin_seed = f"{scope}|{cur_cwd}|{orig_text}" if cur_cwd else f"{scope}|{orig_text}"
-            pin_id = hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
-            text_pin_seed = f"orig|{cur_cwd}|{orig_text}" if cur_cwd else f"orig|{orig_text}"
-            text_pin_id = hashlib.sha256(text_pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
-            pinned = self._native_cp_pins.get(pin_id) or self._native_cp_pins.get(text_pin_id)
-            if not pinned:
-                fallback_seeds: list[str] = []
-                for alt_scope in (truth_key, ws_scope, "default"):
-                    if not alt_scope:
-                        continue
-                    if cur_cwd:
-                        fallback_seeds.append(f"{alt_scope}|{cur_cwd}|{orig_text}")
-                    fallback_seeds.append(f"{alt_scope}|{orig_text}")
-                if cur_cwd:
-                    fallback_seeds.append(f"orig|{orig_text}")
-                for alt_seed in fallback_seeds:
-                    alt_id = hashlib.sha256(alt_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
-                    if alt_id == pin_id:
-                        continue
-                    pinned = self._native_cp_pins.get(alt_id)
-                    if pinned:
-                        break
+            if not cur_cwd:
+                return False
+            ws_scope = f"ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+            pin_seed = json.dumps(["workspace-pin-v2", cur_cwd, orig_text], ensure_ascii=False)
+            pin_id = "v2:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+            pinned = self._native_cp_pins.get(pin_id)
             if pinned:
                 target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
                 return True
@@ -1022,7 +993,7 @@ class MitmPipeline:
                 if loaded is None or not has_meaningful_memory(loaded.get("memory")):
                     continue
                 rec_cwd = str((loaded.get("memory") or {}).get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
-                if rec_cwd and cur_cwd and rec_cwd != cur_cwd:
+                if not cur_cwd or rec_cwd != cur_cwd:
                     continue
                 if cand == fallback_key and (rec_cwd or cur_cwd) and rec_cwd != cur_cwd and not sid_exact_fallback:
                     continue
@@ -1068,7 +1039,7 @@ class MitmPipeline:
                 request_cwd=request_cwd,
             )
 
-            combined_parts = [b for b in (epoch_block, continuity_block) if b]
+            combined_parts = [b for b, already in ((epoch_block, has_epoch), (continuity_block, has_bundle)) if b and not already]
             if not combined_parts:
                 self._debug_req(
                     method,
@@ -1080,7 +1051,6 @@ class MitmPipeline:
             block = "\n\n".join(combined_parts)
 
             self._native_cp_pins[pin_id] = block
-            self._native_cp_pins[text_pin_id] = block
             self._save_native_cp_pins()
             if fallback_key and matched_key == fallback_key:
                 self._last_native_cp_mem_key = None
@@ -2902,7 +2872,7 @@ class MitmPipeline:
                 shaping = shape_codex_generation_config(
                     codex_target,
                     contents,
-                    adaptive_thinking=self.adaptive_thinking,
+                    adaptive_thinking=False,  # Never change thinking effort across an MITM session.
                     routine_thinking_level=self.routine_thinking_level,
                     max_output_tokens_cap=self.max_output_tokens_cap,
                     host=host,
@@ -2996,7 +2966,7 @@ class MitmPipeline:
                 shaping = shape_generation_config(
                     wrapper,
                     contents,
-                    adaptive_thinking=self.adaptive_thinking,
+                    adaptive_thinking=False,  # Never change thinking effort across an MITM session.
                     routine_thinking_budget=self.routine_thinking_budget,
                     routine_thinking_level=self.routine_thinking_level,
                     thinking_budget_cap=self.thinking_budget_cap,

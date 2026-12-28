@@ -33,9 +33,6 @@ _DATA_URI_B64_RE = re.compile(
     r"(data:[A-Za-z0-9.+/-]+;base64,)([A-Za-z0-9+/=_-]{240,})"
 )
 _B64_ONLY_RE = re.compile(r"^[A-Za-z0-9+/=_-]{400,}$")
-_CODE_LINE_HINT_RE = re.compile(
-    r"^(?:diff --git |@@ |--- a/|\+\+\+ b/|def |async def |class |import |from |function |export |interface |struct |fn )"
-)
 _HIGH_SIGNAL_RE = re.compile(
     r"(?i)(?:\b(?:error|fatal|panic|exception|traceback|failed|failure|assert(?:ion)?error|syntaxerror|typeerror|keyerror|attributeerror|timeout|timed out|refused|denied)\b|exit\s+[1-9]\d*|verify\s+exit=[1-9]\d*)"
 )
@@ -109,8 +106,6 @@ def _infer_col_type(values: list[Any]) -> str:
             types.add("json")
     if len(types) == 1:
         return next(iter(types))
-    if types == {"int", "float"}:
-        return "float"
     return "json"
 
 
@@ -122,7 +117,7 @@ def _encode_cell(val: Any, col_type: str) -> str:
     if col_type in {"int", "float"}:
         return str(val)
     if col_type == "str":
-        return str(val)
+        return "\\" + val if val.startswith("\\") or val in {"__NULL__", "__MISSING__"} else val
     return json.dumps(val, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -139,7 +134,7 @@ def _decode_cell(raw: str, col_type: str) -> Any:
     elif col_type == "float":
         return float(raw)
     elif col_type == "str":
-        return raw
+        return raw[1:] if raw.startswith("\\") else raw
     try:
         return json.loads(raw)
     except Exception:
@@ -158,7 +153,7 @@ def _is_homogeneous_dict_array(arr: Any) -> tuple[bool, list[str]]:
         total_keys += len(item)
         for k in item.keys():
             ks = str(k)
-            if "," in ks or "\n" in ks or "}" in ks or ":" in ks:
+            if not ks or ks != ks.strip() or any(c in ks for c in ",\r\n}:"):
                 return False, []
             if ks not in seen:
                 seen.add(ks)
@@ -273,12 +268,12 @@ def _render_csv_schema_block(
         rows_iter = kept_indices
         omitted = n - len(kept_indices)
 
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n")
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\r\n")
     for idx in rows_iter:
         item = arr[idx]
-        writer.writerow([_encode_cell(item.get(col), col_types[col]) for col in cols])
-    body = buf.getvalue().rstrip("\n")
+        writer.writerow([_encode_cell(item[col], col_types[col]) if col in item else "__MISSING__" for col in cols])
+    body = buf.getvalue().removesuffix("\r\n")
     out = f"{header}\n{body}"
     if omitted > 0:
         sfx = f" ({summary_note})" if summary_note else ""
@@ -288,11 +283,10 @@ def _render_csv_schema_block(
 
 def expand_csv_schema(text: str) -> list[dict[str, Any]] | None:
     """Exact inverse decoder for lossless ``[N]{col:type,...}`` csv-schema blocks."""
-    s = text.strip()
-    if not s:
+    header, sep, csv_body = text.partition("\n")
+    if not sep:
         return None
-    lines = s.splitlines()
-    m = re.match(r"^\[(\d+)\]\{([^}]+)\}$", lines[0].strip())
+    m = re.fullmatch(r"\[(\d+)\]\{([^}]+)\}", header.strip())
     if not m:
         return None
     expected_n = int(m.group(1))
@@ -302,8 +296,7 @@ def expand_csv_schema(text: str) -> list[dict[str, Any]] | None:
             return None
         cname, ctype = part.rsplit(":", 1)
         col_specs.append((cname.strip(), ctype.strip()))
-    csv_body = "\n".join(lines[1:])
-    reader = csv.reader(io.StringIO(csv_body))
+    reader = csv.reader(io.StringIO(csv_body, newline=""))
     rows: list[dict[str, Any]] = []
     for row in reader:
         if not row:
@@ -312,7 +305,8 @@ def expand_csv_schema(text: str) -> list[dict[str, Any]] | None:
             return None
         obj: dict[str, Any] = {}
         for (cname, ctype), raw_cell in zip(col_specs, row):
-            obj[cname] = _decode_cell(raw_cell, ctype)
+            if raw_cell != "__MISSING__":
+                obj[cname] = _decode_cell(raw_cell, ctype)
         rows.append(obj)
     if len(rows) != expected_n:
         return None
@@ -391,15 +385,13 @@ def densify_json_arrays(
             tail_k = min(3, max(0, n - head_k))
             must_keep: list[int] = list(range(head_k))
             tail_indices = list(range(n - tail_k, n))
-            priority_extra: list[int] = []
-            for idx in sorted(anomaly_idx):
-                if idx not in must_keep and idx not in tail_indices:
-                    priority_extra.append(idx)
-            for idx in sorted(query_idx):
-                if idx not in must_keep and idx not in tail_indices and idx not in priority_extra:
-                    priority_extra.append(idx)
+            priority = sorted(anomaly_idx | query_idx, key=lambda i: (i not in query_idx, i not in anomaly_idx, i))
+            priority_extra = [i for i in priority if i not in must_keep and i not in tail_indices]
             budget_extra = max(0, max_kept_rows - len(must_keep) - len(tail_indices))
             kept_set = set(must_keep) | set(tail_indices) | set(priority_extra[:budget_extra])
+            missed = (len(anomaly_idx - kept_set), len(query_idx - kept_set))
+            if any(missed):
+                summary_note = "; ".join(filter(None, [summary_note, f"{missed[0]} anomaly and {missed[1]} query hits omitted; consult raw source"]))
             kept_indices = sorted(kept_set)
             mode = "csv_schema_anomaly"
 
@@ -595,17 +587,19 @@ def fold_repeated_blocks(
         return text, False
     if _PROTECTED_TAG_RE.search(text):
         return text, False
-    s_strip = text.strip()
-    if s_strip and s_strip[0] in "{[" and s_strip[-1] in "}]":
+    if "[repeated block #" in text or "```" in text or "~~~" in text:
         return text, False
+    # Only fold LF logs with positive record signatures.
     lines = text.splitlines()
     n = len(lines)
-    if n < min_block_lines * 2:
+    if n < min_block_lines * 2 or "\n".join(lines) + ("\n" if text.endswith("\n") else "") != text:
         return text, False
-
-    # Avoid folding source code or unified diffs
-    code_hits = sum(1 for ln in lines[:80] if _CODE_LINE_HINT_RE.match(ln))
-    if code_hits >= max(3, min(n, 80) // 6):
+    log_start = re.compile(r"^\s*(?:\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\b|\d{4}-\d\d-\d\d[T ])")
+    log_frame = re.compile(r"^\s+(?:at\s+|File\s+|retrying\b)")
+    log_event = re.compile(r"^event #\d+$")
+    if not any(log_start.match(ln) for ln in lines) or not all(
+        not ln.strip() or log_start.match(ln) or log_frame.match(ln) or log_event.fullmatch(ln) for ln in lines
+    ):
         return text, False
 
     # Build index of candidate blocks and greedily fold longest repeating runs
@@ -697,21 +691,20 @@ def is_dense_line(line: str) -> bool:
     if _PROTECTED_TAG_RE.search(line):
         return False
     s = line.strip()
-    if _DATA_URI_B64_RE.search(s) or _B64_ONLY_RE.match(s):
+    if _HIGH_SIGNAL_RE.search(s) or re.match(r"(?:at\s|File\s|#\d+\s|Caused by:)", s):
+        return False
+    if _DATA_URI_B64_RE.search(s) or _B64_ONLY_RE.fullmatch(s):
         return True
     if n < 800:
         return False
     # Do not elide structured JSON objects/arrays (leave those for JSON compactors)
     if s and s[0] in "[{" and '":' in s[:300]:
         return False
-    ws_count = sum(1 for ch in s if ch.isspace())
-    ws_ratio = ws_count / max(1, len(s))
-    if ws_ratio < 0.025:
+    ws_ratio = sum(ch.isspace() for ch in s) / max(1, len(s))
+    if re.match(r'^[0-9a-f]+:(?:[A-Z])?[\[{"]', s) and ws_ratio < 0.085:
         return True
-    if n >= 1000 and ws_ratio < 0.085:
-        punct_count = sum(1 for ch in s if ch in "{};:=,()[]")
-        if (punct_count / max(1, len(s))) >= 0.10:
-            return True
+    if (s.count(";") >= 8 or s.count("}{") >= 8) and any(ch in s for ch in "{}"):
+        return ws_ratio < 0.13
     return False
 
 
@@ -864,16 +857,12 @@ def is_cold_prefix(
     prior_input_tokens: int = 0,
 ) -> bool:
     """Return True only when the provider prompt cache is confidently cold/expired."""
-    if idle_seconds is not None and ttl_sec > 0 and idle_seconds >= ttl_sec:
-        return True
-    if (
-        prior_cached_tokens is not None
-        and prior_cached_tokens == 0
-        and prior_input_tokens >= 8000
-        and (idle_seconds is None or idle_seconds >= 60.0)
-    ):
-        return True
-    return False
+    return (
+        (prior_cached_tokens is None or prior_cached_tokens == 0)
+        and idle_seconds is not None
+        and ttl_sec > 0
+        and idle_seconds >= max(DEFAULT_COLD_PREFIX_TTL_SEC, ttl_sec)
+    )
 
 
 def _extract_fc_paths(name: str, args: dict[str, Any]) -> list[str]:

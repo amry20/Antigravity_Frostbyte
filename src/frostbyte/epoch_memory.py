@@ -23,17 +23,14 @@ _EPOCH_MEMORY_HEADER_RE = re.compile(
 
 def has_injected_epoch_memory(text: str) -> bool:
     """Return True only when ``text`` contains an actual rendered Epoch Memory block header."""
-    if not text or EPOCH_MEMORY_MARKER not in text:
-        return False
-    return bool(_EPOCH_MEMORY_HEADER_RE.search(text))
+    return find_injected_epoch_memory_pos(text) >= 0
 
 
 def find_injected_epoch_memory_pos(text: str) -> int:
-    """Return start index of an actual rendered Epoch Memory header, or -1."""
-    if not text or EPOCH_MEMORY_MARKER not in text:
-        return -1
-    m = _EPOCH_MEMORY_HEADER_RE.search(text)
-    return m.start() if m is not None else -1
+    """Find a complete injected block outside summary text and code fences."""
+    from frostbyte.native_summary import find_native_block
+
+    return find_native_block(text, _EPOCH_MEMORY_HEADER_RE, EPOCH_MEMORY_END_MARKER)
 
 DEFAULT_MAX_OPEN_IDEAS = 20
 DEFAULT_MAX_RESOLVED_IDEAS = 10

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from frostbyte.composite_tools import apply_edits, batch_search, read_slices
 from frostbyte.config import Config
+from frostbyte.edit_guards import default_read_tracker
 from frostbyte.mcp_server import handle_mcp_request
 from frostbyte.refs import find_references
 from frostbyte.serena_tools import (
@@ -227,6 +228,7 @@ class TestSerenaDNA3BatchReplaceInFiles(unittest.TestCase):
             prev_cwd = os.getcwd()
             try:
                 os.chdir(root)
+                default_read_tracker.record_raw(fp, 1, 1)
                 cfg = Config(data_dir=root / ".fb")
                 resp = handle_mcp_request(
                     {
@@ -459,3 +461,30 @@ class TestSerenaDNADoubleCheckRegressions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_batch_partial_write_rolls_back_and_keeps_unseen_lines_untrusted(tmp_path, monkeypatch):
+    from frostbyte.edit_guards import ReadTracker
+
+    a, b = tmp_path / "a.py", tmp_path / "b.py"
+    a.write_bytes(b'x = "old"\r\n')
+    b.write_bytes(b'y = "old"\n')
+    tracker = ReadTracker()
+    opts = dict(root=tmp_path, require_raw_read=True, read_tracker=tracker, max_bytes=31)
+    assert replace_in_files("old", "new", **opts)["applied"] == 0
+    assert len(replace_in_files("old", "new", dry_run=True, **opts)["preview"].encode()) <= 31
+    tracker.record_raw(a, 1, 1)
+    tracker.record_raw(b, 1, 1)
+    write_bytes = Path.write_bytes
+
+    def fail_short(staging, data):
+        if staging.name.startswith(".fb-edit-") and data == b'y = "new"\n':
+            write_bytes(staging, data[:2])
+            raise OSError("short write during second staging")
+        return write_bytes(staging, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_short)
+    result = replace_in_files("old", "new", **opts)
+    assert result["applied"] == 0 and "rollback: complete" in result["error"]
+    assert a.read_bytes() == b'x = "old"\r\n' and b.read_bytes() == b'y = "old"\n'
+    assert not list(tmp_path.glob(".fb-edit-*"))

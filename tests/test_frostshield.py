@@ -600,7 +600,7 @@ class TestFrostShield(unittest.TestCase):
             pipe = MitmPipeline(mitm_dir=mitm_dir)
             pipe.auto_compact = False
             pipe.frostshield_enabled = True
-            sys_inst = {"parts": [{"text": "You are an engineer."}]}
+            sys_inst = {"parts": [{"text": f"You are an engineer.\nCommand Working Directory: {tmp}"}]}
             pre_contents = [
                 {
                     "role": "user",

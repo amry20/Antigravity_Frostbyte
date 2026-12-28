@@ -740,17 +740,8 @@ class PrefixRewriter:
         protected = [t for t in orig_texts if _is_protected_summary_text(t)]
         if not protected:
             return False
-        cached_joined = "\n".join(
-            p["text"] for p in cached_parts if isinstance(p, dict) and isinstance(p.get("text"), str)
-        )
-        for ot in protected:
-            if "[FROSTBYTE_CONTINUITY_BUNDLE" in ot and "[FROSTBYTE_CONTINUITY_BUNDLE" not in cached_joined:
-                return True
-            if "[FROSTBYTE_EPOCH_MEMORY" in ot and "[FROSTBYTE_EPOCH_MEMORY" not in cached_joined:
-                return True
-            if len(cached_joined) < int(len(ot) * 0.5) and "lines omitted]" in cached_joined:
-                return True
-        return False
+        cached_texts = [p["text"] for p in cached_parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
+        return any(ot not in cached_texts for ot in protected)
 
     def _find_best(self, hashes: list[str], limit: int, *, contents: list[Any] | None = None) -> dict | None:
         for entry in self.store.entries():

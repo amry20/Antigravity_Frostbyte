@@ -1231,6 +1231,20 @@ def apply_edits(
                     + "\n".join(f"- {e}" for e in member_errors),
                 }
 
+    from .serena_tools import atomic_replace_bytes
+
+    def restore_paths(paths: list[Path]) -> list[str]:
+        failures = []
+        for prev_path in reversed(paths):
+            try:
+                if prev_path in created_files:
+                    prev_path.unlink(missing_ok=True)
+                else:
+                    atomic_replace_bytes(prev_path, originals[prev_path])
+            except OSError as exc:
+                failures.append(f"{prev_path}: {exc}")
+        return failures
+
     written: list[str] = []
     written_paths: list[Path] = []
     if not dry_run:
@@ -1253,23 +1267,16 @@ def apply_edits(
                             raise OSError(f"concurrent read failed for {path}: {exc}")
                         if cur_bytes != originals[path]:
                             raise OSError(f"concurrent modification detected for {path}; aborting")
-                    path.write_bytes(new_bytes)
+                    atomic_replace_bytes(path, new_bytes)
                 written_paths.append(path)
                 written.append(display_names[path])
-                tracker.record_written(path, new_text.count("\n") + 1)
         except OSError as exc:
-            for prev_path in reversed(written_paths):
-                try:
-                    if prev_path in created_files:
-                        prev_path.unlink(missing_ok=True)
-                    else:
-                        prev_path.write_bytes(originals[prev_path])
-                except OSError:
-                    pass
+            failures = restore_paths(written_paths)
+            detail = "; ".join(failures) if failures else "complete"
             return {
                 "applied": 0,
                 "files": [],
-                "error": f"Write failed (rolled back {len(written_paths)} file(s)): {exc}",
+                "error": f"Write failed: {exc}; rollback: {detail}",
             }
     else:
         written = [display_names[p] for p in staged]
@@ -1332,14 +1339,10 @@ def apply_edits(
             verify_res = {"exit_code": -1, "passed": False, "output": f"Verify command failed to launch: {exc}"}
 
         if rollback_on_verify_fail and verify_res and not verify_res.get("passed", False):
-            for prev_path in reversed(written_paths):
-                try:
-                    if prev_path in created_files:
-                        prev_path.unlink(missing_ok=True)
-                    else:
-                        prev_path.write_bytes(originals[prev_path])
-                except OSError:
-                    pass
+            failures = restore_paths(written_paths)
+            if failures:
+                return {"applied": 0, "files": [], "verify": verify_res,
+                        "error": "Verify failed and rollback was incomplete: " + "; ".join(failures)}
             rolled_back = True
 
     caller_warnings: list[str] = []
@@ -2368,8 +2371,8 @@ def batch_search(
             if kept and used_q + ln_b > q_budget - footer_reserve:
                 break
             if not kept and used_q + ln_b > q_budget - footer_reserve:
-                avail_chars = max(8, q_budget - hdr_bytes - footer_reserve - 4)
-                kept.append(ln[:avail_chars])
+                avail_bytes = max(0, q_budget - hdr_bytes - footer_reserve - 4)
+                kept.append(ln.encode("utf-8", errors="replace")[:avail_bytes].decode("utf-8", errors="ignore"))
                 used_q += len((kept[-1] + "\n").encode("utf-8", errors="replace"))
                 break
             kept.append(ln)

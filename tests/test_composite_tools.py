@@ -371,7 +371,7 @@ class CompositeToolsTests(unittest.TestCase):
         real_write_bytes = Path.write_bytes
 
         def flaky_write_bytes(self_path: Path, data: bytes) -> int:
-            if self_path.name == "two.py":
+            if self_path.name.startswith(".fb-edit-") and data == b"B = 88\n":
                 raise PermissionError("simulated disk lock")
             return real_write_bytes(self_path, data)
 
@@ -385,7 +385,7 @@ class CompositeToolsTests(unittest.TestCase):
             )
 
         self.assertEqual(res["applied"], 0)
-        self.assertIn("rolled back", res["error"])
+        self.assertIn("rollback: complete", res["error"])
         self.assertEqual(f1.read_bytes(), orig1)
         self.assertEqual(f2.read_bytes(), orig2)
 
@@ -899,7 +899,8 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn(b"def a():\r\n    x = 1\r\n", raw_after_scoped)
         self.assertIn(b"def b():\r\n    x = 20\r\n", raw_after_scoped)
 
-        # 3. Direct line-range replacement without target preserves CRLF and runs syntax guard
+        # 3. Direct line-range replacement on newly read bytes preserves CRLF.
+        read_slices([{"path": str(target_file), "start_line": 1, "end_line": 7}], root=self.root, read_tracker=tracker)
         direct = apply_edits(
             [{"path": str(target_file), "start_line": 2, "end_line": 3, "replacement": "    x = 10\n    return x + 1"}],
             root=self.root,
@@ -909,7 +910,8 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertEqual(direct["applied"], 1)
         self.assertIn(b"def a():\r\n    x = 10\r\n    return x + 1\r\n", target_file.read_bytes())
 
-        # 4. Syntax error in line-range edit is rejected atomically
+        # 4. Read the updated range so this tests syntax validation, not the read gate.
+        read_slices([{"path": str(target_file), "start_line": 1, "end_line": 7}], root=self.root, read_tracker=tracker)
         bad_syn = apply_edits(
             [{"path": str(target_file), "start_line": 2, "end_line": 2, "replacement": "    x = ("}],
             root=self.root,

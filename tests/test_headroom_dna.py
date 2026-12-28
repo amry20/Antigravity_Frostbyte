@@ -131,7 +131,7 @@ class TestHeadroomDNA3ColdPrefixAndReadMaturation(unittest.TestCase):
     def test_warm_prefix_never_mutates_and_cold_prefix_matures_old_reads_only(self) -> None:
         self.assertFalse(is_cold_prefix(idle_seconds=45.0, prior_cached_tokens=50000, prior_input_tokens=60000))
         self.assertTrue(is_cold_prefix(idle_seconds=400.0))
-        self.assertTrue(is_cold_prefix(idle_seconds=75.0, prior_cached_tokens=0, prior_input_tokens=15000))
+        self.assertFalse(is_cold_prefix(idle_seconds=75.0, prior_cached_tokens=0, prior_input_tokens=15000))
 
         conv = self._build_conversation()
         active_orig = conv[8]["parts"][0]["functionResponse"]["response"]["output"]
@@ -233,3 +233,31 @@ class TestHeadroomDNA6OmittedSymbolsAndVolatileDetector(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_adversarial_round_trip_and_preservation():
+    rows = [
+        {"i": i, "value": ("__NULL__", None, "__MISSING__", "a,b\r\nc", "\\tail")[i % 5],
+         "nested": {"x": [True, None, i]}, "num": 9007199254740993 if i % 2 else 2.5}
+        for i in range(80)
+    ]
+    rows[3]["extra"] = None
+    out, changed, _ = densify_json_arrays(json.dumps(rows))
+    assert changed
+    assert json.dumps(expand_csv_schema(out), sort_keys=True) == json.dumps(rows, sort_keys=True)
+    logs = "INFO first line with context\nINFO second line with context\nINFO third line with context\n" * 30
+    for unchanged in (logs.replace("\n", "\r\n"), logs + "[repeated block #1 (3 lines, same as lines 1-3)]\n",
+                      "result = calculate(value)\ncache[result] = value\nprint(result)\n" * 30):
+        assert fold_repeated_blocks(unchanged) == (unchanged, False)
+    frame = "    at function (" + "dir/" * 590 + "file.js:1:2)"
+    assert elide_dense_lines(frame) == (frame, 0)
+    assert not is_cold_prefix(idle_seconds=330, prior_cached_tokens=1)
+
+
+def test_crowded_anomalies_keep_query_error_first():
+    rows = [{"name": "normal", "status": "ok", "info": "x" * 100} for _ in range(200)]
+    for i in range(20, 80):
+        rows[i] = {"name": "target" if i == 75 else "error", "status": "failure", "info": f"special{i}"}
+    out, changed, _ = densify_json_arrays(json.dumps(rows), max_lossless_rows=20, max_kept_rows=15,
+                                           allow_lossy=True, query_tokens={"target"})
+    assert changed and "special75" in out and "anomaly and" in out

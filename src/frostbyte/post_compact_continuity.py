@@ -31,17 +31,14 @@ _CONTINUITY_BUNDLE_HEADER_RE = re.compile(
 
 def has_injected_continuity_bundle(text: str) -> bool:
     """Return True only when ``text`` contains an actual rendered Continuity Bundle header."""
-    if not text or CONTINUITY_BUNDLE_MARKER not in text:
-        return False
-    return bool(_CONTINUITY_BUNDLE_HEADER_RE.search(text))
+    return find_injected_continuity_bundle_pos(text) >= 0
 
 
 def find_injected_continuity_bundle_pos(text: str) -> int:
-    """Return start index of an actual rendered Continuity Bundle header, or -1."""
-    if not text or CONTINUITY_BUNDLE_MARKER not in text:
-        return -1
-    m = _CONTINUITY_BUNDLE_HEADER_RE.search(text)
-    return m.start() if m is not None else -1
+    """Find a complete injected block outside summary text and code fences."""
+    from frostbyte.native_summary import find_native_block
+
+    return find_native_block(text, _CONTINUITY_BUNDLE_HEADER_RE, CONTINUITY_BUNDLE_END_MARKER)
 
 DEFAULT_POST_COMPACT_BUNDLE_MAX_CHARS = 56_000
 DEFAULT_POST_COMPACT_TAIL_TURNS = 5

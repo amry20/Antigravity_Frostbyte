@@ -29,7 +29,7 @@ from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_comma
 from frostbyte.edit_guards import ReadTracker, SNAP_FUNCTION_SLACK_BYTES, default_read_tracker
 from frostbyte.ledger import SavingsLedger
 from frostbyte.refs import find_references
-from frostbyte.serena_tools import replace_in_files
+from frostbyte.serena_tools import replace_in_files, restore_replacements
 from frostbyte.repo_map import build_repo_map, default_map_path
 from frostbyte.sandbox import execute_batch, execute_code
 
@@ -303,6 +303,7 @@ _TOOLS = [
                         "exclude_glob": {"type": "string", "description": "Optional exclude glob filter"},
                         "occurrence_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of occurrence IDs from dry_run preview (e.g. ['occ_1', 'occ_3'])"},
                         "expected_count": {"type": "integer", "description": "Optional exact expected occurrence count; aborts atomically if actual count differs"},
+                        "max_bytes": {"type": "integer", "description": "Hard byte cap for batch replacement preview"},
                     },
                     "required": ["needle", "repl"],
                 },
@@ -966,7 +967,6 @@ def handle_mcp_request(
                 ctx_lines = _opt_int(args, "context_lines", 8, minimum=1, maximum=20)
                 edit_cwd = str(Path.cwd())
                 edit_sid = _resolve_mcp_session_id(cfg, edit_cwd)
-                enforce_read_gate = (os.environ.get("FROSTBYTE_READ_GATE", "1").strip().lower() not in {"0", "false", "no", "off"})
                 if raw_batch_replace is not None:
                     br_dry = bool(args.get("dry_run", raw_batch_replace.get("dry_run", False)))
                     br_occ = raw_batch_replace.get("occurrence_ids")
@@ -985,7 +985,9 @@ def handle_mcp_request(
                         dry_run=br_dry,
                         occurrence_ids=br_occ,
                         expected_count=br_exp_i,
-                        check_syntax=bool(args.get("check_syntax", True)),
+                        check_syntax=True,
+                        require_raw_read=True,
+                        max_bytes=int(raw_batch_replace.get("max_bytes", 6144)),
                         check_imports=True,
                         check_members=True,
                     )
@@ -1007,30 +1009,21 @@ def handle_mcp_request(
                             "output": v_out,
                             "raw_bytes": int(v_tel.get("raw_bytes") or 0),
                         }
-                        if v_rc != 0 and bool(args.get("rollback_on_verify_fail", False)):
-                            for fpath, orig_bytes in (res.get("backups") or {}).items():
-                                try:
-                                    Path(fpath).write_bytes(orig_bytes)
-                                except OSError:
-                                    pass
-                            res["rolled_back"] = True
-                    if not res.get("error") and not res.get("dry_run") and not res.get("rolled_back"):
-                        for fpath in (res.get("backups") or {}):
-                            try:
-                                p_obj = Path(fpath)
-                                n_lines = p_obj.read_text(encoding="utf-8", errors="replace").count("\n") + 1
-                                default_read_tracker.record_written(p_obj, n_lines)
-                            except OSError:
-                                pass
+                        if v_rc != 0:
+                            rollback_errors = restore_replacements(res.get("backups") or {})
+                            if rollback_errors:
+                                res["error"] = "Verify failed and rollback was incomplete: " + "; ".join(rollback_errors)
+                            else:
+                                res["rolled_back"] = True
                 else:
                     res = apply_edits(
                         list(raw_edits or []),
                         verify=verify_cmd,
                         verify_timeout=max(1, int(round(verify_timeout_ms / 1000.0))),
                         dry_run=bool(args.get("dry_run", False)),
-                        check_syntax=bool(args.get("check_syntax", True)),
-                        require_raw_read=enforce_read_gate,
-                        rollback_on_verify_fail=bool(args.get("rollback_on_verify_fail", False)),
+                        check_syntax=True,
+                        require_raw_read=True,
+                        rollback_on_verify_fail=True,
                         context_lines=ctx_lines,
                         store=_get_store() if has_verify else None,
                         session_id=edit_sid or None,

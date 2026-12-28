@@ -622,3 +622,38 @@ def test_resolve_continuity_bundle_prefers_fresher_workspace_snapshot_over_stale
     assert key == ws_key
     assert "FRESH_POST_RESTART_BUNDLE" in bundle
     assert "STALE_PRE_RESTART_BUNDLE" not in bundle
+
+
+def test_adversarial_marker_isolation_and_frozen_prefix(tmp_path):
+    import time
+    from frostbyte.epoch_memory import has_injected_epoch_memory
+    from frostbyte.mitm_summarizer import PrefixRewriter
+    from frostbyte.post_compact_continuity import build_continuity_bundle, has_injected_continuity_bundle
+
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    repo_b = str(tmp_path / "repoB")
+    repo_c = str(tmp_path / "repoC")
+    bundle = build_continuity_bundle(tail_text="synthetic repo B detail")
+    pipe._continuity_snapshots["native_cp:s"] = dict(bundle=bundle, ts=time.time(), workspace_cwd=repo_b)
+    assert pipe._resolve_continuity_bundle(fb_sid="s", truth_key="", request_cwd="") == ("", "")
+    assert pipe._resolve_continuity_bundle(fb_sid="s", truth_key="", request_cwd=repo_c) == ("", "")
+    pipe._continuity_snapshots["native_cp:s"]["workspace_cwd"] = ""
+    assert pipe._resolve_continuity_bundle(fb_sid="s", truth_key="", request_cwd=repo_b) == ("", "")
+    pipe._continuity_snapshots["native_cp:s"]["workspace_cwd"] = repo_b
+    epoch = "[FROSTBYTE_EPOCH_MEMORY rev=1 digest=abcdef]\ncontext\n[/FROSTBYTE_EPOCH_MEMORY]"
+    base = "<CONTEXT_SUMMARY>\nThis summary was generated at time T.\n```text\n" + bundle + "\n" + epoch + "\n```\n"
+    a, b = base + "one\n</CONTEXT_SUMMARY>", base + "two\n</CONTEXT_SUMMARY>"
+    msg = lambda text: {"role": "user", "parts": [{"text": text}]}
+    assert not has_injected_continuity_bundle(a) and not has_injected_epoch_memory(a)
+    assert pipe._contents_origin_hash([msg(a)]) != pipe._contents_origin_hash([msg(b)])
+    assert pipe._contents_origin_hash([msg(a)]) == pipe._contents_origin_hash([msg(a + "\n\n" + epoch + "\n\n" + bundle)])
+    kwargs = dict(fb_sid="s", truth_key="", method="POST", host="cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent")
+    contents = [msg(a + "\n\n" + epoch)]
+    assert pipe._apply_native_compact_epoch_memory(contents, request_cwd=repo_b, **kwargs)
+    text = contents[0]["parts"][0]["text"]
+    assert has_injected_continuity_bundle(text) and has_injected_epoch_memory(text)
+    assert not pipe._apply_native_compact_epoch_memory(contents, request_cwd=repo_b, **kwargs)
+    assert not pipe._apply_native_compact_epoch_memory([msg(a + "\n\n" + epoch)], request_cwd=repo_c, **kwargs)
+    long = "<CONTEXT_SUMMARY>\n" + "a detailed fact\n" * 200 + "</CONTEXT_SUMMARY>"
+    shorter = "<CONTEXT_SUMMARY>\n" + "a detailed fact\n" * 120 + "[+80 lines omitted]\n</CONTEXT_SUMMARY>"
+    assert PrefixRewriter._is_poisoned_compact_entry({"messages": [msg(shorter)]}, [msg(long)])
