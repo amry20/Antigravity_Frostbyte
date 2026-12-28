@@ -1585,6 +1585,8 @@ class PrefixRewriter:
                 raw_rendered = _dumps(part)
                 if len(raw_rendered) < self.presend_condense_min_chars or "<SYSTEM_MESSAGE>" in raw_rendered:
                     continue
+                if _should_skip_presend_condense(fr_name, "", raw_rendered, part):
+                    continue
                 cache_key = hashlib.sha256(b"presend:" + raw_rendered.encode("utf-8")).digest()
                 cached = self._tail_response_cache.get(cache_key)
                 presend_budget = max(self.response_budget, min(2000, max(600, len(raw_rendered) // 3)))

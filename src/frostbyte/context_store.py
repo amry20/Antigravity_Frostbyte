@@ -357,6 +357,22 @@ class ContextStore:
                     INSERT INTO session_events_fts(rowid, kind, target, summary)
                     VALUES (new.id, new.kind, new.target, new.summary);
                 END;
+
+                CREATE TABLE IF NOT EXISTS regret_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL,
+                    tool_name TEXT NOT NULL DEFAULT '',
+                    strategy TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    source_id INTEGER,
+                    raw_bytes INTEGER NOT NULL DEFAULT 0,
+                    out_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_regret_kind_ts ON regret_events(kind, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_regret_hash_ts ON regret_events(content_hash, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_regret_sid_ts ON regret_events(source_id, created_at DESC);
                 """
             )
             # Idempotent migration for sources.session_id
@@ -928,11 +944,21 @@ class ContextStore:
         return_budget: int = 1200,
         session_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Archive oversized raw output verbatim and return top BM25 chunks matching ``query_hint``."""
+        """Archive oversized raw output verbatim and return top BM25 chunks matching ``query_hint``.
+
+        Safe-mode guard: outputs containing credentials, PEM keys, stack traces, or
+        SQL DDL are never archived to SQLite or lossily chunk-replaced.
+        """
         if not isinstance(raw_text, str):
             return None
         raw_bytes = len(raw_text.encode("utf-8", errors="replace"))
         if raw_bytes <= max(512, int(trigger_bytes)):
+            return None
+        from .safe_mode import detect_safe_mode
+        from .sqz_filters import meets_net_win_gate
+
+        safe = detect_safe_mode(_ANSI_RE.sub("", raw_text))
+        if safe.matched:
             return None
         idx_res = self.index_text(
             label,
@@ -986,8 +1012,21 @@ class ContextStore:
         )
         rendered = "\n".join(parts)
         out_bytes = len(rendered.encode("utf-8", errors="replace"))
-        if out_bytes >= raw_bytes:
+        if not meets_net_win_gate(raw_bytes, out_bytes):
             return None
+        try:
+            self.record_regret(
+                "condense",
+                tool_name=label,
+                strategy="bm25_chunks",
+                content_hash=hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()[:24],
+                source_id=sid,
+                raw_bytes=raw_bytes,
+                out_bytes=out_bytes,
+                session_id=session_id or "",
+            )
+        except Exception:
+            pass
         return {
             "source_id": sid,
             "raw_bytes": raw_bytes,
@@ -995,6 +1034,161 @@ class ContextStore:
             "hits": len(hits),
             "text": rendered,
         }
+
+    def record_regret(
+        self,
+        kind: str,
+        *,
+        tool_name: str = "",
+        strategy: str = "",
+        content_hash: str = "",
+        source_id: int | None = None,
+        raw_bytes: int = 0,
+        out_bytes: int = 0,
+        session_id: str = "",
+    ) -> int:
+        """Record a compression/regret telemetry event ('condense', 'quick_rerun', 'ref_expand')."""
+        eff_kind = str(kind or "").strip().lower()
+        if eff_kind not in {"condense", "quick_rerun", "ref_expand"}:
+            return 0
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO regret_events (session_id, kind, tool_name, strategy, content_hash, source_id, raw_bytes, out_bytes, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(session_id or "")[:120],
+                    eff_kind,
+                    str(tool_name or "")[:120],
+                    str(strategy or "")[:80],
+                    str(content_hash or "")[:64],
+                    int(source_id) if source_id is not None else None,
+                    max(0, int(raw_bytes)),
+                    max(0, int(out_bytes)),
+                    now,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def check_and_record_quick_rerun(
+        self,
+        tool_name: str,
+        raw_text: str,
+        *,
+        session_id: str = "",
+        window_sec: float = 120.0,
+    ) -> bool:
+        """Record a ``quick_rerun`` regret signal if byte-identical output repeated within ``window_sec``."""
+        if not raw_text or len(raw_text) < 64:
+            return False
+        from .safe_mode import detect_safe_mode
+
+        if detect_safe_mode(_ANSI_RE.sub("", raw_text)).has_secrets:
+            return False
+        digest = hashlib.sha256(f"{tool_name}\0{raw_text}".encode("utf-8", errors="replace")).hexdigest()[:24]
+        now = time.time()
+        cutoff = now - max(5.0, float(window_sec))
+        with self._connect() as conn:
+            prev = conn.execute(
+                "SELECT id FROM regret_events WHERE content_hash = ? AND created_at >= ? ORDER BY id DESC LIMIT 1",
+                (digest, cutoff),
+            ).fetchone()
+            raw_b = len(raw_text.encode("utf-8", errors="replace"))
+            if prev is not None:
+                conn.execute(
+                    "INSERT INTO regret_events (session_id, kind, tool_name, strategy, content_hash, source_id, raw_bytes, out_bytes, created_at) "
+                    "VALUES (?, 'quick_rerun', ?, 'repeat_within_window', ?, NULL, ?, ?, ?)",
+                    (str(session_id or "")[:120], str(tool_name or "")[:120], digest, raw_b, raw_b, now),
+                )
+                return True
+            conn.execute(
+                "INSERT INTO regret_events (session_id, kind, tool_name, strategy, content_hash, source_id, raw_bytes, out_bytes, created_at) "
+                "VALUES (?, 'seen_output', ?, '', ?, NULL, ?, ?, ?)",
+                (str(session_id or "")[:120], str(tool_name or "")[:120], digest, raw_b, raw_b, now),
+            )
+            return False
+
+    def record_ref_expand(
+        self,
+        source_id: int,
+        *,
+        via: str = "fb_search",
+        session_id: str = "",
+    ) -> bool:
+        """Record a ``ref_expand`` regret signal when the model expands a condensed source_id."""
+        try:
+            sid = int(source_id)
+        except (TypeError, ValueError):
+            return False
+        if sid <= 0:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT label, raw_bytes FROM sources WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            if row is None:
+                return False
+            label = str(row["label"] or "")
+            raw_b = int(row["raw_bytes"] or 0)
+            # Only treat expansions of condensed/guarded outputs (not user-fetched docs/indexes) as regret
+            is_condensed_src = label.startswith(("post_tool:", "presend:", "turn-read-budget:", "mitm_externalize:"))
+            if not is_condensed_src:
+                c_row = conn.execute(
+                    "SELECT id FROM regret_events WHERE kind = 'condense' AND source_id = ? LIMIT 1",
+                    (sid,),
+                ).fetchone()
+                if c_row is None:
+                    return False
+            conn.execute(
+                "INSERT INTO regret_events (session_id, kind, tool_name, strategy, content_hash, source_id, raw_bytes, out_bytes, created_at) "
+                "VALUES (?, 'ref_expand', ?, ?, '', ?, ?, 0, ?)",
+                (str(session_id or "")[:120], label[:120], str(via or "")[:80], sid, raw_b, time.time()),
+            )
+            return True
+
+    def regret_summary(self, *, days: int = 7) -> dict[str, Any]:
+        """Summarize compression regret signals (ref expands + quick re-runs) over the last ``days``."""
+        if not self.db_path.exists():
+            return {
+                "window_days": int(days),
+                "condensed_total": 0,
+                "ref_expands": 0,
+                "quick_reruns": 0,
+                "regret_rate_pct": 0.0,
+                "top_regret_tools": [],
+            }
+        cutoff = time.time() - max(1, int(days)) * 86400.0
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT kind, COUNT(*) AS cnt FROM regret_events WHERE created_at >= ? GROUP BY kind",
+                (cutoff,),
+            ).fetchall()
+            counts = {str(r["kind"]): int(r["cnt"]) for r in rows}
+            condensed = counts.get("condense", 0)
+            expands = counts.get("ref_expand", 0)
+            reruns = counts.get("quick_rerun", 0)
+            regret_total = expands + reruns
+            denom = max(1, condensed + reruns)
+            rate = round((regret_total / denom) * 100.0, 2) if regret_total > 0 else 0.0
+            top_rows = conn.execute(
+                "SELECT tool_name, kind, COUNT(*) AS cnt FROM regret_events "
+                "WHERE kind IN ('ref_expand', 'quick_rerun') AND created_at >= ? "
+                "GROUP BY tool_name, kind ORDER BY cnt DESC LIMIT 5",
+                (cutoff,),
+            ).fetchall()
+            top_tools = [
+                {"tool": str(r["tool_name"]), "kind": str(r["kind"]), "count": int(r["cnt"])}
+                for r in top_rows
+            ]
+            return {
+                "window_days": int(days),
+                "condensed_total": condensed,
+                "ref_expands": expands,
+                "quick_reruns": reruns,
+                "regret_rate_pct": rate,
+                "top_regret_tools": top_tools,
+            }
 
     def record_event(
         self,
@@ -1327,6 +1521,8 @@ class ContextStore:
         }
 
     def stats(self) -> dict[str, Any]:
+        from .sqz_filters import estimate_cached_cost_savings
+
         if not self.db_path.exists():
             return {
                 "sources": 0,
@@ -1336,6 +1532,8 @@ class ContextStore:
                 "bytes_returned": 0,
                 "bytes_avoided": 0,
                 "est_tokens_avoided": 0,
+                "cost_savings": estimate_cached_cost_savings(0),
+                "regret": self.regret_summary(),
                 "db_bytes": 0,
             }
         with self._connect() as conn:
@@ -1346,6 +1544,7 @@ class ContextStore:
             meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
             meta = {str(r["key"]): int(r["value"]) for r in meta_rows}
             avoided = meta.get("total_bytes_avoided", 0)
+            est_toks = avoided // 4
             return {
                 "sources": int(s_row["cnt"]),
                 "chunks": int(s_row["ch_cnt"]),
@@ -1354,7 +1553,9 @@ class ContextStore:
                 "searches": meta.get("total_searches", 0),
                 "bytes_returned": meta.get("total_bytes_returned", 0),
                 "bytes_avoided": avoided,
-                "est_tokens_avoided": avoided // 4,
+                "est_tokens_avoided": est_toks,
+                "cost_savings": estimate_cached_cost_savings(est_toks),
+                "regret": self.regret_summary(),
                 "db_bytes": self.db_path.stat().st_size if self.db_path.exists() else 0,
             }
 

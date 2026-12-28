@@ -5184,9 +5184,18 @@ def handle_post_tool_use(
         prompt_hint = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("intent") or "").strip()
 
         store = ContextStore(cfg.context_db_path)
+        from .condenser import strip_ansi
+        from .safe_mode import detect_safe_mode
+
+        safe_match = detect_safe_mode(strip_ansi(raw_text)) if raw_text else None
+        has_secrets = bool(safe_match and safe_match.has_secrets)
         has_err = bool(re.search(r"(?i)\b(?:traceback|error:|failed|exception|fatal:)\b", raw_text[:1200]))
         ev_kind = "error" if has_err else ("edit" if short_tool in _WRITE_TOOL_NAMES else "command")
-        first_ln = next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), "")[:220]
+        first_ln = (
+            f"ran {short_tool} [safe_mode:secrets_omitted]"
+            if has_secrets
+            else next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), "")[:220]
+        )
         if first_ln or cmd_hint:
             store.record_event(
                 ev_kind,
@@ -5195,8 +5204,18 @@ def handle_post_tool_use(
                 tool_name=short_tool,
                 target=cmd_hint[:140],
             )
+        if raw_text and not has_secrets:
+            try:
+                store.check_and_record_quick_rerun(short_tool, raw_text, session_id=sid)
+            except Exception:
+                pass
 
-        if short_tool in _POST_TOOL_SKIP_REPLACE or not raw_text or "source_id=" in raw_text[:240]:
+        if (
+            short_tool in _POST_TOOL_SKIP_REPLACE
+            or not raw_text
+            or "source_id=" in raw_text[:240]
+            or (safe_match is not None and safe_match.matched)
+        ):
             return {}
         trigger_b = int(os.environ.get("FROSTBYTE_POST_TOOL_REPLACE_BYTES", "4096") or 4096)
         rep = store.replace_output_with_bm25_chunks(

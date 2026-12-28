@@ -788,6 +788,11 @@ def handle_mcp_request(
                     limit=_opt_int(args, "limit", 6, minimum=1, maximum=50),
                     max_bytes=_opt_int(args, "max_bytes", 6000, minimum=256, maximum=8800),
                 )
+                if sid_val is not None:
+                    try:
+                        _get_store().record_ref_expand(sid_val, via="fb_search", session_id=search_sid)
+                    except Exception:
+                        pass
                 if not hits:
                     rendered_search = "No matches found."
                 else:
@@ -907,6 +912,13 @@ def handle_mcp_request(
                         index_dir=cfg.data_dir / "symbol_index",
                         telemetry=slice_telemetry,
                     )
+                    if needs_store:
+                        for _req_item in raw_reqs or []:
+                            if isinstance(_req_item, dict) and _req_item.get("source_id") is not None:
+                                try:
+                                    _get_store().record_ref_expand(int(_req_item["source_id"]), via="fb_read_slices")
+                                except Exception:
+                                    pass
                 out_bytes = len(text.encode("utf-8", errors="replace"))
                 if not archive_turn_overflow and not needs_store:
                     _record_turn_slice_bytes(cfg, out_bytes)

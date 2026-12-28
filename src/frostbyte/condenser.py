@@ -9,6 +9,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from .safe_mode import detect_safe_mode, safe_mode_signal_indices
+from .sqz_filters import (
+    MIN_NET_WIN_BYTES,
+    compact_aligned_table,
+    compact_json_bookkeeping,
+    meets_net_win_gate,
+)
 
 # CSI, OSC, and 2-byte ESC sequences
 _ANSI_RE = re.compile(
@@ -1097,6 +1103,33 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
             condensed=True,
         )
 
+    # Pre-pass lossless compactors (aligned CLI tables + JSON bookkeeping/null stripping)
+    pre_strategy = ""
+    table_text, table_changed = compact_aligned_table(cleaned)
+    if table_changed:
+        cleaned = table_text
+        pre_strategy = "table_compact"
+    else:
+        json_text, json_changed = compact_json_bookkeeping(cleaned)
+        if json_changed:
+            cleaned = json_text
+            pre_strategy = "json_compact"
+
+    if pre_strategy:
+        pre_out_bytes = len(cleaned.encode("utf-8"))
+        if pre_out_bytes <= max_bytes and meets_net_win_gate(raw_bytes, pre_out_bytes):
+            return CondenseResult(
+                text=cleaned,
+                raw_bytes=raw_bytes,
+                out_bytes=pre_out_bytes,
+                raw_lines=raw_lines,
+                out_lines=len(cleaned.splitlines()),
+                omitted_lines=0,
+                est_tokens_saved=max(0, (raw_bytes - pre_out_bytes) // 4),
+                strategy=pre_strategy,
+                condensed=True,
+            )
+
     cleaned_lines = _collapse_whitespace_and_dedup(cleaned.split("\n"))
     cleaned_body = "\n".join(cleaned_lines)
     cleaned_bytes = len(cleaned_body.encode("utf-8"))
@@ -1210,8 +1243,12 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
             raw_bytes,
             omitted_lines=omitted,
         )
-    if out_bytes >= raw_bytes:
-        # Never expand output beyond raw input
+    if out_bytes >= raw_bytes or (
+        raw_bytes >= 256
+        and not meets_net_win_gate(raw_bytes, out_bytes)
+        and cleaned_bytes <= max_bytes + MIN_NET_WIN_BYTES
+    ):
+        # Never expand output beyond raw input or condense >=256 B outputs below 16-token net-win gate
         return CondenseResult(
             text=text,
             raw_bytes=raw_bytes,
