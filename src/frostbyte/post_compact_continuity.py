@@ -487,14 +487,24 @@ def capture_working_set_snapshot(
     sections: list[str] = []
     used = 0
 
-    status_out = _run_git_capture(root, ["status", "--short", "--untracked-files=normal"])
+    status_out = _run_git_capture(root, ["status", "--short", "--branch", "--untracked-files=normal"])
     if status_out.strip():
         status_lines = [ln for ln in status_out.splitlines() if ln.strip()][:25]
+        if len(status_lines) == 1 and status_lines[0].startswith("## "):
+            status_lines.append("(working tree clean)")
         stat_block = "GIT STATUS:\n" + "\n".join(status_lines)
         stat_block = _trim_lines_head_tail(stat_block, min(1400, max_chars // 4))
         sections.append(stat_block)
         used += len(stat_block) + 2
 
+    recent_commits = _run_git_capture(root, ["log", "-n", "3", "--oneline", "--decorate"])
+    if recent_commits.strip() and used < max_chars - 500:
+        safe_log = redact_secrets(recent_commits.strip())
+        log_block = "GIT HEAD (LIVE AT COMPACT):\n" + _trim_lines_head_tail(
+            safe_log, min(600, max_chars // 6)
+        )
+        sections.append(log_block)
+        used += len(log_block) + 2
     diff_stat = _run_git_capture(root, ["diff", "--stat"])
     if diff_stat.strip() and used < max_chars - 500:
         ds_block = "GIT DIFF STAT:\n" + _trim_lines_head_tail(diff_stat.strip(), min(1400, max_chars // 4))

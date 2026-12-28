@@ -158,6 +158,41 @@ def test_capture_working_set_snapshot_git_diff_and_skeleton_fallback(tmp_path: P
     assert "+    return x * 3 + 1" in diff_snap
 
 
+def test_capture_working_set_snapshot_clean_git_branch_and_head(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    mod = repo / "demo.py"
+    mod.write_text("def compute_delta(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "demo.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial commit"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "branch", "-M", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
+
+    # Clean & pushed repo must still expose live branch sync + HEAD/origin refs + file skeletons
+    clean_pushed = capture_working_set_snapshot(str(repo), touched_files=["demo.py"], max_chars=6000)
+    assert "GIT STATUS:" in clean_pushed
+    assert "## main...origin/main" in clean_pushed
+    assert "[ahead" not in clean_pushed
+    assert "(working tree clean)" in clean_pushed
+    assert "GIT HEAD (LIVE AT COMPACT):" in clean_pushed
+    assert "origin/main" in clean_pushed
+    assert "initial commit" in clean_pushed
+    assert "ACTIVE FILE SKELETONS:" in clean_pushed
+
+    # Clean repo with local unpushed commit must explicitly report [ahead 1]
+    mod.write_text("def compute_delta(x: int) -> int:\n    return x * 4\n", encoding="utf-8")
+    subprocess.run(["git", "add", "demo.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "local unpushed commit"], cwd=repo, check=True, capture_output=True)
+    clean_ahead = capture_working_set_snapshot(str(repo), touched_files=["demo.py"], max_chars=6000)
+    assert "## main...origin/main [ahead 1]" in clean_ahead
+    assert "(working tree clean)" in clean_ahead
+    assert "local unpushed commit" in clean_ahead
 def test_shaping_config_post_compact_knobs(tmp_path: Path) -> None:
     defaults = default_shaping_config()
     assert defaults["post_compact_continuity_enabled"] is True
