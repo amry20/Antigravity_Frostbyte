@@ -29,6 +29,7 @@ from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_comma
 from frostbyte.edit_guards import ReadTracker, SNAP_FUNCTION_SLACK_BYTES, default_read_tracker
 from frostbyte.ledger import SavingsLedger
 from frostbyte.refs import find_references
+from frostbyte.serena_tools import replace_in_files
 from frostbyte.repo_map import build_repo_map, default_map_path
 from frostbyte.sandbox import execute_batch, execute_code
 
@@ -255,6 +256,9 @@ _TOOLS = [
                             "query": {"type": "string", "description": "Optional topic/keyword filter returning only matching sections/entries with exact line numbers (ideal for MEMORY.md / docs / large configs)"},
                             "offset": {"type": "integer", "description": "Optional 0-based symbol offset for outline/signatures pagination"},
                             "limit": {"type": "integer", "description": "Optional max symbol count for outline/signatures pagination"},
+                            "depth": {"type": "integer", "description": "Optional outline nesting depth (0=top-level classes/funcs with child counts, 1=direct members; combine with symbol+outline=true to drill into one class)"},
+                            "include_info": {"type": "boolean", "description": "Set true with outline/signatures_only (or include_body=false) to append concise 1-line contract docstrings"},
+                            "include_body": {"type": "boolean", "description": "Set false with symbol to preview signature+contract without full body"},
                         },
                     },
                 },
@@ -265,7 +269,7 @@ _TOOLS = [
     },
     {
         "name": "fb_apply_edits",
-        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr & kwarg AST guards) and apply up to 50 literal, line-range (start_line/end_line), symbol-level, or create_if_missing edits across files, with optional diagnose-grade verify in 1 turn.",
+        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr & kwarg AST guards) and apply up to 50 literal, line-range (start_line/end_line), granular symbol-level (replace/before/after/delete), create_if_missing edits, OR safe multi-file batch_replace (dry_run, occurrence_ids, expected_count) with optional diagnose-grade verify in 1 turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -275,7 +279,8 @@ _TOOLS = [
                         "type": "object",
                         "properties": {
                             "path": {"type": "string"},
-                            "symbol": {"type": "string", "description": "Optional symbol qualname for AST-checked full or scoped edit"},
+                            "symbol": {"type": "string", "description": "Optional symbol qualname or Class/method path for AST-checked edit"},
+                            "position": {"type": "string", "enum": ["replace", "before", "after", "delete"], "description": "Granular symbol edit position (default 'replace'; use 'before'/'after' to insert sibling code or 'delete' to remove symbol)"},
                             "start_line": {"type": "integer", "description": "Optional 1-based inclusive start line (omit target to replace start_line..end_line directly, or include target to scope replacement; for multiple line-range edits to one file, order highest start_line first)"},
                             "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line (defaults to start_line when start_line is set)"},
                             "target": {"type": "string", "description": "Literal snippet to replace (optional when start_line, symbol, or create_if_missing is set)"},
@@ -283,8 +288,23 @@ _TOOLS = [
                             "replace_all": {"type": "boolean"},
                             "create_if_missing": {"type": "boolean", "description": "Create a brand-new file with 'replacement' (still runs syntax, import, and attr/kwarg AST guards)"},
                         },
-                        "required": ["path", "replacement"],
+                        "required": ["path"],
                     },
+                },
+                "batch_replace": {
+                    "type": "object",
+                    "description": "Safe multi-file pattern replace (alternative to 'edits'): supports dry_run numbered preview (occ_1..N), selective occurrence_ids, expected_count atomic abort, and full AST guards.",
+                    "properties": {
+                        "needle": {"type": "string", "description": "Literal string or regex pattern to replace"},
+                        "repl": {"type": "string", "description": "Replacement text (supports regex backrefs when mode='regex')"},
+                        "mode": {"type": "string", "enum": ["literal", "regex"], "description": "Match mode (default 'literal')"},
+                        "path": {"type": "string", "description": "Optional subdirectory or file relative to workspace root"},
+                        "include_glob": {"type": "string", "description": "Optional file glob filter (e.g. 'src/**/*.py')"},
+                        "exclude_glob": {"type": "string", "description": "Optional exclude glob filter"},
+                        "occurrence_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of occurrence IDs from dry_run preview (e.g. ['occ_1', 'occ_3'])"},
+                        "expected_count": {"type": "integer", "description": "Optional exact expected occurrence count; aborts atomically if actual count differs"},
+                    },
+                    "required": ["needle", "repl"],
                 },
                 "verify": {"type": "string", "description": "Optional build/test/lint command to run immediately after edits succeed (auto-slices failing lines on error)"},
                 "verify_timeout_ms": {"type": "integer", "description": "Optional verify timeout in ms (default 60000, max 300000)"},
@@ -293,7 +313,6 @@ _TOOLS = [
                 "rollback_on_verify_fail": {"type": "boolean", "description": "Atomically restore edited files if verify fails (default false)"},
                 "dry_run": {"type": "boolean"},
             },
-            "required": ["edits"],
         },
     },
     {
@@ -934,8 +953,13 @@ def handle_mcp_request(
                 result = _tool_text(text, max_bytes=eff_max_bytes + SNAP_FUNCTION_SLACK_BYTES)
             elif name == "fb_apply_edits":
                 raw_edits = args.get("edits")
+                raw_batch_replace = args.get("batch_replace")
                 if raw_edits is not None and not isinstance(raw_edits, list):
                     raise ValueError("edits must be a list")
+                if raw_batch_replace is not None and not isinstance(raw_batch_replace, dict):
+                    raise ValueError("batch_replace must be an object")
+                if raw_edits and raw_batch_replace:
+                    raise ValueError("provide either 'edits' or 'batch_replace', not both")
                 verify_cmd = args.get("verify")
                 has_verify = isinstance(verify_cmd, str) and bool(verify_cmd.strip())
                 verify_timeout_ms = _opt_int(args, "verify_timeout_ms", 60_000, minimum=1000, maximum=300_000)
@@ -943,19 +967,67 @@ def handle_mcp_request(
                 edit_cwd = str(Path.cwd())
                 edit_sid = _resolve_mcp_session_id(cfg, edit_cwd)
                 enforce_read_gate = (os.environ.get("FROSTBYTE_READ_GATE", "1").strip().lower() not in {"0", "false", "no", "off"})
-                res = apply_edits(
-                    list(raw_edits or []),
-                    verify=verify_cmd,
-                    verify_timeout=max(1, int(round(verify_timeout_ms / 1000.0))),
-                    dry_run=bool(args.get("dry_run", False)),
-                    check_syntax=bool(args.get("check_syntax", True)),
-                    require_raw_read=enforce_read_gate,
-                    rollback_on_verify_fail=bool(args.get("rollback_on_verify_fail", False)),
-                    context_lines=ctx_lines,
-                    store=_get_store() if has_verify else None,
-                    session_id=edit_sid or None,
-                    index_dir=cfg.symbol_index_dir,
-                )
+                if raw_batch_replace is not None:
+                    br_dry = bool(args.get("dry_run", raw_batch_replace.get("dry_run", False)))
+                    br_occ = raw_batch_replace.get("occurrence_ids")
+                    if br_occ is not None and not isinstance(br_occ, list):
+                        raise ValueError("batch_replace.occurrence_ids must be a list of strings")
+                    br_exp = raw_batch_replace.get("expected_count")
+                    br_exp_i = int(br_exp) if br_exp is not None and not isinstance(br_exp, bool) else None
+                    res = replace_in_files(
+                        str(raw_batch_replace.get("needle") or ""),
+                        str(raw_batch_replace.get("repl") if raw_batch_replace.get("repl") is not None else ""),
+                        mode=str(raw_batch_replace.get("mode") or "literal"),
+                        root=Path.cwd(),
+                        relative_path=str(raw_batch_replace.get("path") or ""),
+                        include_glob=str(raw_batch_replace.get("include_glob") or ""),
+                        exclude_glob=str(raw_batch_replace.get("exclude_glob") or ""),
+                        dry_run=br_dry,
+                        occurrence_ids=br_occ,
+                        expected_count=br_exp_i,
+                        check_syntax=bool(args.get("check_syntax", True)),
+                        check_imports=True,
+                        check_members=True,
+                    )
+                    if not res.get("error") and not res.get("dry_run") and has_verify and res.get("applied", 0) > 0:
+                        v_tel: dict[str, Any] = {}
+                        v_out = diagnose_command(
+                            str(verify_cmd),
+                            cwd=edit_cwd,
+                            context_lines=ctx_lines,
+                            timeout_ms=verify_timeout_ms,
+                            store=_get_store(),
+                            session_id=edit_sid or None,
+                            telemetry=v_tel,
+                        )
+                        v_rc = int(v_tel.get("exit_code", 0))
+                        res["verify"] = {
+                            "exit_code": v_rc,
+                            "passed": v_rc == 0,
+                            "output": v_out,
+                            "raw_bytes": int(v_tel.get("raw_bytes") or 0),
+                        }
+                        if v_rc != 0 and bool(args.get("rollback_on_verify_fail", False)):
+                            for fpath, orig_bytes in (res.get("backups") or {}).items():
+                                try:
+                                    Path(fpath).write_bytes(orig_bytes)
+                                except OSError:
+                                    pass
+                            res["rolled_back"] = True
+                else:
+                    res = apply_edits(
+                        list(raw_edits or []),
+                        verify=verify_cmd,
+                        verify_timeout=max(1, int(round(verify_timeout_ms / 1000.0))),
+                        dry_run=bool(args.get("dry_run", False)),
+                        check_syntax=bool(args.get("check_syntax", True)),
+                        require_raw_read=enforce_read_gate,
+                        rollback_on_verify_fail=bool(args.get("rollback_on_verify_fail", False)),
+                        context_lines=ctx_lines,
+                        store=_get_store() if has_verify else None,
+                        session_id=edit_sid or None,
+                        index_dir=cfg.symbol_index_dir,
+                    )
                 if res.get("error"):
                     err_text = str(res["error"])
                     err_b = len(err_text.encode("utf-8", errors="replace"))
@@ -971,12 +1043,17 @@ def handle_mcp_request(
                     )
                     result = {**_tool_text(err_text), "isError": True}
                 else:
-                    lines = [
-                        f"Applied {res['applied']} edit(s) across {len(res['files'])} file(s)"
-                        + (" [dry-run]" if res.get("dry_run") else "")
-                        + (" [rolled back on verify fail]" if res.get("rolled_back") else "")
-                        + f": {', '.join(res['files'])}"
-                    ]
+                    if res.get("preview"):
+                        lines = [str(res["preview"])]
+                        if res.get("rolled_back"):
+                            lines.append("[rolled back on verify fail]")
+                    else:
+                        lines = [
+                            f"Applied {res['applied']} edit(s) across {len(res['files'])} file(s)"
+                            + (" [dry-run]" if res.get("dry_run") else "")
+                            + (" [rolled back on verify fail]" if res.get("rolled_back") else "")
+                            + f": {', '.join(res['files'])}"
+                        ]
                     for cw in res.get("caller_warnings") or []:
                         lines.append(str(cw))
                     edit_rc = 0

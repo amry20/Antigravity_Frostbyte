@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .composite_tools import _IgnoreMatcher, _ancestor_chain, _find_ignore_root, is_vendored_or_backup_dir
+from .serena_tools import find_enclosing_symbol
 from .symbol_reader import _CODE_EXT_LANG, get_or_build_index
 
 SKIP_DIRS = frozenset(
@@ -77,6 +78,7 @@ class RefHit:
     rel_path: str
     line_no: int
     snippet: str
+    enclosing: str = ""
 
 
 def _iter_source_files(root: Path, *, code_only: bool = False) -> list[Path]:
@@ -137,19 +139,19 @@ def _clip_line(line: str, limit: int = 140) -> str:
     return compact[: limit - 1] + "…"
 
 
-def _definition_lines_for_file(
+def _index_info_for_file(
     file_path: Path,
     full_sym: str,
     leaf_sym: str,
     *,
     index_dir: Path | None = None,
-) -> set[int]:
+) -> tuple[set[int], tuple[object, ...]]:
     if file_path.suffix.lower() not in _CODE_EXT_LANG:
-        return set()
+        return set(), ()
     try:
         idx = get_or_build_index(file_path, index_dir=index_dir)
     except OSError:
-        return set()
+        return set(), ()
     def_lines: set[int] = set()
     has_dot = "." in full_sym
     for sym in idx.symbols:
@@ -166,6 +168,17 @@ def _definition_lines_for_file(
                 for offset in range(1, 4):
                     if sym.start_line + offset <= sym.end_line:
                         def_lines.add(sym.start_line + offset)
+    return def_lines, idx.symbols
+
+
+def _definition_lines_for_file(
+    file_path: Path,
+    full_sym: str,
+    leaf_sym: str,
+    *,
+    index_dir: Path | None = None,
+) -> set[int]:
+    def_lines, _ = _index_info_for_file(file_path, full_sym, leaf_sym, index_dir=index_dir)
     return def_lines
 
 
@@ -522,7 +535,7 @@ def find_references(
 
         matched_bytes += len(raw)
         matched_files += 1
-        def_lines = _definition_lines_for_file(fpath, full_sym, leaf_sym, index_dir=index_dir)
+        def_lines, file_symbols = _index_info_for_file(fpath, full_sym, leaf_sym, index_dir=index_dir)
         try:
             rel = str(fpath.relative_to(base_dir)).replace("\\", "/")
         except ValueError:
@@ -537,7 +550,8 @@ def find_references(
                 or leaf_sym in raw_line
             )
             snippet = _clip_line(raw_line, limit=280 if is_def else 140)
-            hits.append(RefHit(is_def=is_def, rel_path=rel, line_no=line_no, snippet=snippet))
+            enclosing = "" if is_def else find_enclosing_symbol(file_symbols, line_no, exclude_def_line=True)
+            hits.append(RefHit(is_def=is_def, rel_path=rel, line_no=line_no, snippet=snippet, enclosing=enclosing))
 
     if not hits:
         msg = f"[frostbyte refs: {query} in {root.name or str(root)} (0 matches)]"
@@ -566,7 +580,8 @@ def find_references(
     running = 0
     for hit in hits[:cap]:
         tag = "[def]" if hit.is_def else "[ref]"
-        row = f"{tag} {hit.rel_path}:{hit.line_no}|{hit.snippet}"
+        enc_prefix = f"[in {hit.enclosing}] " if (not hit.is_def and hit.enclosing) else ""
+        row = f"{tag} {hit.rel_path}:{hit.line_no}|{enc_prefix}{hit.snippet}"
         row_b = len((row + "\n").encode("utf-8"))
         if shown_lines and running + row_b > avail:
             break

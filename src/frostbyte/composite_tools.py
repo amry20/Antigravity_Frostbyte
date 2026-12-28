@@ -33,6 +33,7 @@ from .edit_guards import (
 )
 from .collab_blackboard import file_flock
 from .sandbox import run_bounded_subprocess
+from .serena_tools import compact_search_lines, degrade_to_budget, summarize_search_by_file
 
 
 _SKIP_DIRS = {
@@ -433,6 +434,13 @@ def read_slices(
         want_outline = bool(item.get("outline", False))
         signatures_only = bool(item.get("signatures_only", False))
         want_skeleton = bool(item.get("skeleton", False))
+        include_info = bool(item.get("include_info", False))
+        include_body = item.get("include_body")
+        raw_depth = item.get("depth")
+        try:
+            sym_depth: int | None = max(0, int(raw_depth)) if raw_depth is not None and not isinstance(raw_depth, bool) else None
+        except (TypeError, ValueError):
+            sym_depth = None
         slice_query = str(item.get("query") or "").strip()
         has_explicit_start = item.get("start_line") is not None
         has_explicit_end = item.get("end_line") is not None
@@ -503,14 +511,44 @@ def read_slices(
             code_budget = max(512, remaining_for_item - bundle_reserve)
             if not path.is_file():
                 block = f"### {raw_path}\n[error: file not found]\n"
+            elif symbol_query and want_outline:
+                label = "signatures" if signatures_only else "outline"
+                nav_banner = f"[{label.upper()} — NAVIGATION ONLY; read raw lines before editing]\n"
+                hdr_overhead = len(f"### {raw_path}::{symbol_query} ({label})\n{nav_banner}\n".encode("utf-8", errors="replace")) + 16
+                code, out_out, out_raw_b, _, out_hit = format_outline(
+                    path,
+                    index_dir=index_dir,
+                    max_bytes=max(512, code_budget - hdr_overhead),
+                    signatures_only=signatures_only,
+                    offset=sym_offset,
+                    limit=sym_limit,
+                    hint_style=hint_style,
+                    display_path=raw_path,
+                    depth=sym_depth,
+                    symbol_prefix=symbol_query,
+                    include_info=include_info,
+                )
+                if telemetry is not None and code == 0:
+                    telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(out_raw_b or 0)
+                    if out_hit:
+                        telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
+                if code == 0:
+                    tracker.record_nav_only(path)
+                block = (
+                    f"### {raw_path}::{symbol_query} ({label})\n{nav_banner}{out_out}\n"
+                    if code == 0
+                    else f"### {raw_path}::{symbol_query} ({label})\n[error: {out_out}]\n"
+                )
             elif symbol_query:
+                eff_sigs_only = signatures_only or (include_body is False)
                 hdr_overhead = len(f"### {raw_path}::{symbol_query}\n\n".encode("utf-8", errors="replace")) + 16
                 code, sym_out, sym_raw_b, _, sym_hit = extract_symbol(
                     path,
                     symbol_query,
                     index_dir=index_dir,
                     max_bytes=max(512, code_budget - hdr_overhead),
-                    signatures_only=signatures_only,
+                    signatures_only=eff_sigs_only,
+                    include_info=include_info,
                     hint_style=hint_style,
                     display_path=raw_path,
                 )
@@ -519,7 +557,7 @@ def read_slices(
                     if sym_hit:
                         telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
                 if code == 0:
-                    if signatures_only:
+                    if eff_sigs_only:
                         tracker.record_nav_only(path)
                     else:
                         sym_lns = [int(n) for n in re.findall(r"(?m)^(\d+):", sym_out)]
@@ -569,6 +607,8 @@ def read_slices(
                     limit=sym_limit,
                     hint_style=hint_style,
                     display_path=raw_path,
+                    depth=sym_depth,
+                    include_info=include_info,
                 )
                 if telemetry is not None and code == 0:
                     telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(out_raw_b or 0)
@@ -873,11 +913,20 @@ def _apply_symbol_edit(
     target: str,
     replacement: str,
     replace_all: bool,
+    position: str = "replace",
     index_cache: dict[Any, Any] | None = None,
     tmp_root: Path | None = None,
     out_span: list[tuple[int, int]] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Apply a symbol-scoped or full-symbol replacement against ``content``."""
+    """Apply a symbol-scoped replace, insert-before, insert-after, or delete against ``content``."""
+    pos = (position or "replace").strip().lower()
+    if pos not in {"replace", "before", "after", "delete"}:
+        return None, f"invalid position '{position}'; use 'replace', 'before', 'after', or 'delete'"
+    if pos in {"before", "after", "delete"} and target:
+        return None, f"position '{pos}' cannot be combined with 'target'"
+    if pos in {"before", "after"} and not replacement:
+        return None, f"position '{pos}' requires non-empty 'replacement'"
+
     raw = content.encode("utf-8")
     content_hash = hashlib.sha256(raw).hexdigest()
     cache_key = (str(path), content_hash)
@@ -905,23 +954,48 @@ def _apply_symbol_edit(
     nl = "\r\n" if "\r\n" in content else "\n"
     old_span_lf = raw[sym.start_byte : sym.end_byte].decode("utf-8", errors="replace").replace("\r\n", "\n")
 
-    if target:
-        norm_target = target.replace("\r\n", "\n")
-        norm_repl = replacement.replace("\r\n", "\n")
-        count = old_span_lf.count(norm_target)
-        if count == 0:
-            return None, f"target not found inside symbol {sym.qualname}"
-        if count > 1 and not replace_all:
-            return None, f"target matched {count} times inside {sym.qualname}; set replace_all=true"
-        new_span_lf = old_span_lf.replace(norm_target, norm_repl) if replace_all else old_span_lf.replace(norm_target, norm_repl, 1)
+    if pos == "before":
+        ins_lf = replacement.replace("\r\n", "\n")
+        if not ins_lf.endswith("\n"):
+            ins_lf += "\n"
+        ins_bytes = _normalize_newlines(ins_lf, nl).encode("utf-8")
+        updated_bytes = raw[: sym.start_byte] + ins_bytes + raw[sym.start_byte :]
+    elif pos == "after":
+        ins_lf = replacement.replace("\r\n", "\n")
+        sep_lf = ""
+        prefix_bytes = raw[: sym.end_byte]
+        if prefix_bytes and not prefix_bytes.endswith((b"\n", b"\r")):
+            sep_lf = "\n"
+        if (old_span_lf.endswith("\n") or sym.end_byte < len(raw)) and not ins_lf.endswith("\n"):
+            ins_lf += "\n"
+        ins_bytes = _normalize_newlines(sep_lf + ins_lf, nl).encode("utf-8")
+        updated_bytes = raw[: sym.end_byte] + ins_bytes + raw[sym.end_byte :]
+    elif pos == "delete":
+        left = raw[: sym.start_byte]
+        right = raw[sym.end_byte :]
+        nl_b = nl.encode("utf-8")
+        if left.endswith(nl_b + nl_b) and right.startswith(nl_b):
+            right = right[len(nl_b) :]
+        updated_bytes = left + right
     else:
-        new_span_lf = replacement.replace("\r\n", "\n")
+        if target:
+            norm_target = target.replace("\r\n", "\n")
+            norm_repl = replacement.replace("\r\n", "\n")
+            count = old_span_lf.count(norm_target)
+            if count == 0:
+                return None, f"target not found inside symbol {sym.qualname}"
+            if count > 1 and not replace_all:
+                return None, f"target matched {count} times inside {sym.qualname}; set replace_all=true"
+            new_span_lf = old_span_lf.replace(norm_target, norm_repl) if replace_all else old_span_lf.replace(norm_target, norm_repl, 1)
+        else:
+            new_span_lf = replacement.replace("\r\n", "\n")
 
-    if (old_span_lf.endswith("\n") or sym.end_byte < len(raw)) and new_span_lf and not new_span_lf.endswith("\n"):
-        new_span_lf += "\n"
+        if (old_span_lf.endswith("\n") or sym.end_byte < len(raw)) and new_span_lf and not new_span_lf.endswith("\n"):
+            new_span_lf += "\n"
 
-    new_span_bytes = _normalize_newlines(new_span_lf, nl).encode("utf-8")
-    updated_bytes = raw[: sym.start_byte] + new_span_bytes + raw[sym.end_byte :]
+        new_span_bytes = _normalize_newlines(new_span_lf, nl).encode("utf-8")
+        updated_bytes = raw[: sym.start_byte] + new_span_bytes + raw[sym.end_byte :]
+
     updated = updated_bytes.decode("utf-8", errors="replace")
 
     if path.suffix.lower() in {".py", ".pyi", ".pyw"}:
@@ -971,10 +1045,14 @@ def apply_edits(
             continue
         raw_path = str(item.get("path") or "").strip()
         symbol_query = str(item.get("symbol") or "").strip()
+        position = str(item.get("position") or "replace").strip().lower()
         target = str(item.get("target") if item.get("target") is not None else "")
         replacement = str(item.get("replacement") if item.get("replacement") is not None else "")
         replace_all = bool(item.get("replace_all", False))
         create_if_missing = bool(item.get("create_if_missing", False))
+        if position != "replace" and not symbol_query:
+            errors.append(f"Edit #{idx} ({raw_path}): position '{position}' requires 'symbol'")
+            continue
         raw_start = item.get("start_line")
         raw_end = item.get("end_line")
         has_line_range = raw_start is not None or raw_end is not None
@@ -1042,6 +1120,7 @@ def apply_edits(
                 target=target,
                 replacement=replacement,
                 replace_all=replace_all,
+                position=position,
                 index_cache=index_cache,
                 out_span=span_box,
             )
@@ -2240,6 +2319,36 @@ def batch_search(
             if zero_body:
                 trunc_body = zero_body
                 trimmed_to_zero = True
+
+        # Progressive degradation ladder (Serena DNA): before dropping tail hits,
+        # try compact 1-line hits and then file:line grouped summary so 100% of
+        # matching files stay visible in 1 turn.
+        def _build_compact_hits_sec() -> str:
+            c_lines = compact_search_lines(body, max_snippet_chars=64)
+            if not c_lines:
+                return ""
+            note = "… (auto-degraded to compact single-line hits to keep all matches in budget)"
+            return f"{hdr}\n" + "\n".join([*c_lines, note])
+
+        def _build_file_summary_sec() -> str:
+            s_lines = summarize_search_by_file(body)
+            if not s_lines:
+                return ""
+            note = "… (auto-degraded to file:line summary to keep all matching files in budget; narrow path for full lines)"
+            return f"{hdr}\n" + "\n".join([*s_lines, note])
+
+        degraded_sec, degraded_lbl = degrade_to_budget(
+            full_sections[idx],
+            q_budget,
+            factories=[
+                ("compact_hits", _build_compact_hits_sec),
+                ("file_summary", _build_file_summary_sec),
+            ],
+        )
+        if degraded_lbl != "full" and len(degraded_sec.encode("utf-8", errors="replace")) <= q_budget:
+            rendered.append(degraded_sec)
+            carry_slack = max(0, q_budget - len(degraded_sec.encode("utf-8", errors="replace")))
+            continue
 
         hdr_bytes = len((hdr + "\n").encode("utf-8", errors="replace"))
         footer_reserve = 84 if trimmed_to_zero else 56

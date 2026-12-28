@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .serena_tools import extract_symbol_docstrings, normalize_name_path
+
 _CODE_EXT_LANG = {
     ".py": "python",
     ".pyi": "python",
@@ -1091,10 +1093,15 @@ def resolve_symbol(
     *,
     filename: str = "",
 ) -> tuple[SymbolEntry | None, str | None]:
-    """Resolve a unique symbol by exact qualname or short name, returning (entry, error_msg)."""
-    query = symbol_query.strip()
+    """Resolve a unique symbol by exact qualname, slash name_path (``Class/method``), or short name."""
+    query = normalize_name_path(symbol_query)
     exact_qual = [s for s in index.symbols if s.qualname == query]
-    matches = exact_qual or [s for s in index.symbols if s.name == query]
+    suffix_qual = (
+        [s for s in index.symbols if s.qualname.endswith("." + query)]
+        if (not exact_qual and "." in query)
+        else []
+    )
+    matches = exact_qual or suffix_qual or [s for s in index.symbols if s.name == query]
     label = filename or Path(index.path).name
 
     if not matches:
@@ -1123,8 +1130,11 @@ def format_outline(
     limit: int | None = None,
     hint_style: str = "cli",
     display_path: str | None = None,
+    depth: int | None = None,
+    symbol_prefix: str | None = None,
+    include_info: bool = False,
 ) -> tuple[int, str, int, int, bool]:
-    """Render compact tabular symbol outline for path with optional symbol pagination."""
+    """Render compact tabular symbol outline for path with optional depth, prefix, contract doc, and pagination."""
     if not path.is_file():
         msg = f"frostbyte read: file not found: {path}"
         return 1, msg, 0, len(msg.encode("utf-8")), False
@@ -1135,12 +1145,46 @@ def format_outline(
         msg = f"frostbyte read: {exc}"
         return 1, msg, 0, len(msg.encode("utf-8")), False
     cache_label = "hit" if index.cache_hit else "miss"
-    total_syms = len(index.symbols)
+    all_syms = list(index.symbols)
+    child_counts: dict[str, int] = {}
+    for s in all_syms:
+        if "." in s.qualname:
+            anc = s.qualname
+            while "." in anc:
+                anc = anc.rsplit(".", 1)[0]
+                child_counts[anc] = child_counts.get(anc, 0) + 1
+
+    base_depth = 0
+    scope_tag = ""
+    norm_prefix = normalize_name_path(symbol_prefix or "")
+    if norm_prefix:
+        root_sym, sym_err = resolve_symbol(index, norm_prefix, filename=path.name)
+        if root_sym is None:
+            msg = sym_err or f"frostbyte read: symbol '{symbol_prefix}' not found in {path.name}."
+            return 1, msg, index.raw_bytes, len(msg.encode("utf-8")), index.cache_hit
+        pref_q = root_sym.qualname
+        base_depth = pref_q.count(".")
+        all_syms = [
+            s
+            for s in all_syms
+            if s.qualname == pref_q
+            or s.qualname.startswith(pref_q + ".")
+            or (s.start_line > root_sym.start_line and s.end_line <= root_sym.end_line)
+        ]
+        scope_tag = f", scope={pref_q}"
+
+    depth_tag = ""
+    if depth is not None:
+        max_rel_depth = max(0, int(depth))
+        all_syms = [s for s in all_syms if max(0, s.qualname.count(".") - base_depth) <= max_rel_depth]
+        depth_tag = f", depth={max_rel_depth}"
+
+    total_syms = len(all_syms)
     header = (
         f"[frostbyte outline: {path.name} ({index.lang}, {index.line_count} lines, "
-        f"{total_syms} symbols, cache={cache_label})]"
+        f"{total_syms} symbols{scope_tag}{depth_tag}, cache={cache_label})]"
     )
-    if not index.symbols:
+    if not all_syms:
         label_path = display_path or str(path)
         if hint_style == "mcp":
             no_sym_hint = (
@@ -1167,7 +1211,8 @@ def format_outline(
 
     budget = max(512, max_bytes)
     footer_reserve = 112
-    window_syms = index.symbols[start_idx:end_cap]
+    window_syms = tuple(all_syms[start_idx:end_cap])
+    doc_map = extract_symbol_docstrings(path, window_syms) if include_info else {}
 
     # Choose the richest row format that fits all symbols in the window within budget:
     # 1) sigs (signatures_only=True): kind|qualname|lines|sig (full untruncated signature)
@@ -1197,17 +1242,23 @@ def format_outline(
                 mode = "minimal"
 
     if mode in {"sigs", "compact"}:
-        col_header = "kind|qualname|lines|sig"
+        col_header = "kind|qualname|lines|sig|doc" if include_info else "kind|qualname|lines|sig"
     else:
-        col_header = "kind|qualname|lines"
+        col_header = "kind|qualname|lines|doc" if include_info else "kind|qualname|lines"
 
     def _render_row(sym: SymbolEntry) -> str:
+        child_sfx = ""
+        if depth is not None and max(0, sym.qualname.count(".") - base_depth) == max(0, int(depth)):
+            c_cnt = child_counts.get(sym.qualname, 0)
+            if c_cnt > 0:
+                child_sfx = f" [{c_cnt} children]"
+        doc_sfx = f"|{doc_map.get((sym.qualname, sym.start_line), '')}" if include_info else ""
         if mode == "sigs":
-            return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.sig}"
+            return f"{sym.kind}|{sym.qualname}{child_sfx}|{sym.start_line}-{sym.end_line}|{sym.sig}{doc_sfx}"
         if mode == "compact":
             sig_str = sym.sig if len(sym.sig) <= sig_trim else (sym.sig[: max(12, sig_trim - 1)] + "…")
-            return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sig_str}"
-        return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}"
+            return f"{sym.kind}|{sym.qualname}{child_sfx}|{sym.start_line}-{sym.end_line}|{sig_str}{doc_sfx}"
+        return f"{sym.kind}|{sym.qualname}{child_sfx}|{sym.start_line}-{sym.end_line}{doc_sfx}"
 
     rows = [header, col_header]
     running = sum(len((r + "\n").encode("utf-8")) for r in rows)
@@ -1255,6 +1306,7 @@ def _format_symbol_signatures(
     *,
     max_bytes: int | None = None,
     hint_style: str = "cli",
+    include_info: bool = False,
 ) -> tuple[int, str, int, int, bool]:
     """Render signature-only view of a symbol and any nested child symbols."""
     children = [
@@ -1267,17 +1319,19 @@ def _format_symbol_signatures(
         )
     ]
     entries = [sym, *children]
+    doc_map = extract_symbol_docstrings(path, entries) if include_info else {}
     cache_label = "hit" if index.cache_hit else "miss"
     header = (
         f"[frostbyte signatures: {sym.qualname} L{sym.start_line}-L{sym.end_line} "
         f"({len(entries)} symbols, {index.raw_bytes} file bytes, cache={cache_label})]"
     )
-    rows = [header, "kind|qualname|lines|sig"]
+    rows = [header, "kind|qualname|lines|sig|doc" if include_info else "kind|qualname|lines|sig"]
     budget = max(512, max_bytes) if max_bytes and max_bytes > 0 else None
     running = sum(len((r + "\n").encode("utf-8")) for r in rows)
     omitted = 0
     for entry in entries:
-        row = f"{entry.kind}|{entry.qualname}|{entry.start_line}-{entry.end_line}|{entry.sig}"
+        doc_sfx = f"|{doc_map.get((entry.qualname, entry.start_line), '')}" if include_info else ""
+        row = f"{entry.kind}|{entry.qualname}|{entry.start_line}-{entry.end_line}|{entry.sig}{doc_sfx}"
         row_bytes = len((row + "\n").encode("utf-8"))
         if budget is not None and len(rows) > 2 and running + row_bytes > budget - 56:
             omitted += 1
@@ -1298,6 +1352,7 @@ def extract_symbol(
     index_dir: Path | None = None,
     max_bytes: int | None = None,
     signatures_only: bool = False,
+    include_info: bool = False,
     hint_style: str = "cli",
     display_path: str | None = None,
 ) -> tuple[int, str, int, int, bool]:
@@ -1317,7 +1372,14 @@ def extract_symbol(
         return 1, msg, index.raw_bytes, len(msg.encode("utf-8")), index.cache_hit
 
     if signatures_only:
-        return _format_symbol_signatures(path, index, sym, max_bytes=max_bytes, hint_style=hint_style)
+        return _format_symbol_signatures(
+            path,
+            index,
+            sym,
+            max_bytes=max_bytes,
+            hint_style=hint_style,
+            include_info=include_info,
+        )
     with path.open("rb") as fh:
         fh.seek(sym.start_byte)
         chunk = fh.read(max(0, sym.end_byte - sym.start_byte))

@@ -1664,7 +1664,8 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn("ADSendNative_11", out)
             self.assertNotIn("omitted in per-query budget", out)
 
-            # Under a tight explicit budget, truncation must never leave a dangling `--` line
+            # Under a tight explicit budget, progressive degradation keeps all matching files
+            # visible (file:line summary) and never leaves a dangling `--` line.
             tight = batch_search(
                 [{"pattern": "ADSendNative_"}, {"pattern": "ADSendNative_00"}],
                 root=root,
@@ -1672,11 +1673,28 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 max_results_per_query=12,
                 max_bytes=1200,
             )
-            self.assertIn("omitted in per-query budget", tight)
+            self.assertIn("auto-degraded", tight)
+            for fname in ("adsend_0.c", "adsend_1.c", "adsend_2.c"):
+                self.assertIn(fname, tight)
             lines = tight.splitlines()
             for idx, ln in enumerate(lines):
-                if "omitted in per-query budget" in ln and idx > 0:
+                if ("omitted in per-query budget" in ln or "auto-degraded" in ln) and idx > 0:
                     self.assertNotEqual(lines[idx - 1].strip(), "--")
+
+            # Even under an ultra-tight budget that overflows the file summary,
+            # hard truncation must never leave a dangling `--` separator.
+            ultra_tight = batch_search(
+                [{"pattern": "ADSendNative_"}, {"pattern": "ADSendNative_00"}],
+                root=root,
+                context_lines=3,
+                max_results_per_query=12,
+                max_bytes=420,
+            )
+            self.assertIn("omitted in per-query budget", ultra_tight)
+            u_lines = ultra_tight.splitlines()
+            for idx, ln in enumerate(u_lines):
+                if "omitted in per-query budget" in ln and idx > 0:
+                    self.assertNotEqual(u_lines[idx - 1].strip(), "--")
 
     def test_doc_drift_distinguishes_illustrative_example_paths_from_missing_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
