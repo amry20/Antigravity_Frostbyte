@@ -616,6 +616,11 @@ def _should_skip_presend_condense(
         )
     ):
         return True
+    # Preserve bounded fb_execute / Code-Mode summaries (already capped & filtered locally).
+    if len(raw_rendered) <= 16_384:
+        probe_txt = _raw_function_response_text(part) or raw_rendered
+        if re.match(r"^exit\s+\d+\s+·\s+[\d,]+\s+B\s+\(raw\s+[\d,]+\s+B,", probe_txt.lstrip()):
+            return True
     if len(raw_rendered) <= 36_864:
         probe_txt = _raw_function_response_text(part) or raw_rendered
         if detect_safe_mode(probe_txt).matched:

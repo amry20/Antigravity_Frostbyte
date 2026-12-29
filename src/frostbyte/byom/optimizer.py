@@ -213,7 +213,7 @@ class BYOMRequestOptimizer:
                 os.environ.get("FROSTBYTE_MITM_TAIL_EAGER_MIN_CHARS", DEFAULT_TAIL_EAGER_MIN_CHARS)
             ),
             presend_condense_min_chars=int(
-                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "4096")
+                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "12288")
             ),
             tail_read_dedup=os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
             in {"1", "true", "yes", "on"},

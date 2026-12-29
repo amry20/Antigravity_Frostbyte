@@ -537,7 +537,7 @@ def default_shaping_config() -> dict[str, Any]:
             40, int(os.environ.get("FROSTBYTE_MITM_TOOL_DESC_MAX_CHARS", "240"))
         ),
         "presend_condense_min_chars": max(
-            0, int(os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "4096"))
+            0, int(os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "12288"))
         ),
         "tail_read_dedup": os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
         in {"1", "true", "yes", "on"},
@@ -580,10 +580,10 @@ def default_shaping_config() -> dict[str, Any]:
         "post_compact_continuity_enabled": os.environ.get("FROSTBYTE_POST_COMPACT_CONTINUITY", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "post_compact_bundle_max_chars": max(
-            0, int(os.environ.get("FROSTBYTE_POST_COMPACT_BUNDLE_MAX_CHARS", "56000"))
+            0, int(os.environ.get("FROSTBYTE_POST_COMPACT_BUNDLE_MAX_CHARS", "10000"))
         ),
         "post_compact_tail_turns": max(
-            1, min(12, int(os.environ.get("FROSTBYTE_POST_COMPACT_TAIL_TURNS", "5")))
+            1, min(12, int(os.environ.get("FROSTBYTE_POST_COMPACT_TAIL_TURNS", "3")))
         ),
         "model_condense_llm_model": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MODEL", "gemini-2.5-flash-lite").strip()
         or "gemini-2.5-flash-lite",

@@ -1295,10 +1295,25 @@ class ContextStore:
         )
         sid = idx_res.source_id
         eff_budget = max(320, int(return_budget))
+        clean_hint = str(query_hint or "")
+        if clean_hint:
+            clean_hint = re.sub(
+                r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>.*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>",
+                " ",
+                clean_hint,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            clean_hint = re.sub(
+                r"\[FROSTBYTE_[A-Z0-9_]+[^\]]*\].*?\[/FROSTBYTE_[A-Z0-9_]+\]",
+                " ",
+                clean_hint,
+                flags=re.DOTALL,
+            )
+            clean_hint = re.sub(r"\s+", " ", clean_hint).strip()
         hits: list[SearchHit] = []
-        if query_hint and query_hint.strip():
+        if clean_hint:
             hits = self.search(
-                query_hint.strip()[:300],
+                clean_hint[:300],
                 source_id=sid,
                 limit=3,
                 max_bytes=eff_budget,
@@ -1308,15 +1323,22 @@ class ContextStore:
         if hits:
             for h in hits:
                 chunk_blocks.append(f"[{h.title}]\n{h.body.strip()}")
-        else:
+        hits_bytes = len("\n---\n".join(chunk_blocks).encode("utf-8", errors="replace")) if chunk_blocks else 0
+        min_useful_bytes = min(240, eff_budget // 3)
+        if not chunk_blocks or hits_bytes < min_useful_bytes:
+            # Top up with head lines so low-signal/tiny BM25 hits never shred useful output into a 1-line stub.
+            rem_budget = max(160, eff_budget - hits_bytes - (16 if chunk_blocks else 0))
+            if chunk_blocks and hits_bytes < 80:
+                chunk_blocks.clear()
+                rem_budget = eff_budget
             lines = raw_text.splitlines()
             acc: list[str] = []
             used = 0
             for ln in lines[:40]:
                 lb = len((ln + "\n").encode("utf-8", errors="replace"))
-                if used + lb > eff_budget:
+                if used + lb > rem_budget:
                     if not acc:
-                        prefix = ln.encode("utf-8", errors="replace")[:eff_budget - 3]
+                        prefix = ln.encode("utf-8", errors="replace")[:max(1, rem_budget - 3)]
                         acc.append(prefix.decode("utf-8", errors="ignore") + "…")
                     break
                 acc.append(ln)

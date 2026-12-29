@@ -196,8 +196,8 @@ def test_capture_working_set_snapshot_clean_git_branch_and_head(tmp_path: Path) 
 def test_shaping_config_post_compact_knobs(tmp_path: Path) -> None:
     defaults = default_shaping_config()
     assert defaults["post_compact_continuity_enabled"] is True
-    assert defaults["post_compact_bundle_max_chars"] == 56_000
-    assert defaults["post_compact_tail_turns"] == 5
+    assert defaults["post_compact_bundle_max_chars"] == 10_000
+    assert defaults["post_compact_tail_turns"] == 3
 
     save_shaping_config(
         tmp_path,

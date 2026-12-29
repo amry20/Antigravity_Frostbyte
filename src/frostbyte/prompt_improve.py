@@ -280,6 +280,25 @@ _GENERIC_INSPECT_TASK_RE = re.compile(
 )
 
 
+_OBSERVATIONAL_CRITIQUE_RE = re.compile(
+    r"^\s*(?:saya|aku|gw|gue)\s+(?:melihat|lihat|merasa|rasa|pikir|tidak\s+suka|kurang\s+suka|kecewa)\b",
+    re.IGNORECASE,
+)
+
+_ANAPHORIC_FOLLOWUP_RE = re.compile(
+    r"\b(?:semuanya|semua\s+itu|yang\s+tadi|yg\s+tadi|all\s+of\s+(?:them|those|it))\b",
+    re.IGNORECASE,
+)
+
+# Clause-leading imperative verb (ignores subordinate mentions like "untuk tambah hook" or "pengingat cek git").
+_CLAUSE_IMPERATIVE_VERB_RE = re.compile(
+    r"(?:^|[.!?\n]\s*)(?:(?:tolong|silakan|coba|langsung|mohon)\s+)?"
+    r"(?:fix|perbaiki|benerin|ubah|ganti|tambah|tambahkan|hapus|audit|refactor|implement|"
+    r"rapikan|commit|pasang|install|debug|optimasi|cek|periksa|investigasi|trace|analisis)\b",
+    re.IGNORECASE,
+)
+
+
 def _has_repo_or_technical_work_intent(text: str) -> bool:
     """Return True when the prompt carries concrete technical/repo work intent."""
     clean = str(text or "").strip()
@@ -290,6 +309,8 @@ def _has_repo_or_technical_work_intent(text: str) -> bool:
     has_act = bool(_ACTION_VERB_RE.search(action_probe) or _ACTION_VERB_RE.search(norm_probe))
     has_cue = bool(_REPO_TECHNICAL_CUE_RE.search(clean) or _EXPLORATION_INTENT_RE.search(clean))
     if _COMPLAINT_TOKEN_QUALITY_RE.search(clean):
+        if _OBSERVATIONAL_CRITIQUE_RE.match(clean) and not _CLAUSE_IMPERATIVE_VERB_RE.search(norm_probe):
+            return False
         return True
     return has_act or has_cue
 
@@ -615,6 +636,15 @@ def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification
     if cls.action != "improve":
         return False, cls
     clean = str(prompt or "").strip()
+    if _OBSERVATIONAL_CRITIQUE_RE.match(clean) and not _CLAUSE_IMPERATIVE_VERB_RE.search(_normalize_light_typos(clean)):
+        return False, PromptClassification("skip_pure_question", "observational_critique")
+    if (
+        len(clean.split()) <= 24
+        and _ANAPHORIC_FOLLOWUP_RE.search(clean)
+        and not _extract_paths(clean)
+        and "`" not in clean
+    ):
+        return False, PromptClassification("skip_short_continuation", "anaphoric_followup")
     if _is_already_clear_prompt(clean):
         return False, PromptClassification("skip_already_clear", "already_clear_prompt")
     if _is_exploration_only_prompt(clean):
@@ -1391,6 +1421,12 @@ def _trim_at_boundary(text: str, max_chars: int) -> str:
         last_bt = cut.rfind("`")
         if last_bt > 0:
             cut = cut[:last_bt].rstrip(" ,;:-(")
+    while cut.count("(") > cut.count(")"):
+        last_lp = cut.rfind("(")
+        if last_lp > 0:
+            cut = cut[:last_lp].rstrip(" ,;:-(")
+        else:
+            break
     return cut + "..."
 
 

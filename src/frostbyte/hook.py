@@ -4577,9 +4577,12 @@ def _handle_pre_invocation_core(
                     and not gather_brief
                 ):
                     return {}
-                parts_msg = [
-                    f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin={'dispatched' if prespin_dispatched else 'none'} | fb_sid={rid}]"
-                ]
+                if is_collab_arch or prespin_dispatched or decision.get("plan_prespin"):
+                    parts_msg = [
+                        f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin={'dispatched' if prespin_dispatched else 'none'} | fb_sid={rid}]"
+                    ]
+                else:
+                    parts_msg = [f"[FrostByte | fb_sid={rid}]"]
                 if helper_note_tools:
                     if is_collab_arch:
                         parts_msg.append(
@@ -4601,10 +4604,6 @@ def _handle_pre_invocation_core(
                         "Collab Gate: Senior Reviewer debate (native gemini-3-flash) is active for this task. "
                         "Its packet arrives as a board advisory; verify claims locally, cast your plan-vote, "
                         "and do not edit until the gate approves."
-                    )
-                else:
-                    parts_msg.append(
-                        "Verifier (default architecture C): advisory, non-blocking; no plan-vote required—verify locally and proceed."
                     )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts_msg)}}]}
             helper_note_tools = str(decision.get("helper_note") or "").strip()

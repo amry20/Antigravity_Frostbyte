@@ -84,6 +84,18 @@ _SHELL_MUTATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Python-only mutation primitives (avoids false positives on comparison `>`, `->`, or `str.replace()`).
+_PYTHON_MUTATION_RE = re.compile(
+    r"(?:\bwrite_text\b|\bwrite_bytes\b|\bunlink\b|\btruncate\b"
+    r"|\bopen\s*\([^)]*['\"][wax+][^'\"]*['\"]"
+    r"|\bos\.(?:remove|unlink|rename|replace|truncate|chmod|system|popen)\b"
+    r"|\bshutil\.(?:rmtree|move|copy|copy2|copyfile)\b"
+    r"|\bsubprocess\."
+    r"|\.(?:rename)\s*\("
+    r"|\b(?:exec|eval)\s*\()",
+    re.IGNORECASE,
+)
+
 
 def _normalize_path_str(raw: str) -> str:
     return raw.replace("\\", "/").strip().lower()
@@ -170,13 +182,17 @@ def check_subagent_lock_tamper(
         return None
 
     if tool_name in _SHELL_TOOL_NAMES:
+        is_python_exec = tool_name in {"fb_execute", "ctx_execute"} and (
+            str(args.get("language") or "python").strip().lower() in {"", "py", "python", "python3"}
+        )
+        mut_re = _PYTHON_MUTATION_RE if is_python_exec else _SHELL_MUTATION_RE
         for snippet in _extract_shell_snippets(tool_name, args):
             norm = _normalize_path_str(snippet)
             mentions_protected = any(m in norm for m in _PROTECTED_PATH_MARKERS) or (
                 ".gemini/config/hooks.json" in norm
                 or ".gemini/config/plugins/frostbyte/hooks.json" in norm
             )
-            if mentions_protected and _SHELL_MUTATION_RE.search(snippet):
+            if mentions_protected and mut_re.search(snippet):
                 if data_dir is not None:
                     record_subagent_lock_event(
                         data_dir,

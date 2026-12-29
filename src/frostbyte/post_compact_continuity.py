@@ -49,8 +49,8 @@ def find_injected_continuity_bundle_pos(text: str) -> int:
     span = find_injected_continuity_bundle_span(text)
     return span[0] if span is not None else -1
 
-DEFAULT_POST_COMPACT_BUNDLE_MAX_CHARS = 56_000
-DEFAULT_POST_COMPACT_TAIL_TURNS = 5
+DEFAULT_POST_COMPACT_BUNDLE_MAX_CHARS = 10_000
+DEFAULT_POST_COMPACT_TAIL_TURNS = 3
 
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL | re.IGNORECASE)
 _STRIP_WRAPPER_RES = (
@@ -567,7 +567,7 @@ def capture_working_set_snapshot(
         return parts
 
     if (staged_files or changed_files) and used < max_chars - 600:
-        total_diff_budget = max_chars - used - 32
+        total_diff_budget = min(2400, max_chars - used - 32)
         if staged_files:
             staged_budget = (total_diff_budget // 2) if changed_files else total_diff_budget
             staged_parts = _collect_diff_hunks(staged_files, cached=True, budget=staged_budget)
@@ -576,7 +576,7 @@ def capture_working_set_snapshot(
                 sections.append(sblock)
                 used += len(sblock) + 2
         if changed_files and used < max_chars - 600:
-            unstaged_budget = max_chars - used - 32
+            unstaged_budget = min(2400, max_chars - used - 32)
             diff_parts = _collect_diff_hunks(changed_files, cached=False, budget=unstaged_budget)
             if diff_parts:
                 block = "ACTIVE WORKING DIFFS (UNCOMMITTED):\n" + "\n\n".join(diff_parts)
@@ -658,11 +658,11 @@ def build_continuity_bundle(
     rendered_parts: list[str] = []
     used = 120  # header + footer reserve
 
-    # Small high-priority anchors first, then working set, then working tail gets remainder
+    # Small high-priority anchors first, then compact working set, then working tail gets remainder
     small_caps = {
-        "VERIFIED GROUND TRUTH": min(3600, int(budget * 0.08)),
-        "SESSION EVENT JOURNAL": min(3200, int(budget * 0.08)),
-        "ACTIVE WORKING SET": min(14_000, int(budget * 0.24)),
+        "VERIFIED GROUND TRUTH": min(3600, max(1800, int(budget * 0.25))),
+        "SESSION EVENT JOURNAL": min(3200, max(1400, int(budget * 0.20))),
+        "ACTIVE WORKING SET": min(3600, max(1200, int(budget * 0.24))),
     }
 
     for title, body in sections:

@@ -276,8 +276,8 @@ def test_cost_governor_hard_stop_does_not_inject_advisory_spam(tmp_path: Path) -
     assert notes == []
 
 
-def test_presend_condense_default_is_4096() -> None:
+def test_presend_condense_default_is_12288() -> None:
     from frostbyte.generation_shaper import default_shaping_config
 
     cfg = default_shaping_config()
-    assert cfg["presend_condense_min_chars"] == 4096
+    assert cfg["presend_condense_min_chars"] == 12288

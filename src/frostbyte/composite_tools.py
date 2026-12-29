@@ -1390,10 +1390,21 @@ def apply_edits(
                 return {"applied": 0, "files": [], "verify": verify_res,
                         "error": "Verify failed and rollback was incomplete: " + "; ".join(failures)}
             rolled_back = True
+            # Re-sync ReadTracker mtime signatures for identically restored files so agents are not
+            # forced to burn an extra turn re-reading lines they already read prior to rollback.
+            for path in written_paths:
+                if path not in created_files and path in originals:
+                    old_lines = originals[path].decode("utf-8", errors="replace").count("\n") + 1
+                    tracker.record_edited_ranges(
+                        path,
+                        edited_ranges.get(path, []),
+                        line_delta=0,
+                        created=False,
+                        total_lines=old_lines,
+                    )
 
     if not dry_run and not rolled_back:
         for path in written_paths:
-            new_text = staged[path]
             new_line_count = new_text.count("\n") + 1
             old_line_count = originals[path].decode("utf-8", errors="replace").count("\n") + 1 if path not in created_files else 0
             tracker.record_edited_ranges(
