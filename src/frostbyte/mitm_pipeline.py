@@ -5647,8 +5647,6 @@ class MitmPipeline:
             entry["server_conn_id"] = str(conn_meta["server_conn_id"])
             if conn_meta.get("server_peer"):
                 entry["server_peer"] = str(conn_meta["server_peer"])
-            if status_code == 200 and req_meta.get("session_key") and "conn_changed" in locals():
-                entry["conn_changed"] = bool(conn_changed)
         self._record_usage(entry)
         self._maybe_trigger_collab_watchdog(entry)
         self._debug_req(

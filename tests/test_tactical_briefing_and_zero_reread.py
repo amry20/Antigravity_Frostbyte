@@ -584,3 +584,150 @@ def test_auto_briefing_only_returns_compact_coordinates_without_prose() -> None:
     assert len([ln for ln in res.improved.splitlines() if ln.strip()]) == 1
 
 
+def test_process_error_handles_conn_meta_and_status_200_without_undefined_conn_changed(tmp_path: Path) -> None:
+    """Regression: MitmPipeline.process_error must not reference undefined conn_changed."""
+    import symtable
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    src_path = REPO_ROOT / "src" / "frostbyte" / "mitm_pipeline.py"
+    src_text = src_path.read_text(encoding="utf-8")
+    root_tbl = symtable.symtable(src_text, str(src_path), "exec")
+    pipeline_tbl = next(c for c in root_tbl.get_children() if c.get_name() == "MitmPipeline")
+    proc_err_tbl = next(c for c in pipeline_tbl.get_children() if c.get_name() == "process_error")
+    assert "conn_changed" not in {s.get_name() for s in proc_err_tbl.get_symbols()}
+
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    meta = {
+        "frostbyte_req": {
+            "model": "gemini-4-neon",
+            "session_key": ["k1"],
+            "session_id": "sid-err-1",
+            "messages": 2,
+            "req_bytes": 1200,
+            "turn_kind": "user",
+            "budget_shaped": False,
+            "shaping_reason": "",
+            "thinking_budget_req": None,
+            "thinking_level_req": None,
+            "max_output_tokens_req": None,
+            "mitm_rewritten": False,
+            "context_config_hash": "abc",
+            "start_mono": 0.0,
+        },
+        "frostbyte_conn": {
+            "server_conn_id": "conn-42",
+            "server_peer": "1.2.3.4:443",
+            "server_alpn": "h2",
+        },
+    }
+    entry = pipe.process_error(
+        host="generativelanguage.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        error_msg="Client disconnected.",
+        status_code=200,
+        metadata=meta,
+    )
+    assert entry is not None
+    assert entry["server_conn_id"] == "conn-42"
+    assert entry["server_peer"] == "1.2.3.4:443"
+    assert "conn_changed" not in entry
+
+
+def test_local_fast_path_prioritizes_active_section_over_baseline_handoff(tmp_path: Path) -> None:
+    """Multi-part handoff prompts weight active focus sections above completed baseline summaries."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "active_mod.py").write_text(
+        "def fix_active_bug(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (src_dir / "done_mod.py").write_text(
+        "def old_completed_fn() -> int:\n    return 1\n\ndef another_done_fn() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    prompt = (
+        "### 1. Fokus Utama Sesi Ini\n"
+        "- Perbaiki `fix_active_bug` di `src/active_mod.py`.\n\n"
+        "### 2. Ringkasan Baseline Terkini (Sudah Selesai)\n"
+        "- Sudah selesai: `old_completed_fn` dan `another_done_fn` di `src/done_mod.py`.\n"
+    )
+    b = build_tactical_briefing(
+        prompt,
+        cwd=tmp_path,
+        known_files=["src/active_mod.py", "src/done_mod.py"],
+    )
+    assert b.targets
+    assert b.targets[0]["path"] == "src/active_mod.py"
+    assert b.targets[0]["qualname"] == "fix_active_bug"
+
+
+def test_tactical_briefing_dedups_parent_child_overlapping_symbols(tmp_path: Path) -> None:
+    """Never list overlapping parent+child ranges in the same file, while preserving sibling methods."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "pipeline.py").write_text(
+        "class BigPipeline:\n"
+        "    def process_error(self, msg: str) -> str:\n"
+        "        def _inner_clean(s: str) -> str:\n"
+        "            return s.strip()\n"
+        "        return _inner_clean(msg)\n\n"
+        "    def alpha_step(self) -> int:\n"
+        "        return 1\n\n"
+        "    def beta_step(self) -> int:\n"
+        "        return 2\n",
+        encoding="utf-8",
+    )
+    # 1. Method + enclosing class both match -> only specific method kept
+    b1 = build_tactical_briefing(
+        "Perbaiki BigPipeline.process_error di src/pipeline.py (cek _inner_clean juga)",
+        cwd=tmp_path,
+        known_files=["src/pipeline.py"],
+    )
+    quals1 = [t["qualname"] for t in b1.targets if t["path"] == "src/pipeline.py"]
+    assert quals1 == ["BigPipeline.process_error"]
+
+    # 2. Disjoint sibling methods -> both kept
+    b2 = build_tactical_briefing(
+        "Bandingkan alpha_step dan beta_step di src/pipeline.py",
+        cwd=tmp_path,
+        known_files=["src/pipeline.py"],
+    )
+    quals2 = [t["qualname"] for t in b2.targets if t["path"] == "src/pipeline.py"]
+    assert "BigPipeline.alpha_step" in quals2
+    assert "BigPipeline.beta_step" in quals2
+
+
+def test_tactical_briefing_hides_empty_invariants_when_truncated_by_max_chars(tmp_path: Path) -> None:
+    """Truncation by max_chars must never leave a dangling empty INVARIANTS: header."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "worker.py").write_text(
+        "def run_worker_sync(payload: dict) -> bool:\n    return bool(payload)\n",
+        encoding="utf-8",
+    )
+    inv_line = (
+        "Invariant worker sync payload must preserve strict prefix byte stability across every turn "
+        "and never mutate cached headers or drop sequence identifiers during replay."
+    )
+    # First measure header + targets length without invariants to pick a max_chars that fits "INVARIANTS:"
+    # but not "- <inv_line>".
+    b_no_inv = build_tactical_briefing(
+        "Perbaiki run_worker_sync di src/worker.py",
+        cwd=tmp_path,
+        known_files=["src/worker.py"],
+        max_chars=750,
+    )
+    tight_cap = len(b_no_inv.rendered) + len("\nINVARIANTS:") + 15
+    b_tight = build_tactical_briefing(
+        "Perbaiki run_worker_sync di src/worker.py",
+        cwd=tmp_path,
+        known_files=["src/worker.py"],
+        memory_constraints=[inv_line],
+        max_chars=tight_cap,
+    )
+    assert b_tight.rendered
+    assert not b_tight.rendered.rstrip().endswith("INVARIANTS:")
+    assert "INVARIANTS:" not in b_tight.rendered
+
+
+

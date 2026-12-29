@@ -274,6 +274,43 @@ def extract_explicit_code_anchors(
     return matched_files, symbols
 
 
+_SECTION_HEADING_RE = re.compile(
+    r"^\s{0,3}(?:#{1,6}\s+(.+?)|(?:\*\*|__)(.{3,100}?)(?:\*\*|__)\s*:?)\s*$"
+)
+_BACKGROUND_SECTION_RE = re.compile(
+    r"\b(?:baseline|ringkasan|sudah\s+selesai|telah\s+selesai|completed|"
+    r"already\s+(?:done|fixed|completed)|previous|sebelumnya|terdahulu|"
+    r"history|riwayat|konteks|context|background|latar\s+belakang|"
+    r"referensi|reference|aturan\s+kerja|working\s+rules|recap|changelog|"
+    r"summary|status\s+sebelumnya|catatan\s+baseline)\b",
+    re.IGNORECASE,
+)
+_ACTIVE_SECTION_RE = re.compile(
+    r"\b(?:fokus|focus|tugas|task|tasks|todo|next\s+step|next\s+steps|"
+    r"lanjut|perbaik|fix|implement|target|tujuan|objective|request|"
+    r"permintaan|aktif|active|action|rencana|plan)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_prompt_active_vs_background(prompt: str) -> tuple[str, str]:
+    """Split a multi-section handoff prompt into active-request vs background/baseline text."""
+    lines = str(prompt or "").splitlines()
+    active_lines: list[str] = []
+    bg_lines: list[str] = []
+    in_bg = False
+    for line in lines:
+        m = _SECTION_HEADING_RE.match(line)
+        if m:
+            heading = (m.group(1) or m.group(2) or "").strip()
+            in_bg = bool(_BACKGROUND_SECTION_RE.search(heading) and not _ACTIVE_SECTION_RE.search(heading))
+        if in_bg:
+            bg_lines.append(line)
+        else:
+            active_lines.append(line)
+    return "\n".join(active_lines).strip(), "\n".join(bg_lines).strip()
+
+
 def has_strong_local_anchors(prompt: str, known_files: Sequence[str]) -> bool:
     """Return True when ``prompt`` explicitly names at least one repo file or code symbol."""
     files, syms = extract_explicit_code_anchors(prompt, known_files)
@@ -364,13 +401,32 @@ def build_tactical_briefing(
     source_files = [fp for fp in norm_files if _is_code_rel(fp) and not _is_test_rel(fp)]
     test_files = [fp for fp in norm_files if _is_code_rel(fp) and _is_test_rel(fp)]
 
-    explicit_files, explicit_symbols = extract_explicit_code_anchors(prompt, norm_files)
-    prompt_tokens = _split_ident_tokens(prompt)
+    active_prompt, background_prompt = _split_prompt_active_vs_background(prompt)
+    has_active_split = bool(active_prompt and background_prompt)
+    if has_active_split:
+        active_files, active_symbols = extract_explicit_code_anchors(active_prompt, norm_files)
+        bg_files, bg_symbols = extract_explicit_code_anchors(background_prompt, norm_files)
+        explicit_files = list(dict.fromkeys([*active_files, *bg_files]))
+        explicit_symbols = list(dict.fromkeys([*active_symbols, *bg_symbols]))
+        active_tokens = set(_split_ident_tokens(active_prompt))
+        prompt_tokens = _split_ident_tokens(active_prompt)
+        for tok in _split_ident_tokens(background_prompt):
+            if tok not in prompt_tokens:
+                prompt_tokens.append(tok)
+    else:
+        explicit_files, explicit_symbols = extract_explicit_code_anchors(prompt, norm_files)
+        active_files = list(explicit_files)
+        active_symbols = list(explicit_symbols)
+        active_tokens = set()
+        prompt_tokens = _split_ident_tokens(prompt)
     try:
         from .prompt_improve import _extract_goal_keywords
 
-        for kw in sorted(_extract_goal_keywords(prompt)):
+        kw_source = active_prompt if has_active_split else prompt
+        for kw in sorted(_extract_goal_keywords(kw_source)):
             for tok in _split_ident_tokens(kw):
+                if has_active_split:
+                    active_tokens.add(tok)
                 if tok not in prompt_tokens:
                     prompt_tokens.append(tok)
     except Exception:
@@ -471,20 +527,28 @@ def build_tactical_briefing(
     all_symbols = list(dict.fromkeys(explicit_symbols + scout_symbols + search_symbols))
     all_sym_tokens = list(dict.fromkeys(t for s in all_symbols for t in _split_ident_tokens(s)))
     explicit_file_set = set(explicit_files)
+    active_file_set = set(active_files)
     scout_file_set = set(scout_files_verified)
     explicit_sym_low = {s.lower() for s in explicit_symbols}
+    active_sym_low = {s.lower() for s in active_symbols}
     scout_sym_low = {s.lower() for s in scout_symbols}
     search_sym_low = {s.lower() for s in search_symbols}
     explicit_leaf_low = {s.split(".")[-1].lower() for s in explicit_symbols}
+    active_leaf_low = {s.split(".")[-1].lower() for s in active_symbols}
     scout_leaf_low = {s.split(".")[-1].lower() for s in scout_symbols}
     search_leaf_low = {s.split(".")[-1].lower() for s in search_symbols}
+    active_sym_tokens = {t for s in active_symbols for t in _split_ident_tokens(s)}
+    use_active_weighting = bool(has_active_split and (active_file_set or active_sym_low or active_tokens))
 
     scored_files: list[tuple[int, str]] = []
     for rel in source_files:
         sc = 0
         is_src_core = rel.startswith("src/")
         if rel in explicit_file_set:
-            sc += 14
+            if use_active_weighting and active_file_set and rel not in active_file_set:
+                sc += 5
+            else:
+                sc += 16 if use_active_weighting else 14
         if rel in scout_file_set:
             sc += 10 if is_src_core else 5
         if rel in search_files_set:
@@ -492,15 +556,17 @@ def build_tactical_briefing(
         stem_tokens = set(_split_ident_tokens(Path(rel).stem))
         path_low = rel.lower()
         for tok in all_sym_tokens:
+            bg_only_tok = bool(use_active_weighting and active_sym_tokens and tok not in active_sym_tokens)
             if tok in stem_tokens:
-                sc += 4
+                sc += 1 if bg_only_tok else 4
             elif tok in path_low:
-                sc += 2
+                sc += 0 if bg_only_tok else 2
         for kw in all_keywords:
+            bg_only_kw = bool(use_active_weighting and active_tokens and kw not in active_tokens)
             if kw in stem_tokens:
-                sc += 3
+                sc += 1 if bg_only_kw else 3
             elif kw in path_low:
-                sc += 1
+                sc += 0 if bg_only_kw else 1
         if sc > 0 and is_src_core:
             sc += 2
         if sc > 0:
@@ -548,7 +614,13 @@ def build_tactical_briefing(
             sc = 0
             is_extracted = False
             if name_low in explicit_sym_low or qual_low in explicit_sym_low or name_low in explicit_leaf_low:
-                sc += 24
+                if use_active_weighting and (active_sym_low or active_file_set):
+                    if name_low in active_sym_low or qual_low in active_sym_low or name_low in active_leaf_low:
+                        sc += 28
+                    else:
+                        sc += 10
+                else:
+                    sc += 24
                 is_extracted = True
             if name_low in scout_sym_low or qual_low in scout_sym_low or name_low in scout_leaf_low:
                 sc += 18
@@ -559,14 +631,18 @@ def build_tactical_briefing(
                 is_extracted = True
             for tok in all_sym_tokens:
                 if tok in sym_toks:
-                    sc += 1 if tok in _GENERIC_SYM_TOKENS else 5
+                    bg_only_tok = bool(use_active_weighting and active_sym_tokens and tok not in active_sym_tokens)
+                    sc += 1 if (tok in _GENERIC_SYM_TOKENS or bg_only_tok) else 5
             for kw in all_keywords:
+                bg_only_kw = bool(use_active_weighting and active_tokens and kw not in active_tokens)
                 if kw in sym_toks:
-                    sc += 1 if kw in _GENERIC_SYM_TOKENS else 3
+                    sc += 1 if (kw in _GENERIC_SYM_TOKENS or bg_only_kw) else 3
                 elif len(kw) >= 4 and kw in sig_toks:
-                    sc += 1 if kw in _GENERIC_SYM_TOKENS else 2
+                    sc += 1 if (kw in _GENERIC_SYM_TOKENS or bg_only_kw) else 2
             if sc >= 4 and f_sc >= 10:
                 sc += 4
+            if sc >= 4 and use_active_weighting and rel in active_file_set:
+                sc += 6
             if sc >= 6:
                 best_in_file = max(best_in_file, sc)
                 sym_candidates.append((
@@ -613,7 +689,13 @@ def build_tactical_briefing(
                 sc = 0
                 is_extracted = bool(hsym.get("via") == "cbm_graph")
                 if name_low in explicit_sym_low or qual_low in explicit_sym_low:
-                    sc += 24
+                    if use_active_weighting and (active_sym_low or active_file_set):
+                        if name_low in active_sym_low or qual_low in active_sym_low:
+                            sc += 28
+                        else:
+                            sc += 10
+                    else:
+                        sc += 24
                     is_extracted = True
                 if name_low in scout_sym_low or qual_low in scout_sym_low:
                     sc += 18
@@ -624,12 +706,16 @@ def build_tactical_briefing(
                     is_extracted = True
                 for tok in all_sym_tokens:
                     if tok in sym_toks:
-                        sc += 1 if tok in _GENERIC_SYM_TOKENS else 5
+                        bg_only_tok = bool(use_active_weighting and active_sym_tokens and tok not in active_sym_tokens)
+                        sc += 1 if (tok in _GENERIC_SYM_TOKENS or bg_only_tok) else 5
                 for kw in all_keywords:
                     if kw in sym_toks:
-                        sc += 1 if kw in _GENERIC_SYM_TOKENS else 3
+                        bg_only_kw = bool(use_active_weighting and active_tokens and kw not in active_tokens)
+                        sc += 1 if (kw in _GENERIC_SYM_TOKENS or bg_only_kw) else 3
                 if sc >= 4 and f_sc >= 10:
                     sc += 4
+                if sc >= 4 and use_active_weighting and rel in active_file_set:
+                    sc += 6
                 if sc >= 6:
                     best_in_file = max(best_in_file, sc)
                     sym_candidates.append((
@@ -663,10 +749,16 @@ def build_tactical_briefing(
     try:
         from .cbm_bridge import query_cbm_symbols
 
+        cbm_files = [*(active_files if (use_active_weighting and active_files) else explicit_files), *scout_files_verified]
+        cbm_syms = list(dict.fromkeys([
+            *(active_symbols if (use_active_weighting and active_symbols) else explicit_symbols),
+            *scout_symbols,
+            *search_symbols,
+        ]))
         cbm_hits = query_cbm_symbols(
             root,
-            files=[*explicit_files, *scout_files_verified],
-            symbols=all_symbols,
+            files=cbm_files,
+            symbols=cbm_syms,
             terms=all_keywords[:6],
             limit=8,
         )
@@ -707,16 +799,32 @@ def build_tactical_briefing(
             if s not in scout_dropped:
                 scout_dropped.append(s)
 
-    sym_candidates.sort(key=lambda item: (-item[0], item[1]["path"], item[1]["start_line"]))
+    sym_candidates.sort(
+        key=lambda item: (
+            -item[0],
+            max(0, int(item[1]["end_line"]) - int(item[1]["start_line"])),
+            item[1]["path"],
+            item[1]["start_line"],
+        )
+    )
     top_sym_score = sym_candidates[0][0] if sym_candidates else 0
     min_keep_score = max(12, top_sym_score // 2) if top_sym_score >= 24 else 5
     pinned_priority: list[dict[str, Any]] = []
     seen_pin: set[tuple[str, str]] = set()
-    for sym_low, leaf_low in (
-        (explicit_sym_low, explicit_leaf_low),
-        (scout_sym_low, scout_leaf_low),
-        (search_sym_low, search_leaf_low),
-    ):
+    pin_tiers = (
+        (
+            (active_sym_low, active_leaf_low),
+            (scout_sym_low, scout_leaf_low),
+            (search_sym_low, search_leaf_low),
+        )
+        if use_active_weighting and (active_sym_low or active_file_set)
+        else (
+            (explicit_sym_low, explicit_leaf_low),
+            (scout_sym_low, scout_leaf_low),
+            (search_sym_low, search_leaf_low),
+        )
+    )
+    for sym_low, leaf_low in pin_tiers:
         for _sc, tgt in sym_candidates:
             if not tgt["qualname"]:
                 continue
@@ -737,6 +845,19 @@ def build_tactical_briefing(
         key = (tgt["path"], tgt["qualname"])
         if key in seen_target_keys or per_file_count.get(tgt["path"], 0) >= 2:
             return False
+        t_start = int(tgt.get("start_line") or 0)
+        t_end = int(tgt.get("end_line") or 0)
+        if t_start > 0 and t_end >= t_start:
+            for ex in targets:
+                if ex["path"] != tgt["path"]:
+                    continue
+                ex_start = int(ex.get("start_line") or 0)
+                ex_end = int(ex.get("end_line") or 0)
+                if ex_start <= 0 or ex_end < ex_start:
+                    continue
+                # Deduplicate child contained in parent or enclosing parent of an already-selected child
+                if (ex_start <= t_start and t_end <= ex_end) or (t_start <= ex_start and ex_end <= t_end):
+                    return False
         seen_target_keys.add(key)
         per_file_count[tgt["path"]] = per_file_count.get(tgt["path"], 0) + 1
         targets.append(tgt)
@@ -975,7 +1096,7 @@ def build_tactical_briefing(
                 seen_inv.add(low)
                 inv_scored.append((sc, clean))
     inv_scored.sort(key=lambda pair: -pair[0])
-    invariants = [ln for _, ln in inv_scored[:max_invariants]]
+    invariants = [str(ln).strip() for _, ln in inv_scored[:max_invariants] if str(ln or "").strip()]
 
     if not targets and not tests:
         return TacticalBriefing(
@@ -1051,6 +1172,8 @@ def build_tactical_briefing(
                 break
             kept.append(ln)
             used_chars += add
+        while kept and kept[-1].strip() in ("TARGETS:", "TESTS:", "INVARIANTS:"):
+            kept.pop()
         rendered = "\n".join(kept) if len(kept) >= 2 else ""
 
     return TacticalBriefing(
