@@ -159,6 +159,8 @@ def test_python_import_scanner_edge_cases_match_ast():
         'pkg.e': {'pkg/e.py'},
         'pkg.f': {'pkg/f.py'},
         'pkg.g': {'pkg/g.py'},
+        'pkg.h': {'pkg/h.py'},
+        'pkg.i': {'pkg/i.py'},
         'fake': {'fake.py'},
     }
     sample = (
@@ -178,7 +180,8 @@ def test_python_import_scanner_edge_cases_match_ast():
         'from fake import nope\n'
         'escaped \\""" still inside\n'
         'import fake\n'
-        '"""\n'
+        '"""; import pkg.h\n'
+        'x = 1; import pkg.i\n'
         "doc2 = '''\n"
         'import fake\n'
         "'''\n"
@@ -201,7 +204,7 @@ def test_python_import_scanner_edge_cases_match_ast():
     scanned = _extract_python_import_targets(sample, pkg, modules)
     assert scanned == ast_targets
     assert 'fake.py' not in scanned
-    assert {'pkg/a.py', 'pkg/b.py', 'pkg/c.py', 'pkg/d.py', 'pkg/e.py', 'pkg/f.py', 'pkg/g.py'} <= scanned
+    assert {'pkg/a.py', 'pkg/b.py', 'pkg/c.py', 'pkg/d.py', 'pkg/e.py', 'pkg/f.py', 'pkg/g.py', 'pkg/h.py', 'pkg/i.py'} <= scanned
 
 
 def test_unresolved_root_containment_and_shared_cache_completeness(tmp_path, monkeypatch):
@@ -245,3 +248,36 @@ def test_unresolved_root_containment_and_shared_cache_completeness(tmp_path, mon
     except OSError:
         return
     assert _local_file(root_resolved, 'escape.py') is None
+
+
+def test_mitm_presend_condense_skips_bounded_ripwire_outputs():
+    from frostbyte.mitm_summarizer import _should_skip_presend_condense
+
+    pack_payload = '[frostbyte task pack: static, bounded evidence]\n' + ('r=1: a.py:L1 fn\n' * 400)
+    diag_payload = '[fb_diagnose FAIL(rc=1)]\n## Auto-Sliced Error Context (1 location(s), ±8 lines)\n[trace-ledger: shown 1/1]\n' + ('1: x = 1\n' * 600)
+    impact_payload = '[fb_impact: root=demo | depth=2]\n## Suggested Tests\n' + ('- `tests/test_a.py`\n' * 300)
+    plain_payload = 'INFO normal log line\n' * 400
+
+    assert _should_skip_presend_condense('fb_map', '', pack_payload) is True
+    assert _should_skip_presend_condense('fb_diagnose', '', diag_payload) is True
+    assert _should_skip_presend_condense('fb_impact', '', impact_payload) is True
+    assert _should_skip_presend_condense('fb_execute', '', plain_payload) is False
+    assert _should_skip_presend_condense('fb_map', '', pack_payload + ('x' * 25_000)) is False
+
+
+def test_impact_ranks_defining_module_tests_ahead_of_hub_caller_tests(tmp_path):
+    _write(tmp_path, 'target_mod.py', 'def target_fn():\n    return 1\n')
+    _write(tmp_path, 'hub_server.py', 'from target_mod import target_fn\n\ndef dispatch():\n    return target_fn()\n')
+    _write(tmp_path, 'tests/test_target_mod.py', 'def test_stem():\n    assert True\n')
+    _write(tmp_path, 'tests/test_zeta_direct_import.py', 'from target_mod import target_fn\n\ndef test_z():\n    assert target_fn() == 1\n')
+    for i in range(15):
+        _write(tmp_path, f'tests/test_aaa_hub_{i:02d}.py', 'from hub_server import dispatch\n\ndef test_hub():\n    assert callable(dispatch)\n')
+    _write(tmp_path, 'pytest.ini', '[pytest]\n')
+
+    report = analyze_impact(root=str(tmp_path), symbols=['target_fn'])
+    suggested = [ln for ln in report.splitlines() if ln.startswith('- `tests/')]
+    assert any('tests/test_target_mod.py' in ln and '(stem)' in ln for ln in suggested[:3])
+    assert any('tests/test_zeta_direct_import.py' in ln for ln in suggested[:3])
+    idx_stem = next(i for i, ln in enumerate(suggested) if 'test_target_mod.py' in ln)
+    idx_hub = next((i for i, ln in enumerate(suggested) if 'test_aaa_hub_' in ln), len(suggested))
+    assert idx_stem < idx_hub

@@ -2971,8 +2971,11 @@ def _extract_python_import_targets(text: str, pkg: list[str], modules: dict[str,
                 line = line[:start] + " " * (pos - start) + line[pos:]
         if not pending and "import" not in line and "\\" not in line:
             continue
-        code = line.partition("#")[0].strip()
-        if not pending and not code.startswith(("from ", "from\t", "from.", "import ", "import\t")):
+        code = line.partition("#")[0].strip().lstrip(";").strip()
+        if not pending and not any(
+            seg.strip().startswith(("from ", "from\t", "from.", "import ", "import\t"))
+            for seg in (code.split(";") if ";" in code else (code,))
+        ):
             continue
         if code.endswith("\\"):
             pending.append(code[:-1])
@@ -3924,6 +3927,8 @@ def analyze_impact(
         parts.extend(changed_sym_lines[:20])
 
     ref_files: set[str] = set()
+    transitive_ref_files: set[str] = set()
+    def_files: set[str] = set()
     symbol_test_reach: dict[str, set[str]] = {sym: set() for sym in target_symbols[:10]}
     symbol_is_test_defined: set[str] = set()
     caller_origins: dict[str, set[str]] = {sym: {sym} for sym in target_symbols[:10]}
@@ -4097,6 +4102,7 @@ def analyze_impact(
             parts.append(f"### `{sym}`\n{ref_text}")
             di_companion_set = {rel_sym for rel_sym, _ in di_rels}
             defs = [rel for tag, rel, _, _ in hits if tag == "def"]
+            def_files.update(rel for rel in defs if not _is_test_file(Path(rel)))
             if defs and all(_is_test_file(Path(rel)) for rel in defs):
                 symbol_is_test_defined.add(sym)
             note_test_refs(hits, sym)
@@ -4199,7 +4205,7 @@ def analyze_impact(
             parts.append(f"### `{caller_sym}` (calls `{via_sym}`)\n{ref_text}")
             note_test_refs(hop_hits, caller_sym)
             for tag, rel, lineno, _ in hop_hits:
-                ref_files.add(rel)
+                transitive_ref_files.add(rel)
                 if tag == "ref" and hop < eff_depth:
                     enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
                     if enclosing:
@@ -4210,16 +4216,27 @@ def analyze_impact(
         cur_frontier = next_frontier
 
     if include_tests:
+        stem_files = list(dict.fromkeys([*changed_files, *sorted(def_files)]))
         rel_tests = _find_related_tests(
             root_path,
-            changed_files,
+            stem_files,
             ref_files,
             source_files=shared_code_files if shared_code_files else None,
         )
-        seeds = sorted(set(changed_files) | {rel for rel in ref_files if not _is_test_file(Path(rel))})
+        primary_seeds = sorted(set(changed_files) | def_files)
+        secondary_seeds = sorted(
+            {rel for rel in (ref_files | transitive_ref_files) if not _is_test_file(Path(rel))} - set(primary_seeds)
+        )
         tests_by_path = {tf: "direct" if tf in ref_files else "stem" for tf in rel_tests}
-        for tf, hop in find_transitive_importer_tests(root_path, seeds, source_files=shared_code_files, file_cache=shared_file_cache):
-            tests_by_path.setdefault(tf, f"import hop={hop}")
+        if primary_seeds:
+            for tf, hop in find_transitive_importer_tests(root_path, primary_seeds, source_files=shared_code_files, file_cache=shared_file_cache):
+                tests_by_path.setdefault(tf, f"import hop={hop}")
+        for tf in sorted(transitive_ref_files):
+            if _is_test_file(Path(tf)):
+                tests_by_path.setdefault(tf, "caller hop=2")
+        if secondary_seeds:
+            for tf, hop in find_transitive_importer_tests(root_path, secondary_seeds, source_files=shared_code_files, file_cache=shared_file_cache):
+                tests_by_path.setdefault(tf, f"import hop={hop + 1}")
         test_parts = ["\n## Suggested Tests (bounded static evidence; not coverage)"]
         chosen = list(tests_by_path)[:12]
         test_parts.extend(f"- `{tf}` ({tests_by_path[tf]})" for tf in chosen)

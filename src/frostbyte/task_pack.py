@@ -273,7 +273,7 @@ def build_task_pack(root: Path, files_map: dict[str, dict[str, Any]], query: str
         if evidence is None:
             append(1, [pointer] if _bytes(pointer) + 1 <= quota(1) else ['next: read top-ranked symbol'])
         if quota(2) >= 100:
-            _, refs, _, _, _ = find_references(name, root, limit=12, max_bytes=quota(2), index_dir=index_dir, code_only=True, source_files=source_files[:250], file_cache=file_cache)
+            _, refs, _, _, _ = find_references(name, root, limit=12, max_bytes=quota(2), index_dir=index_dir, code_only=True, source_files=source_files[:500], file_cache=file_cache)
             for line in refs.splitlines():
                 match = _REF.match(line)
                 if match:
@@ -282,9 +282,13 @@ def build_task_pack(root: Path, files_map: dict[str, dict[str, Any]], query: str
     else:
         append(1, [])
     refs_shown = append(2, callers)
-    seeds = list(dict.fromkeys([*([key['rel']] if key else []), *(r[0] for r in ranked[:4]), *sorted(ref_files)]))
-    tests = _find_related_tests(root, seeds, ref_files, source_files=source_files)
-    extra_tests = find_transitive_importer_tests(root, seeds, source_files=source_files, file_cache=file_cache, validated_paths=local_paths) if quota(3) >= 80 else []
+    primary_seeds = list(dict.fromkeys([*([key['rel']] if key else []), *(r[0] for r in ranked[:4])]))
+    all_seeds = list(dict.fromkeys([*primary_seeds, *sorted(ref_files)]))
+    tests = _find_related_tests(root, all_seeds, ref_files, source_files=source_files)
+    extra_tests = find_transitive_importer_tests(root, primary_seeds, source_files=source_files, file_cache=file_cache, validated_paths=local_paths) if quota(3) >= 80 else []
+    secondary_seeds = [r for r in sorted(ref_files) if r not in set(primary_seeds)]
+    if quota(3) >= 80 and secondary_seeds and len(tests) + len(extra_tests) < 12:
+        extra_tests = list(extra_tests) + find_transitive_importer_tests(root, secondary_seeds, source_files=source_files, file_cache=file_cache, validated_paths=local_paths)
     tests = list(dict.fromkeys(tests + [path for path, _ in extra_tests]))
     tests_shown = append(3, [f'test: {path}' for path in tests[:12]])
     commands, unknown = derive_test_commands(root, tests[:tests_shown])

@@ -606,6 +606,16 @@ def _should_skip_presend_condense(
     """Skip destructive pre-send re-condensation for already-condensed outputs, stack traces/safe-mode, and bounded diffs/listings."""
     if "[frostbyte: condensed " in raw_rendered or "[frostbyte: PARTIAL VIEW" in raw_rendered:
         return True
+    if len(raw_rendered) <= 24_576 and any(
+        marker in raw_rendered
+        for marker in (
+            "[frostbyte task pack:",
+            "[trace-ledger:",
+            "## Auto-Sliced Error Context",
+            "[fb_impact:",
+        )
+    ):
+        return True
     if len(raw_rendered) <= 36_864:
         probe_txt = _raw_function_response_text(part) or raw_rendered
         if detect_safe_mode(probe_txt).matched:
