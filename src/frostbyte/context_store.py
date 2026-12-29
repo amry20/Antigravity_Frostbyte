@@ -971,6 +971,7 @@ class ContextStore:
         source_id: int | None = None,
         label_prefix: str | None = None,
         sid_filter: str = "",
+        workspace_filter: str | None = None,
     ) -> str:
         """Best-effort spelling correction from indexed vocabulary when FTS returns 0 hits."""
         q_terms = [t for t in _sanitize_fts_terms(query) if len(t) >= 4]
@@ -991,6 +992,16 @@ class ContextStore:
         if sid_filter:
             sql.append("AND s.session_id = ?")
             params.append(sid_filter)
+        if workspace_filter is not None:
+            if not workspace_filter:
+                return ""
+            sql.append("AND s.workspace = ?")
+            params.append(workspace_filter)
+        else:
+            sql.append("AND s.workspace = ''")
+            sql.append(
+                "AND NOT EXISTS (SELECT 1 FROM decision_records d WHERE d.evidence_source_id = s.id)"
+            )
         sql.append("ORDER BY c.id DESC LIMIT 120")
         vocab: set[str] = set()
         for r in conn.execute("\n".join(sql), params).fetchall():
@@ -1035,10 +1046,25 @@ class ContextStore:
         recency_rrf: bool = True,
         limit: int = 8,
         max_bytes: int = 6000,
+        workspace: str | None = None,
     ) -> list[SearchHit]:
-        """Search indexed chunks with Porter+Trigram BM25, RRF fusion, and fuzzy fallback."""
+        """Search indexed chunks with Porter+Trigram BM25, RRF fusion, and fuzzy fallback.
+
+        When ``workspace`` is supplied, strictly isolates results (and fuzzy vocabulary)
+        to sources owned by that workspace; empty/whitespace workspace fails closed.
+        When ``workspace`` is omitted (legacy unscoped compatibility path), only unowned
+        legacy sources not linked as decision evidence are searched.
+        """
+        req_ws: str | None = None
+        if workspace is not None:
+            if not str(workspace).strip():
+                return []
+            req_ws = _normalize_workspace_key(workspace)
+
         eff_scope = str(scope or "project").strip().lower()
         if eff_scope == "events":
+            if req_ws is not None:
+                return []
             return self.search_events(
                 queries,
                 session_id=str(session_id or "").strip(),
@@ -1082,6 +1108,14 @@ class ContextStore:
             if sid_filter:
                 sql.append("AND s.session_id = ?")
                 params.append(sid_filter)
+            if req_ws is not None:
+                sql.append("AND s.workspace = ?")
+                params.append(req_ws)
+            else:
+                sql.append("AND s.workspace = ''")
+                sql.append(
+                    "AND NOT EXISTS (SELECT 1 FROM decision_records d WHERE d.evidence_source_id = s.id)"
+                )
             if eff_sort == "timeline":
                 sql.append("ORDER BY s.created_at DESC, c.id DESC LIMIT ?")
             else:
@@ -1123,6 +1157,7 @@ class ContextStore:
                         source_id=source_id,
                         label_prefix=label_prefix,
                         sid_filter=sid_filter,
+                        workspace_filter=req_ws,
                     )
                     if corrected:
                         porter_rows = _run_fts(conn, "chunks_fts", _build_fts_match(corrected))
@@ -2173,17 +2208,43 @@ class ContextStore:
                 lines.append(footer)
         return "\n".join(lines)
 
-    def list_sources(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list_sources(
+        self,
+        limit: int = 20,
+        *,
+        workspace: str | None = None,
+    ) -> list[dict[str, Any]]:
+        req_ws: str | None = None
+        if workspace is not None:
+            if not str(workspace).strip():
+                return []
+            req_ws = _normalize_workspace_key(workspace)
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, label, source_type, raw_bytes, chunk_count, created_at, last_accessed
-                FROM sources
-                ORDER BY last_accessed DESC
-                LIMIT ?
-                """,
-                (max(1, int(limit)),),
-            ).fetchall()
+            if req_ws is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, label, source_type, raw_bytes, chunk_count, created_at, last_accessed
+                    FROM sources
+                    WHERE workspace = ?
+                    ORDER BY last_accessed DESC
+                    LIMIT ?
+                    """,
+                    (req_ws, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, label, source_type, raw_bytes, chunk_count, created_at, last_accessed
+                    FROM sources
+                    WHERE workspace = ''
+                      AND NOT EXISTS (
+                          SELECT 1 FROM decision_records d WHERE d.evidence_source_id = sources.id
+                      )
+                    ORDER BY last_accessed DESC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def read_lines(

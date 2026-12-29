@@ -594,12 +594,145 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
             self.assertIn("commit b5e56c8", proof_text)
             self.assertNotIn("RepoB", idx_text)
 
-            # Baseline mixed search has larger response bytes and fails Top-1 on RepoA latest
-            base_hits = store.search(query, scope="project", sort="relevance", recency_rrf=True, limit=6, max_bytes=6000)
+            # Baseline mixed search (strictly workspace-isolated to RepoA) still fails Top-1 under log noise
+            base_hits = store.search(
+                query,
+                scope="project",
+                sort="relevance",
+                recency_rrf=True,
+                limit=6,
+                max_bytes=6000,
+                workspace=ws_a,
+            )
             base_bytes = sum(len(f"### [source #{h.source_id}] {h.label} — {h.title}\n{h.body}".encode("utf-8")) for h in base_hits)
             cand_bytes = len(idx_text.encode("utf-8")) + len(proof_text.encode("utf-8"))
+            self.assertTrue(all(h.source_id != s_repob for h in base_hits))
             self.assertNotEqual(base_hits[0].source_id, s_pin_3)
             self.assertLess(cand_bytes, base_bytes)
+
+    def test_archive_search_and_list_sources_strict_workspace_isolation(self) -> None:
+        """Archive search, fuzzy correction, and list_sources enforce fail-closed workspace isolation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "iso.db")
+            ws_a = r"D:\Work\RepoA"
+            ws_a_alt = "d:/work/repoa/"
+            ws_b = r"D:\Work\RepoB"
+
+            s_a = store.index_text(
+                "doc:a",
+                "# RepoA Auth\nalpha_only_token uses strict mTLS verification.",
+                session_id="sa",
+                workspace=ws_a,
+            ).source_id
+            s_b = store.index_text(
+                "doc:b",
+                "# RepoB Auth\nbravo_secret_canary uses relaxed dev token.",
+                session_id="sb",
+                workspace=ws_b,
+            ).source_id
+            s_shared_a = store.index_text(
+                "doc:shared",
+                "# Shared Phrase\nshared_gateway_policy enforced for RepoA.",
+                session_id="sa",
+                workspace=ws_a,
+            ).source_id
+            s_shared_b = store.index_text(
+                "doc:shared",
+                "# Shared Phrase\nshared_gateway_policy enforced for RepoB.",
+                session_id="sb",
+                workspace=ws_b,
+            ).source_id
+            s_legacy = store.index_text(
+                "doc:legacy",
+                "# Legacy Unowned\nlegacy_unowned_marker shared_gateway_policy.",
+                session_id="sl",
+            ).source_id
+            s_legacy_linked = store.index_text(
+                "doc:legacy_linked",
+                "# Legacy Linked\nlegacy_linked_decision_marker shared_gateway_policy.",
+                session_id="sl",
+            ).source_id
+
+            # Record a decision linked to s_a, plus simulate a legacy-linked decision row
+            store.record_decision(
+                workspace=ws_a,
+                session_id="sa",
+                title="Enforce strict mTLS",
+                decision_text="Use strict mTLS verification.",
+                evidence_source_id=s_a,
+                evidence_ref="auth.py",
+            )
+            with store._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO decision_records
+                    (workspace, session_id, topic_key, title, decision_text, status, evidence_source_id, evidence_ref, created_at)
+                    VALUES (?, 'sl', '', 'Legacy linked', 'Legacy linked row', 'active', ?, 'legacy.py', 1.0)
+                    """,
+                    (ws_a.replace("\\", "/").lower(), s_legacy_linked),
+                )
+            store.record_event(
+                "edit",
+                "updated bravo_secret_canary check",
+                session_id="sa",
+                tool_name="fb_apply_edits",
+                target="auth.py",
+            )
+
+            # 1) RepoA search sees ONLY RepoA sources (across relevance, timeline, and path-variant ws_a_alt)
+            for sort_mode in ("relevance", "timeline"):
+                for rrf_flag in (True, False):
+                    hits_a = store.search(
+                        "shared_gateway_policy",
+                        sort=sort_mode,
+                        recency_rrf=rrf_flag,
+                        workspace=ws_a,
+                    )
+                    self.assertEqual([h.source_id for h in hits_a], [s_shared_a])
+
+            hits_a_alt = store.search("alpha_only_token", workspace=ws_a_alt)
+            self.assertEqual([h.source_id for h in hits_a_alt], [s_a])
+            self.assertEqual(store.search("bravo_secret_canary", workspace=ws_a), [])
+            self.assertEqual(store.search("legacy_unowned_marker", workspace=ws_a), [])
+            self.assertEqual(store.search("legacy_linked_decision_marker", workspace=ws_a), [])
+
+            # 2) Explicit cross-workspace or legacy source_id is refused and does not bump last_accessed
+            with store._connect() as conn:
+                conn.execute("UPDATE sources SET last_accessed = 100.0 WHERE id = ?", (s_b,))
+            self.assertEqual(store.search("bravo_secret_canary", source_id=s_b, workspace=ws_a), [])
+            self.assertEqual(store.search("legacy_unowned_marker", source_id=s_legacy, workspace=ws_a), [])
+            with store._connect() as conn:
+                la_b = float(conn.execute("SELECT last_accessed FROM sources WHERE id = ?", (s_b,)).fetchone()["last_accessed"])
+            self.assertEqual(la_b, 100.0)
+
+            # 3) Fuzzy typo fallback vocabulary must NEVER leak RepoB, RepoA, or decision-linked tokens
+            self.assertEqual(store.search("bravo_secret_canry", workspace=ws_a), [])
+            self.assertEqual(store.search("alpha_only_tokn", workspace=ws_b), [])
+            self.assertEqual(store.search("bravo_secret_canry"), [])  # unscoped legacy cannot see RepoB
+            self.assertEqual(store.search("alpha_only_tokn"), [])  # unscoped legacy cannot see RepoA
+            self.assertEqual(store.search("legacy_linked_decision_markr"), [])  # unscoped cannot see linked decision evidence
+
+            # 4) Blank / whitespace workspace fails closed
+            for bad_ws in ("", "   "):
+                self.assertEqual(store.search("shared_gateway_policy", workspace=bad_ws), [])
+                self.assertEqual(store.list_sources(workspace=bad_ws), [])
+
+            # 5) Unscoped legacy search & list_sources ONLY see unowned, non-decision-linked legacy sources
+            hits_legacy = store.search("shared_gateway_policy")
+            self.assertEqual([h.source_id for h in hits_legacy], [s_legacy])
+            self.assertEqual(store.search("alpha_only_token"), [])
+            self.assertEqual(store.search("bravo_secret_canary"), [])
+            self.assertEqual(store.search("legacy_linked_decision_marker"), [])
+            self.assertEqual([r["id"] for r in store.list_sources()], [s_legacy])
+
+            # 6) Workspace-scoped list_sources only returns owned sources
+            self.assertEqual({r["id"] for r in store.list_sources(workspace=ws_a)}, {s_a, s_shared_a})
+            self.assertEqual({r["id"] for r in store.list_sources(workspace=ws_b)}, {s_b, s_shared_b})
+
+            # 7) scope='events' fails closed when workspace is supplied (events are not workspace-owned)
+            self.assertEqual(store.search("bravo_secret_canary", scope="events", workspace=ws_a), [])
+            # Unscoped events search still works for legacy session callers
+            self.assertEqual(len(store.search("bravo_secret_canary", scope="events", session_id="sa")), 1)
 
 
 if __name__ == "__main__":
