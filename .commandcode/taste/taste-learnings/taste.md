@@ -5,3 +5,4 @@
 - Prefers the Main IDE (executor/lead engineer) to be an active, independent-thinking participant in the collaboration design — producing its own reasoning, evidence, and alternative proposals — rather than a passive voter or advisory receiver. Confidence: 0.8
 - Prefers that speculative/undecided changes be recorded as open considerations ("sesuatu yang perlu dipertimbangkan") in an archive doc rather than implemented right away. Confidence: 0.7
 - Prefers token/cost savings in FrostByte to come from front-loading a smarter briefing (so the AI knows the target and problem at turn 1, cutting turns and uncached tokens) while output quality stays equal or improves — never by cutting capability or context quality. Confidence: 0.8
+- Prefers diagnostic investigations to stay strictly read-only ("tetap read only dulu") — evidence first, no code changes, until explicitly told to proceed. Confidence: 0.75

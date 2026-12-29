@@ -20,10 +20,11 @@ from .symbol_reader import build_index_from_bytes, get_or_build_index
 
 _CODE_EXTS = frozenset({
     ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".html", ".htm",
     ".go", ".rs", ".cs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
 })
 _UI_EXTS = frozenset({".html", ".htm", ".js", ".jsx", ".ts", ".tsx"})
-_SEARCH_EXTS = _CODE_EXTS | frozenset({".html", ".htm", ".json"})
+_SEARCH_EXTS = _CODE_EXTS | frozenset({".json"})
 _MAX_SCAN_FILE_BYTES = 524_288
 _MAX_FAST_SCAN_FILES = 320
 _MAX_TEST_SCAN_FILES = 90
@@ -31,7 +32,7 @@ _MAX_AST_FILES = 12
 
 _BACKTICK_TOK_RE = re.compile(r"`([^`\n]{2,120})`")
 _FILE_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_@%/\\])([A-Za-z0-9_./\\-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|cs|java|c|cpp|h|json|toml|yaml|yml|md))(?:::\w+)?(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_@%/\\])([A-Za-z0-9_./\\-]+\.(?:py|pyi|ts|tsx|js|jsx|html|htm|go|rs|cs|java|c|cpp|h|json|toml|yaml|yml|md))(?:::\w+)?(?![A-Za-z0-9_])"
 )
 _QUAL_SYM_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_./\\-]*\.py)::([A-Za-z_][A-Za-z0-9_.]*)\b")
 _SNAKE_IDENT_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
@@ -67,6 +68,7 @@ class TacticalBriefing:
     tests: list[dict[str, Any]] = field(default_factory=list)
     verify_cmd: str = ""
     invariants: list[str] = field(default_factory=list)
+    call_chain: list[str] = field(default_factory=list)
     focus: str = ""
     source: str = "none"  # "local_fast_path" | "scout_resolved" | "none"
     scout_terms_used: list[str] = field(default_factory=list)
@@ -76,6 +78,50 @@ class TacticalBriefing:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _normalize_scout_symbol(raw: Any) -> str:
+    """Strip call signatures, return annotations, file prefixes, and ellipsis from Scout symbols."""
+    s = str(raw or "").strip().strip("`'\"")
+    if not s:
+        return ""
+    if "::" in s:
+        s = s.rsplit("::", 1)[-1].strip()
+    paren_idx = s.find("(")
+    if paren_idx > 0:
+        s = s[:paren_idx]
+    arrow_idx = s.find("->")
+    if arrow_idx > 0:
+        s = s[:arrow_idx]
+    s = s.strip().rstrip("….").strip("()`'\"")
+    if len(s) < 3 or not re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", s):
+        return ""
+    return s
+
+
+def _extract_html_js_symbols(raw: bytes) -> list[dict[str, Any]]:
+    """Fallback extractor for <script> JS functions inside HTML when CBM DB is unavailable."""
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, ln in enumerate(lines, start=1):
+        m = _JS_FUNC_RE.search(ln) or _JS_ARROW_RE.search(ln)
+        if not m:
+            continue
+        name = m.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        end_ln = min(len(lines), idx + 35)
+        out.append({
+            "name": name,
+            "qualname": name,
+            "start_line": idx,
+            "end_line": end_ln,
+            "kind": "function",
+        })
+    return out
 
 
 def _is_test_rel(rel: str) -> bool:
@@ -398,8 +444,8 @@ def build_tactical_briefing(
                     scout_dropped.append(cand)
 
         for item in raw_s_syms if isinstance(raw_s_syms, list) else []:
-            cand = str(item or "").strip().strip("()`'\"")
-            if not cand or len(cand) < 3 or not re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", cand):
+            cand = _normalize_scout_symbol(item)
+            if not cand:
                 continue
             has_scout = True
             if cand not in scout_symbols:
@@ -484,10 +530,13 @@ def build_tactical_briefing(
         raw = _safe_read_bytes(fpath)
         if not raw:
             continue
-        try:
-            syms = build_index_from_bytes(str(fpath), raw).symbols
-        except (ValueError, RecursionError):
-            syms = []
+        is_html = rel.lower().endswith((".html", ".htm"))
+        syms: list[Any] = []
+        if not is_html:
+            try:
+                syms = build_index_from_bytes(str(fpath), raw).symbols
+            except (ValueError, RecursionError):
+                syms = []
         f_sc = file_score_map.get(rel, 0)
         best_in_file = 0
 
@@ -497,14 +546,17 @@ def build_tactical_briefing(
             sym_toks = set(_split_ident_tokens(sym.qualname))
             sig_toks = set(_split_ident_tokens(getattr(sym, "sig", "") or ""))
             sc = 0
+            is_extracted = False
             if name_low in explicit_sym_low or qual_low in explicit_sym_low or name_low in explicit_leaf_low:
                 sc += 24
+                is_extracted = True
             if name_low in scout_sym_low or qual_low in scout_sym_low or name_low in scout_leaf_low:
                 sc += 18
                 resolved_scout_syms.add(name_low)
                 resolved_scout_syms.add(qual_low)
             if name_low in search_sym_low or qual_low in search_sym_low or name_low in search_leaf_low:
                 sc += 14
+                is_extracted = True
             for tok in all_sym_tokens:
                 if tok in sym_toks:
                     sc += 1 if tok in _GENERIC_SYM_TOKENS else 5
@@ -526,8 +578,72 @@ def build_tactical_briefing(
                         "end_line": int(sym.end_line),
                         "kind": str(sym.kind),
                         "score": sc,
+                        "confidence": "EXTRACTED" if is_extracted else "INFERRED",
                     },
                 ))
+
+        if is_html:
+            html_syms: list[dict[str, Any]] = []
+            try:
+                from .cbm_bridge import query_cbm_symbols
+
+                html_syms = [
+                    s
+                    for s in query_cbm_symbols(
+                        root,
+                        files=[rel],
+                        symbols=all_symbols,
+                        terms=all_keywords,
+                        limit=24,
+                    )
+                    if str(s.get("path") or "") == rel
+                ]
+            except Exception:
+                html_syms = []
+            if not html_syms:
+                html_syms = _extract_html_js_symbols(raw)
+            for hsym in html_syms:
+                hname = str(hsym.get("name") or hsym.get("qualname") or "")
+                hqual = str(hsym.get("qualname") or hname)
+                if not hname:
+                    continue
+                name_low = hname.lower()
+                qual_low = hqual.lower()
+                sym_toks = set(_split_ident_tokens(hqual))
+                sc = 0
+                is_extracted = bool(hsym.get("via") == "cbm_graph")
+                if name_low in explicit_sym_low or qual_low in explicit_sym_low:
+                    sc += 24
+                    is_extracted = True
+                if name_low in scout_sym_low or qual_low in scout_sym_low:
+                    sc += 18
+                    resolved_scout_syms.add(name_low)
+                    resolved_scout_syms.add(qual_low)
+                if name_low in search_sym_low or qual_low in search_sym_low:
+                    sc += 14
+                    is_extracted = True
+                for tok in all_sym_tokens:
+                    if tok in sym_toks:
+                        sc += 1 if tok in _GENERIC_SYM_TOKENS else 5
+                for kw in all_keywords:
+                    if kw in sym_toks:
+                        sc += 1 if kw in _GENERIC_SYM_TOKENS else 3
+                if sc >= 4 and f_sc >= 10:
+                    sc += 4
+                if sc >= 6:
+                    best_in_file = max(best_in_file, sc)
+                    sym_candidates.append((
+                        sc,
+                        {
+                            "path": rel,
+                            "qualname": hqual,
+                            "start_line": int(hsym.get("start_line") or 1),
+                            "end_line": int(hsym.get("end_line") or 1),
+                            "kind": str(hsym.get("kind") or "function"),
+                            "score": sc,
+                            "confidence": "EXTRACTED" if is_extracted else "INFERRED",
+                        },
+                    ))
 
         if best_in_file == 0 and (rel in explicit_file_set or (rel in scout_file_set and rel.startswith("src/"))):
             total_lines = raw.count(b"\n") + 1
@@ -540,8 +656,47 @@ def build_tactical_briefing(
                     "end_line": min(total_lines, 120),
                     "kind": "file",
                     "score": max(5, min(f_sc, 8)),
+                    "confidence": "EXTRACTED" if rel in explicit_file_set else "INFERRED",
                 },
             ))
+
+    try:
+        from .cbm_bridge import query_cbm_symbols
+
+        cbm_hits = query_cbm_symbols(
+            root,
+            files=[*explicit_files, *scout_files_verified],
+            symbols=all_symbols,
+            terms=all_keywords[:6],
+            limit=8,
+        )
+        existing_keys = {(t["path"], t["qualname"]) for _, t in sym_candidates}
+        for item in cbm_hits:
+            ckey = (item["path"], item["qualname"])
+            if ckey in existing_keys:
+                continue
+            nm_l = item["name"].lower()
+            ql_l = item["qualname"].lower()
+            if nm_l in scout_sym_low or ql_l in scout_sym_low or nm_l in scout_leaf_low:
+                resolved_scout_syms.add(nm_l)
+                resolved_scout_syms.add(ql_l)
+            sc = int(item.get("score") or 0)
+            if sc >= 10:
+                existing_keys.add(ckey)
+                sym_candidates.append((
+                    sc,
+                    {
+                        "path": item["path"],
+                        "qualname": item["qualname"],
+                        "start_line": int(item["start_line"]),
+                        "end_line": int(item["end_line"]),
+                        "kind": str(item.get("label") or "function").lower(),
+                        "score": sc,
+                        "confidence": "EXTRACTED",
+                    },
+                ))
+    except Exception:
+        pass
 
     for s in scout_symbols:
         s_low = s.lower()
@@ -615,6 +770,7 @@ def build_tactical_briefing(
                 "end_line": min(total_lines, line + 7),
                 "kind": "search_hit",
                 "score": 16 + min(int(ht["score"] or 0), 20),
+                "confidence": "EXTRACTED",
             }
             sr_paths.add(hp)
             added_sr += 1
@@ -700,11 +856,44 @@ def build_tactical_briefing(
         scored_tests = [(sc, trel) for sc, trel in scored_tests if sc >= max(6, top_test_score // 2)]
     tests: list[dict[str, Any]] = []
     verify_test_files: list[str] = []
+    seen_test_paths: set[str] = set()
+
+    if targets:
+        try:
+            from .cbm_bridge import query_cbm_tests_for_targets
+
+            cbm_tests = query_cbm_tests_for_targets(
+                root,
+                targets,
+                keywords=all_keywords,
+                limit=max(max_tests, 3),
+            )
+            for ct in cbm_tests:
+                trel = str(ct.get("path") or "")
+                if not trel or trel in seen_test_paths:
+                    continue
+                seen_test_paths.add(trel)
+                if trel not in verify_test_files:
+                    verify_test_files.append(trel)
+                if len(tests) < max_tests:
+                    tests.append({
+                        "path": trel,
+                        "qualname": str(ct.get("qualname") or ""),
+                        "start_line": int(ct.get("start_line") or 0),
+                        "end_line": int(ct.get("end_line") or 0),
+                        "confidence": "EXTRACTED",
+                    })
+        except Exception:
+            pass
+
     for _sc, trel in scored_tests[: max(max_tests, 3)]:
+        if trel in seen_test_paths:
+            continue
         tpath = root / trel
         raw = _safe_read_bytes(tpath)
         if not raw:
             continue
+        seen_test_paths.add(trel)
         if trel not in verify_test_files:
             verify_test_files.append(trel)
         matched_test_sym = None
@@ -729,12 +918,15 @@ def build_tactical_briefing(
                 best_tsc = tsc
                 matched_test_sym = tsym
         if len(tests) < max_tests:
+            mod_ref_flag, sym_hits_cnt = test_ref.get(trel, (False, 0))
+            t_conf = "EXTRACTED" if (mod_ref_flag or sym_hits_cnt > 0 or trel in explicit_file_set) else "INFERRED"
             if matched_test_sym is not None and best_tsc >= 4:
                 tests.append({
                     "path": trel,
                     "qualname": matched_test_sym.qualname,
                     "start_line": int(matched_test_sym.start_line),
                     "end_line": int(matched_test_sym.end_line),
+                    "confidence": t_conf,
                 })
             else:
                 tests.append({
@@ -742,7 +934,17 @@ def build_tactical_briefing(
                     "qualname": "",
                     "start_line": 0,
                     "end_line": 0,
+                    "confidence": t_conf,
                 })
+
+    call_chain: list[str] = []
+    if targets:
+        try:
+            from .cbm_bridge import query_cbm_call_chain
+
+            call_chain = query_cbm_call_chain(root, targets, max_edges=3, max_chars=220)
+        except Exception:
+            call_chain = []
 
     verify_cmd = ""
     if verify_test_files:
@@ -806,6 +1008,8 @@ def build_tactical_briefing(
             segments.append("TESTS: " + "; ".join(ts_strs))
         if verify_cmd:
             segments.append(f"VERIFY: {verify_cmd}")
+        if call_chain:
+            segments.append("FLOW: " + "; ".join(call_chain[:2]))
         if invariants:
             segments.append("INVARIANTS: " + _trim_line(invariants[0], 110))
         joined = " | ".join(segments)
@@ -817,10 +1021,14 @@ def build_tactical_briefing(
         if targets:
             lines.append("TARGETS:")
             for t in targets:
+                conf = str(t.get("confidence") or "")
+                badge = f" [{conf}]" if conf in ("EXTRACTED", "INFERRED") else ""
                 if t["qualname"]:
-                    lines.append(f"- {t['path']}::{t['qualname']} (L{t['start_line']}-L{t['end_line']})")
+                    lines.append(f"- {t['path']}::{t['qualname']} (L{t['start_line']}-L{t['end_line']}){badge}")
                 else:
-                    lines.append(f"- {t['path']} (L{t['start_line']}-L{t['end_line']})")
+                    lines.append(f"- {t['path']} (L{t['start_line']}-L{t['end_line']}){badge}")
+        if call_chain:
+            lines.append("FLOW: " + "; ".join(call_chain[:3]))
         if tests:
             lines.append("TESTS:")
             for t in tests:
@@ -850,6 +1058,7 @@ def build_tactical_briefing(
         tests=tests,
         verify_cmd=verify_cmd,
         invariants=invariants,
+        call_chain=call_chain,
         focus=scout_focus,
         source=source if rendered else "none",
         scout_terms_used=scout_used,
@@ -866,30 +1075,19 @@ _MODULE_DOC_RE = re.compile(
 
 
 def _module_doc_hint(raw: bytes) -> str:
-    """Return a one-line module docstring hint so Scout understands each file's purpose."""
+    """Return a compact one-line module docstring hint so Scout understands each file's purpose."""
     head = raw[:4096].decode("utf-8", errors="replace").lstrip("\ufeff")
     m = _MODULE_DOC_RE.match(head)
     if not m:
         return ""
     doc = " ".join(m.group(2).split())
-    return _trim_line(doc, 72)
+    return _trim_line(doc, 40)
 
 
-def _symbol_catalog_label(sym: Any, limit: int = 40) -> str:
-    """Compact ``name(args) -> ret`` label for the Scout catalog (no full body)."""
-    q = str(getattr(sym, "qualname", "") or "")
-    sig = " ".join(str(getattr(sym, "sig", "") or "").split())
-    sig = re.sub(r"^async\s+", "", sig)
-    sig = re.sub(r"^(?:def|func|fn|function|class|struct|interface|type)\s+", "", sig)
-    sig = re.sub(r"\(\s+", "(", sig)
-    leaf = q.split(".")[-1]
-    if sig.startswith(leaf) and len(sig) > len(leaf):
-        label = q[: -len(leaf)] + sig
-    elif sig.startswith("(") and not q.endswith(")"):
-        label = q + sig
-    else:
-        label = q
-    return _trim_line(label, limit)
+def _symbol_catalog_label(sym: Any, limit: int = 36) -> str:
+    """Compact plain symbol qualname (without verbose/truncated signatures that break matching)."""
+    q = str(getattr(sym, "qualname", "") or "").strip()
+    return _trim_line(q, limit)
 
 
 def build_scout_symbol_catalog(
@@ -899,9 +1097,9 @@ def build_scout_symbol_catalog(
     all_known_files: Sequence[str] = (),
     prompt: str = "",
     extra_keywords: Sequence[str] = (),
-    max_files: int = 10,
-    max_syms_per_file: int = 8,
-    max_chars: int = 14000,
+    max_files: int = 8,
+    max_syms_per_file: int = 6,
+    max_chars: int = 7200,
 ) -> str:
     """Build a compact semantic AST catalog giving the Scout LLM real repo visibility.
 
@@ -952,7 +1150,7 @@ def build_scout_symbol_catalog(
     lines: list[str] = []
     used = 0
 
-    def _emit_file(rel: str, sym_limit: int, row_cap: int) -> bool:
+    def _emit_file(rel: str, sym_limit: int, row_cap: int, include_doc: bool = True) -> bool:
         nonlocal used
         fpath = root / rel
         raw = _safe_read_bytes(fpath)
@@ -992,7 +1190,7 @@ def build_scout_symbol_catalog(
                 break
         if not picked:
             return True
-        doc = _module_doc_hint(raw) if rel.lower().endswith((".py", ".pyi")) else ""
+        doc = _module_doc_hint(raw) if (include_doc and rel.lower().endswith((".py", ".pyi"))) else ""
         base = f"- {rel}" + (f" | {doc}" if doc else "") + " :: "
         if len(base) > row_cap:
             row = _trim_line(base.rstrip(" :"), row_cap)
@@ -1012,10 +1210,10 @@ def build_scout_symbol_catalog(
         return True
 
     for rel in primary_files:
-        if not _emit_file(rel, max_syms_per_file, 420):
+        if not _emit_file(rel, max_syms_per_file, 220, include_doc=True):
             break
     for rel in sorted(extra_src, key=lambda p: (p.count("/"), 1 if Path(p).name.startswith("_") else 0, p)):
-        if not _emit_file(rel, 4, 190):
+        if not _emit_file(rel, 5, 130, include_doc=False):
             break
     return "\n".join(lines)
 

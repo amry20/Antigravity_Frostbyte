@@ -97,6 +97,7 @@ class ReadTracker:
         self._lock = threading.Lock()
         self._max_files = max(32, int(max_files))
         self._persist_path = persist_path
+        self._persist_mtime_ns: int = 0
         self._files: OrderedDict[str, _FileReadState] = OrderedDict()
         if persist_path is not None:
             self._load_persisted_locked()
@@ -108,6 +109,8 @@ class ReadTracker:
             import json
             if not self._persist_path.is_file():
                 return
+            st_disk = self._persist_path.stat()
+            self._persist_mtime_ns = int(getattr(st_disk, "st_mtime_ns", 0) or 0)
             data = json.loads(self._persist_path.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(data, dict):
                 return
@@ -130,14 +133,34 @@ class ReadTracker:
                 ]
                 if not ranges:
                     continue
-                st = _FileReadState(sig)
-                st.raw_ranges = _merge_ranges(ranges)
-                self._files[key] = st
+                existing = self._files.get(key)
+                if existing is not None and existing.sig == sig:
+                    existing.raw_ranges = _merge_ranges(existing.raw_ranges + ranges)
+                    self._files.move_to_end(key)
+                else:
+                    st = _FileReadState(sig)
+                    st.raw_ranges = _merge_ranges(ranges)
+                    self._files[key] = st
+            while len(self._files) > self._max_files:
+                self._files.popitem(last=False)
         except Exception:
             return
 
+    def _sync_persisted_locked(self) -> None:
+        """Reload persisted read ranges if an external process (e.g. PostToolUse hook) updated them."""
+        if self._persist_path is None:
+            return
+        try:
+            if not self._persist_path.is_file():
+                return
+            mtime_ns = int(getattr(self._persist_path.stat(), "st_mtime_ns", 0) or 0)
+            if mtime_ns != self._persist_mtime_ns:
+                self._load_persisted_locked()
+        except OSError:
+            return
+
     def _save_persisted_locked(self) -> None:
-        if self._persist_path is None or os.environ.get("PYTEST_CURRENT_TEST"):
+        if self._persist_path is None:
             return
         try:
             import json
@@ -154,6 +177,10 @@ class ReadTracker:
             tmp = self._persist_path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"v": 1, "files": items}, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, self._persist_path)
+            try:
+                self._persist_mtime_ns = int(getattr(self._persist_path.stat(), "st_mtime_ns", 0) or 0)
+            except OSError:
+                pass
         except Exception:
             return
 
@@ -194,6 +221,7 @@ class ReadTracker:
         key = _norm_key(path)
         sig = _file_sig(path)
         with self._lock:
+            self._sync_persisted_locked()
             st = self._get_or_create_locked(key, sig)
             st.raw_ranges = _merge_ranges(st.raw_ranges + [(int(start_line), int(end_line))])
             if partial_cutoff is not None:
@@ -361,6 +389,7 @@ class ReadTracker:
         key = _norm_key(path)
         cur_sig = _file_sig(path)
         with self._lock:
+            self._sync_persisted_locked()
             st = self._files.get(key)
             if st is not None and cur_sig is not None and st.sig is not None and st.sig != cur_sig:
                 # File changed externally since it was read: stale state.

@@ -5470,6 +5470,7 @@ def handle_post_invocation(
 _POST_TOOL_SKIP_REPLACE = frozenset({
     "read_file", "view_file", "edit_file", "write_file", "write_to_file",
     "replace_file_content", "multi_replace_file_content", "apply_patch",
+    "get_code_snippet",
 })
 
 
@@ -5547,6 +5548,19 @@ def handle_post_tool_use(
         if raw_text and not has_secrets:
             try:
                 store.check_and_record_quick_rerun(short_tool, raw_text, session_id=sid)
+            except Exception:
+                pass
+
+        if short_tool == "get_code_snippet" and raw_text:
+            try:
+                from .cbm_bridge import parse_cbm_snippet_output
+                from .edit_guards import default_read_tracker
+
+                cwd_hint = str(payload.get("cwd") or os.getcwd() or "").strip()
+                parsed = parse_cbm_snippet_output(raw_text, tool_input=tool_input, cwd=cwd_hint)
+                if parsed is not None:
+                    snp_path, snp_start, snp_end = parsed
+                    default_read_tracker.record_raw(snp_path, snp_start, snp_end)
             except Exception:
                 pass
 

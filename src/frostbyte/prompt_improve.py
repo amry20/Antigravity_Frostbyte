@@ -642,6 +642,13 @@ _META_RESTART_EVAL_RE = re.compile(
     r"(?i)^\s*(?:oke|ok|ya|sip|baik)?[,\s]*(?:sudah|udah|udh)\s+(?:saya|aku|gw|gue)?\s*restart\b"
     r"(?!.*\b(?:perbaiki|fix|ubah|edit|tambah|hapus|implementasi|buatkan)\b)"
 )
+_EXTERNAL_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_EXTERNAL_URL_STUDY_RE = re.compile(
+    r"(?i)\b(?:pelajari|study|baca|lihat|cek|review|analisa|analisis|bandingkan|eksplor|explore)\b"
+)
+_LOCAL_EDIT_VERB_RE = re.compile(
+    r"(?i)\b(?:implementasi|implement|pasang|install|ubah|edit|refactor|perbaiki|fix|tambahkan|buatkan)\b"
+)
 
 
 def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification]:
@@ -650,6 +657,13 @@ def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification
     if cls.action != "improve":
         return False, cls
     clean = str(prompt or "").strip()
+    if (
+        _EXTERNAL_URL_RE.search(clean)
+        and _EXTERNAL_URL_STUDY_RE.search(clean)
+        and not _LOCAL_EDIT_VERB_RE.search(clean)
+        and not _extract_paths(_EXTERNAL_URL_RE.sub(" ", clean))
+    ):
+        return False, PromptClassification("skip_pure_question", "external_url_study")
     if _OBSERVATIONAL_CRITIQUE_RE.match(clean) and not _CLAUSE_IMPERATIVE_VERB_RE.search(_normalize_light_typos(clean)):
         return False, PromptClassification("skip_pure_question", "observational_critique")
     if _META_RESTART_EVAL_RE.match(clean) and not _extract_paths(clean) and "`" not in clean:
@@ -1893,6 +1907,44 @@ def _normalize_light_typos(text: str) -> str:
     return re.sub(r"\b[A-Za-z]+\b", _repl, text)
 
 
+def _collect_recent_git_changed_files(cwd: str | Path | None, *, limit: int = 8) -> list[str]:
+    """Return recently changed files from HEAD + dirty working tree (fast, fail-open)."""
+    if not cwd:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for args in (
+        ["git", "status", "--porcelain"],
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+    ):
+        try:
+            cp = subprocess.run(
+                args,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=0.6,
+                check=False,
+            )
+            if cp.returncode != 0:
+                continue
+            for ln in cp.stdout.splitlines():
+                raw_p = ln[3:].strip() if args[1] == "status" and len(ln) > 3 else ln.strip()
+                if " -> " in raw_p:
+                    raw_p = raw_p.split(" -> ")[-1].strip()
+                norm = raw_p.strip('"').replace("\\", "/")
+                if norm and norm not in seen and not norm.startswith("."):
+                    seen.add(norm)
+                    out.append(norm)
+                    if len(out) >= limit:
+                        return out
+        except Exception:
+            continue
+    return out
+
+
 def _collect_retrieval_bundle(
     original: str,
     evidence: PromptEvidence,
@@ -1951,9 +2003,21 @@ def build_prompt_improve_slot_prompt(
                 + hits_text
             )
     rel_files = _select_relevant_files(original, evidence, limit=12)
+    recent_git_files = _collect_recent_git_changed_files(evidence.cwd, limit=8) if evidence.cwd and evidence.mode != "no_repo" else []
+    if recent_git_files:
+        ev_blocks.append("RECENT_GIT_FILES (modified in HEAD / working tree):\n" + "\n".join(f"- {f}" for f in recent_git_files))
     if rel_files:
         ev_blocks.append("RELEVANT_FILES:\n" + "\n".join(f"- {f}" for f in rel_files))
     if evidence.cwd and evidence.mode != "no_repo":
+        cbm_map = ""
+        try:
+            from .cbm_bridge import build_cbm_community_map
+
+            cbm_map = build_cbm_community_map(evidence.cwd, prompt=original, max_chars=1200)
+        except Exception:
+            cbm_map = ""
+        if cbm_map:
+            ev_blocks.append(f"GRAPH_HUB_MAP (codebase-memory hub modules & top symbols):\n{cbm_map}")
         from .tactical_briefing import build_scout_symbol_catalog
 
         sym_cat = build_scout_symbol_catalog(
@@ -1962,9 +2026,10 @@ def build_prompt_improve_slot_prompt(
             all_known_files=evidence.known_files,
             prompt=original,
             extra_keywords=sorted(_extract_goal_keywords(original)),
+            max_chars=7200,
         )
         if sym_cat:
-            ev_blocks.append(f"SYMBOL_CATALOG (real AST symbols across src/ with signatures — pick exact paths/names):\n{sym_cat}")
+            ev_blocks.append(f"SYMBOL_CATALOG (real AST symbols across src/ — pick exact paths/names):\n{sym_cat}")
     if evidence.git_log:
         ev_blocks.append(f"GIT_LOG:\n{evidence.git_log[:400]}")
     if evidence.repo_map:
@@ -2068,8 +2133,21 @@ def build_briefing_planner_prompt(
         if hits_text:
             ev_blocks.append(f"SEARCH_HITS (local real matches):\n{hits_text}")
     rel_files = _select_relevant_files(original, evidence, limit=10)
+    recent_git_files = _collect_recent_git_changed_files(evidence.cwd, limit=8) if evidence.cwd and evidence.mode != "no_repo" else []
+    if recent_git_files:
+        ev_blocks.append("RECENT_GIT_FILES (modified in HEAD / working tree):\n" + "\n".join(f"- {f}" for f in recent_git_files))
     if rel_files:
         ev_blocks.append("RELEVANT_FILES:\n" + "\n".join(f"- {f}" for f in rel_files))
+    cbm_map = ""
+    if evidence.cwd and evidence.mode != "no_repo":
+        try:
+            from .cbm_bridge import build_cbm_community_map
+
+            cbm_map = build_cbm_community_map(evidence.cwd, prompt=original, max_chars=1100)
+        except Exception:
+            cbm_map = ""
+        if cbm_map:
+            ev_blocks.append(f"GRAPH_HUB_MAP (codebase-memory hub modules & top symbols):\n{cbm_map}")
     if evidence.cwd and evidence.mode != "no_repo" and len(search_hits or []) < 4:
         from .tactical_briefing import build_scout_symbol_catalog
 
@@ -2079,7 +2157,7 @@ def build_briefing_planner_prompt(
             all_known_files=evidence.known_files,
             prompt=original,
             extra_keywords=sorted(_extract_goal_keywords(original)),
-            max_chars=6000,
+            max_chars=2200 if cbm_map else 3200,
         )
         if sym_cat:
             ev_blocks.append(f"SYMBOL_CATALOG:\n{sym_cat}")
