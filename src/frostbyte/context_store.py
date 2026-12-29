@@ -1314,7 +1314,10 @@ class ContextStore:
             used = 0
             for ln in lines[:40]:
                 lb = len((ln + "\n").encode("utf-8", errors="replace"))
-                if used + lb > eff_budget and acc:
+                if used + lb > eff_budget:
+                    if not acc:
+                        prefix = ln.encode("utf-8", errors="replace")[:eff_budget - 3]
+                        acc.append(prefix.decode("utf-8", errors="ignore") + "…")
                     break
                 acc.append(ln)
                 used += lb
@@ -1323,7 +1326,7 @@ class ContextStore:
         body = "\n---\n".join(chunk_blocks).strip()
         err_line = ""
         for ln in raw_text.splitlines():
-            if re.search(r"(?i)\b(?:traceback|error:|failed|exception|assertionerror|fatal:)\b", ln):
+            if re.search(r"(?i)\b(?:traceback\b|error:|failed\b|exception\b|assertionerror\b|fatal:)", ln):
                 cand = ln.strip()[:220]
                 if cand and cand not in body:
                     err_line = cand

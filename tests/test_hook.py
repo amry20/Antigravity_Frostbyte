@@ -745,7 +745,8 @@ class TestHookContract(unittest.TestCase):
 
     def test_shell_read_bypass_blocks_unbounded_dump_and_allows_bounded_or_piped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+            tmp_path = Path(tmp) / "project with spaces"
+            tmp_path.mkdir()
             cfg = Config(data_dir=tmp_path / "data", guard_reads=True, guard_read_max_lines=50, guard_read_max_bytes=2000)
             big_py = tmp_path / "big_mod.py"
             big_py.write_text("\n".join(f"def f_{i}(): return {i}" for i in range(90)), encoding="utf-8")

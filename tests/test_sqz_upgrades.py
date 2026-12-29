@@ -99,6 +99,17 @@ def test_json_bookkeeping_compactor_strips_noise_and_keeps_errors() -> None:
     assert res.condensed is True
 
 
+def test_bm25_no_hit_bounds_first_line_and_keeps_diagnostic(tmp_path: Path) -> None:
+    store = ContextStore(tmp_path / "context.db")
+    for filler, signal in (("界" * 4000, "ERROR: decoder at packet.py:42"),
+                           ("build progress\n" * 700, "FATAL: decoder at packet.py:42")):
+        raw = filler + "\n" + signal
+        result = store.replace_output_with_bm25_chunks(raw, return_budget=320)
+        assert result is not None
+        assert signal in result["text"] and "�" not in result["text"]
+        assert result["out_bytes"] < 650
+
+
 def test_net_win_gate_blocks_tiny_savings() -> None:
     assert meets_net_win_gate(500, 490) is False
     assert meets_net_win_gate(500, 436) is True

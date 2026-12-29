@@ -351,7 +351,7 @@ def _condense_pytest_output(lines: list[str]) -> list[str] | None:
             continue
         if in_framework_frame:
             # Stay skipping framework frame body until next file/header/assertion line
-            if re.match(r"^\S+:\d+:", s) or s.startswith(("File ", "> ", "E ")):
+            if re.match(r"^(?:\S+|.+?\.pyw?):\d+:", s, re.IGNORECASE) or s.startswith(("File ", "> ", "E ")):
                 _flush_fw()
                 in_framework_frame = False
                 out.append(ln)

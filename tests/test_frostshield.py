@@ -604,7 +604,7 @@ class TestFrostShield(unittest.TestCase):
             pre_contents = [
                 {
                     "role": "user",
-                    "parts": [{"text": "Jangan sentuh gemini-web2api/. Perbaiki timeout sandbox tanpa commit."}],
+                    "parts": [{"text": "[FrostByte Mini-Team | fb_sid=epoch-bridge-test]\nJangan sentuh gemini-web2api/. Perbaiki timeout sandbox tanpa commit."}],
                 },
                 {
                     "role": "model",
@@ -661,7 +661,7 @@ class TestFrostShield(unittest.TestCase):
             turn1_contents = [
                 summary_msg0,
                 {"role": "model", "parts": [{"text": "Ready."}]},
-                {"role": "user", "parts": [{"text": "Lanjutkan audit"}]},
+                {"role": "user", "parts": [{"text": "[FrostByte Mini-Team | fb_sid=epoch-bridge-test]\nLanjutkan audit"}]},
             ]
             t1_raw = json.dumps(
                 {
@@ -669,6 +669,17 @@ class TestFrostShield(unittest.TestCase):
                     "request": {"systemInstruction": sys_inst, "contents": turn1_contents},
                 }
             )
+            # A new anonymous session in the same workspace must NOT inherit the checkpoint.
+            anonymous = MitmPipeline(mitm_dir=mitm_dir)
+            anonymous.auto_compact = False
+            anonymous.frostshield_enabled = True
+            anon_raw = t1_raw.replace("[FrostByte Mini-Team | fb_sid=epoch-bridge-test]", "")
+            anon_res = asyncio.run(anonymous.process_request(
+                host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent", raw_text=anon_raw,
+            ))
+            anon_msg0 = json.loads(anon_res.rewritten_text or anon_raw)["request"]["contents"][0]["parts"][0]["text"]
+            self.assertNotIn("[FROSTBYTE_EPOCH_MEMORY", anon_msg0)
+            self.assertNotIn("Windows Job Object", anon_msg0)
             t1_res = asyncio.run(
                 pipe.process_request(
                     host="daily-cloudcode-pa.googleapis.com",

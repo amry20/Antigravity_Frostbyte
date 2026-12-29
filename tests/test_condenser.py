@@ -10,6 +10,19 @@ from frostbyte.condenser import condense, strip_ansi
 
 
 class TestCondenser(unittest.TestCase):
+    def test_pytest_repo_frame_with_spaces_after_framework(self) -> None:
+        for path in ("src/my file.py", "src/myfile.py", r"D:\My Project\case.py"):
+            with self.subTest(path=path):
+                location = f"{path}:42: in actual"
+                raw = "\n".join(["===== FAILURES =====", "env/site-packages/_pytest/runner.py:11: in run",
+                                 *(f"    runner({i})" for i in range(150)), location, "    broken_call()",
+                                 "E   ValueError: bad input", "FAILED tests/test_example.py::test_case"])
+                result = condense(raw, max_bytes=1500)
+                self.assertIn(location + "\n    broken_call()", result.text)
+                self.assertIn("ValueError: bad input", result.text)
+                self.assertNotIn("runner(149)", result.text)
+                self.assertLessEqual(result.out_bytes, 1500)
+
     def test_empty_and_small_passthrough(self) -> None:
         empty = condense("")
         self.assertEqual(empty.text, "")

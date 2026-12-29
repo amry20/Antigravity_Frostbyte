@@ -2389,7 +2389,10 @@ def _check_single_shell_read_bypass(cfg: Config, stmt: str, cwd: str = "") -> di
     if not stripped or _has_unquoted_shell_meta(stripped):
         return None
     try:
-        raw_tokens = shlex.split(stripped, posix=False)
+        # shlex(non-POSIX) only groups quotes at the start of a token.
+        # Separate PowerShell's named path prefix from its quoted argument.
+        normalized = re.sub(r'''(?i)(?<!\S)(-literalpath|-path):(?=["'])''', r"\1 ", stripped)
+        raw_tokens = shlex.split(normalized, posix=False)
     except ValueError:
         return None
     if len(raw_tokens) < 2:
