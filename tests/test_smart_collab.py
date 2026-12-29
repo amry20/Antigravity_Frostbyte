@@ -1320,7 +1320,8 @@ class TestSmartCollab(unittest.TestCase):
             fake_http = SimpleNamespace(
                 Response=SimpleNamespace(make=lambda s, b, h: SimpleNamespace(status_code=s, raw_content=b, headers=h, text=b.decode("utf-8")))
             )
-            with patch.dict(sys.modules, {"mitmproxy": SimpleNamespace(http=fake_http), "mitmproxy.http": fake_http}):
+            fake_ctx = SimpleNamespace(log=SimpleNamespace(info=lambda *a, **k: None, warn=lambda *a, **k: None))
+            with patch.dict(sys.modules, {"mitmproxy": SimpleNamespace(ctx=fake_ctx, http=fake_http), "mitmproxy.http": fake_http}):
                 import importlib
                 addon_mod = importlib.import_module("frostbyte_mitm_addon")
                 addon = addon_mod.FrostByteMitmAddon.__new__(addon_mod.FrostByteMitmAddon)
@@ -5544,7 +5545,7 @@ class TestSmartCollab(unittest.TestCase):
                         }
                     )
                     injected = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-                    self.assertIn("[FrostByte Mini-Team", injected)
+                    self.assertIn("[FrostByte | fb_sid=", injected)
                     self.assertIn("advisory-only", injected)
                     self.assertNotIn("**Penengah (gemini-3.5-flash-lite):**", injected)
                     self.assertNotIn("test_dummy_0.py", injected)

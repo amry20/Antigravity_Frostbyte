@@ -374,3 +374,68 @@ def test_hook_drops_noop_smart_collab_advisory(tmp_path: Path, monkeypatch) -> N
     )
     assert "No intervention needed" not in injected
     assert "FrostByte Smart Collab Advisory" not in injected
+
+
+def test_gate1_preserves_shifted_raw_ranges_after_line_inserting_multifile_edit(tmp_path: Path) -> None:
+    from frostbyte.edit_guards import ReadTracker
+
+    f1 = tmp_path / "alpha.py"
+    f2 = tmp_path / "beta.py"
+    f1.write_text("\n".join(f"X_{i} = {i}" for i in range(1, 21)) + "\n", encoding="utf-8")
+    f2.write_text("B = 1\n", encoding="utf-8")
+
+    tracker = ReadTracker()
+    tracker.record_raw(f1, 1, 4)
+    tracker.record_raw(f1, 16, 20)
+    tracker.record_raw(f2, 1, 1)
+
+    r1 = apply_edits(
+        [
+            {"path": str(f1), "target": "X_2 = 2", "replacement": "X_2 = 2\nX_2A = 21\nX_2B = 22"},
+            {"path": str(f2), "target": "B = 1", "replacement": "B = 2"},
+        ],
+        require_raw_read=True,
+        read_tracker=tracker,
+    )
+    assert r1.get("error") is None and r1.get("applied") == 2
+
+    r2 = apply_edits(
+        [{"path": str(f1), "target": "X_18 = 18", "replacement": "X_18 = 180"}],
+        require_raw_read=True,
+        read_tracker=tracker,
+    )
+    assert r2.get("error") is None and r2.get("applied") == 1
+
+    r3 = apply_edits(
+        [{"path": str(f1), "target": "X_10 = 10", "replacement": "X_10 = 100"}],
+        require_raw_read=True,
+        read_tracker=tracker,
+    )
+    assert r3.get("applied") == 0
+    assert "Read-before-edit gate" in str(r3.get("error") or "")
+
+
+def test_mitm_watchdog_respects_bg_verifier_disabled_in_verifier_mode(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from unittest.mock import patch
+    from frostbyte import collab_blackboard, smart_router
+    from frostbyte.generation_shaper import SHAPING_CONFIG_FILENAME
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+    (mitm_dir / SHAPING_CONFIG_FILENAME).write_text(
+        json.dumps({"config_schema_version": 2, "bg_verifier_enabled": False}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "verifier")
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(tmp_path / "collab"))
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+
+    with patch.object(smart_router, "auto_route_policy", return_value=(True, "smart")), \
+         patch.object(collab_blackboard, "record_telemetry_signal", return_value={"can_consult": True, "stuck_reason": "tool_error_streak"}), \
+         patch.object(smart_router, "trigger_collab_job_thread") as m_thr:
+        pipe._maybe_trigger_collab_watchdog(
+            {"session_id": "s-nobg", "turn_kind": "tool_error", "output_tokens": 500, "thoughts_tokens": 100}
+        )
+        m_thr.assert_not_called()

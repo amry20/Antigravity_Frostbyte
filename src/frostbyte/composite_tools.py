@@ -1460,7 +1460,7 @@ def apply_edits(
 
     if not dry_run and not rolled_back:
         for path in written_paths:
-            new_line_count = new_text.count("\n") + 1
+            new_line_count = staged[path].count("\n") + 1
             old_line_count = originals[path].decode("utf-8", errors="replace").count("\n") + 1 if path not in created_files else 0
             tracker.record_edited_ranges(
                 path,

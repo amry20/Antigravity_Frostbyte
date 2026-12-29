@@ -198,7 +198,16 @@ class ReadTracker:
                 kept = list(st.raw_ranges)
             elif clean_ranges:
                 min_edit = min(s for s, _ in clean_ranges)
-                kept = [(s, min(e, min_edit - 1)) for s, e in st.raw_ranges if s < min_edit]
+                max_old_end = max(e for _, e in clean_ranges) - line_delta
+                kept = []
+                for s, e in st.raw_ranges:
+                    if s < min_edit:
+                        kept.append((s, min(e, min_edit - 1)))
+                    if e > max_old_end:
+                        tail_s = max(s, max_old_end + 1) + line_delta
+                        tail_e = e + line_delta
+                        if tail_s >= 1 and tail_e >= tail_s:
+                            kept.append((tail_s, tail_e))
             else:
                 kept = []
             st.raw_ranges = _merge_ranges(kept + clean_ranges)

@@ -1475,6 +1475,7 @@ class MitmPipeline:
             8, int(cfg.get("frostshield_archive_tool_args_keep_tail_msgs", 32))
         )
         self.frostshield_auto_slice_read = bool(cfg.get("frostshield_auto_slice_read", True))
+        self.bg_verifier_enabled = bool(cfg.get("bg_verifier_enabled", True))
         self.post_compact_continuity_enabled = bool(cfg.get("post_compact_continuity_enabled", True))
         self.post_compact_bundle_max_chars = max(
             0, int(cfg.get("post_compact_bundle_max_chars", 10_000))
@@ -2151,6 +2152,12 @@ class MitmPipeline:
             )
             _enabled, policy = smart_router.auto_route_policy()
             if not _enabled or policy not in ("smart", "aggressive"):
+                return
+            self._refresh_shaping_config()
+            if (
+                not getattr(self, "bg_verifier_enabled", True)
+                and collab_blackboard.architecture_mode() != "collaboration"
+            ):
                 return
 
             board = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)

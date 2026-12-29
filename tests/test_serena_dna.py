@@ -562,15 +562,27 @@ def test_read_tracker_line_shift_and_verify_rollback_keep_unseen_lines_blocked(t
     )
     assert r_ins["applied"] == 1 and not r_ins.get("error")
 
-    # Previously unseen line v5 (now shifted down) AND shifted line v9 must stay blocked
-    for target in ("v5 = 5", "v9 = 9"):
+    # Previously unseen line v5 AND a stale pre-shift line-range edit (L9 now points to unseen v6) must stay blocked
+    for bad_edit in (
+        {"path": "shifted.py", "target": "v5 = 5", "replacement": "v5 = 50"},
+        {"path": "shifted.py", "start_line": 9, "end_line": 9, "replacement": "v6 = 60"},
+    ):
         r_blk = apply_edits(
-            [{"path": "shifted.py", "target": target, "replacement": target + "0"}],
+            [bad_edit],
             root=tmp_path,
             require_raw_read=True,
             read_tracker=rt,
         )
         assert r_blk["applied"] == 0 and "Read-before-edit gate" in str(r_blk.get("error"))
+
+    # Previously read line v9 (shifted from L9 -> L12) succeeds via exact target without a redundant re-read turn
+    r_ok = apply_edits(
+        [{"path": "shifted.py", "target": "v9 = 9", "replacement": "v9 = 90"}],
+        root=tmp_path,
+        require_raw_read=True,
+        read_tracker=rt,
+    )
+    assert r_ok["applied"] == 1 and not r_ok.get("error")
 
     # Failed verify with rollback must NOT promote unseen lines
     r_rb = apply_edits(
