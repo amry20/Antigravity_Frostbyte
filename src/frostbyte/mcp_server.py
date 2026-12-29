@@ -411,7 +411,8 @@ _TOOLS = [
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
-                "query": {"type": "string", "description": "Optional filter keyword for files/symbols"},
+                "query": {"type": "string", "description": "Optional file/symbol filter or task query"},
+                "pack": {"type": "boolean", "default": False, "description": "Ranked task context, key source, references and tests under one budget; requires query"},
                 "limit": {"type": "integer", "default": 40, "description": "Max files to display before omitting (1-120)"},
                 "max_bytes": {"type": "integer", "default": 4096},
             },
@@ -1183,7 +1184,10 @@ def handle_mcp_request(
                 )
                 text = cap_utf8_bytes(text, max_bytes=req_max_bytes)
                 diag_out_b = len(text.encode("utf-8", errors="replace"))
-                default_read_tracker.record_search_output(text, base_root=Path(diag_cwd))
+                if "verified_slices" in diag_telemetry:
+                    default_read_tracker.record_verified_slices(diag_telemetry["verified_slices"], rendered=text, base_root=Path(diag_cwd))
+                else:
+                    default_read_tracker.record_search_output(text, base_root=Path(diag_cwd))
                 diag_rc = int(diag_telemetry.get("exit_code", 1))
                 _record_mcp_savings(
                     cfg,
@@ -1292,7 +1296,9 @@ def handle_mcp_request(
             elif name == "fb_map":
                 root_p = Path(str(args.get("root") or ".")).resolve()
                 map_p = default_map_path(cfg.data_dir / "repo_maps", root_p)
-                req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)
+                is_pack = bool(args.get("pack", False))
+                map_telemetry: dict[str, Any] = {}
+                req_max_bytes = _opt_int(args, "max_bytes", 8192 if is_pack else 4096, minimum=512, maximum=24576)
                 map_rc, map_out, map_raw_b, map_out_b, cache_status = build_repo_map(
                     root_p,
                     map_path=map_p,
@@ -1301,7 +1307,12 @@ def handle_mcp_request(
                     limit=_opt_int(args, "limit", 40, minimum=1, maximum=120),
                     max_bytes=req_max_bytes,
                     hint_style="mcp",
+                    pack=is_pack,
+                    telemetry=map_telemetry,
                 )
+                map_out = cap_utf8_bytes(map_out, max_bytes=req_max_bytes)
+                if is_pack and map_rc == 0:
+                    default_read_tracker.record_verified_slices(map_telemetry.get("verified_slices", []), rendered=map_out, base_root=root_p)
                 if map_rc == 0:
                     _record_mcp_savings(
                         cfg,
@@ -1313,6 +1324,8 @@ def handle_mcp_request(
                         cached=(cache_status == "hit"),
                     )
                 result = _tool_text(map_out, max_bytes=req_max_bytes)
+                if map_rc != 0:
+                    result["isError"] = True
             elif name in {"byom_status", "byom_stats", "byom_routes", "byom_models"}:
                 from .byom.chatgpt_auth import ChatGPTAuthManager
                 from .byom.config import load_byom_config

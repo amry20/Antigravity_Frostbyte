@@ -108,7 +108,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("path", nargs="?", default=".", help="Workspace root directory (default: .)")
     p_map.add_argument("--check", action="store_true", help="Check for drift against saved snapshot without rewriting")
     p_map.add_argument("--refresh", action="store_true", help="Force full re-index of all files")
-    p_map.add_argument("--query", help="Filter map entries by path or symbol substring")
+    p_map.add_argument("--query", help="Filter map entries or describe a task")
+    p_map.add_argument("--pack", action="store_true", help="Emit one-call task context (requires --query)")
     p_map.add_argument("--limit", type=int, default=40, help="Max files shown (default: 40)")
     p_map.add_argument("--max-bytes", type=int, help="Override max output bytes")
     p_map.add_argument("--map-file", help="Custom path for map snapshot JSON")
@@ -1041,7 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
             if output and not output.endswith("\n"):
                 sys.stdout.write("\n")
             return exit_code
-        eff_max = args.max_bytes if args.max_bytes and args.max_bytes > 0 else max(cfg.max_bytes, 3072)
+        eff_max = args.max_bytes if args.max_bytes and args.max_bytes > 0 else (8192 if args.pack else max(cfg.max_bytes, 3072))
         exit_code, output, raw_b, out_b, cache_status = build_repo_map(
             root,
             map_path=snap_path,
@@ -1051,6 +1052,7 @@ def main(argv: list[str] | None = None) -> int:
             max_bytes=eff_max,
             refresh=args.refresh,
             no_save=args.no_save,
+            pack=args.pack,
         )
         if exit_code == 0 and raw_b > out_b:
             SavingsLedger(cfg.ledger_path).record(

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
+import posixpath
 import re
 import subprocess
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -118,37 +120,51 @@ def _resolve_error_path(
     if not cleaned:
         return None
     p = Path(cleaned)
-    if p.is_absolute():
-        try:
-            resolved = p.resolve()
-            return resolved if resolved.is_file() else None
-        except OSError:
-            return None
     for root_cand in (base_dir, *(extra_base_dirs or ())):
         try:
             cand = (root_cand / p).resolve()
-            if cand.is_file():
+            if cand.is_relative_to(base_dir.resolve()) and cand.is_file():
                 return cand
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             continue
     return None
 
 
-def _extract_error_locations_with_indices(
+_TRACEBACK_HEADER = "Traceback (most recent call last):"
+_PYTEST_FRAME_RE = re.compile(r"^\s*(.+?\.pyw?):(\d+):\s*(.*)$", re.IGNORECASE)
+_PYTEST_DIVIDER_RE = re.compile(r"^\s*(?:_\s+){3,}_\s*$", re.MULTILINE)
+
+
+def _is_python_traceback_output(raw_text: str) -> bool:
+    return _TRACEBACK_HEADER in raw_text or (
+        bool(_PYTEST_DIVIDER_RE.search(raw_text)) and sum(
+            bool(_LOC_PATTERNS[2].match(line) or _PYTEST_FRAME_RE.match(line))
+            for line in raw_text.splitlines()
+        ) > 1
+    )
+
+
+def _extract_error_locations_detailed(
     raw_text: str,
     *,
     base_dir: Path,
     max_locations: int = 6,
-) -> tuple[list[tuple[Path, int, str]], set[int]]:
-    """Extract unique repo-local (file, line, detail) tuples and the raw line indices they came from."""
-    found: list[tuple[Path, int, str]] = []
-    seen: set[tuple[str, int]] = set()
+) -> tuple[list[tuple[Path, int, str]], set[int], int, str]:
+    """Select local source locations, preferring the final traceback's inner frames."""
+    found: dict[tuple[str, int], tuple[Path, int, str]] = {}
+    frames: dict[tuple[str, int], int] = {}
+    final_frames: dict[tuple[str, int], int] = {}
+    is_trace = _is_python_traceback_output(raw_text)
     matched_line_indices: set[int] = set()
     lines = raw_text.splitlines()
     has_go_fail = ("--- FAIL:" in raw_text) or ("\nFAIL\t" in raw_text) or raw_text.startswith("FAIL\t")
 
+    last_trace = max((i for i, line in enumerate(lines) if line.strip() == _TRACEBACK_HEADER), default=-1)
     for idx, ln in enumerate(lines):
+        is_pytest_frame = is_trace and last_trace < 0 and bool(_PYTEST_FRAME_RE.match(ln))
         for pat_idx, pat in enumerate(_LOC_PATTERNS):
+            if pat_idx == len(_LOC_PATTERNS) - 1 and is_pytest_frame:
+                pat = _PYTEST_FRAME_RE
             m = pat.search(ln) if pat_idx in _SEARCH_LOC_PATTERNS else pat.match(ln)
             if not m:
                 continue
@@ -192,14 +208,35 @@ def _extract_error_locations_with_indices(
             if resolved is None:
                 break
             matched_line_indices.add(idx)
-            key = (str(resolved).lower(), lineno)
-            if key not in seen:
-                seen.add(key)
-                found.append((resolved, lineno, detail[:140]))
-                if len(found) >= max_locations:
-                    return found, matched_line_indices
+            key = (os.path.normcase(str(resolved)), lineno)
+            item = (resolved, lineno, detail[:140])
+            found.setdefault(key, item)
+            if is_trace and (pat_idx == 2 or is_pytest_frame):
+                frames[key] = idx
+                if last_trace >= 0 and idx > last_trace:
+                    final_frames[key] = idx
+                found[key] = item
             break
-    return found, matched_line_indices
+    if frames:
+        primary_frames = final_frames or frames
+        ordered = sorted(primary_frames, key=primary_frames.__getitem__, reverse=True)
+        ordered.extend(key for key in found if key not in primary_frames)
+        label = "innermost-first" if len(primary_frames) > 1 else "top-down"
+    else:
+        ordered, label = list(found), "top-down"
+    return [found[key] for key in ordered[:max_locations]], matched_line_indices, len(found), label
+
+
+def _extract_error_locations_with_indices(
+    raw_text: str,
+    *,
+    base_dir: Path,
+    max_locations: int = 6,
+) -> tuple[list[tuple[Path, int, str]], set[int]]:
+    found, indices, _, _ = _extract_error_locations_detailed(
+        raw_text, base_dir=base_dir, max_locations=max_locations,
+    )
+    return found, indices
 
 
 def _extract_error_locations(
@@ -397,6 +434,15 @@ def _render_error_slice(
     return "\n".join(rendered)
 
 
+def _enclosing_callable_symbol(symbols: tuple[SymbolEntry, ...], lineno: int) -> SymbolEntry | None:
+    kinds = {"def", "async_def", "method", "function", "fn", "func"}
+    return min(
+        (s for s in symbols if s.kind in kinds and s.start_line <= lineno <= s.end_line),
+        key=lambda s: s.end_line - s.start_line,
+        default=None,
+    )
+
+
 def _render_merged_error_slices(
     locs: list[tuple[Path, int, str]],
     *,
@@ -405,6 +451,9 @@ def _render_merged_error_slices(
     max_bytes: int,
     used_bytes: int,
     index_dir: Path | None = None,
+    expand_primary_symbol: bool = True,
+    max_primary_symbol_lines: int = 80,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[list[str], int, bool]:
     """Merge overlapping error windows per file and render compact numbered slices."""
     by_file: dict[Path, list[tuple[int, str]]] = {}
@@ -418,11 +467,18 @@ def _render_merged_error_slices(
     blocks: list[str] = []
     used = used_bytes
     capped = False
+    primary = (locs[0][0], locs[0][1]) if locs else None
 
     for fpath in file_order:
         entries = sorted(by_file[fpath], key=lambda item: item[0])
         try:
-            file_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            before = fpath.stat()
+            raw = fpath.read_bytes()
+            after = fpath.stat()
+            sig = (before.st_mtime_ns, before.st_size)
+            if sig != (after.st_mtime_ns, after.st_size):
+                continue
+            file_lines = raw.decode("utf-8-sig", errors="replace").splitlines()
         except OSError as exc:
             block = f"### {fpath.name}:{entries[0][0]}\n[error reading file: {exc}]"
             b_len = len(block.encode("utf-8", errors="replace"))
@@ -451,6 +507,7 @@ def _render_merged_error_slices(
         except ValueError:
             rel = str(fpath)
 
+        entries = [(line, detail) for line, detail in entries if line <= total]
         # Merge windows whose ranges overlap or touch
         groups: list[tuple[int, int, list[tuple[int, str]]]] = []
         for lineno, detail in entries:
@@ -462,8 +519,11 @@ def _render_merged_error_slices(
             else:
                 groups.append((s, e, [(lineno, detail)]))
 
+        if primary and fpath == primary[0]:
+            groups.sort(key=lambda group: not group[0] <= primary[1] <= group[1])
         for start, end, grp_items in groups:
             hit_lines = {ln for ln, _ in grp_items}
+            full_body = False
             if len(grp_items) == 1:
                 ln0, det0 = grp_items[0]
                 sym_lbl = _enclosing_symbol_label(fpath, ln0, index_dir=index_dir)
@@ -486,13 +546,35 @@ def _render_merged_error_slices(
                     if det:
                         rendered.append(f"    ^ L{ln}: {det}")
             block = "\n".join(rendered)
+            if expand_primary_symbol and primary and primary[0] == fpath and primary[1] in hit_lines:
+                try:
+                    symbol = _enclosing_callable_symbol(build_index_from_bytes(str(fpath), raw).symbols, primary[1])
+                except (ValueError, RecursionError):
+                    symbol = None
+                if symbol and 0 < symbol.end_line - symbol.start_line + 1 <= max_primary_symbol_lines:
+                    lo, hi = min(start, symbol.start_line), max(end, symbol.end_line)
+                    if 1 <= lo <= hi <= total:
+                        expanded = "\n".join([
+                            f"### {rel}:{lo}-{hi} (error at L{primary[1]} in {symbol.qualname}, full symbol body of {total})",
+                            *(f"{'>>>' if i in hit_lines else '   '} {i}: {file_lines[i - 1]}" for i in range(lo, hi + 1)),
+                            *(row for row in rendered[1:] if row.startswith("    ^")),
+                        ])
+                        size = len(expanded.encode("utf-8"))
+                        if used + size + 64 <= max_bytes and size <= min(3600, max(1600, max_bytes // 2)):
+                            block, start, end, full_body = expanded, lo, hi, True
             b_len = len(block.encode("utf-8", errors="replace"))
             if used + b_len + 64 > max_bytes:
                 blocks.append("[... additional error slices omitted at byte cap]")
                 capped = True
                 break
             blocks.append(block)
-            used += b_len
+            used += b_len + 1
+            if stats is not None:
+                stats["rendered_locs"] = stats.get("rendered_locs", 0) + len(grp_items)
+                if full_body:
+                    stats["primary_full_body"] = True
+                if b"\x00" not in raw and "\ufffd" not in block:
+                    stats.setdefault("verified_slices", []).append((fpath, start, end, sig, block))
         if capped:
             break
 
@@ -605,6 +687,8 @@ def format_diagnose_output(
 
     Returns ``(formatted_text, passed)``.
     """
+    if telemetry is not None:
+        telemetry["verified_slices"] = []
     raw_cmd = str(command or "").strip()
     ctx = max(1, min(20, int(context_lines)))
     cleaned = _normalize_box_drawing_ascii(strip_clixml(strip_ansi(combined or ""))).strip()
@@ -688,7 +772,7 @@ def format_diagnose_output(
     # Condense diagnostics into ~45% of budget, reserve remainder for auto-sliced source code
     diag_budget = max(1200, int(max_bytes * 0.45))
     cond = condense(cleaned, max_bytes=diag_budget)
-    locs, matched_src_lines = _extract_error_locations_with_indices(
+    locs, matched_src_lines, total_locs, order = _extract_error_locations_detailed(
         cleaned,
         base_dir=base_dir,
         max_locations=6,
@@ -703,7 +787,9 @@ def format_diagnose_output(
     parts = [header]
     if idx is not None and cond.condensed:
         parts.append(archive_recovery_hint(idx, cleaned, preview=cond.text))
-    parts.append("\n## Diagnostics\n" + cond.text)
+    diag_text = cap_utf8_bytes(cond.text, max_bytes=diag_budget) if locs or proj_contexts else cond.text
+    parts.append("\n## Diagnostics\n" + diag_text)
+    slice_stats: dict[str, Any] = {}
     if locs or proj_contexts:
         if locs and proj_contexts:
             parts.append(
@@ -714,7 +800,7 @@ def format_diagnose_output(
             parts.append(f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines)")
         else:
             parts.append(f"\n## Auto-Sliced Error Context ({len(proj_contexts)} project-level file(s))")
-        used = len("\n".join(parts).encode("utf-8", errors="replace"))
+        used = len("\n".join(parts).encode("utf-8", errors="replace")) + (120 if locs else 0)
         slice_blocks, used, capped = _render_merged_error_slices(
             locs,
             context_lines=ctx,
@@ -722,7 +808,12 @@ def format_diagnose_output(
             max_bytes=max_bytes,
             used_bytes=used,
             index_dir=index_dir,
+            stats=slice_stats,
         )
+        if locs:
+            shown = slice_stats.get("rendered_locs", 0)
+            full_body = "yes" if slice_stats.get("primary_full_body") else "no"
+            parts.append(f"[trace-ledger: shown {shown}/{total_locs} location(s), order={order}, full_body={full_body}, omitted={total_locs - shown}]")
         parts.extend(slice_blocks)
         if not capped:
             for proj_path, proj_details in proj_contexts:
@@ -742,6 +833,7 @@ def format_diagnose_output(
 
     rendered = cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes)
     if telemetry is not None:
+        telemetry["verified_slices"] = [s for s in slice_stats.get("verified_slices", []) if f"\n{s[4]}\n" in f"\n{rendered}\n"]
         telemetry["raw_bytes"] = raw_bytes
         telemetry["out_bytes"] = len(rendered.encode("utf-8", errors="replace"))
         telemetry["exit_code"] = rc if rc != 0 else 1
@@ -763,6 +855,8 @@ def diagnose_command(
     telemetry: dict[str, Any] | None = None,
 ) -> str:
     """Run a build/test command, condense errors, and auto-bundle code slices around failing lines."""
+    if telemetry is not None:
+        telemetry["verified_slices"] = []
     raw_cmd = str(command or "").strip()
     if not raw_cmd:
         return "[frostbyte diagnose: empty command]"
@@ -2805,7 +2899,292 @@ def _find_related_tests(
     return candidates
 
 
-_REF_LINE_RE = re.compile(r"^\[(def|ref)\]\s+([^\s:|]+):(\d+)\|(.*)$")
+_PY_IMPORT_EXTS = {".py", ".pyi", ".pyw"}
+_JS_IMPORT_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+_JS_IMPORT_RE = re.compile(r'''(?m)^\s*(?:import\s+(?:(?:[^;\n]+?)\s+from\s+)?|export\s+[^;\n]+?\s+from\s+|(?:const|let|var)\s+[^;\n]+?\s*=\s*require\(\s*)["'](\.[^"'\r\n]+)["']''')
+
+
+def _python_imports(text: str) -> list[ast.Import | ast.ImportFrom]:
+    try:
+        return [node for node in ast.walk(ast.parse(text)) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    except (SyntaxError, ValueError, RecursionError):
+        imports = []
+        for line in text.splitlines():
+            if line.lstrip().startswith(("from ", "import ")):
+                try:
+                    imports.extend(node for node in ast.parse(line.strip()).body if isinstance(node, (ast.Import, ast.ImportFrom)))
+                except (SyntaxError, ValueError, RecursionError):
+                    continue
+        return imports
+
+
+_LINE_FROM = re.compile(r"^from(?:[ \t]+|(?=\.))([.\w]+)[ \t]*\bimport(?:[ \t]+|(?=\())(.*)")
+_LINE_IMP = re.compile(r"^import[ \t]+(.*)")
+_PY_IMPORT_NAME = re.compile(r"\s*([\w.]+)(?:\s+as\s+\w+)?\s*\Z")
+_PY_QUOTE_OR_COMMENT = re.compile(r"[\"'#]")
+
+
+def _closing_python_quote(line: str, quote: str, start: int) -> int:
+    while (pos := line.find(quote, start)) >= 0:
+        prev = pos
+        while prev and line[prev - 1] == "\\":
+            prev -= 1
+        if (pos - prev) % 2 == 0:
+            return pos
+        start = pos + 1
+    return -1
+
+
+def _extract_python_import_targets(text: str, pkg: list[str], modules: dict[str, set[str]]) -> set[str]:
+    """Scan static Python imports; not a model of runtime import resolution."""
+    if "import" not in text:
+        return set()
+    targets: set[str] = set()
+    quote_state = ""
+    pending: list[str] = []
+    paren = False
+    for line in text.splitlines():
+        if quote_state:
+            close = _closing_python_quote(line, quote_state, 0)
+            if close < 0:
+                if len(quote_state) == 1 and not line.endswith("\\"):
+                    quote_state = ""
+                continue
+            line = line[close + len(quote_state):]
+            quote_state = ""
+        if '\"\"\"' in line or "'''" in line or (line.endswith("\\") and not pending):
+            pos = 0
+            while match := _PY_QUOTE_OR_COMMENT.search(line, pos):
+                start = match.start()
+                quote = match[0]
+                if quote == "#":
+                    break
+                if line.startswith(quote * 3, start):
+                    quote *= 3
+                end = _closing_python_quote(line, quote, start + len(quote))
+                if end < 0:
+                    if len(quote) == 3 or line.endswith("\\"):
+                        quote_state = quote
+                    line = line[:start]
+                    break
+                pos = end + len(quote)
+                line = line[:start] + " " * (pos - start) + line[pos:]
+        if not pending and "import" not in line and "\\" not in line:
+            continue
+        code = line.partition("#")[0].strip()
+        if not pending and not code.startswith(("from ", "from\t", "from.", "import ", "import\t")):
+            continue
+        if code.endswith("\\"):
+            pending.append(code[:-1])
+            continue
+        if paren and ")" not in code:
+            pending.append(code)
+            continue
+        if pending:
+            code = " ".join([*pending, code])
+            pending.clear()
+            paren = False
+        for stmt in code.split(";"):
+            stmt = stmt.strip()
+            if match := _LINE_FROM.fullmatch(stmt):
+                module, names = match.groups()
+                if names.startswith("(") and ")" not in names:
+                    pending.append(stmt)
+                    paren = True
+                    break
+                level = len(module) - len(module.lstrip('.'))
+                if level > len(pkg):
+                    continue
+                base = '.'.join([*(pkg[:len(pkg) - level + 1] if level else []), module[level:]]).rstrip('.')
+                targets.update(modules.get(base, ()))
+                names = names.strip().strip('()')
+            elif match := _LINE_IMP.fullmatch(stmt):
+                base, names = '', match[1]
+            else:
+                continue
+            for name in names.split(','):
+                if alias := _PY_IMPORT_NAME.fullmatch(name):
+                    target = f'{base}.{alias[1]}' if base else alias[1]
+                    targets.update(modules.get(target, ()))
+    return targets
+
+
+def _build_reverse_import_graph(root: Path, source_files: list[Path], file_cache: dict[Path, bytes], *,
+                                validated_paths: dict[str, Path] | None = None) -> dict[str, set[str]]:
+    root = root.resolve()
+    extensions = _PY_IMPORT_EXTS.union(_JS_IMPORT_EXTS)
+    paths: dict[str, Path] = {}
+    cache_keys: dict[Path, Path] = {}
+    if validated_paths is not None:
+        paths = {rel: path for rel, path in validated_paths.items() if path.suffix.lower() in extensions}
+    else:
+        for path in sorted(source_files):
+            try:
+                resolved = path.resolve()
+                if resolved.suffix.lower() in extensions and resolved.is_relative_to(root):
+                    paths[resolved.relative_to(root).as_posix()] = resolved
+                    cache_keys[resolved] = path
+            except (ValueError, OSError, RuntimeError):
+                continue
+    modules: dict[str, set[str]] = {}
+    for rel, path in paths.items():
+        if path.suffix.lower() not in _PY_IMPORT_EXTS:
+            continue
+        parts = list(Path(rel).with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        for name in ([parts, parts[1:]] if parts[:1] == ["src"] else [parts]):
+            if name and all(part.isidentifier() for part in name):
+                modules.setdefault(".".join(name), set()).add(rel)
+    graph: dict[str, set[str]] = {}
+    for rel, path in list(paths.items())[:500]:
+        try:
+            raw = file_cache.get(path)
+            if raw is None and path in cache_keys:
+                raw = file_cache.get(cache_keys[path])
+            if raw is None:
+                with path.open("rb") as stream:
+                    raw = stream.read(1_048_577)
+            if not raw or len(raw) > 1_048_576 or b"\x00" in raw[:1024]:
+                continue
+        except OSError:
+            continue
+        text = raw.decode("utf-8-sig", errors="replace")
+        targets: set[str] = set()
+        if path.suffix.lower() in _PY_IMPORT_EXTS:
+            pkg = list(Path(rel).parts[:-1])
+            if pkg[:1] == ["src"]:
+                pkg = pkg[1:]
+            targets = _extract_python_import_targets(text, pkg, modules)
+        else:
+            text = re.sub(r"/\*[^*]*(?:\*(?!/)[^*]*)*\*/", "\n", text)
+            for match in _JS_IMPORT_RE.finditer(text):
+                base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), match[1]))
+                for target in (base, *(base + ext for ext in _JS_IMPORT_EXTS), *(f"{base}/index{ext}" for ext in _JS_IMPORT_EXTS)):
+                    if target in paths:
+                        targets.add(target)
+                        break
+        for target in targets - {rel}:
+            graph.setdefault(target, set()).add(rel)
+    return graph
+
+
+def find_transitive_importer_tests(root: Path, seed_files: list[str], *, source_files: list[Path],
+                                    file_cache: dict[Path, bytes], max_hops: int = 3,
+                                    validated_paths: dict[str, Path] | None = None) -> list[tuple[str, int]]:
+    root = root.resolve()
+    seeds = sorted(set(seed_files))[:200]
+    if not seeds:
+        return []
+    graph = _build_reverse_import_graph(root, source_files, file_cache, validated_paths=validated_paths)
+    seen = set(seeds)
+    queue = deque((seed, 0) for seed in seeds)
+    tests = []
+    while queue:
+        rel, hop = queue.popleft()
+        if hop >= min(3, max_hops):
+            continue
+        for importer in sorted(graph.get(rel, ())):
+            if importer in seen or len(seen) >= 200:
+                continue
+            seen.add(importer)
+            queue.append((importer, hop + 1))
+            if _is_test_file(Path(importer)):
+                tests.append((importer, hop + 1))
+    return sorted(tests, key=lambda item: (item[1], item[0]))
+
+
+def _quote_shell_arg(arg: str) -> str:
+    if re.fullmatch(r"[\w./-]+", arg):
+        return arg
+    if os.name == "nt":  # PowerShell: single quotes do not interpolate.
+        return "'" + arg.replace("'", "''") + "'"
+    return "'" + arg.replace("'", "'\"'\"'") + "'"
+
+
+def _read_test_manifest(path: Path, root: Path) -> str:
+    try:
+        root = root.resolve()
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            return ""
+        with resolved.open("rb") as stream:
+            raw = stream.read(262_145)
+        return raw.decode("utf-8-sig") if len(raw) <= 262_144 else ""
+    except (OSError, UnicodeError, RuntimeError, ValueError):
+        return ""
+
+
+def derive_test_commands(root: Path, test_files: list[str]) -> tuple[list[str], list[str]]:
+    """Suggest evidence-backed runners from the repo root; never run them here."""
+    root = root.resolve()
+    pyproject = _read_test_manifest(root / "pyproject.toml", root)
+    config = any((root / name).is_file() for name in ("pytest.ini", ".pytest.ini", "conftest.py", "tests/conftest.py"))
+    config = config or bool(re.search(r"(?im)^\s*\[tool\.pytest\.|[\"']pytest(?:[<>=!~;\[\"'])", pyproject))
+    config = config or any(re.search(r"(?im)^\s*\[(?:tool:)?pytest\]\s*$", _read_test_manifest(root / name, root))
+                           for name in ("setup.cfg", "tox.ini"))
+    grouped: dict[str, list[str]] = {}
+    unknown: list[str] = []
+    for rel in test_files:
+        path = root / rel
+        runner = ""
+        try:
+            resolved_path = path.resolve()
+            accepted = resolved_path.is_relative_to(root) and resolved_path.is_file()
+        except (OSError, RuntimeError, ValueError):
+            accepted = False
+        if not accepted or any(ord(ch) < 32 or ch in "‘’“”`" for ch in rel):
+            unknown.append(rel)
+            continue
+        if path.suffix == ".py":
+            if config:
+                runner = "python -m pytest -q --"
+            else:
+                txt = _read_test_manifest(resolved_path, root)
+                imports = {name for node in _python_imports(txt) for name in (
+                    [alias.name.split(".")[0] for alias in node.names] if isinstance(node, ast.Import)
+                    else [(node.module or "").split(".")[0]] if not node.level else [])}
+                if "pytest" in imports:
+                    runner = "python -m pytest -q --"
+                elif "unittest" in imports:
+                    runner = "python -m unittest"
+        elif path.suffix.lower() in _JS_IMPORT_EXTS and path.suffix.lower() not in {".jsx", ".tsx"}:
+            for parent in resolved_path.parents:
+                manifest_path = parent / "package.json"
+                if manifest_path.is_file():
+                    try:
+                        manifest = json.loads(_read_test_manifest(manifest_path, root))
+                    except (ValueError, RecursionError):
+                        break
+                    if not isinstance(manifest, dict):
+                        break
+                    scripts = manifest.get("scripts")
+                    script = str(scripts.get("test", "")).strip() if isinstance(scripts, dict) else ""
+                    deps = {key for name in ("devDependencies", "dependencies")
+                            if isinstance(table := manifest.get(name), dict) for key in table}
+                    if parent == root:
+                        if re.fullmatch(r"vitest(?: run)?", script) or (not script and "vitest" in deps):
+                            runner = "npx --no-install vitest run --"
+                        elif script == "jest" or (not script and "jest" in deps):
+                            runner = "npx --no-install jest --runTestsByPath --"
+                        elif script == "node --test" and path.suffix in {".js", ".mjs", ".cjs"}:
+                            runner = "node --test --"
+                    break
+                if parent == root:
+                    if path.suffix in {".js", ".mjs", ".cjs"} and re.search(
+                        r'''(?m)^\s*(?:import\s+[^;\n]*?from\s+|(?:const|let|var)\s+[^;\n]*?=\s*require\(\s*)["']node:test["']''',
+                        _read_test_manifest(resolved_path, root),
+                    ):
+                        runner = "node --test --"
+                    break
+        if runner:
+            grouped.setdefault(runner, []).append(_quote_shell_arg(f"./{rel}" if rel.startswith("-") else rel))
+        else:
+            unknown.append(rel)
+    return [f"{runner} {' '.join(paths)}" for runner, paths in grouped.items()], unknown
+
+
+_REF_LINE_RE = re.compile(r"^\[(def|ref)\]\s+(.+?):(\d+)\|(.*)$")
 _CSHARP_TS_IFACE_BASES_RE = re.compile(
     r"\b(?:class|record|struct)\s+([A-Za-z_]\w*)(?:<[^>]+>)?\s*(?::|implements)\s*([^{;]+)"
 )
@@ -3545,6 +3924,16 @@ def analyze_impact(
         parts.extend(changed_sym_lines[:20])
 
     ref_files: set[str] = set()
+    symbol_test_reach: dict[str, set[str]] = {sym: set() for sym in target_symbols[:10]}
+    symbol_is_test_defined: set[str] = set()
+    caller_origins: dict[str, set[str]] = {sym: {sym} for sym in target_symbols[:10]}
+
+    def note_test_refs(hits: list[tuple[str, str, int, str]], via: str) -> None:
+        if include_tests:
+            tests = {rel for tag, rel, _, _ in hits if tag == "ref" and _is_test_file(Path(rel))}
+            for origin in caller_origins.get(via, ()):
+                symbol_test_reach[origin].update(tests)
+
     visited_syms: set[str] = set(target_symbols[:10])
     hop_frontier: list[tuple[str, str]] = []  # (caller_sym, via_sym)
     di_notes: list[str] = []
@@ -3707,10 +4096,16 @@ def analyze_impact(
                 hits = raw_hits
             parts.append(f"### `{sym}`\n{ref_text}")
             di_companion_set = {rel_sym for rel_sym, _ in di_rels}
+            defs = [rel for tag, rel, _, _ in hits if tag == "def"]
+            if defs and all(_is_test_file(Path(rel)) for rel in defs):
+                symbol_is_test_defined.add(sym)
+            note_test_refs(hits, sym)
             for tag, rel, lineno, _ in hits:
                 ref_files.add(rel)
                 if tag == "ref" and eff_depth > 1:
                     enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
+                    if enclosing and enclosing not in di_companion_set:
+                        caller_origins.setdefault(enclosing, set()).add(sym)
                     if (
                         enclosing
                         and enclosing not in visited_syms
@@ -3720,6 +4115,7 @@ def analyze_impact(
                         visited_syms.add(enclosing)
                         hop_frontier.append((enclosing, sym))
             for rel_sym, reason in di_rels:
+                caller_origins.setdefault(rel_sym, set()).add(sym)
                 di_notes.append(f"- `{sym}` ↔ `{rel_sym}` ({reason})")
                 if rel_sym not in visited_syms and len(di_extra_syms) < 4:
                     visited_syms.add(rel_sym)
@@ -3755,10 +4151,13 @@ def analyze_impact(
             else:
                 rel_hits = _parse_ref_hits(ref_text)
             parts.append(f"### `{rel_sym}` (via `{via_sym}`)\n{ref_text}")
+            note_test_refs(rel_hits, rel_sym)
             for tag, rel, lineno, _ in rel_hits:
                 ref_files.add(rel)
                 if tag == "ref" and eff_depth > 1:
                     enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
+                    if enclosing:
+                        caller_origins.setdefault(enclosing, set()).update(caller_origins.get(rel_sym, ()))
                     if enclosing and enclosing not in visited_syms and len(hop_frontier) < 8:
                         visited_syms.add(enclosing)
                         hop_frontier.append((enclosing, rel_sym))
@@ -3798,10 +4197,13 @@ def analyze_impact(
             else:
                 hop_hits = _parse_ref_hits(ref_text)
             parts.append(f"### `{caller_sym}` (calls `{via_sym}`)\n{ref_text}")
+            note_test_refs(hop_hits, caller_sym)
             for tag, rel, lineno, _ in hop_hits:
                 ref_files.add(rel)
                 if tag == "ref" and hop < eff_depth:
                     enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
+                    if enclosing:
+                        caller_origins.setdefault(enclosing, set()).update(caller_origins.get(caller_sym, ()))
                     if enclosing and enclosing not in visited_syms and len(next_frontier) < 6:
                         visited_syms.add(enclosing)
                         next_frontier.append((enclosing, caller_sym))
@@ -3814,12 +4216,40 @@ def analyze_impact(
             ref_files,
             source_files=shared_code_files if shared_code_files else None,
         )
-        parts.append("\n## Suggested Tests")
-        if rel_tests:
-            for tf in rel_tests[:12]:
-                parts.append(f"- `{tf}`")
-        else:
-            parts.append("(no matching test files found)")
+        seeds = sorted(set(changed_files) | {rel for rel in ref_files if not _is_test_file(Path(rel))})
+        tests_by_path = {tf: "direct" if tf in ref_files else "stem" for tf in rel_tests}
+        for tf, hop in find_transitive_importer_tests(root_path, seeds, source_files=shared_code_files, file_cache=shared_file_cache):
+            tests_by_path.setdefault(tf, f"import hop={hop}")
+        test_parts = ["\n## Suggested Tests (bounded static evidence; not coverage)"]
+        chosen = list(tests_by_path)[:12]
+        test_parts.extend(f"- `{tf}` ({tests_by_path[tf]})" for tf in chosen)
+        if not chosen:
+            test_parts.append("(no matching test files found)")
+        elif len(chosen) < len(tests_by_path):
+            test_parts.append(f"(+{len(tests_by_path) - len(chosen)} suggested test files omitted)")
+        commands, unknown = derive_test_commands(root_path, chosen)
+        test_parts.extend(f"- **Run:** `{cmd}`" for cmd in commands)
+        if unknown:
+            test_parts.append("- **Run unknown:** " + ", ".join(f"`{tf}`" for tf in unknown))
+        checked = [sym for sym in symbol_test_reach if sym not in symbol_is_test_defined]
+        untested = [sym for sym in checked if not symbol_test_reach[sym]]
+        if untested:
+            test_parts.append(f"- **Untested blast radius ({len(untested)}/{len(checked)}):** "
+                              + ", ".join(f"`{sym}`" for sym in untested) + " (no test reference found)")
+        elif checked:
+            test_parts.append(f"- **Test coverage signal:** all {len(checked)} checked symbols have related test references")
+        test_budget = min(max_bytes // 2, len("\n".join(test_parts).encode("utf-8")))
+        lead = cap_utf8_bytes("\n".join(parts), max_bytes=max(1, max_bytes - test_budget - 1))
+        parts = [lead]
+        remaining = max_bytes - len(lead.encode("utf-8")) - 1
+        for row in test_parts:
+            cost = len(row.encode("utf-8")) + 1
+            if cost > remaining:
+                if remaining >= 29:
+                    parts.append("(more test evidence omitted)")
+                break
+            parts.append(row)
+            remaining -= cost
 
     rendered = cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes)
     if telemetry is not None:

@@ -572,6 +572,8 @@ def build_repo_map(
     refresh: bool = False,
     no_save: bool = False,
     hint_style: str = "cli",
+    pack: bool = False,
+    telemetry: dict[str, Any] | None = None,
 ) -> tuple[int, str, int, int, str]:
     """Incrementally build/refresh repo map and render compact cold-start overview.
 
@@ -663,6 +665,12 @@ def build_repo_map(
     total_symbols = sum(len(v.get("symbols", [])) for v in new_files.values())
     total_raw_bytes = sum(int(v.get("raw_bytes", 0)) for v in new_files.values())
 
+    if pack:
+        from .task_pack import build_task_pack
+
+        rc, text, raw, out = build_task_pack(root, new_files, query or "", max_bytes=max_bytes,
+                                             index_dir=index_dir, hint_style=hint_style, telemetry=telemetry)
+        return rc, text, raw, out, cache_status
     q = (query or "").strip().lower()
     matched_manifests = [m for m in manifests if q in m.lower()] if q else manifests
     manifests_line = _format_manifests_line(matched_manifests)
@@ -676,6 +684,13 @@ def build_repo_map(
                 continue
         entries.append((rel, entry))
 
+    ranked_fallback = False
+    if not entries and len(q.split()) >= 2:
+        from .task_pack import rank_files_simple_1hop
+
+        ranked, _ = rank_files_simple_1hop(root, new_files, query or "", max_files=max(limit, 40))
+        entries = [(rel, new_files[rel]) for rel, _, _ in ranked]
+        ranked_fallback = bool(entries)
     if not entries:
         if manifests_line:
             msg = (
@@ -687,7 +702,8 @@ def build_repo_map(
         return 0, msg, total_raw_bytes, len(msg.encode("utf-8")), cache_status
 
     cap = max(1, limit)
-    entries = _prioritize_entries_for_limit(entries, cap=cap, query=q)
+    if not ranked_fallback:
+        entries = _prioritize_entries_for_limit(entries, cap=cap, query=q)
     budget = max(512, max_bytes)
     header_probe = (
         f"[frostbyte map: {root.name or str(root)} ({len(entries)}/{total_files} files, "

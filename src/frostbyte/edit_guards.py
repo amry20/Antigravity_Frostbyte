@@ -203,12 +203,40 @@ class ReadTracker:
                 kept = []
             st.raw_ranges = _merge_ranges(kept + clean_ranges)
 
+    def record_verified_slices(
+        self,
+        slices: list[tuple[Path, int, int, tuple[int, int] | None, str]],
+        *,
+        rendered: str,
+        base_root: Path,
+    ) -> None:
+        """Credit complete source blocks from trusted renderers, never diagnostic stdout."""
+        root = base_root.resolve()
+        for path, start, end, read_sig, block in slices:
+            if start <= 0 or end < start or read_sig is None or not block:
+                continue
+            if f"\n{block}\n" not in f"\n{rendered}\n":
+                continue
+            try:
+                candidate = path.resolve()
+                if not candidate.is_relative_to(root) or not candidate.is_file():
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            key = _norm_key(candidate)
+            with self._lock:
+                if _file_sig(candidate) != read_sig:
+                    continue
+                state = self._get_or_create_locked(key, read_sig)
+                state.raw_ranges = _merge_ranges(state.raw_ranges + [(start, end)])
+
     def record_search_output(self, rendered: str, *, base_root: Path) -> None:
         """Register matched and context lines actually returned by fb_batch_search or fb_diagnose."""
         if not rendered:
             return
         per_file: dict[Path, list[tuple[int, int]]] = {}
-        for ln in rendered.splitlines():
+        lines = rendered.splitlines()
+        for offset, ln in enumerate(lines):
             m_hdr = _DIAG_SLICE_HDR_RE.match(ln)
             if m_hdr:
                 raw_p = m_hdr.group("path").strip()
@@ -220,7 +248,12 @@ class ReadTracker:
                 cand = Path(raw_p)
                 if not cand.is_absolute():
                     cand = (base_root / cand).resolve()
-                if cand.is_file():
+                count = e_ln - s_ln + 1
+                body = lines[offset + 1:offset + 1 + count] if count > 0 else []
+                if s_ln > 0 and count > 0 and len(body) == count and all(
+                    re.match(rf"^\s*(?:>>>\s*)?{n}:", row)
+                    for n, row in enumerate(body, s_ln)
+                ) and cand.is_file():
                     per_file.setdefault(cand, []).append((s_ln, e_ln))
                 continue
 

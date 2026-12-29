@@ -42,7 +42,7 @@ _CODE_EXT_LANG = {
 _INDEX_PARSER_VERSION = 11
 
 _MEM_INDEX_CACHE_LOCK = threading.Lock()
-_MEM_INDEX_CACHE_MAX = 128
+_MEM_INDEX_CACHE_MAX = 512
 _MEM_INDEX_CACHE: OrderedDict[tuple[str, str, int, str | None, int, int], FileSymbolIndex] = OrderedDict()
 
 _BRACE_DECL_RE = re.compile(
