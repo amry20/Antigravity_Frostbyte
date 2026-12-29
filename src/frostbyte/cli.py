@@ -835,7 +835,7 @@ def _audit_shaping_efficiency(data_dir: Path) -> list[str]:
     if not shaping_path.is_file():
         return []
     try:
-        raw = json.loads(shaping_path.read_text(encoding="utf-8"))
+        raw = json.loads(shaping_path.read_text(encoding="utf-8-sig"))
     except Exception:
         return []
     if not isinstance(raw, dict):
@@ -1462,7 +1462,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest: dict = {}
         if args.manifest:
             try:
-                manifest = json.loads(Path(args.manifest).expanduser().read_text(encoding="utf-8"))
+                manifest = json.loads(Path(args.manifest).expanduser().read_text(encoding="utf-8-sig"))
             except (OSError, json.JSONDecodeError) as exc:
                 _check("manifest_readable", False, str(exc))
         if manifest:
@@ -1573,7 +1573,7 @@ def main(argv: list[str] | None = None) -> int:
         from . import collab_blackboard, debate_engine, hook
 
         tasks_path = Path(args.tasks).expanduser()
-        raw_tasks = json.loads(tasks_path.read_text(encoding="utf-8"))
+        raw_tasks = json.loads(tasks_path.read_text(encoding="utf-8-sig"))
         tasks = raw_tasks.get("tasks") if isinstance(raw_tasks, dict) else raw_tasks
         if not isinstance(tasks, list):
             sys.stderr.write("bench: tasks file must be a list or {\"tasks\": [...]}\n")
@@ -2688,7 +2688,7 @@ def main(argv: list[str] | None = None) -> int:
             from .byom.config import BYOMConfig, MASKED_SECRET
 
             src = Path(args.file).expanduser()
-            raw_in = json.loads(src.read_text(encoding="utf-8"))
+            raw_in = json.loads(src.read_text(encoding="utf-8-sig"))
             if not isinstance(raw_in, dict):
                 sys.stderr.write("error: imported BYOM config must be a JSON object\n")
                 return 2

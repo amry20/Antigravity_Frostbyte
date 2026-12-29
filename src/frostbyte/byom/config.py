@@ -842,7 +842,7 @@ def load_byom_config(mitm_dir: Path | None = None) -> BYOMConfig:
     if not path.is_file():
         return BYOMConfig()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
         if isinstance(raw, dict):
             return BYOMConfig.from_dict(raw)
     except Exception:

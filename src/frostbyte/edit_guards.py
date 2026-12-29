@@ -22,6 +22,8 @@ import re
 import threading
 from typing import Any
 
+from ._edit_text import PYTHON_SOURCE_SUFFIXES
+
 SNAP_FUNCTION_SLACK_BYTES = 1536
 
 _SEARCH_HIT_LINE_RE = re.compile(r"^(?P<path>[^:\n]+?)[:\-](?P<line>\d+)[:\-]")
@@ -566,7 +568,7 @@ def check_python_local_imports(
 
     Returns a list of concise ImportError guard messages (empty list when clean).
     """
-    if path.suffix.lower() not in {".py", ".pyi"}:
+    if path.suffix.lower() not in PYTHON_SOURCE_SUFFIXES:
         return []
 
     new_imports = _collect_from_imports(new_text)
@@ -699,7 +701,7 @@ def snap_end_line_to_function(
     ext = path.suffix.lower()
     fn_name = ""
     fn_end = 0
-    if ext in {".py", ".pyi"}:
+    if ext in PYTHON_SOURCE_SUFFIXES:
         spans = _python_function_spans(path, lines)
         for s, e, name in spans:
             if s <= cut_line < e:

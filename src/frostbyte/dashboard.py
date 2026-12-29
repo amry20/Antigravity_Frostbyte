@@ -207,7 +207,7 @@ def _count_json_dict_keys(path: Path) -> int:
             return cached[2]
     count = 0
     try:
-        fdata = json.loads(resolved.read_text(encoding="utf-8"))
+        fdata = json.loads(resolved.read_text(encoding="utf-8-sig"))
         if isinstance(fdata, dict):
             count = len(fdata)
     except (OSError, json.JSONDecodeError):

@@ -46,6 +46,7 @@ Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_r
 
 ## Pitfall & Catatan Operasional
 
+- **Editor BOM**: simpan UTF-8 BOM awal di luar teks pencocokan; pertahankan byte penanda bahkan ketika isi dihapus. Validasi `.py`/`.pyi`/`.pyw` dengan `compile` tanpa menjalankan kode. Untuk pembaca JSON/JSONL dari disk, `utf-8-sig` membuang satu BOM hanya di awal stream.
 - **Indeks simbol Python**: buang satu UTF-8 BOM hanya dari teks parser, bukan dari byte sumber. Perubahan parser harus menaikkan `_INDEX_PARSER_VERSION` agar hasil lama (termasuk indeks kosong) dibangun ulang.
 - **Path berspasi**: `D:\National Seismic Instrument\AI\Super RTK` â€” selalu quote path di perintah shell.
 - **Git push**: SSH/wincredman butuh interaksi; user (Bokir) yang menjalankan `git push`.

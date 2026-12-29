@@ -35,7 +35,7 @@ def read_json_dict(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     return raw if isinstance(raw, dict) else None
@@ -80,7 +80,7 @@ def read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
         return []
     rows: list[dict[str, Any]] = []
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
                 s = line.strip()
                 if not s:

@@ -11,8 +11,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ._edit_text import PYTHON_SOURCE_SUFFIXES
+
 _CODE_EXTS = frozenset({
-    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    *PYTHON_SOURCE_SUFFIXES, ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
     ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".kt", ".cs",
     ".rb", ".php", ".swift", ".sh", ".bash", ".ps1",
 })
@@ -381,7 +383,7 @@ def format_skeleton(
 
     ext = path.suffix.lower()
     skel_lines: list[str] | None = None
-    if ext in {".py", ".pyi"}:
+    if ext in PYTHON_SOURCE_SUFFIXES:
         skel_lines = _skeleton_python(
             raw_text,
             start_line=start_line,

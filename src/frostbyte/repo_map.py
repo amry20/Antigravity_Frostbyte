@@ -438,7 +438,7 @@ def _load_snapshot(map_path: Path) -> dict[str, Any] | None:
     if not map_path.is_file():
         return None
     try:
-        data = json.loads(map_path.read_text(encoding="utf-8"))
+        data = json.loads(map_path.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict) and isinstance(data.get("files"), dict):
             return data
     except (OSError, ValueError, TypeError):

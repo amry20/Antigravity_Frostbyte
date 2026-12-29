@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import ast
 import difflib
 import hashlib
 from pathlib import Path
 
+from ._edit_text import replacement_at, split_bom, syntax_error, without_payload_bom
 from .symbol_reader import _CODE_EXT_LANG, get_or_build_index, resolve_symbol
 
 
@@ -67,12 +67,13 @@ def edit_symbol(
 
     nl = _detect_newline(raw)
     old_span_bytes = raw[sym.start_byte : sym.end_byte]
-    has_leading_bom = sym.start_byte == 0 and old_span_bytes.startswith(b"\xef\xbb\xbf")
     old_span_text = old_span_bytes.decode("utf-8", errors="replace")
+    bom, old_span_text = split_bom(old_span_text) if sym.start_byte == 0 else ("", old_span_text)
+    body_start = sym.start_byte + len(bom.encode("utf-8"))
     old_span_lf = old_span_text.replace("\r\n", "\n").replace("\r", "\n")
 
     if target is not None:
-        target_lf = target.replace("\r\n", "\n").replace("\r", "\n")
+        target_lf = (target.removeprefix(bom) if bom else target).replace("\r\n", "\n").replace("\r", "\n")
         repl_lf = (replacement or "").replace("\r\n", "\n").replace("\r", "\n")
         if not target_lf:
             msg = "frostbyte edit: --target cannot be empty"
@@ -90,9 +91,18 @@ def edit_symbol(
                 f"(L{sym.start_line}-L{sym.end_line}); refine --target or pass --all"
             )
             return 1, msg, raw_bytes, len(msg.encode("utf-8"))
-        new_span_lf = old_span_lf.replace(target_lf, repl_lf) if replace_all else old_span_lf.replace(target_lf, repl_lf, 1)
+        parts = old_span_lf.split(target_lf, -1 if replace_all else 1)
+        chunks = [parts[0]]
+        offset = len(parts[0])
+        for part in parts[1:]:
+            replacement_text = replacement_at(
+                old_span_lf, offset, repl_lf, path.suffix.lower(), end=offset + len(target_lf),
+            )
+            chunks.extend((replacement_text, part))
+            offset += len(target_lf) + len(part)
+        new_span_lf = "".join(chunks)
     else:
-        new_span_lf = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+        new_span_lf = without_payload_bom(content or "").replace("\r\n", "\n").replace("\r", "\n")
 
     # Preserve line-ending boundary cleanly so following code never merges onto last line
     orig_had_trailing_nl = old_span_lf.endswith("\n")
@@ -102,25 +112,19 @@ def edit_symbol(
     elif not must_end_nl and new_span_lf.endswith("\n"):
         new_span_lf = new_span_lf.rstrip("\n")
 
-    if has_leading_bom and (new_span_lf or sym.end_byte < raw_bytes) and not new_span_lf.startswith("\ufeff"):
-        new_span_lf = "\ufeff" + new_span_lf
-
-    new_span_text = _normalize_nl(new_span_lf, nl)
-    new_span_bytes = new_span_text.encode("utf-8")
-    new_raw = raw[: sym.start_byte] + new_span_bytes + raw[sym.end_byte :]
+    new_span_bytes = _normalize_nl(new_span_lf, nl).encode("utf-8")
+    new_raw = raw[:body_start] + new_span_bytes + raw[sym.end_byte :]
     new_text = new_raw.decode("utf-8", errors="replace")
 
     lang = _CODE_EXT_LANG.get(path.suffix.lower(), index.lang)
     if lang == "python":
-        try:
-            ast.parse(new_text.removeprefix("\ufeff"))
-        except SyntaxError as exc:
-            msg = f"frostbyte edit: syntax error after edit ({exc.msg} at line {exc.lineno}, col {exc.offset}); file untouched"
+        error = syntax_error(path, new_text)
+        if error is not None:
+            msg = f"frostbyte edit: syntax error after edit ({error.msg} at line {error.lineno}, col {error.offset}); file untouched"
             return 1, msg, raw_bytes, len(msg.encode("utf-8"))
 
     old_lines = max(1, sym.end_line - sym.start_line + 1)
-    body_for_lines = new_span_lf.removeprefix("\ufeff") if has_leading_bom else new_span_lf
-    new_lines = max(1, len(body_for_lines.rstrip("\n").splitlines())) if body_for_lines.strip("\n") else 0
+    new_lines = len(new_span_lf.splitlines())
     new_end_line = sym.start_line + max(0, new_lines - 1)
     line_delta = new_lines - old_lines
     delta_str = f"+{line_delta}" if line_delta > 0 else str(line_delta)
@@ -138,12 +142,10 @@ def edit_symbol(
         f"({delta_str} lines, sha256:{new_sha}){mode_tag}]"
     )
     if show_diff or dry_run:
-        diff_old = old_span_lf.removeprefix("\ufeff") if has_leading_bom else old_span_lf
-        diff_new = new_span_lf.removeprefix("\ufeff") if has_leading_bom else new_span_lf
         diff_lines = list(
             difflib.unified_diff(
-                diff_old.splitlines(),
-                diff_new.splitlines(),
+                old_span_lf.splitlines(),
+                new_span_lf.splitlines(),
                 fromfile=f"a/{path.name}:{sym.qualname}",
                 tofile=f"b/{path.name}:{sym.qualname}",
                 lineterm="",

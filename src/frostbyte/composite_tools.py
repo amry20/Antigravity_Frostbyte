@@ -7,9 +7,7 @@ into single local MCP calls capped safely below Antigravity's spill threshold.
 
 from __future__ import annotations
 
-import ast
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -20,6 +18,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ._edit_text import (
+    PYTHON_SOURCE_SUFFIXES, bom_error, replacement_at, split_bom, syntax_error, without_payload_bom,
+)
 from .symbol_reader import extract_symbol, format_outline, get_or_build_index, resolve_symbol
 from .skeleton import filter_by_query, format_skeleton
 from .edit_guards import (
@@ -354,26 +355,12 @@ def _build_context_bundle(
 
 
 def _check_edited_syntax(path: Path, text: str) -> str | None:
-    """Fast local syntax check for Python (.py) and JSON (.json) files; returns error + snippet or None."""
-    suf = path.suffix.lower()
-    lineno: int | None = None
-    msg = ""
-    if suf == ".py":
-        try:
-            ast.parse(text.removeprefix("\ufeff"), filename=str(path))
-            return None
-        except SyntaxError as exc:
-            lineno = exc.lineno or 1
-            msg = f"SyntaxError: {exc.msg}"
-    elif suf == ".json":
-        try:
-            json.loads(text.removeprefix("\ufeff"))
-            return None
-        except json.JSONDecodeError as exc:
-            lineno = exc.lineno or 1
-            msg = f"JSONDecodeError: {exc.msg}"
-    else:
+    """Return a local Python/JSON syntax error and its surrounding lines."""
+    error = syntax_error(path, text)
+    if error is None:
         return None
+    lineno = error.lineno or 1
+    msg = f"{type(error).__name__}: {error.msg}"
 
     lines = text.splitlines()
     start = max(1, (lineno or 1) - 3)
@@ -880,35 +867,42 @@ def _apply_single_edit(
     target: str,
     replacement: str,
     replace_all: bool,
+    *,
+    suffix: str = "",
+    preserve_bom: bool = True,
 ) -> tuple[str | None, str | None]:
+    bom, body = split_bom(content) if preserve_bom else ("", content)
+    anchored = bool(bom and target.startswith(bom))
+    if anchored:
+        target = target.removeprefix(bom)
     if not target:
         return None, "target cannot be empty"
-    file_nl = "\r\n" if "\r\n" in content else "\n"
-
-    exact_count = content.count(target)
-    if exact_count > 0:
-        if exact_count > 1 and not replace_all:
-            return None, f"target matched {exact_count} times; refine target or set replace_all=true"
-        repl_matched = _normalize_newlines(replacement, file_nl) if ("\n" in replacement or "\r" in replacement) else replacement
-        updated = content.replace(target, repl_matched) if replace_all else content.replace(target, repl_matched, 1)
-        return updated, None
-
-    # Line-ending tolerance fallback (CRLF <-> LF)
-    norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
-    norm_target = target.replace("\r\n", "\n").replace("\r", "\n")
-    norm_count = norm_content.count(norm_target)
-    if norm_count > 0:
-        if norm_count > 1 and not replace_all:
-            return None, f"target matched {norm_count} times; refine target or set replace_all=true"
-        norm_repl = replacement.replace("\r\n", "\n").replace("\r", "\n")
-        updated = (
-            norm_content.replace(norm_target, norm_repl)
-            if replace_all
-            else norm_content.replace(norm_target, norm_repl, 1)
+    file_nl = "\r\n" if "\r" in body else "\n"
+    if not (body.startswith(target) if anchored else target in body):
+        # Line-ending tolerance fallback (CRLF <-> LF).
+        body_lf = _normalize_newlines(body, "\n")
+        target_lf = _normalize_newlines(target, "\n")
+        if not (body_lf.startswith(target_lf) if anchored else target_lf in body_lf):
+            return None, "target not found"
+        updated, error = _apply_single_edit(
+            bom + body_lf, bom + target_lf if anchored else target_lf, replacement, replace_all,
+            suffix=suffix, preserve_bom=preserve_bom,
         )
-        return (_normalize_newlines(updated, file_nl), None)
+        return (_normalize_newlines(updated, file_nl), None) if updated is not None else (None, error)
 
-    return None, "target not found"
+    if anchored:
+        return bom + replacement_at(body, 0, _normalize_newlines(replacement, file_nl), suffix, end=len(target)) + body[len(target):], None
+
+    parts = body.split(target, -1 if replace_all else 1)
+    if not replace_all and target in parts[1]:
+        return None, f"target matched {body.count(target)} times; refine target or set replace_all=true"
+    repl = _normalize_newlines(replacement, file_nl)
+    chunks = [parts[0]]
+    index = len(parts[0])
+    for part in parts[1:]:
+        chunks.extend((replacement_at(body, index, repl, suffix, end=index + len(target)), part))
+        index += len(target) + len(part)
+    return bom + "".join(chunks), None
 
 
 def _apply_line_range_edit(
@@ -919,6 +913,7 @@ def _apply_line_range_edit(
     target: str,
     replacement: str,
     replace_all: bool,
+    suffix: str = "",
 ) -> tuple[str | None, str | None]:
     """Replace 1-based inclusive ``start_line..end_line`` directly or scope a ``target`` edit inside that range."""
     file_nl = "\r\n" if "\r\n" in content else "\n"
@@ -932,25 +927,19 @@ def _apply_line_range_edit(
         return None, f"line range {start_line}-{end_line} out of bounds (file has {total} lines)"
 
     span_text = "".join(lines[start_line - 1 : end_line])
-    has_leading_bom = start_line == 1 and span_text.startswith("\ufeff")
     if target:
-        updated_span, err = _apply_single_edit(span_text, target, replacement, replace_all)
+        updated_span, err = _apply_single_edit(
+            span_text, target, replacement, replace_all, suffix=suffix, preserve_bom=start_line == 1,
+        )
         if updated_span is None:
             return None, f"{err} within lines {start_line}-{end_line}"
         new_span = updated_span
     else:
-        if replacement == "":
-            new_span = ""
-        else:
-            new_span = _normalize_newlines(replacement, file_nl)
-            if span_text.endswith(("\n", "\r")) and not new_span.endswith(("\n", "\r")):
-                new_span += file_nl
-
-    if has_leading_bom:
-        if new_span and not new_span.startswith("\ufeff"):
-            new_span = "\ufeff" + new_span
-        elif not new_span and lines[end_line:]:
-            new_span = "\ufeff"
+        bom, body = split_bom(span_text) if start_line == 1 else ("", span_text)
+        repl = _normalize_newlines(without_payload_bom(replacement), file_nl)
+        if repl and body.endswith(("\n", "\r")) and not repl.endswith(("\n", "\r")):
+            repl += file_nl
+        new_span = bom + repl
 
     return "".join(lines[: start_line - 1]) + new_span + "".join(lines[end_line:]), None
 
@@ -974,6 +963,8 @@ def _apply_symbol_edit(
         return None, f"invalid position '{position}'; use 'replace', 'before', 'after', or 'delete'"
     if pos in {"before", "after", "delete"} and target:
         return None, f"position '{pos}' cannot be combined with 'target'"
+    if not target and pos != "delete":
+        replacement = without_payload_bom(replacement)
     if pos in {"before", "after"} and not replacement:
         return None, f"position '{pos}' requires non-empty 'replacement'"
 
@@ -1002,19 +993,18 @@ def _apply_symbol_edit(
         out_span.append((int(sym.start_line), int(sym.end_line)))
 
     nl = "\r\n" if "\r\n" in content else "\n"
-    old_span_lf = raw[sym.start_byte : sym.end_byte].decode("utf-8", errors="replace").replace("\r\n", "\n")
-    has_leading_bom = sym.start_byte == 0 and raw.startswith(b"\xef\xbb\xbf")
-    bom_offset = 3 if has_leading_bom else 0
+    old_span_lf = _normalize_newlines(raw[sym.start_byte : sym.end_byte].decode("utf-8", errors="replace"), "\n")
+    bom, old_span_lf = split_bom(old_span_lf) if sym.start_byte == 0 else ("", old_span_lf)
+    body_start = sym.start_byte + len(bom.encode("utf-8"))
 
     if pos == "before":
-        ins_lf = replacement.replace("\r\n", "\n").removeprefix("\ufeff")
+        ins_lf = _normalize_newlines(replacement, "\n")
         if not ins_lf.endswith("\n"):
             ins_lf += "\n"
         ins_bytes = _normalize_newlines(ins_lf, nl).encode("utf-8")
-        insert_at = bom_offset if has_leading_bom else sym.start_byte
-        updated_bytes = raw[:insert_at] + ins_bytes + raw[insert_at:]
+        updated_bytes = raw[:body_start] + ins_bytes + raw[body_start:]
     elif pos == "after":
-        ins_lf = replacement.replace("\r\n", "\n")
+        ins_lf = _normalize_newlines(replacement, "\n")
         sep_lf = ""
         prefix_bytes = raw[: sym.end_byte]
         if prefix_bytes and not prefix_bytes.endswith((b"\n", b"\r")):
@@ -1024,43 +1014,35 @@ def _apply_symbol_edit(
         ins_bytes = _normalize_newlines(sep_lf + ins_lf, nl).encode("utf-8")
         updated_bytes = raw[: sym.end_byte] + ins_bytes + raw[sym.end_byte :]
     elif pos == "delete":
-        left = raw[:bom_offset] if has_leading_bom else raw[: sym.start_byte]
+        left = raw[:body_start]
         right = raw[sym.end_byte :]
         nl_b = nl.encode("utf-8")
         if left.endswith(nl_b + nl_b) and right.startswith(nl_b):
             right = right[len(nl_b) :]
-        if has_leading_bom and not right:
-            left = b""
         updated_bytes = left + right
     else:
         if target:
-            norm_target = target.replace("\r\n", "\n")
-            norm_repl = replacement.replace("\r\n", "\n")
-            count = old_span_lf.count(norm_target)
-            if count == 0:
-                return None, f"target not found inside symbol {sym.qualname}"
-            if count > 1 and not replace_all:
-                return None, f"target matched {count} times inside {sym.qualname}; set replace_all=true"
-            new_span_lf = old_span_lf.replace(norm_target, norm_repl) if replace_all else old_span_lf.replace(norm_target, norm_repl, 1)
+            norm_target = _normalize_newlines(target.removeprefix(bom) if bom else target, "\n")
+            new_span_lf, error = _apply_single_edit(
+                old_span_lf, norm_target, replacement, replace_all,
+                suffix=path.suffix.lower(), preserve_bom=False,
+            )
+            if new_span_lf is None:
+                return None, f"{error} inside symbol {sym.qualname}"
         else:
-            new_span_lf = replacement.replace("\r\n", "\n")
+            new_span_lf = _normalize_newlines(replacement, "\n")
 
         if (old_span_lf.endswith("\n") or sym.end_byte < len(raw)) and new_span_lf and not new_span_lf.endswith("\n"):
             new_span_lf += "\n"
 
-        if has_leading_bom and (new_span_lf or sym.end_byte < len(raw)) and not new_span_lf.startswith("\ufeff"):
-            new_span_lf = "\ufeff" + new_span_lf
-
         new_span_bytes = _normalize_newlines(new_span_lf, nl).encode("utf-8")
-        updated_bytes = raw[: sym.start_byte] + new_span_bytes + raw[sym.end_byte :]
+        updated_bytes = raw[:body_start] + new_span_bytes + raw[sym.end_byte :]
 
     updated = updated_bytes.decode("utf-8", errors="replace")
-
-    if path.suffix.lower() in {".py", ".pyi", ".pyw"}:
-        try:
-            ast.parse(updated.removeprefix("\ufeff"))
-        except SyntaxError as exc:
-            return None, f"syntax check failed after symbol edit: {exc.msg} (line {exc.lineno})"
+    if path.suffix.lower() in PYTHON_SOURCE_SUFFIXES:
+        error = syntax_error(path, updated)
+        if error is not None:
+            return None, f"syntax check failed after symbol edit: {error.msg} (line {error.lineno})"
 
     return updated, None
 
@@ -1165,6 +1147,7 @@ def apply_edits(
                 target=target,
                 replacement=replacement,
                 replace_all=replace_all,
+                suffix=path.suffix.lower(),
             )
             if updated is None:
                 errors.append(f"Edit #{idx} ({raw_path}:{start_line_i}-{end_line_i}): {range_err}")
@@ -1190,7 +1173,9 @@ def apply_edits(
                 edit_span = span_box[0]
         else:
             edit_span = locate_target_line_span(orig_text_for_span, target) or locate_target_line_span(staged[path], target)
-            updated, edit_err = _apply_single_edit(staged[path], target, replacement, replace_all)
+            updated, edit_err = _apply_single_edit(
+                staged[path], target, replacement, replace_all, suffix=path.suffix.lower(),
+            )
             if updated is None:
                 errors.append(f"Edit #{idx} ({raw_path}): {edit_err or 'target not found'}")
                 continue
@@ -1220,7 +1205,7 @@ def apply_edits(
             "error": "Atomic validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in errors),
         }
 
-    # Atomic local syntax guard for .py / .json (only rejects when the edit introduces a new syntax error)
+    # Preserve the existing tolerance for invalid files, except for misplaced BOMs.
     if check_syntax:
         syntax_errors: list[str] = []
         for path, new_text in staged.items():
@@ -1229,7 +1214,10 @@ def apply_edits(
             syn_err = _check_edited_syntax(path, new_text)
             if syn_err is not None:
                 orig_text = originals[path].decode("utf-8", errors="replace")
-                if path in created_files or _check_edited_syntax(path, orig_text) is None:
+                if (
+                    path in created_files or bom_error(path, new_text) is not None
+                    or _check_edited_syntax(path, orig_text) is None
+                ):
                     syntax_errors.append(f"{display_names[path]}:\n{syn_err}")
         if syntax_errors:
             return {

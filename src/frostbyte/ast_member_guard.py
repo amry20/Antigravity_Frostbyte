@@ -23,6 +23,8 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from ._edit_text import PYTHON_SOURCE_SUFFIXES
+
 from .edit_guards import (
     _candidate_pkg_roots,
     _file_sig,
@@ -725,7 +727,7 @@ def check_python_members_and_kwargs(
 
     Returns a list of concise error messages (empty list when clean).
     """
-    if path.suffix.lower() not in {".py", ".pyi"}:
+    if path.suffix.lower() not in PYTHON_SOURCE_SUFFIXES:
         return []
     pkg_roots = _candidate_pkg_roots(path, root)
     label = display_name or str(path)

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import ast
 import fnmatch
-import json
 import re
 import shutil
 import tempfile
@@ -20,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from ._edit_text import BOM, bom_error, replacement_at, split_bom, syntax_error
 from .edit_guards import ReadTracker, check_python_local_imports, check_python_members_and_kwargs, default_read_tracker
 
 
@@ -286,18 +286,8 @@ class ReplaceOccurrence:
 
 
 def _check_syntax_basic(path: Path, text: str) -> str | None:
-    ext = path.suffix.lower()
-    if ext in {".py", ".pyi", ".pyw"}:
-        try:
-            ast.parse(text.removeprefix("\ufeff"), filename=str(path))
-        except SyntaxError as exc:
-            return f"SyntaxError at line {exc.lineno}: {exc.msg}"
-    elif ext == ".json":
-        try:
-            json.loads(text.removeprefix("\ufeff"))
-        except json.JSONDecodeError as exc:
-            return f"JSONDecodeError at line {exc.lineno}: {exc.msg}"
-    return None
+    error = syntax_error(path, text)
+    return f"{type(error).__name__} at line {error.lineno}: {error.msg}" if error is not None else None
 
 
 def _matches_glob(rel_posix: str, pattern: str) -> bool:
@@ -376,7 +366,10 @@ def replace_in_files(
     if not scan_root.exists():
         return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": f"path not found: {relative_path or scan_root}"}
 
-    norm_needle = needle.replace("\r\n", "\n")
+    needle_has_bom = needle.startswith(BOM)
+    norm_needle = needle.removeprefix(BOM).replace("\r\n", "\n")
+    if not norm_needle:
+        return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": "needle cannot be only a BOM"}
     norm_repl = repl.replace("\r\n", "\n")
     if norm_mode == "regex":
         try:
@@ -416,9 +409,12 @@ def replace_in_files(
             decoded = raw.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        has_crlf = "\r\n" in decoded
-        text = decoded.replace("\r\n", "\n") if has_crlf else decoded
-        matches = list(rx.finditer(text))
+        bom, body = split_bom(decoded)
+        if needle_has_bom and not bom:
+            continue
+        has_crlf = "\r\n" in body
+        text = body.replace("\r\n", "\n") if has_crlf else body
+        matches = [match for match in rx.finditer(text) if not needle_has_bom or match.start() == 0]
         if not matches:
             continue
         if len(file_texts) >= max_files:
@@ -441,6 +437,7 @@ def replace_in_files(
                 rep_val = m.expand(norm_repl) if norm_mode == "regex" else norm_repl
             except re.error as exc:
                 return {"applied": 0, "occurrences_replaced": 0, "files": [], "error": f"invalid regex replacement: {exc}"}
+            rep_val = replacement_at(text, s_idx, rep_val, fpath.suffix.lower(), end=e_idx)
             line_after = (text[ls:s_idx] + rep_val + text[e_idx:le]).rstrip("\r")
             occurrences.append(
                 ReplaceOccurrence(
@@ -608,14 +605,18 @@ def replace_in_files(
         text = file_texts[fpath]
         for o in sorted(occs, key=lambda x: x.start, reverse=True):
             text = text[: o.start] + o.replaced_text + text[o.end :]
-        staged[fpath] = text
+        bom, _ = split_bom(file_raws[fpath].decode("utf-8"))
+        staged[fpath] = bom + text
 
     # Atomic AST hard guards before writing a single byte
     if check_syntax:
         syn_errors: list[str] = []
         for fpath, new_text in staged.items():
             err = _check_syntax_basic(fpath, new_text)
-            if err is not None and _check_syntax_basic(fpath, file_texts[fpath]) is None:
+            if err is not None and (
+                bom_error(fpath, new_text) is not None
+                or _check_syntax_basic(fpath, file_raws[fpath].decode("utf-8")) is None
+            ):
                 syn_errors.append(f"{rel_map[fpath]}: {err}")
         if syn_errors:
             return {
@@ -632,7 +633,7 @@ def replace_in_files(
                     check_python_local_imports(
                         fpath,
                         new_text,
-                        file_texts[fpath],
+                        file_raws[fpath].decode("utf-8"),
                         root=base_root,
                         display_name=rel_map[fpath],
                         staged=staged,
@@ -653,7 +654,7 @@ def replace_in_files(
                     check_python_members_and_kwargs(
                         fpath,
                         new_text,
-                        file_texts[fpath],
+                        file_raws[fpath].decode("utf-8"),
                         root=base_root,
                         display_name=rel_map[fpath],
                         staged=staged,
