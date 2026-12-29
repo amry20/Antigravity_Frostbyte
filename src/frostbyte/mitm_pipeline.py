@@ -1332,7 +1332,9 @@ class MitmPipeline:
         self.prompt_improve_mode = str(cfg.get("prompt_improve_mode") or "prefix").strip().lower()
         if self.prompt_improve_mode not in {"off", "prefix", "auto"}:
             self.prompt_improve_mode = "prefix"
+        self.prompt_improve_model = str(cfg.get("prompt_improve_model") or "").strip() or "gemini-3.5-flash-lite"
         self._prompt_improve_mode_override: str | None = None
+        self._prompt_improve_model_override: str | None = None
         if self._shaping_cfg_path.exists():
             try:
                 _raw_sc = json.loads(self._shaping_cfg_path.read_text(encoding="utf-8"))
@@ -1340,6 +1342,9 @@ class MitmPipeline:
                     _raw_pi = str(_raw_sc.get("prompt_improve_mode") or "").strip().lower()
                     if _raw_pi in {"off", "prefix", "auto"}:
                         self._prompt_improve_mode_override = _raw_pi
+                    _raw_pim = str(_raw_sc.get("prompt_improve_model") or "").strip()
+                    if _raw_pim:
+                        self._prompt_improve_model_override = _raw_pim
             except (OSError, ValueError):
                 pass
         self.verify_compact = bool(cfg.get("verify_compact", True))
@@ -1787,7 +1792,12 @@ class MitmPipeline:
             pi_backoff_map = {}
             self._prompt_improve_backoff_until = pi_backoff_map
         _pi_now = time.monotonic()
-        pi_model = os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip() or "gemini-3.5-flash-lite"
+        pi_model = (
+            getattr(self, "_prompt_improve_model_override", None)
+            or os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip()
+            or getattr(self, "prompt_improve_model", "")
+            or "gemini-3.5-flash-lite"
+        )
         if not auto_fast_path_only and _pi_now < float(pi_backoff_map.get(scope, 0.0)):
             self._debug_req(
                 method,
@@ -1810,9 +1820,9 @@ class MitmPipeline:
                     wrapper_template=outer_env,
                     model=pi_model,
                     record_usage=self._record_usage,
+                    mitm_dir=self._mitm_dir,
                 )
             except urllib.error.HTTPError as _he:
-                _code = int(getattr(_he, "code", 0) or 0)
                 err_codes.append(_code)
                 err_info.append(f"HTTP:{_code}")
                 raise

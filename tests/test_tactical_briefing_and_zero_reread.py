@@ -324,3 +324,101 @@ def test_fast_path_only_skips_pasted_telemetry_without_exact_code_anchor() -> No
     )
     assert res.status == "skipped"
     assert res.improved == pasted.strip()
+
+
+def test_opsi_b_full_src_catalog_visibility_and_meta_restart_skip() -> None:
+    """Opsi B: Scout prompt exposes all core src/ modules even for pure Indonesian prompts,
+    and meta post-restart evaluation prompts skip calling Scout."""
+    from frostbyte.prompt_improve import (
+        build_prompt_improve_slot_prompt,
+        collect_prompt_evidence,
+        should_trigger_auto_improve,
+    )
+
+    ev = collect_prompt_evidence(REPO_ROOT)
+    for prompt, expected_file in (
+        ("Tolong perbaiki kenapa ringkasan memori setelah compact masih penuh teks hook", "src/frostbyte/epoch_memory.py"),
+        ("Tolong perbaiki logika agar perintah sukses mencetak teks error tidak dianggap gagal", "src/frostbyte/generation_shaper.py"),
+        ("Tolong buat pelacak baca file tetap ingat setelah server restart", "src/frostbyte/edit_guards.py"),
+    ):
+        sp = build_prompt_improve_slot_prompt(prompt, ev)
+        assert expected_file in sp, f"Missing {expected_file} in Scout SYMBOL_CATALOG for {prompt!r}"
+
+    ok, cls = should_trigger_auto_improve("udah saya restart, coba kamu test sendiri hasilnya apakah frostbyyte sudah efektif")
+    assert ok is False
+    assert cls.reason == "meta_restart_evaluation"
+
+
+def test_byom_scout_helper_routes_to_loopback_gateway_and_saves_shaping_model(tmp_path: Path) -> None:
+    """BYOM Scout models (e.g. byom/chatgpt/gpt-6-luna) route to local loopback BYOM gateway
+    without responseMimeType, parse Gemini candidates, and persist in shaping_config.json."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from frostbyte.generation_shaper import load_shaping_config, save_shaping_config
+    from frostbyte.prompt_improve import call_prompt_slot_fill_helper
+
+    captured: dict[str, object] = {}
+
+    class _MockBYOM(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            captured["path"] = self.path
+            captured["body"] = json.loads(raw.decode("utf-8"))
+            resp_obj = {
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": json.dumps({
+                        "should_improve": True,
+                        "skip_reason": "",
+                        "tujuan": "Perbaiki klasifikasi tool_error untuk perintah exit 0.",
+                        "konteks": [],
+                        "batasan": [],
+                        "tugas": ["Periksa classify_turn_kind di src/frostbyte/generation_shaper.py."],
+                        "bukti_lulus": ["Tes pytest lulus."],
+                        "keraguan_typo": [],
+                        "lookup_terms": ["tool_error", "classify_turn_kind"],
+                        "target_files": ["src/frostbyte/generation_shaper.py"],
+                        "target_symbols": ["classify_turn_kind"],
+                        "needs_tests": True,
+                    })}]}
+                }],
+                "usageMetadata": {"promptTokenCount": 950, "candidatesTokenCount": 140},
+            }
+            out = json.dumps(resp_obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockBYOM)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        (tmp_path / "byom_config.json").write_text(
+            json.dumps({"enabled": True, "host": "127.0.0.1", "port": port, "providers": []}),
+            encoding="utf-8",
+        )
+        res = call_prompt_slot_fill_helper(
+            "Test scout prompt",
+            model="byom/chatgpt/gpt-6-luna",
+            mitm_dir=tmp_path,
+            timeout_sec=5.0,
+        )
+        assert res["prompt_tokens"] == 950
+        assert res["output_tokens"] == 140
+        assert "classify_turn_kind" in res["text"]
+        assert "/v1beta/models/byom%2Fchatgpt%2Fgpt-6-luna:generateContent" == captured["path"]
+        gc = captured["body"]["generationConfig"]  # type: ignore[index]
+        assert "responseMimeType" not in gc
+
+        save_shaping_config(tmp_path, {"prompt_improve_model": "byom/chatgpt/gpt-6-luna"})
+        loaded = load_shaping_config(tmp_path)
+        assert loaded["prompt_improve_model"] == "byom/chatgpt/gpt-6-luna"
+    finally:
+        srv.shutdown()
+        srv.server_close()

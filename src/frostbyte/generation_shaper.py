@@ -663,8 +663,10 @@ def default_shaping_config() -> dict[str, Any]:
                 else "prefix"
             )
         ),
+        "prompt_improve_model": (
+            os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip() or "gemini-3.5-flash-lite"
+        ),
     }
-
 
 def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
     cfg = dict(base)
@@ -696,6 +698,9 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     pi_mode = raw.get("prompt_improve_mode")
     if isinstance(pi_mode, str) and pi_mode.strip().lower() in {"off", "prefix", "auto"}:
         cfg["prompt_improve_mode"] = pi_mode.strip().lower()
+    pi_model = raw.get("prompt_improve_model")
+    if isinstance(pi_model, str) and pi_model.strip():
+        cfg["prompt_improve_model"] = pi_model.strip()[:120]
     level = raw.get("routine_thinking_level")
     if isinstance(level, str) and level.strip():
         cfg["routine_thinking_level"] = level.strip().upper()

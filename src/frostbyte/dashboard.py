@@ -1882,16 +1882,37 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             limit = 30
                 items = load_prompt_improve_log(Path(m_dir) / "prompt_improve_log.jsonl", limit=limit)
                 shaping_cfg = load_shaping_config(m_dir)
+                avail_models: list[dict[str, str]] = [
+                    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (CloudCode)"}
+                ]
+                try:
+                    from .byom.config import load_byom_config
+
+                    bcfg = load_byom_config(Path(m_dir))
+                    if bcfg.enabled:
+                        for prov in bcfg.providers:
+                            if not prov.enabled:
+                                continue
+                            for bm in prov.models:
+                                if bm.enabled:
+                                    ref = f"byom/{prov.id}/{bm.id}"
+                                    avail_models.append({
+                                        "id": ref,
+                                        "label": f"BYOM · {prov.id} / {bm.name or bm.id}",
+                                    })
+                except Exception:
+                    pass
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "ok": True,
                         "items": items,
                         "prompt_improve_mode": str(shaping_cfg.get("prompt_improve_mode") or "prefix"),
+                        "prompt_improve_model": str(shaping_cfg.get("prompt_improve_model") or "gemini-3.5-flash-lite"),
+                        "available_scout_models": avail_models,
                     },
                 )
                 return
-            if path == "/api/epoch-memory":
                 from urllib.parse import parse_qs
                 from .context_store import ContextStore
 
@@ -2332,13 +2353,30 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 raw_prompt = str(body.get("prompt") or "")
                 cwd_val = str(body.get("cwd") or "").strip() or None
                 sid_val = str(body.get("sid") or "").strip()
-                use_helper = bool(body.get("use_helper", True))
+                use_helper = bool(body.get("use_helper", False))
+                shaping_cfg = load_shaping_config(m_dir)
+                req_model = str(body.get("model") or shaping_cfg.get("prompt_improve_model") or "gemini-3.5-flash-lite").strip()
+                slot_filler = None
+                if use_helper and req_model.lower().startswith("byom/"):
+                    from .prompt_improve import call_prompt_slot_fill_helper
+
+                    def _composer_byom_scout(_p: str) -> dict[str, Any]:
+                        return call_prompt_slot_fill_helper(
+                            _p,
+                            model=req_model,
+                            mitm_dir=Path(m_dir),
+                            timeout_sec=25.0,
+                        )
+
+                    slot_filler = _composer_byom_scout
                 res = improve_prompt(
                     raw_prompt,
                     cwd=cwd_val,
                     context_db_path=config.context_db_path,
                     sid=sid_val,
-                    use_helper=use_helper,
+                    slot_filler=slot_filler,
+                    use_helper=bool(use_helper and slot_filler is not None),
+                    allow_helper_veto=False,
                 )
                 rej_meta = summarize_rejection_meta(res.rejected_items)
                 if res.action != "flagged_secret" and res.status in {"improved", "fallback"}:
@@ -2352,9 +2390,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             "status": res.status,
                             "action": res.action,
                             "evidence_mode": res.evidence_mode,
-                            "model": "fast-path-ast" if not res.helper_used else "scout+ast",
-                            "helper_used": bool(res.helper_used),
-                            "prompt_tokens": int(m.get("prompt_tokens") or 0),
+                            "model": req_model if res.helper_used else "fast-path-ast",
                             "output_tokens": int(m.get("output_tokens") or 0),
                             "latency_ms": int(m.get("latency_ms") or 0),
                             "accepted": int(m.get("accepted") or 0),
@@ -2539,8 +2575,14 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         {"ok": False, "error": "prompt_improve_mode must be 'off', 'prefix', or 'auto'"},
                     )
                     return
-            if "model_condense_mode" in body:
-                mcm = body["model_condense_mode"]
+            if "prompt_improve_model" in body:
+                pm = body["prompt_improve_model"]
+                if not isinstance(pm, str) or not pm.strip() or len(pm.strip()) > 120:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "prompt_improve_model must be a non-empty string (<= 120 chars)"},
+                    )
+                    return
                 if not isinstance(mcm, str) or mcm.strip().lower() not in {"deterministic", "llm_fallback"}:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,

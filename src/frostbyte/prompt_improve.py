@@ -630,6 +630,12 @@ def classify_prompt(prompt: str) -> PromptClassification:
     return PromptClassification("improve", "actionable_prompt", flags=flags)
 
 
+_META_RESTART_EVAL_RE = re.compile(
+    r"(?i)^\s*(?:oke|ok|ya|sip|baik)?[,\s]*(?:sudah|udah|udh)\s+(?:saya|aku|gw|gue)?\s*restart\b"
+    r"(?!.*\b(?:perbaiki|fix|ubah|edit|tambah|hapus|implementasi|buatkan)\b)"
+)
+
+
 def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification]:
     """Return ``(should_trigger, classification)`` for ``FROSTBYTE_PROMPT_IMPROVE=auto`` gate."""
     cls = classify_prompt(prompt)
@@ -638,6 +644,8 @@ def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification
     clean = str(prompt or "").strip()
     if _OBSERVATIONAL_CRITIQUE_RE.match(clean) and not _CLAUSE_IMPERATIVE_VERB_RE.search(_normalize_light_typos(clean)):
         return False, PromptClassification("skip_pure_question", "observational_critique")
+    if _META_RESTART_EVAL_RE.match(clean) and not _extract_paths(clean) and "`" not in clean:
+        return False, PromptClassification("skip_pure_question", "meta_restart_evaluation")
     if (
         len(clean.split()) <= 24
         and _ANAPHORIC_FOLLOWUP_RE.search(clean)
@@ -652,7 +660,6 @@ def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification
     if _is_simple_clear_doc_creation_prompt(clean):
         return False, PromptClassification("skip_already_clear", "simple_clear_doc_creation")
     return True, cls
-
 
 def should_trigger_tactical_briefing(
     prompt: str,
@@ -1896,14 +1903,17 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     rel_files = _select_relevant_files(original, evidence, limit=12)
     if rel_files:
         ev_blocks.append("RELEVANT_FILES:\n" + "\n".join(f"- {f}" for f in rel_files))
-        if evidence.cwd:
-            from .tactical_briefing import build_scout_symbol_catalog
+    if evidence.cwd and evidence.mode != "no_repo":
+        from .tactical_briefing import build_scout_symbol_catalog
 
-            sym_cat = build_scout_symbol_catalog(evidence.cwd, rel_files, prompt=original)
-            if sym_cat:
-                ev_blocks.append(f"SYMBOL_CATALOG (real AST symbols — pick exact names for target_symbols):\n{sym_cat}")
-    if evidence.git_status:
-        ev_blocks.append(f"GIT_STATUS:\n{evidence.git_status[:300]}")
+        sym_cat = build_scout_symbol_catalog(
+            evidence.cwd,
+            rel_files,
+            all_known_files=evidence.known_files,
+            prompt=original,
+        )
+        if sym_cat:
+            ev_blocks.append(f"SYMBOL_CATALOG (real AST symbols across src/ — pick exact paths/names):\n{sym_cat}")
     if evidence.git_log:
         ev_blocks.append(f"GIT_LOG:\n{evidence.git_log[:400]}")
     if evidence.repo_map:
@@ -1985,51 +1995,76 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
 def call_prompt_slot_fill_helper(
     prompt: str,
     *,
-    upstream_url: str,
-    headers: Mapping[str, str],
+    upstream_url: str = "",
+    headers: Mapping[str, str] | None = None,
     wrapper_template: dict[str, Any] | None = None,
     model: str = "gemini-3.5-flash-lite",
     timeout_sec: float = 10.0,
     record_usage: Callable[[dict[str, Any]], None] | None = None,
+    mitm_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Call same-host CloudCode helper with identical transport to working helpers.
+    """Call Scout/slot-fill helper via CloudCode OR local loopback BYOM gateway (e.g. ``byom/chatgpt/gpt-6-luna``).
 
     - Bypasses local MITM proxy env vars via ``ProxyHandler({})``.
-    - Forwards headers via exclude-list (never logs/stores/returns credential values).
-    - Keeps outer envelope minimal (<2 KB overhead).
+    - For ``byom/...`` models, routes to local loopback BYOM gateway (``127.0.0.1:<port>``)
+      speaking standard Gemini-wire ``:generateContent`` (handles ChatGPT OAuth / OpenAI / NVIDIA).
+    - Never logs/stores/returns credential values.
     """
-    url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
-    model_low = model.lower()
+    model_str = str(model or "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    model_low = model_str.lower()
+    is_byom = model_low.startswith("byom/")
+
     gen_cfg: dict[str, Any] = {
         "maxOutputTokens": 768,
-        "responseMimeType": "application/json",
     }
-    if "2.5" in model_low or "2-5" in model_low:
-        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-    elif "3." in model_low or "3-" in model_low or "gemini-3" in model_low:
+    if is_byom:
         gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+    else:
+        gen_cfg["responseMimeType"] = "application/json"
+        if "2.5" in model_low or "2-5" in model_low:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        elif "3." in model_low or "3-" in model_low or "gemini-3" in model_low:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
 
     inner_req = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": gen_cfg,
     }
-    if wrapper_template is not None:
-        env_allow = {"project", "userAgent", "requestType", "sessionId"}
-        payload: dict[str, Any] = {k: v for k, v in wrapper_template.items() if k in env_allow}
-        payload["model"] = model
-        payload["request"] = inner_req
-        payload["requestId"] = f"promptimp-{uuid.uuid4()}"
-    else:
+
+    if is_byom:
+        from .byom.config import load_byom_config
+
+        bcfg = load_byom_config(mitm_dir)
+        host = str(bcfg.host or "127.0.0.1").strip()
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(f"BYOM helper refused non-loopback host: {host}")
+        port = int(bcfg.port or 8788)
+        encoded_model = urllib.parse.quote(model_str, safe="")
+        url = f"http://{host}:{port}/v1beta/models/{encoded_model}:generateContent"
         payload = dict(inner_req)
+        req_hdrs: dict[str, str] = {"Content-Type": "application/json"}
+        eff_timeout = float(timeout_sec) if float(timeout_sec) != 10.0 else 18.0
+    else:
+        url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+        if wrapper_template is not None:
+            env_allow = {"project", "userAgent", "requestType", "sessionId"}
+            payload = {k: v for k, v in wrapper_template.items() if k in env_allow}
+            payload["model"] = model_str
+            payload["request"] = inner_req
+            payload["requestId"] = f"promptimp-{uuid.uuid4()}"
+        else:
+            payload = dict(inner_req)
+        req_hdrs = {
+            k: v for k, v in (headers or {}).items() if k.lower() not in _EXCLUDED_HEADERS
+        }
+        req_hdrs["Content-Type"] = "application/json"
+        eff_timeout = float(timeout_sec)
 
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req_hdrs = {
-        k: v for k, v in headers.items() if k.lower() not in _EXCLUDED_HEADERS
-    }
-    req_hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=req_hdrs, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     parsed_url = urllib.parse.urlparse(url)
+    timeout_sec = eff_timeout
     t0 = time.monotonic()
     try:
         with opener.open(req, timeout=timeout_sec) as resp:

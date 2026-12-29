@@ -2639,6 +2639,9 @@
           <span id="pi-config-meta" class="panel-meta">Mode: prefix · Fast-Path AST (0 LLM) + Scout Verifier</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="pi-model-select" class="cfg-input" style="width:auto;min-width:210px;" aria-label="Model Scout LLM" onchange="setPromptImproveModel(this.value)">
+            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (CloudCode)</option>
+          </select>
           <select id="pi-mode-select" class="cfg-input" style="width:auto;min-width:175px;" aria-label="Mode Tactical Briefing & Scout" onchange="setPromptImproveMode(this.value)">
             <option value="prefix">Mode: Prefix (++)</option>
             <option value="auto">Mode: Auto (Fast-Path + Scout)</option>
@@ -2654,12 +2657,17 @@
     <article class="panel span-5">
       <div class="panel-head">
         <div class="panel-title-wrap">
-          <h2>Uji Prompt &amp; Resolver Lokal</h2>
-          <span class="panel-meta">Fast-Path AST (0 LLM) · preview / salin</span>
+          <h2>Uji Prompt &amp; Resolver Lokal / Scout</h2>
+          <span class="panel-meta">Fast-Path AST (0 LLM) atau BYOM Scout · preview / salin</span>
         </div>
-        <button id="btn-composer-run" type="button" class="btn active" onclick="runPromptImprove()">Buat Briefing</button>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer;" title="Panggil model BYOM Scout terpilih (mis. GPT-6-Luna) untuk prompt samar">
+            <input id="composer-use-scout" type="checkbox" />
+            <span>Pakai Scout BYOM</span>
+          </label>
+          <button id="btn-composer-run" type="button" class="btn active" onclick="runPromptImprove()">Buat Briefing</button>
+        </div>
       </div>
-      <div class="pi-body">
         <label class="cfg-label" for="composer-input">Prompt tugas teknis</label>
         <textarea id="composer-input" rows="10" class="mono pi-textarea" placeholder="Contoh: Perbaiki classify_turn_kind di generation_shaper.py agar exit 0 tidak dilabeli tool_error."></textarea>
         <div class="pi-controls">
@@ -3602,14 +3610,18 @@ async function runPromptImprove() {
   const met = document.getElementById('composer-metrics');
   const brCard = document.getElementById('composer-briefing-card');
   if (!inp || !out) return;
-  if (st) st.textContent = 'Memproses...';
+  const useScoutEl = document.getElementById('composer-use-scout');
+  const modelSel = document.getElementById('pi-model-select');
+  const useScout = Boolean(useScoutEl && useScoutEl.checked);
+  const chosenModel = modelSel ? modelSel.value : '';
+  if (st) st.textContent = useScout ? `Memanggil Scout (${chosenModel})...` : 'Memproses...';
   if (warn) warn.textContent = '';
   if (brCard) { brCard.style.display = 'none'; brCard.innerHTML = ''; }
   try {
     const resp = await fetch('/api/prompt-improve', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({prompt: inp.value, cwd: cwdEl ? cwdEl.value.trim() : '', use_helper: false})
+      body: JSON.stringify({prompt: inp.value, cwd: cwdEl ? cwdEl.value.trim() : '', use_helper: useScout, model: chosenModel})
     });
     const data = await resp.json();
     if (!data.ok) {
@@ -3703,6 +3715,36 @@ async function togglePromptImproveEnabled() {
   await setPromptImproveMode(nextMode);
 }
 
+function renderScoutModelSelect(currentModel, availableModels) {
+  const sel = document.getElementById('pi-model-select');
+  if (!sel) return;
+  const cur = String(currentModel || 'gemini-3.5-flash-lite').trim() || 'gemini-3.5-flash-lite';
+  if (Array.isArray(availableModels) && availableModels.length) {
+    const list = availableModels.slice();
+    if (!list.some(m => m && m.id === cur)) {
+      list.push({ id: cur, label: cur });
+    }
+    sel.innerHTML = list.map(m => `<option value="${_escPi(m.id)}">${_escPi(m.label || m.id)}</option>`).join('');
+  }
+  sel.value = cur;
+}
+
+async function setPromptImproveModel(nextModel) {
+  const val = String(nextModel || '').trim();
+  if (!val || _piConfigBusy) return;
+  _piConfigBusy = true;
+  const sel = document.getElementById('pi-model-select');
+  if (sel) sel.disabled = true;
+  try {
+    await saveShapingPatch(
+      { prompt_improve_model: val },
+      `Scout model: ${val}`
+    );
+  } finally {
+    _piConfigBusy = false;
+    if (sel) sel.disabled = false;
+  }
+}
 function _escPi(val) {
   return String(val == null ? '' : val)
     .replace(/&/g, '&amp;')
@@ -3783,7 +3825,9 @@ async function loadPromptImproveLog() {
     if (data.prompt_improve_mode) {
       renderPromptImproveConfig(data.prompt_improve_mode);
     }
-    _composerLogItems = Array.isArray(data.items) ? data.items : [];
+    if (data.prompt_improve_model || Array.isArray(data.available_scout_models)) {
+      renderScoutModelSelect(data.prompt_improve_model, data.available_scout_models);
+    }
     if (metaEl) metaEl.textContent = `${_composerLogItems.length} entri`;
     if (!_composerLogItems.length) {
       _composerLogSelectedIdx = -1;

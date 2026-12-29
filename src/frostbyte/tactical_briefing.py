@@ -686,37 +686,64 @@ def build_scout_symbol_catalog(
     cwd: Path | str,
     candidate_files: Sequence[str],
     *,
+    all_known_files: Sequence[str] = (),
     prompt: str = "",
     max_files: int = 8,
-    max_syms_per_file: int = 8,
-    max_chars: int = 1200,
+    max_syms_per_file: int = 6,
+    max_chars: int = 4400,
 ) -> str:
-    """Build a compact AST symbol catalog of top ``src/`` files so the flash-lite Scout
-    can pick real function/class names instead of guessing blindly."""
+    """Build a compact AST symbol catalog giving the Scout LLM full ``src/`` visibility.
+
+    1. Top ``candidate_files`` (relevance-ranked) get up to ``max_syms_per_file`` symbols.
+    2. Remaining core ``src/`` files get up to 3 top public symbols each so pure
+       non-English / Indonesian prompts never leave the Scout blind to core modules.
+    """
     root = Path(cwd).resolve()
-    if not root.is_dir() or not candidate_files:
+    if not root.is_dir():
         return ""
     prompt_toks = set(_split_ident_tokens(prompt))
-    indexed = [
+
+    primary_indexed = [
         (idx, fp.replace("\\", "/"))
         for idx, fp in enumerate(candidate_files)
         if _is_code_rel(fp) and not _is_test_rel(fp)
     ]
-    indexed.sort(key=lambda pair: (0 if pair[1].startswith("src/") else 1, pair[0]))
-    ordered = [p for _, p in indexed]
+    primary_indexed.sort(key=lambda pair: (0 if pair[1].startswith("src/") else 1, pair[0]))
+    primary_files = [p for _, p in primary_indexed][:max_files]
+    seen_files = set(primary_files)
+
+    extra_src: list[str] = []
+    for fp in all_known_files:
+        norm = fp.replace("\\", "/")
+        if norm not in seen_files and norm.startswith("src/") and _is_code_rel(norm) and not _is_test_rel(norm):
+            seen_files.add(norm)
+            extra_src.append(norm)
+    src_root = root / "src"
+    if src_root.is_dir():
+        for p in sorted(src_root.rglob("*.py")):
+            try:
+                norm = p.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if norm not in seen_files and not _is_test_rel(norm) and not p.name.startswith("__"):
+                seen_files.add(norm)
+                extra_src.append(norm)
+
     lines: list[str] = []
     used = 0
-    for rel in ordered[:max_files]:
+
+    def _emit_file(rel: str, sym_limit: int, row_cap: int) -> bool:
+        nonlocal used
         fpath = root / rel
         raw = _safe_read_bytes(fpath)
         if not raw:
-            continue
+            return True
         try:
             syms = build_index_from_bytes(str(fpath), raw).symbols
         except (ValueError, RecursionError):
-            continue
+            return True
         if not syms:
-            continue
+            return True
         scored_syms: list[tuple[int, int, str]] = []
         seen_names: set[str] = set()
         for sym in syms:
@@ -727,20 +754,28 @@ def build_scout_symbol_catalog(
             stoks = set(_split_ident_tokens(q))
             sc = sum(3 for t in prompt_toks if t in stoks)
             if not sym.name.startswith("_"):
-                sc += 2
+                sc += 3
             if sym.kind in ("function", "class"):
                 sc += 1
             scored_syms.append((sc, int(sym.start_line), q))
         scored_syms.sort(key=lambda item: (-item[0], item[1]))
-        picked = [q for _, _, q in scored_syms[:max_syms_per_file]]
+        picked = [q for _, _, q in scored_syms[:sym_limit]]
         if not picked:
-            continue
+            return True
         row = f"- {rel}: " + ", ".join(picked)
-        if len(row) > 180:
-            row = _trim_line(row, 180)
+        if len(row) > row_cap:
+            row = _trim_line(row, row_cap)
         add = len(row) + (1 if lines else 0)
         if used + add > max_chars:
-            break
+            return False
         lines.append(row)
         used += add
+        return True
+
+    for rel in primary_files:
+        if not _emit_file(rel, max_syms_per_file, 165):
+            break
+    for rel in sorted(extra_src, key=lambda p: (p.count("/"), 1 if Path(p).name.startswith("_") else 0, p)):
+        if not _emit_file(rel, 3, 95):
+            break
     return "\n".join(lines)
