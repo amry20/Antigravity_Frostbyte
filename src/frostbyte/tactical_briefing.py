@@ -15,16 +15,16 @@ import re
 import time
 from typing import Any, Mapping, Sequence
 
-from .symbol_reader import build_index_from_bytes
+from .symbol_reader import build_index_from_bytes, get_or_build_index
 
 _CODE_EXTS = frozenset({
     ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".go", ".rs", ".cs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
 })
 _MAX_SCAN_FILE_BYTES = 524_288
-_MAX_FAST_SCAN_FILES = 160
+_MAX_FAST_SCAN_FILES = 320
 _MAX_TEST_SCAN_FILES = 90
-_MAX_AST_FILES = 8
+_MAX_AST_FILES = 12
 
 _BACKTICK_TOK_RE = re.compile(r"`([^`\n]{2,120})`")
 _FILE_TOKEN_RE = re.compile(
@@ -106,7 +106,27 @@ def _split_ident_tokens(text: str) -> list[str]:
     return out
 
 
-def _match_known_file(candidate: str, known_files: Sequence[str]) -> str | None:
+def _resolve_disk_rel(root: Path, candidate: str) -> str | None:
+    """Resolve a workspace-relative path on disk even when ``known_files`` truncated it."""
+    cand = str(candidate or "").strip().strip("`'\"()[]{}").replace("\\", "/").lstrip("./")
+    if not cand or cand.startswith("/") or ".." in cand.split("/"):
+        return None
+    try:
+        target = (root / cand).resolve()
+        rel = target.relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+    if target.is_file() and (_is_code_rel(rel) or rel.lower().endswith(".md")):
+        return rel
+    return None
+
+
+def _match_known_file(
+    candidate: str,
+    known_files: Sequence[str],
+    *,
+    root: Path | None = None,
+) -> str | None:
     """Resolve a path or basename to an exact entry in ``known_files`` (0 hallucinations)."""
     cand = str(candidate or "").strip().strip("`'\"()[]{}").replace("\\", "/").lstrip("./")
     if not cand:
@@ -135,6 +155,8 @@ def _match_known_file(candidate: str, known_files: Sequence[str]) -> str | None:
         src_hits = [h for h in base_hits if not _is_test_rel(h)]
         if len(src_hits) == 1:
             return src_hits[0]
+    if root is not None:
+        return _resolve_disk_rel(root, cand)
     return None
 
 
@@ -239,7 +261,7 @@ def _find_files_defining_symbols(
     limit: int = 6,
 ) -> list[str]:
     """Fast bounded byte search for repo files defining explicit/scout symbols."""
-    clean_syms = [s.split(".")[-1] for s in symbols if len(s.split(".")[-1]) >= 4][:6]
+    clean_syms = [s.split(".")[-1] for s in symbols if len(s.split(".")[-1]) >= 3][:12]
     if not clean_syms:
         return []
     needles = [
@@ -291,6 +313,15 @@ def build_tactical_briefing(
 
     explicit_files, explicit_symbols = extract_explicit_code_anchors(prompt, norm_files)
     prompt_tokens = _split_ident_tokens(prompt)
+    try:
+        from .prompt_improve import _extract_goal_keywords
+
+        for kw in sorted(_extract_goal_keywords(prompt)):
+            for tok in _split_ident_tokens(kw):
+                if tok not in prompt_tokens:
+                    prompt_tokens.append(tok)
+    except Exception:
+        pass
 
     scout_files_verified: list[str] = []
     scout_symbols: list[str] = []
@@ -311,7 +342,7 @@ def build_tactical_briefing(
             if not cand:
                 continue
             has_scout = True
-            resolved = _match_known_file(cand, norm_files)
+            resolved = _match_known_file(cand, norm_files, root=root)
             if resolved:
                 if resolved not in scout_files_verified:
                     scout_files_verified.append(resolved)
@@ -335,6 +366,16 @@ def build_tactical_briefing(
                 if tok not in scout_terms:
                     scout_terms.append(tok)
 
+    for sf in scout_files_verified:
+        if sf not in norm_files:
+            norm_files.append(sf)
+        if _is_code_rel(sf):
+            if _is_test_rel(sf):
+                if sf not in test_files:
+                    test_files.append(sf)
+            elif sf not in source_files:
+                source_files.append(sf)
+
     all_keywords = list(dict.fromkeys(prompt_tokens + scout_terms))
     all_symbols = list(dict.fromkeys(explicit_symbols + scout_symbols))
     all_sym_tokens = list(dict.fromkeys(t for s in all_symbols for t in _split_ident_tokens(s)))
@@ -342,6 +383,8 @@ def build_tactical_briefing(
     scout_file_set = set(scout_files_verified)
     explicit_sym_low = {s.lower() for s in explicit_symbols}
     scout_sym_low = {s.lower() for s in scout_symbols}
+    explicit_leaf_low = {s.split(".")[-1].lower() for s in explicit_symbols}
+    scout_leaf_low = {s.split(".")[-1].lower() for s in scout_symbols}
 
     scored_files: list[tuple[int, str]] = []
     for rel in source_files:
@@ -403,10 +446,11 @@ def build_tactical_briefing(
             name_low = sym.name.lower()
             qual_low = sym.qualname.lower()
             sym_toks = set(_split_ident_tokens(sym.qualname))
+            sig_toks = set(_split_ident_tokens(getattr(sym, "sig", "") or ""))
             sc = 0
-            if name_low in explicit_sym_low or qual_low in explicit_sym_low:
+            if name_low in explicit_sym_low or qual_low in explicit_sym_low or name_low in explicit_leaf_low:
                 sc += 24
-            if name_low in scout_sym_low or qual_low in scout_sym_low:
+            if name_low in scout_sym_low or qual_low in scout_sym_low or name_low in scout_leaf_low:
                 sc += 18
                 resolved_scout_syms.add(name_low)
                 resolved_scout_syms.add(qual_low)
@@ -416,6 +460,8 @@ def build_tactical_briefing(
             for kw in all_keywords:
                 if kw in sym_toks:
                     sc += 1 if kw in _GENERIC_SYM_TOKENS else 3
+                elif len(kw) >= 4 and kw in sig_toks:
+                    sc += 1 if kw in _GENERIC_SYM_TOKENS else 2
             if sc >= 4 and f_sc >= 10:
                 sc += 4
             if sc >= 6:
@@ -458,20 +504,41 @@ def build_tactical_briefing(
     sym_candidates.sort(key=lambda item: (-item[0], item[1]["path"], item[1]["start_line"]))
     top_sym_score = sym_candidates[0][0] if sym_candidates else 0
     min_keep_score = max(12, top_sym_score // 2) if top_sym_score >= 24 else 5
+    pinned_keys: set[tuple[str, str]] = set()
+    for _sc, tgt in sym_candidates:
+        if not tgt["qualname"]:
+            continue
+        low_q = tgt["qualname"].lower()
+        low_n = low_q.split(".")[-1]
+        if (
+            low_q in explicit_sym_low
+            or low_n in explicit_leaf_low
+            or low_q in scout_sym_low
+            or low_n in scout_leaf_low
+        ):
+            pinned_keys.add((tgt["path"], tgt["qualname"]))
     targets: list[dict[str, Any]] = []
     seen_target_keys: set[tuple[str, str]] = set()
     per_file_count: dict[str, int] = {}
-    for sc, tgt in sym_candidates:
-        if sc < min_keep_score:
-            break
+
+    def _take_target(tgt: dict[str, Any]) -> bool:
         key = (tgt["path"], tgt["qualname"])
         if key in seen_target_keys or per_file_count.get(tgt["path"], 0) >= 2:
-            continue
+            return False
         seen_target_keys.add(key)
         per_file_count[tgt["path"]] = per_file_count.get(tgt["path"], 0) + 1
         targets.append(tgt)
-        if len(targets) >= max_targets:
+        return len(targets) >= max_targets
+
+    for _sc, tgt in sym_candidates:
+        if (tgt["path"], tgt["qualname"]) in pinned_keys and _take_target(tgt):
             break
+    if len(targets) < max_targets:
+        for sc, tgt in sym_candidates:
+            if sc < min_keep_score:
+                break
+            if _take_target(tgt):
+                break
 
     target_stems = {Path(t["path"]).stem.lower() for t in targets}
     target_sym_names = [t["qualname"].split(".")[-1] for t in targets if t["qualname"]]
@@ -625,6 +692,8 @@ def build_tactical_briefing(
                 for t in targets[:3]
             ]
             segments.append(f"TARGETS ({source}): " + "; ".join(t_strs))
+        if scout_focus:
+            segments.append(f"FOCUS: {scout_focus}")
         if tests:
             ts_strs = [
                 f"{t['path']}::{t['qualname']} (L{t['start_line']}-L{t['end_line']})"
@@ -688,26 +757,69 @@ def build_tactical_briefing(
     )
 
 
+_MODULE_DOC_RE = re.compile(
+    r'\s*(?:#[^\n]*\n\s*)*(?:[rRuUbB]{0,2})("""|\'\'\')(.*?)\1',
+    re.DOTALL,
+)
+
+
+def _module_doc_hint(raw: bytes) -> str:
+    """Return a one-line module docstring hint so Scout understands each file's purpose."""
+    head = raw[:4096].decode("utf-8", errors="replace").lstrip("\ufeff")
+    m = _MODULE_DOC_RE.match(head)
+    if not m:
+        return ""
+    doc = " ".join(m.group(2).split())
+    return _trim_line(doc, 72)
+
+
+def _symbol_catalog_label(sym: Any, limit: int = 40) -> str:
+    """Compact ``name(args) -> ret`` label for the Scout catalog (no full body)."""
+    q = str(getattr(sym, "qualname", "") or "")
+    sig = " ".join(str(getattr(sym, "sig", "") or "").split())
+    sig = re.sub(r"^async\s+", "", sig)
+    sig = re.sub(r"^(?:def|func|fn|function|class|struct|interface|type)\s+", "", sig)
+    sig = re.sub(r"\(\s+", "(", sig)
+    leaf = q.split(".")[-1]
+    if sig.startswith(leaf) and len(sig) > len(leaf):
+        label = q[: -len(leaf)] + sig
+    elif sig.startswith("(") and not q.endswith(")"):
+        label = q + sig
+    else:
+        label = q
+    return _trim_line(label, limit)
+
+
 def build_scout_symbol_catalog(
     cwd: Path | str,
     candidate_files: Sequence[str],
     *,
     all_known_files: Sequence[str] = (),
     prompt: str = "",
-    max_files: int = 8,
-    max_syms_per_file: int = 6,
-    max_chars: int = 4400,
+    extra_keywords: Sequence[str] = (),
+    max_files: int = 10,
+    max_syms_per_file: int = 8,
+    max_chars: int = 14000,
 ) -> str:
-    """Build a compact AST symbol catalog giving the Scout LLM full ``src/`` visibility.
+    """Build a compact semantic AST catalog giving the Scout LLM real repo visibility.
+
+    Each row carries the module purpose (docstring) plus function/class signatures so
+    Scout can map Indonesian symptom descriptions to real symbols by meaning, not just
+    by filename. Every entry is 100% disk-verified AST; Scout only selects from it.
 
     1. Top ``candidate_files`` (relevance-ranked) get up to ``max_syms_per_file`` symbols.
-    2. Remaining core ``src/`` files get up to 3 top public symbols each so pure
+    2. Remaining core ``src/`` files get up to 4 top public symbols each so pure
        non-English / Indonesian prompts never leave the Scout blind to core modules.
     """
     root = Path(cwd).resolve()
     if not root.is_dir():
         return ""
     prompt_toks = set(_split_ident_tokens(prompt))
+    for kw in extra_keywords:
+        raw_kw = str(kw or "").strip()
+        if len(raw_kw) >= 3:
+            prompt_toks.add(raw_kw.lower())
+        prompt_toks.update(_split_ident_tokens(raw_kw))
 
     primary_indexed = [
         (idx, fp.replace("\\", "/"))
@@ -745,8 +857,8 @@ def build_scout_symbol_catalog(
         if not raw:
             return True
         try:
-            syms = build_index_from_bytes(str(fpath), raw).symbols
-        except (ValueError, RecursionError):
+            syms = get_or_build_index(fpath).symbols
+        except (ValueError, OSError, RecursionError):
             return True
         if not syms:
             return True
@@ -757,20 +869,39 @@ def build_scout_symbol_catalog(
             if q in seen_names:
                 continue
             seen_names.add(q)
-            stoks = set(_split_ident_tokens(q))
+            stoks = set(_split_ident_tokens(q)) | set(
+                _split_ident_tokens(getattr(sym, "sig", "") or "")
+            )
             sc = sum(3 for t in prompt_toks if t in stoks)
             if not sym.name.startswith("_"):
                 sc += 3
-            if sym.kind in ("function", "class"):
+            if sym.kind in ("def", "async_def", "method", "function", "class"):
                 sc += 1
-            scored_syms.append((sc, int(sym.start_line), q))
+            scored_syms.append((sc, int(sym.start_line), _symbol_catalog_label(sym)))
         scored_syms.sort(key=lambda item: (-item[0], item[1]))
-        picked = [q for _, _, q in scored_syms[:sym_limit]]
+        picked: list[str] = []
+        seen_labels: set[str] = set()
+        for _, _, label in scored_syms:
+            if label in seen_labels:
+                continue
+            seen_labels.add(label)
+            picked.append(label)
+            if len(picked) >= sym_limit:
+                break
         if not picked:
             return True
-        row = f"- {rel}: " + ", ".join(picked)
-        if len(row) > row_cap:
-            row = _trim_line(row, row_cap)
+        doc = _module_doc_hint(raw) if rel.lower().endswith((".py", ".pyi")) else ""
+        base = f"- {rel}" + (f" | {doc}" if doc else "") + " :: "
+        if len(base) > row_cap:
+            row = _trim_line(base.rstrip(" :"), row_cap)
+        else:
+            parts: list[str] = []
+            for label in picked:
+                trial = base + ", ".join([*parts, label])
+                if len(trial) > row_cap and parts:
+                    break
+                parts.append(label)
+            row = base + ", ".join(parts)
         add = len(row) + (1 if lines else 0)
         if used + add > max_chars:
             return False
@@ -779,9 +910,9 @@ def build_scout_symbol_catalog(
         return True
 
     for rel in primary_files:
-        if not _emit_file(rel, max_syms_per_file, 165):
+        if not _emit_file(rel, max_syms_per_file, 420):
             break
     for rel in sorted(extra_src, key=lambda p: (p.count("/"), 1 if Path(p).name.startswith("_") else 0, p)):
-        if not _emit_file(rel, 3, 95):
+        if not _emit_file(rel, 4, 190):
             break
     return "\n".join(lines)

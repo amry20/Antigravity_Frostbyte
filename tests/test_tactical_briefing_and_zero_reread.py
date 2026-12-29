@@ -422,3 +422,57 @@ def test_byom_scout_helper_routes_to_loopback_gateway_and_saves_shaping_model(tm
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_scout_truncated_json_still_recovers_hints_and_focus_into_briefing() -> None:
+    """Truncated Scout output must keep the early hint fields (hints come first in schema)."""
+    def _truncated_scout(_p: str) -> dict:
+        return {
+            "text": (
+                '{"should_improve": true, "skip_reason": "", '
+                '"tujuan": "Perbaiki kehilangan status git setelah compact.", '
+                '"lookup_terms": ["compact", "epoch", "continuity"], '
+                '"target_files": ["src/frostbyte/epoch_memory.py"], '
+                '"target_symbols": ["extract_structured_memory"], '
+                '"needs_tests": true, "konteks": ["terpotong'
+            ),
+            "prompt_tokens": 10,
+            "output_tokens": 10,
+            "latency_ms": 1,
+        }
+
+    res = improve_prompt(
+        "Tolong perbaiki kenapa AI lupa status git setelah compact",
+        cwd=REPO_ROOT,
+        slot_filler=_truncated_scout,
+        use_helper=True,
+        compact=True,
+        fast_path_skip_helper=True,
+    )
+    assert res.status == "improved"
+    assert res.helper_used is True
+    assert res.metrics["briefing_source"] == "scout_resolved"
+    assert any(t["qualname"] == "extract_structured_memory" for t in res.briefing["targets"])
+    assert "FOCUS:" in res.briefing["rendered"]
+    assert "status git" in res.briefing["rendered"]
+
+
+def test_scout_file_outside_known_files_resolves_on_disk(tmp_path: Path) -> None:
+    """A real workspace file omitted from repo_map/known_files must not be dropped as hallucination."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("def handler() -> int:\n    return 1\n", encoding="utf-8")
+
+    b = build_tactical_briefing(
+        "perbaiki handler",
+        cwd=tmp_path,
+        known_files=["README.md"],
+        scout_hints={
+            "focus": "Perbaiki handler.",
+            "target_files": ["src/mod.py"],
+            "target_symbols": ["handler"],
+        },
+    )
+    assert b.source == "scout_resolved"
+    assert any(t["path"] == "src/mod.py" and t["qualname"] == "handler" for t in b.targets)
+    assert "FOCUS: Perbaiki handler." in b.rendered
+

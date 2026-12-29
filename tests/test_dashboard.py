@@ -573,6 +573,9 @@ class TestDashboard(unittest.TestCase):
             "cfg-model-condense-mode",
         ):
             self.assertNotIn(f'id="{removed_id}"', html)
+        # Regression: Composer log must populate _composerLogItems from API response and preserve pi-body wrapper
+        self.assertIn("_composerLogItems = Array.isArray(data.items) ? data.items : [];", html)
+        self.assertIn('<div class="pi-body">\n        <label class="cfg-label" for="composer-input">', html)
 
     def test_cache_drop_ignores_compaction_epoch_and_shrunk_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:

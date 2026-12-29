@@ -2668,6 +2668,7 @@
           <button id="btn-composer-run" type="button" class="btn active" onclick="runPromptImprove()">Buat Briefing</button>
         </div>
       </div>
+      <div class="pi-body">
         <label class="cfg-label" for="composer-input">Prompt tugas teknis</label>
         <textarea id="composer-input" rows="10" class="mono pi-textarea" placeholder="Contoh: Perbaiki classify_turn_kind di generation_shaper.py agar exit 0 tidak dilabeli tool_error."></textarea>
         <div class="pi-controls">
@@ -3828,6 +3829,7 @@ async function loadPromptImproveLog() {
     if (data.prompt_improve_model || Array.isArray(data.available_scout_models)) {
       renderScoutModelSelect(data.prompt_improve_model, data.available_scout_models);
     }
+    _composerLogItems = Array.isArray(data.items) ? data.items : [];
     if (metaEl) metaEl.textContent = `${_composerLogItems.length} entri`;
     if (!_composerLogItems.length) {
       _composerLogSelectedIdx = -1;

@@ -1921,9 +1921,10 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
             rel_files,
             all_known_files=evidence.known_files,
             prompt=original,
+            extra_keywords=sorted(_extract_goal_keywords(original)),
         )
         if sym_cat:
-            ev_blocks.append(f"SYMBOL_CATALOG (real AST symbols across src/ — pick exact paths/names):\n{sym_cat}")
+            ev_blocks.append(f"SYMBOL_CATALOG (real AST symbols across src/ with signatures — pick exact paths/names):\n{sym_cat}")
     if evidence.git_log:
         ev_blocks.append(f"GIT_LOG:\n{evidence.git_log[:400]}")
     if evidence.repo_map:
@@ -1980,14 +1981,15 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     return (
         "Evaluasi dulu apakah PROMPT benar-benar perintah kerja teknis/repo yang perlu diubah menjadi slot tugas, "
         "atau hanya pertanyaan konfirmasi, minta pendapat/tanggapan, reaksi atas kutipan, atau obrolan singkat. "
-        "Jawab HANYA JSON valid dengan kunci: "
-        '{"should_improve": bool, "skip_reason": str, "tujuan": str, "konteks": [str], "batasan": [str], '
-        '"tugas": [str], "bukti_lulus": [str], "keraguan_typo": [str], '
-        '"lookup_terms": [str], "target_files": [str], "target_symbols": [str], "needs_tests": bool}.\n'
+        "Jawab HANYA JSON valid dengan urutan kunci: "
+        '{"should_improve": bool, "skip_reason": str, "tujuan": str, '
+        '"lookup_terms": [str], "target_files": [str], "target_symbols": [str], "needs_tests": bool, '
+        '"konteks": [str], "batasan": [str], "tugas": [str], "bukti_lulus": [str], "keraguan_typo": [str]}.\n'
         "Aturan ketat:\n"
         "- Jika PROMPT hanya pertanyaan konfirmasi (mis. memastikan sisa PR/status), diskusi/minta pendapat, obrolan tanpa permintaan eksekusi nyata, atau perintah singkat satu tujuan yang sudah sangat jelas tanpa ambiguitas/batasan rumit (mis. membuat file dokumentasi standar seperti MEMORY.md), WAJIB set `should_improve: false`, isi `skip_reason` ringkas (mis. `confirmation_question` / `opinion_or_discussion` / `already_clear_short_prompt`), dan kosongkan slot lain.\n"
         "- Jika PROMPT memang meminta eksekusi, perbaikan, audit, investigasi, atau perubahan nyata, set `should_improve: true`, `skip_reason: \"\"`, dan isi slot secara luwes, konkret, serta siap dieksekusi engineer.\n"
-        "- SCOUT LOOKUP (sangat penting agar AI utama tidak buta di Turn 1): isi `lookup_terms` (2-5 istilah teknis Inggris yang relevan dengan gejala/permintaan), `target_files` (maks 4 path dari RELEVANT_FILES/REPO_MAP), `target_symbols` (maks 4 nama fungsi/kelas yang paling mungkin perlu dibuka AI utama), dan `needs_tests` (`true` bila tugas mengubah kode/bugfix). Semua tebakan akan diverifikasi lokal terhadap AST di disk.\n"
+        "- `tujuan`: rumuskan MASALAH + TARGET dalam 1 kalimat tajam (bukan sekadar mengulang prompt).\n"
+        "- SCOUT LOOKUP (WAJIB, paling penting agar AI utama tidak buta di Turn 1): isi `lookup_terms` (2-5 istilah teknis Inggris hasil terjemahan gejala/permintaan, mis. 'lupa git setelah compact' -> ['compact','epoch','continuity','git state']), `target_files` (2-4 path nyata dari RELEVANT_FILES/REPO_MAP/SYMBOL_CATALOG), `target_symbols` (2-4 nama fungsi/kelas PERSIS seperti tertulis di SYMBOL_CATALOG yang paling mungkin perlu dibuka), dan `needs_tests` (`true` bila tugas mengubah kode/bugfix). Gunakan nama + signature + docstring modul di SYMBOL_CATALOG untuk menebak fungsi yang benar; tulis semua hint ini lebih dulu sebelum field panjang agar tetap ada bila output terpotong. Semua tebakan akan diverifikasi lokal terhadap AST di disk.\n"
         "- Jangan mengarang hash commit, path file, atau angka yang tidak ada di PROMPT atau EVIDENCE.\n"
         "- Pertahankan semua kata larangan/negasi (jangan, tidak, tanpa, dilarang, dll.) dan angka asli.\n"
         f"{konteks_rule}"
@@ -2000,6 +2002,26 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         f"PROMPT:\n{original}\n\n"
         f"EVIDENCE:\n{ev_text}"
     )
+
+
+_SLOT_FILL_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "should_improve": {"type": "BOOLEAN"},
+        "skip_reason": {"type": "STRING"},
+        "tujuan": {"type": "STRING"},
+        "lookup_terms": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "target_files": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "target_symbols": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "needs_tests": {"type": "BOOLEAN"},
+        "konteks": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "batasan": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "tugas": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "bukti_lulus": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "keraguan_typo": {"type": "ARRAY", "items": {"type": "STRING"}},
+    },
+    "required": ["should_improve"],
+}
 
 
 def call_prompt_slot_fill_helper(
@@ -2025,12 +2047,13 @@ def call_prompt_slot_fill_helper(
     is_byom = model_low.startswith("byom/")
 
     gen_cfg: dict[str, Any] = {
-        "maxOutputTokens": 768,
+        "maxOutputTokens": 1536,
     }
     if is_byom:
         gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
     else:
         gen_cfg["responseMimeType"] = "application/json"
+        gen_cfg["responseSchema"] = _SLOT_FILL_RESPONSE_SCHEMA
         if "2.5" in model_low or "2-5" in model_low:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         elif "3." in model_low or "3-" in model_low or "gemini-3" in model_low:
@@ -2270,6 +2293,154 @@ _MEASURABLE_BUKTI_RE = re.compile(
 )
 
 
+def _balance_json_fragment(text: str) -> str:
+    """Close open strings/brackets in a JSON fragment, dropping a dangling key/separator."""
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch == "}":
+            if stack and stack[-1] == "{":
+                stack.pop()
+        elif ch == "]":
+            if stack and stack[-1] == "[":
+                stack.pop()
+    out = text.rstrip()
+    if in_str:
+        out += '"'
+    while out.endswith((",", ":")):
+        out = out[:-1].rstrip()
+    for opener in reversed(stack):
+        out += "}" if opener == "{" else "]"
+    return out
+
+
+def _close_truncated_json(text: str) -> str | None:
+    """Best-effort: recover the longest valid JSON prefix from truncated helper output."""
+    start = text.find("{")
+    if start < 0:
+        return None
+    buf = text[start:]
+    balanced = _balance_json_fragment(buf)
+    try:
+        obj = json.loads(balanced)
+        if isinstance(obj, dict):
+            return json.dumps(obj)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    max_trim = min(len(buf), 800)
+    for trim in range(max_trim):
+        cand = buf[: len(buf) - trim].rstrip()
+        if not cand or not cand.endswith(("}", "]", '"', ",", ":", "e", "l")):
+            continue
+        balanced = _balance_json_fragment(cand)
+        try:
+            obj = json.loads(balanced)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict):
+            return json.dumps(obj)
+    return None
+
+
+def _extract_partial_json_list(text: str, key: str) -> list[str] | None:
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*\[', text)
+    if not m:
+        return None
+    i = m.end()
+    depth = 1
+    in_str = False
+    esc = False
+    chunk: list[str] = []
+    while i < len(text):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+        chunk.append(ch)
+        i += 1
+    arr_text = "".join(chunk)
+    try:
+        val = json.loads("[" + arr_text + "]")
+        if isinstance(val, list):
+            return [str(x) for x in val if isinstance(x, str)]
+    except (json.JSONDecodeError, ValueError):
+        pass
+    items = re.findall(r'"((?:[^"\\]|\\.)*)"', arr_text)
+    out: list[str] = []
+    for it in items:
+        try:
+            out.append(json.loads('"' + it + '"'))
+        except (json.JSONDecodeError, ValueError):
+            out.append(it)
+    return out
+
+
+def _parse_helper_json_lenient(cleaned: str) -> dict[str, Any] | None:
+    """Parse helper JSON, repairing truncated output and salvaging early hint fields."""
+    for cand in (cleaned, _close_truncated_json(cleaned)):
+        if not cand:
+            continue
+        try:
+            obj = json.loads(cand)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict):
+            return obj
+    recovered: dict[str, Any] = {}
+    m_bool = re.search(r'"should_improve"\s*:\s*(true|false)', cleaned)
+    if m_bool:
+        recovered["should_improve"] = m_bool.group(1) == "true"
+    for key in ("skip_reason", "tujuan"):
+        m_str = re.search(rf'"{re.escape(key)}"\s*:\s*("(?:[^"\\]|\\.)*")', cleaned)
+        if m_str:
+            try:
+                val = json.loads(m_str.group(1))
+                if isinstance(val, str):
+                    recovered[key] = val
+            except (json.JSONDecodeError, ValueError):
+                pass
+    for key in (
+        "lookup_terms", "target_files", "target_symbols", "needs_tests",
+        "konteks", "batasan", "tugas", "bukti_lulus", "keraguan_typo",
+    ):
+        if key == "needs_tests":
+            m_nt = re.search(r'"needs_tests"\s*:\s*(true|false)', cleaned)
+            if m_nt:
+                recovered[key] = m_nt.group(1) == "true"
+            continue
+        lst = _extract_partial_json_list(cleaned, key)
+        if lst is not None:
+            recovered[key] = lst
+    return recovered or None
+
+
 def validate_and_merge_slots(
     original: str,
     evidence: PromptEvidence,
@@ -2294,10 +2465,7 @@ def validate_and_merge_slots(
     }
     if not cleaned:
         return base_slots, stats
-    try:
-        parsed = json.loads(cleaned)
-    except (json.JSONDecodeError, ValueError):
-        return base_slots, stats
+    parsed = _parse_helper_json_lenient(cleaned)
     if not isinstance(parsed, dict):
         return base_slots, stats
 
@@ -2453,7 +2621,10 @@ def validate_and_merge_slots(
 
     # Extract optional Scout lookup hints (verified later against disk AST by tactical_briefing)
     scout_hints: dict[str, Any] = {}
-    for skey, cap_n in (("lookup_terms", 6), ("target_files", 6), ("target_symbols", 6)):
+    focus_txt = " ".join(str(merged.get("tujuan") or "").split()).strip()
+    if focus_txt:
+        scout_hints["focus"] = focus_txt[:220]
+    for skey, cap_n in (("lookup_terms", 8), ("target_files", 6), ("target_symbols", 8)):
         raw_list = parsed.get(skey)
         if isinstance(raw_list, list):
             cleaned_list = [
@@ -2465,6 +2636,20 @@ def validate_and_merge_slots(
                 scout_hints[skey] = cleaned_list
     if isinstance(parsed.get("needs_tests"), bool):
         scout_hints["needs_tests"] = parsed["needs_tests"]
+    if "target_files" not in scout_hints:
+        derived_files: list[str] = []
+        source_items = [
+            str(merged.get("tujuan") or ""),
+            *(str(x) for x in (merged.get("tugas") or [])),
+            *(str(x) for x in (merged.get("konteks") or [])),
+        ]
+        for item in source_items:
+            for m in _FILE_PATH_RE.finditer(item):
+                fp = m.group(1).split(":", 1)[0].strip()
+                if fp and fp not in derived_files:
+                    derived_files.append(fp)
+        if derived_files:
+            scout_hints["target_files"] = derived_files[:6]
     if scout_hints:
         merged["_scout_hints"] = scout_hints
 
@@ -2702,7 +2887,7 @@ def improve_prompt(
             known_files=evidence.known_files,
             memory_facts=evidence.memory_facts,
             memory_constraints=evidence.memory_constraints,
-            max_chars=520 if use_one_line_briefing else 900,
+            max_chars=640 if use_one_line_briefing else 1000,
             one_line=use_one_line_briefing,
         )
     should_skip_helper_via_fast_path = (
@@ -2792,7 +2977,7 @@ def improve_prompt(
                 memory_facts=evidence.memory_facts,
                 memory_constraints=evidence.memory_constraints,
                 scout_hints=scout_hints,
-                max_chars=520 if use_one_line_briefing else 900,
+                max_chars=640 if use_one_line_briefing else 1000,
                 one_line=use_one_line_briefing,
             )
             if scout_briefing.rendered:
