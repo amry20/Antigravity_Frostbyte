@@ -420,6 +420,7 @@ class McpAndCliTests(unittest.TestCase):
                 "fb_fetch",
                 "fb_read_slices",
                 "fb_apply_edits",
+                "fb_preflight_edits",
                 "fb_batch_search",
                 "fb_diagnose",
                 "fb_impact",

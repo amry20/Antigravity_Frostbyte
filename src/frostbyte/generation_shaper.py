@@ -43,6 +43,19 @@ _GATE_DENY_RE = re.compile(
     r"|contract sign-off missing|plan gate|blocked file mutation"
     r"|do not edit until|frostbyte .{0,16}(?:gate|blocked|denied))"
 )
+# Local pre-apply validation rejections from FrostByte's own edit pipeline are
+# not executor/infra failures: they are deterministic "fix the descriptor/read
+# first" feedback. Counting them as tool_error inflated tool_error_streak and
+# triggered consults, while the actual cost is the rejected edit payload.
+_LOCAL_VALIDATION_RE = re.compile(
+    r"(?i)(atomic validation failed|read-before-edit gate"
+    r"|syntax validation failed|import validation failed"
+    r"|member/kwarg validation failed|scope/control-flow validation failed"
+    r"|edit validation failed"
+    r"|target matched \d+ times|overlapping line ranges"
+    r"|edit #\d+[^\n]{0,120}target not found"
+    r"|gate\s*#\d+\s*\((?:undefined name|unreachable code|duplicate dict key|local import))"
+)
 _THINKING_LEVEL_RANK = {"MINIMAL": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
 from .tool_policy import CONTENT_READ_TOOLS as _CONTENT_READ_TOOL_NAMES
 _BENIGN_ZERO_ERR_RE = re.compile(
@@ -122,7 +135,19 @@ def classify_turn_kind(contents: list[Any]) -> str:
         is_content_read = tool_name in _CONTENT_READ_TOOL_NAMES
         resp = fr.get("response") if isinstance(fr, dict) else None
         if isinstance(resp, dict):
-            if resp.get("error") or resp.get("is_error") or resp.get("isError") or str(resp.get("status", "")).lower() == "error":
+            err_flag = bool(
+                resp.get("error")
+                or resp.get("is_error")
+                or resp.get("isError")
+                or str(resp.get("status", "")).lower() == "error"
+            )
+            if err_flag:
+                try:
+                    serialized_err = json.dumps(resp, ensure_ascii=False)[:4000]
+                except (TypeError, ValueError):
+                    serialized_err = str(resp)[:4000]
+                if _LOCAL_VALIDATION_RE.search(serialized_err) or _GATE_DENY_RE.search(serialized_err):
+                    continue
                 return "tool_error"
             if is_content_read:
                 continue
@@ -136,7 +161,7 @@ def classify_turn_kind(contents: list[Any]) -> str:
             except (TypeError, ValueError):
                 serialized = str(resp)[:4000]
             cleaned = _BENIGN_ZERO_ERR_RE.sub("", serialized)
-            if _GATE_DENY_RE.search(cleaned):
+            if _GATE_DENY_RE.search(cleaned) or _LOCAL_VALIDATION_RE.search(cleaned):
                 continue
             if _TOOL_FAIL_TEXT_RE.search(cleaned):
                 return "tool_error"
@@ -144,7 +169,7 @@ def classify_turn_kind(contents: list[Any]) -> str:
             if _BENIGN_EXIT_ZERO_RE.match(resp[:300]):
                 continue
             cleaned_s = _BENIGN_ZERO_ERR_RE.sub("", resp[:4000])
-            if _GATE_DENY_RE.search(cleaned_s):
+            if _GATE_DENY_RE.search(cleaned_s) or _LOCAL_VALIDATION_RE.search(cleaned_s):
                 continue
             if _TOOL_FAIL_TEXT_RE.search(cleaned_s):
                 return "tool_error"

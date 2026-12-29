@@ -877,6 +877,51 @@ def _normalize_newlines(text: str, nl: str) -> str:
     return lf.replace("\n", "\r\n") if nl == "\r\n" else lf
 
 
+def _occurrence_descriptor(content: str, needle: str, *, max_items: int = 4) -> str:
+    """Return a compact `(occurrences: L1, L2 ~ 'snippet')` hint for ambiguous targets."""
+    if not needle:
+        return ""
+    first_lines = needle.splitlines()
+    snippet = " ".join((first_lines[0] if first_lines else needle).split())[:60]
+    lines: list[int] = []
+    start = 0
+    step = max(1, len(needle))
+    while len(lines) < max_items:
+        idx = content.find(needle, start)
+        if idx < 0:
+            break
+        lines.append(content.count("\n", 0, idx) + 1)
+        start = idx + step
+    if not lines:
+        return ""
+    joined = ", ".join(f"L{ln}" for ln in lines)
+    more = ", ..." if content.count(needle) > len(lines) else ""
+    return f" (occurrences: {joined}{more} ~ {snippet!r})"
+
+
+def _raw_credit_snippet(
+    content: str,
+    start_line: int,
+    end_line: int,
+    *,
+    max_lines: int = 20,
+    max_chars: int = 1500,
+) -> tuple[str, int, int] | None:
+    """Return the exact edit-span raw lines (never neighbors) for gate feedback/credit."""
+    lines = content.splitlines()
+    if not lines:
+        return None
+    total = len(lines)
+    s = max(1, min(total, int(start_line)))
+    e = max(s, min(total, int(end_line)))
+    lo = s
+    hi = min(total, e, lo + max_lines - 1)
+    body = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(lo, hi + 1))
+    if len(body) > max_chars:
+        body = body[:max_chars].rstrip() + "\n... [raw snippet truncated]"
+    return body, lo, hi
+
+
 def _apply_single_edit(
     content: str,
     target: str,
@@ -910,7 +955,11 @@ def _apply_single_edit(
 
     parts = body.split(target, -1 if replace_all else 1)
     if not replace_all and target in parts[1]:
-        return None, f"target matched {body.count(target)} times; refine target or set replace_all=true"
+        count = body.count(target)
+        return None, (
+            f"target matched {count} times; refine target or set replace_all=true"
+            f"{_occurrence_descriptor(body, target)}"
+        )
     repl = _normalize_newlines(replacement, file_nl)
     chunks = [parts[0]]
     index = len(parts[0])
@@ -1080,6 +1129,7 @@ def apply_edits(
     session_id: str | None = None,
     index_dir: Path | None = None,
     read_tracker: ReadTracker | None = None,
+    best_effort: bool = False,
 ) -> dict[str, Any]:
     """Atomically validate and apply up to 50 edits across files, check syntax/imports/members, and optionally run diagnose-grade verify."""
     if not edits:
@@ -1094,7 +1144,18 @@ def apply_edits(
     display_names: dict[Path, str] = {}
     edited_ranges: dict[Path, list[tuple[int, int]]] = {}
     errors: list[str] = []
+    failed_edits: list[dict[str, Any]] = []
+    failed_paths: set[Path] = set()
+    failed_indices: set[int] = set()
+    successful_by_path: dict[Path, list[int]] = {}
     index_cache: dict[Any, Any] = {}
+
+    def _record_edit_failure(idx: int, raw_path: str, path: Path | None, message: str) -> None:
+        errors.append(message)
+        failed_edits.append({"index": idx, "path": raw_path, "reason": message})
+        failed_indices.add(idx)
+        if path is not None:
+            failed_paths.add(path)
 
     # Order same-file line-range edits bottom-up (descending start_line) so earlier edits
     # that insert/delete lines never shift line numbers of later edits in the same batch.
@@ -1126,9 +1187,12 @@ def apply_edits(
         asc = sorted(entries, key=lambda t: (t[2], t[3], t[1]))
         for (p1, i1, s1, e1), (p2, i2, s2, e2) in zip(asc, asc[1:]):
             if s2 <= e1:
-                errors.append(
+                _record_edit_failure(
+                    i2,
+                    p_key.name,
+                    p_key,
                     f"Edit #{i1} and Edit #{i2} ({p_key.name}): overlapping line ranges "
-                    f"({s1}-{e1} and {s2}-{e2}) on same file"
+                    f"({s1}-{e1} and {s2}-{e2}) on same file",
                 )
         # Re-slot these positions in descending start_line order (bottom-up).
         desc = sorted(entries, key=lambda t: (t[2], t[3]), reverse=True)
@@ -1139,9 +1203,20 @@ def apply_edits(
 
     for idx, item in indexed_edits:
         if not isinstance(item, dict):
-            errors.append(f"Edit #{idx}: expected object")
+            _record_edit_failure(idx, "", None, f"Edit #{idx}: expected object")
             continue
         raw_path = str(item.get("path") or "").strip()
+        path: Path | None = _resolve_path(raw_path, root) if raw_path else None
+        if best_effort and path is not None and path in failed_paths:
+            if idx not in failed_indices:
+                errors.append(f"Edit #{idx} ({raw_path}): skipped because an earlier edit for this file failed")
+                failed_edits.append({
+                    "index": idx,
+                    "path": raw_path,
+                    "reason": "skipped_after_file_failure",
+                })
+                failed_indices.add(idx)
+            continue
         symbol_query = str(item.get("symbol") or "").strip()
         position = str(item.get("position") or "replace").strip().lower()
         target = str(item.get("target") if item.get("target") is not None else "")
@@ -1149,7 +1224,10 @@ def apply_edits(
         replace_all = bool(item.get("replace_all", False))
         create_if_missing = bool(item.get("create_if_missing", False))
         if position != "replace" and not symbol_query:
-            errors.append(f"Edit #{idx} ({raw_path}): position '{position}' requires 'symbol'")
+            _record_edit_failure(
+                idx, raw_path, path,
+                f"Edit #{idx} ({raw_path}): position '{position}' requires 'symbol'",
+            )
             continue
         raw_start = item.get("start_line")
         raw_end = item.get("end_line")
@@ -1158,32 +1236,41 @@ def apply_edits(
         end_line_i: int | None = None
         if has_line_range:
             if symbol_query or create_if_missing:
-                errors.append(f"Edit #{idx} ({raw_path}): start_line/end_line cannot be combined with symbol or create_if_missing")
+                _record_edit_failure(
+                    idx, raw_path, path,
+                    f"Edit #{idx} ({raw_path}): start_line/end_line cannot be combined with symbol or create_if_missing",
+                )
                 continue
             if raw_start is None:
-                errors.append(f"Edit #{idx} ({raw_path}): end_line requires start_line")
+                _record_edit_failure(idx, raw_path, path, f"Edit #{idx} ({raw_path}): end_line requires start_line")
                 continue
             if isinstance(raw_start, bool) or isinstance(raw_end, bool):
-                errors.append(f"Edit #{idx} ({raw_path}): start_line/end_line must be integers")
+                _record_edit_failure(
+                    idx, raw_path, path,
+                    f"Edit #{idx} ({raw_path}): start_line/end_line must be integers",
+                )
                 continue
             try:
                 start_line_i = int(raw_start)
                 end_line_i = int(raw_end) if raw_end is not None else start_line_i
             except (TypeError, ValueError):
-                errors.append(f"Edit #{idx} ({raw_path}): start_line/end_line must be integers")
+                _record_edit_failure(
+                    idx, raw_path, path,
+                    f"Edit #{idx} ({raw_path}): start_line/end_line must be integers",
+                )
                 continue
-        if not raw_path:
-            errors.append(f"Edit #{idx}: missing path")
+        if not raw_path or path is None:
+            _record_edit_failure(idx, raw_path, None, f"Edit #{idx}: missing path")
             continue
-        path = _resolve_path(raw_path, root)
         if not path.is_file() and path not in staged:
             if create_if_missing and not symbol_query and not target:
                 originals[path] = b""
                 staged[path] = replacement
                 created_files.add(path)
                 display_names[path] = raw_path
+                successful_by_path.setdefault(path, []).append(idx)
                 continue
-            errors.append(f"Edit #{idx} ({raw_path}): file not found")
+            _record_edit_failure(idx, raw_path, path, f"Edit #{idx} ({raw_path}): file not found")
             continue
         if path not in staged:
             try:
@@ -1192,7 +1279,7 @@ def apply_edits(
                 staged[path] = raw_bytes.decode("utf-8")
                 display_names[path] = raw_path
             except (OSError, UnicodeDecodeError) as exc:
-                errors.append(f"Edit #{idx} ({raw_path}): {exc}")
+                _record_edit_failure(idx, raw_path, path, f"Edit #{idx} ({raw_path}): {exc}")
                 continue
         orig_text_for_span = originals[path].decode("utf-8", errors="replace")
         edit_span: tuple[int, int] | None = None
@@ -1207,7 +1294,10 @@ def apply_edits(
                 suffix=path.suffix.lower(),
             )
             if updated is None:
-                errors.append(f"Edit #{idx} ({raw_path}:{start_line_i}-{end_line_i}): {range_err}")
+                _record_edit_failure(
+                    idx, raw_path, path,
+                    f"Edit #{idx} ({raw_path}:{start_line_i}-{end_line_i}): {range_err}",
+                )
                 continue
             edit_span = (start_line_i, end_line_i)
         elif symbol_query:
@@ -1224,7 +1314,10 @@ def apply_edits(
                 out_span=span_box,
             )
             if updated is None:
-                errors.append(f"Edit #{idx} ({raw_path}::{symbol_query}): {sym_err}")
+                _record_edit_failure(
+                    idx, raw_path, path,
+                    f"Edit #{idx} ({raw_path}::{symbol_query}): {sym_err}",
+                )
                 continue
             if span_box:
                 edit_span = span_box[0]
@@ -1234,7 +1327,10 @@ def apply_edits(
                 staged[path], target, replacement, replace_all, suffix=path.suffix.lower(),
             )
             if updated is None:
-                errors.append(f"Edit #{idx} ({raw_path}): {edit_err or 'target not found'}")
+                _record_edit_failure(
+                    idx, raw_path, path,
+                    f"Edit #{idx} ({raw_path}): {edit_err or 'target not found'}",
+                )
                 continue
         if edit_span is not None and path not in created_files:
             gate_err = tracker.check_edit(
@@ -1246,7 +1342,15 @@ def apply_edits(
                 require_raw_read=require_raw_read,
             )
             if gate_err is not None:
-                errors.append(f"Edit #{idx}: {gate_err}")
+                gate_msg = f"Edit #{idx}: {gate_err}"
+                if not dry_run:
+                    raw_credit = _raw_credit_snippet(orig_text_for_span, edit_span[0], edit_span[1])
+                    if raw_credit is not None:
+                        body, lo, hi = raw_credit
+                        gate_msg += (
+                            f"\nRaw target lines (L{lo}-L{hi}; call fb_read_slices to unlock edit):\n{body}"
+                        )
+                _record_edit_failure(idx, raw_path, path, gate_msg)
                 continue
         prev_lines = staged[path].count("\n")
         new_lines = updated.count("\n")
@@ -1254,13 +1358,38 @@ def apply_edits(
             new_end = max(edit_span[0], edit_span[1] + (new_lines - prev_lines))
             edited_ranges.setdefault(path, []).append((edit_span[0], new_end))
         staged[path] = updated
+        successful_by_path.setdefault(path, []).append(idx)
 
     if errors:
-        return {
-            "applied": 0,
-            "files": [],
-            "error": "Atomic validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in errors),
-        }
+        if not best_effort:
+            return {
+                "applied": 0,
+                "files": [],
+                "error": "Atomic validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in errors),
+            }
+        for fp in list(failed_paths):
+            for eidx in successful_by_path.get(fp, []):
+                if eidx not in failed_indices:
+                    failed_indices.add(eidx)
+                    failed_edits.append({
+                        "index": eidx,
+                        "path": display_names.get(fp, str(fp)),
+                        "reason": "rolled back with file: another edit on the same file failed",
+                    })
+            staged.pop(fp, None)
+            originals.pop(fp, None)
+            created_files.discard(fp)
+            display_names.pop(fp, None)
+            edited_ranges.pop(fp, None)
+            successful_by_path.pop(fp, None)
+        if not staged:
+            return {
+                "applied": 0,
+                "files": [],
+                "error": "Edit validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in errors),
+                "failed": failed_edits,
+            }
+        errors = []
 
     # Preserve the existing tolerance for invalid files, except for misplaced BOMs.
     if check_syntax:
@@ -1555,16 +1684,208 @@ def apply_edits(
             caller_warnings = []
 
     res_dict: dict[str, Any] = {
-        "applied": len(edits),
+        "applied": (len(edits) - len(failed_indices)) if (best_effort and failed_edits) else len(edits),
         "files": written,
         "dry_run": dry_run,
         "verify": verify_res,
     }
+    if failed_edits:
+        res_dict["failed"] = failed_edits
+        res_dict["partial"] = True
     if caller_warnings:
         res_dict["caller_warnings"] = caller_warnings
     if rolled_back:
         res_dict["rolled_back"] = True
     return res_dict
+
+
+def _preflight_symbol_span(path: Path, content: str, symbol_query: str) -> tuple[tuple[int, int] | None, str | None]:
+    """Resolve a symbol's (start_line, end_line) on an in-memory content snapshot."""
+    raw = content.encode("utf-8")
+    content_hash = hashlib.sha256(raw).hexdigest()
+    base_tmp = Path(tempfile.mkdtemp(prefix="fb-pf-"))
+    try:
+        slot = base_tmp / content_hash[:12]
+        slot.mkdir(parents=True, exist_ok=True)
+        tmp_path = slot / (path.name or f"target{path.suffix or '.txt'}")
+        tmp_path.write_bytes(raw)
+        index = get_or_build_index(tmp_path, index_dir=slot / "idx")
+        sym, err_msg = resolve_symbol(index, symbol_query, filename=path.name)
+        if sym is None:
+            return None, err_msg or f"symbol '{symbol_query}' not found"
+        return (int(sym.start_line), int(sym.end_line)), None
+    finally:
+        shutil.rmtree(base_tmp, ignore_errors=True)
+
+
+def preflight_edits(
+    edits: list[dict[str, Any]],
+    *,
+    root: Path | None = None,
+    require_raw_read: bool = True,
+    read_tracker: ReadTracker | None = None,
+) -> dict[str, Any]:
+    """Validate edit descriptors (path/symbol/target/line-range/read-gate) WITHOUT replacement payload.
+
+    Lets the agent catch ambiguous targets, missing symbols, out-of-range lines, and
+    Read-before-edit gate misses using tiny arguments before generating large edits.
+    """
+    tracker = read_tracker if read_tracker is not None else default_read_tracker
+    entries: list[dict[str, Any]] = []
+    ok_count = 0
+
+    for idx, item in enumerate(edits or [], start=1):
+        entry: dict[str, Any] = {"index": idx, "path": "", "ok": False, "status": "invalid"}
+        if not isinstance(item, dict):
+            entry["reason"] = "expected object"
+            entries.append(entry)
+            continue
+        raw_path = str(item.get("path") or "").strip()
+        entry["path"] = raw_path
+        if not raw_path:
+            entry["reason"] = "missing path"
+            entries.append(entry)
+            continue
+        path = _resolve_path(raw_path, root)
+        symbol_query = str(item.get("symbol") or "").strip()
+        position = str(item.get("position") or "replace").strip().lower()
+        target = str(item.get("target") if item.get("target") is not None else "")
+        replace_all = bool(item.get("replace_all", False))
+        create_if_missing = bool(item.get("create_if_missing", False))
+
+        if position != "replace" and not symbol_query:
+            entry["reason"] = f"position '{position}' requires 'symbol'"
+            entries.append(entry)
+            continue
+        if position in {"before", "after", "delete"} and target:
+            entry["reason"] = f"position '{position}' cannot be combined with 'target'"
+            entries.append(entry)
+            continue
+        raw_start = item.get("start_line")
+        raw_end = item.get("end_line")
+        has_line_range = raw_start is not None or raw_end is not None
+        start_line_i: int | None = None
+        end_line_i: int | None = None
+        if has_line_range:
+            if symbol_query or create_if_missing:
+                entry["reason"] = "start_line/end_line cannot be combined with symbol or create_if_missing"
+                entries.append(entry)
+                continue
+            if raw_start is None or isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                entry["reason"] = "start_line/end_line must be integers (start_line required)"
+                entries.append(entry)
+                continue
+            try:
+                start_line_i = int(raw_start)
+                end_line_i = int(raw_end) if raw_end is not None else start_line_i
+            except (TypeError, ValueError):
+                entry["reason"] = "start_line/end_line must be integers"
+                entries.append(entry)
+                continue
+
+        if not path.is_file():
+            if create_if_missing and not symbol_query and not target:
+                entry["ok"] = True
+                entry["status"] = "ready"
+                entry["reason"] = "will create new file"
+                ok_count += 1
+            else:
+                entry["status"] = "file_not_found"
+                entry["reason"] = "file not found (set create_if_missing=true to create)"
+            entries.append(entry)
+            continue  # keep entry
+
+        try:
+            content = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            entry["status"] = "file_error"
+            entry["reason"] = str(exc)
+            entries.append(entry)
+            continue
+
+        edit_span: tuple[int, int] | None = None
+        error_text = ""
+        if has_line_range and start_line_i is not None and end_line_i is not None:
+            updated, range_err = _apply_line_range_edit(
+                content,
+                start_line_i,
+                end_line_i,
+                target=target,
+                replacement="",
+                replace_all=replace_all,
+                suffix=path.suffix.lower(),
+            )
+            if updated is None:
+                error_text = range_err or "invalid line range"
+            else:
+                edit_span = (start_line_i, end_line_i)
+        elif symbol_query:
+            span, span_err = _preflight_symbol_span(path, content, symbol_query)
+            if span is None:
+                error_text = span_err or f"symbol '{symbol_query}' not found"
+            else:
+                edit_span = span
+                if target:
+                    lines = content.splitlines(keepends=True)
+                    span_text = "".join(lines[max(0, span[0] - 1) : span[1]])
+                    updated_span, target_err = _apply_single_edit(
+                        span_text, target, "", replace_all, suffix=path.suffix.lower(),
+                    )
+                    if updated_span is None:
+                        error_text = f"{target_err or 'target not found'} inside symbol {symbol_query}"
+        else:
+            if not target:
+                error_text = "target cannot be empty (provide target, symbol, start_line, or create_if_missing)"
+            else:
+                updated, edit_err = _apply_single_edit(
+                    content, target, "", replace_all, suffix=path.suffix.lower(),
+                )
+                if updated is None:
+                    error_text = edit_err or "target not found"
+                else:
+                    edit_span = locate_target_line_span(content, target)
+
+        if error_text:
+            low = error_text.lower()
+            if "matched" in low and "times" in low:
+                entry["status"] = "ambiguous"
+            elif "not found" in low or "no symbol" in low:
+                entry["status"] = "not_found"
+            elif "out of bounds" in low or "invalid line range" in low:
+                entry["status"] = "range_invalid"
+            else:
+                entry["status"] = "invalid"
+            entry["reason"] = error_text
+            entries.append(entry)
+            continue
+
+        if edit_span is not None:
+            entry["span"] = [int(edit_span[0]), int(edit_span[1])]
+            gate_err = tracker.check_edit(
+                path,
+                display_path=raw_path,
+                target_start=edit_span[0],
+                target_end=edit_span[1],
+                is_symbol_edit=bool(symbol_query),
+                require_raw_read=require_raw_read,
+            )
+            if gate_err is not None:
+                entry["status"] = "needs_read"
+                entry["reason"] = gate_err
+                entries.append(entry)
+                continue
+
+        entry["ok"] = True
+        entry["status"] = "ready"
+        ok_count += 1
+        entries.append(entry)
+
+    total = len(entries)
+    return {
+        "ok": total > 0 and ok_count == total,
+        "summary": f"{ok_count}/{total} edit(s) ready",
+        "edits": entries,
+    }
 
 
 _IGNORE_FILENAMES = (".gitignore", ".cbmignore", ".fbignore")

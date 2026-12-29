@@ -22,6 +22,7 @@ from frostbyte.composite_tools import (
     apply_edits,
     batch_search,
     cap_utf8_bytes,
+    preflight_edits,
     read_slices,
 )
 from frostbyte.context_store import ContextStore, fetch_and_index
@@ -270,7 +271,7 @@ _TOOLS = [
     },
     {
         "name": "fb_apply_edits",
-        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr/kwarg + Gate #6 symtable/AST undefined-name, unreachable-code & duplicate-dict-key guards) and apply up to 50 literal (PREFER exact 'target' or 'symbol' over raw start_line/end_line to avoid clipping neighbor lines), line-range, granular symbol-level (replace/before/after/delete), create_if_missing edits, OR safe multi-file batch_replace with optional diagnose-grade verify in 1 turn.",
+        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr/kwarg + Gate #6 symtable/AST undefined-name, unreachable-code & duplicate-dict-key guards) and apply up to 50 literal (PREFER exact 'target' or 'symbol' over raw start_line/end_line to avoid clipping neighbor lines), line-range, granular symbol-level (replace/before/after/delete), create_if_missing edits, OR safe multi-file batch_replace with optional diagnose-grade verify in 1 turn. For multi-file/large batches run fb_preflight_edits first (no replacement payload). Default best_effort=true applies valid files and reports failed edits instead of rejecting the entire batch.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -313,8 +314,36 @@ _TOOLS = [
                 "context_lines": {"type": "integer", "description": "Optional ±N lines around failing error locations when verify fails (default 8)"},
                 "check_syntax": {"type": "boolean", "description": "Validate .py/.json syntax before writing (default true)"},
                 "rollback_on_verify_fail": {"type": "boolean", "description": "Atomically restore edited files if verify fails (default false)"},
+                "best_effort": {"type": "boolean", "description": "Apply valid files and report failed edits per-file instead of rejecting the entire batch (default true in MCP)"},
                 "dry_run": {"type": "boolean"},
             },
+        },
+    },
+    {
+        "name": "fb_preflight_edits",
+        "description": "Cheap preflight for fb_apply_edits: validates path/symbol/target/line-range/Read-before-edit gate WITHOUT sending replacement text (tiny args). Returns per-edit ready|needs_read|ambiguous|not_found|range_invalid plus candidate line numbers/read hints so large edit payloads are generated only once.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "symbol": {"type": "string"},
+                            "position": {"type": "string", "enum": ["replace", "before", "after", "delete"]},
+                            "start_line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                            "target": {"type": "string"},
+                            "replace_all": {"type": "boolean"},
+                            "create_if_missing": {"type": "boolean"},
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
+            "required": ["edits"],
         },
     },
     {
@@ -469,6 +498,7 @@ _NON_EMPTY_ARRAY_REQUIRED_TOOLS = frozenset({
     "fb_search",
     "fb_read_slices",
     "fb_apply_edits",
+    "fb_preflight_edits",
     "fb_batch_search",
 })
 
@@ -565,7 +595,7 @@ def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
                 raise ValueError(
                     f"requests[{idx}] for {tool_name} must include 'path', 'source_id', or 'symbol'. {item_hint}"
                 )
-    elif tool_name == "fb_apply_edits":
+    elif tool_name in {"fb_apply_edits", "fb_preflight_edits"}:
         item_props = ((props.get("edits") or {}).get("items") or {}).get("properties") or {}
         item_hint = f"Expected item keys: {', '.join(item_props.keys())}."
         for idx, item in enumerate(args.get("edits") or []):
@@ -954,6 +984,26 @@ def handle_mcp_request(
                     cached=bool(slice_telemetry.get("cache_hits")),
                 )
                 result = _tool_text(text, max_bytes=eff_max_bytes + SNAP_FUNCTION_SLACK_BYTES)
+            elif name == "fb_preflight_edits":
+                raw_edits = args.get("edits")
+                if raw_edits is not None and not isinstance(raw_edits, list):
+                    raise ValueError("edits must be a list")
+                pf = preflight_edits(list(raw_edits or []), root=Path.cwd(), require_raw_read=True)
+                pf_lines: list[str] = [
+                    f"PREFLIGHT {'OK' if pf.get('ok') else 'NEEDS_FIX'}: {pf.get('summary') or ''}"
+                ]
+                for ent in pf.get("edits") or []:
+                    span = ent.get("span")
+                    span_txt = f" L{span[0]}-L{span[1]}" if isinstance(span, list) and len(span) == 2 else ""
+                    status = "OK" if ent.get("ok") else str(ent.get("status") or "invalid").upper()
+                    pf_line = f"- Edit #{ent.get('index')} {ent.get('path')}{span_txt}: {status}"
+                    reason = str(ent.get("reason") or "").strip()
+                    if reason:
+                        pf_line += f" — {reason}"
+                    pf_lines.append(pf_line)
+                result = _tool_text("\n".join(pf_lines), max_bytes=6000)
+                if not pf.get("ok"):
+                    result["isError"] = True
             elif name == "fb_apply_edits":
                 raw_edits = args.get("edits")
                 raw_batch_replace = args.get("batch_replace")
@@ -1060,6 +1110,7 @@ def handle_mcp_request(
                         store=_get_store() if has_verify else None,
                         session_id=edit_sid or None,
                         index_dir=cfg.symbol_index_dir,
+                        best_effort=bool(args.get("best_effort", True)),
                     )
                 if res.get("error"):
                     err_text = str(res["error"])
@@ -1096,6 +1147,15 @@ def handle_mcp_request(
                         ]
                     for cw in res.get("caller_warnings") or []:
                         lines.append(str(cw))
+                    failed_edits_res = res.get("failed") or []
+                    if failed_edits_res:
+                        lines.append(
+                            f"PARTIAL: {len(failed_edits_res)} edit(s) not applied — retry only these:"
+                        )
+                        for f in failed_edits_res[:8]:
+                            why = str(f.get("reason") or "").strip()
+                            why = why if len(why) <= 900 else why[:900] + "…"
+                            lines.append(f"- Edit #{f.get('index')} ({f.get('path')}): {why}")
                     edit_rc = 0
                     verify_raw_b = 0
                     if res.get("verify"):
