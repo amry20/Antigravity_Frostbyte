@@ -580,3 +580,43 @@ def test_read_slices_sibling_tail_finish_avoids_tiny_chop(tmp_path: Path) -> Non
     assert len(out.encode("utf-8")) <= 4096
 
 
+def test_mcp_fb_read_slices_applies_elastic_bounded_multi_slice_cap(tmp_path: Path) -> None:
+    """End-to-end MCP regression: fb_read_slices must use _compute_default_slice_max_bytes instead of hardcoded 6 KB."""
+    from frostbyte.config import Config
+    from frostbyte.context_store import ContextStore
+    from frostbyte.mcp_server import _reset_turn_slice_budget, handle_mcp_request
+
+    files = []
+    for idx in range(3):
+        p = tmp_path / f"mcp_part_{idx}.py"
+        lines = [f"m_{idx}_{i} = {i}  # " + ("k" * 35) for i in range(1, 51)]
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        files.append(p)
+
+    cfg = Config(data_dir=tmp_path / "data")
+    store = ContextStore(cfg.context_db_path)
+    _reset_turn_slice_budget()
+    resp = handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_read_slices",
+                "arguments": {
+                    "requests": [{"path": str(p), "start_line": 1, "end_line": 50} for p in files],
+                },
+            },
+        },
+        cfg,
+        store=store,
+    )
+    txt = resp["result"]["content"][0]["text"]
+    assert len(txt.encode("utf-8")) > 6144
+    assert len(txt.encode("utf-8")) <= 11264
+    assert "[PARTIAL:" not in txt
+    for idx in range(3):
+        assert f"m_{idx}_50 = 50" in txt
+
+
+

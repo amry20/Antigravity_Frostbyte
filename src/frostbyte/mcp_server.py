@@ -16,9 +16,7 @@ from frostbyte.codex_strip import MCP_TOOL_DENIED, mcp_tool_rule
 from frostbyte.generation_shaper import load_shaping_config
 from frostbyte.state_store import append_jsonl
 from frostbyte.composite_tools import (
-    DEFAULT_SLICE_MAX_BYTES,
-    SAFE_INLINE_OUTLINE_MAX_BYTES,
-    _is_outline_only_requests,
+    _compute_default_slice_max_bytes,
     apply_edits,
     batch_search,
     cap_utf8_bytes,
@@ -915,11 +913,7 @@ def handle_mcp_request(
                     isinstance(r, dict) and r.get("source_id") is not None
                     for r in (raw_reqs or [])
                 )
-                default_slice_bytes = (
-                    SAFE_INLINE_OUTLINE_MAX_BYTES
-                    if _is_outline_only_requests(raw_reqs or [])
-                    else DEFAULT_SLICE_MAX_BYTES
-                )
+                default_slice_bytes = _compute_default_slice_max_bytes(raw_reqs or [])
                 explicit_max = args.get("max_bytes") is not None
                 req_max_bytes = _opt_int(args, "max_bytes", default_slice_bytes, minimum=256, maximum=32768)
                 eff_max_bytes, archive_turn_overflow = _check_turn_slice_budget(
