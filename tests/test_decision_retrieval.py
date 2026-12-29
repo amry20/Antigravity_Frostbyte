@@ -11,7 +11,7 @@ from pathlib import Path
 
 import tests._path  # noqa: F401
 
-from frostbyte.composite_tools import read_slices
+from frostbyte.composite_tools import read_decision_evidence, read_slices
 from frostbyte.context_store import ContextStore
 from frostbyte.mcp_server import _TOOLS
 
@@ -285,6 +285,109 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
             assert tampered_leg is not None
             self.assertFalse(tampered_leg.evidence_available)
             self.assertEqual(tampered_leg.evidence_unavailable_reason, "unverified ownership")
+
+    def test_server_workspace_authority_cannot_be_spoofed_or_omitted(self) -> None:
+        """MCP pre-exposure gate: server workspace is authoritative; caller cannot spoof or omit it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "ctx.db")
+            ws_a = "/repo/alpha"
+            ws_b = "/repo/beta"
+
+            s_a = store.index_text(
+                "proof:a", "RepoA confidential decision proof.", session_id="sa", workspace=ws_a
+            ).source_id
+            s_b = store.index_text(
+                "proof:b", "RepoB secret billing evidence.", session_id="sb", workspace=ws_b
+            ).source_id
+            s_legacy = store.index_text(
+                "legacy:general", "Legacy unscoped archive content.", session_id="s0"
+            ).source_id
+
+            store.record_decision(
+                workspace=ws_a,
+                session_id="sa",
+                title="RepoA decision",
+                decision_text="RepoA uses strict mode.",
+                evidence_source_id=s_a,
+                created_at=1000.0,
+            )
+            d_b = store.record_decision(
+                workspace=ws_b,
+                session_id="sb",
+                title="RepoB decision",
+                decision_text="RepoB secret policy.",
+                evidence_source_id=s_b,
+                created_at=1001.0,
+            )
+
+            # 1. Spoofing item["workspace"] while server enforces RepoA MUST NOT open RepoB evidence
+            spoof_with_server = read_slices(
+                [{"source_id": s_b, "workspace": ws_b}],
+                context_store=store,
+                workspace=ws_a,
+            )
+            self.assertIn("unavailable", spoof_with_server.lower())
+            self.assertNotIn("RepoB secret billing evidence", spoof_with_server)
+
+            spoof_strict = read_slices(
+                [{"source_id": s_b, "workspace": ws_b}],
+                context_store=store,
+                workspace=ws_a,
+                require_workspace=True,
+            )
+            self.assertIn("unavailable", spoof_strict.lower())
+            self.assertNotIn("RepoB secret billing evidence", spoof_strict)
+
+            # 2. Spoofing item["workspace"] while omitting server workspace MUST NOT open RepoB evidence
+            spoof_without_server = read_slices(
+                [{"source_id": s_b, "workspace": ws_b}],
+                context_store=store,
+            )
+            self.assertNotIn("RepoB secret billing evidence", spoof_without_server)
+
+            # 3. Omitting workspace completely (legacy path) MUST NOT open RepoB evidence
+            omitted_slices = read_slices([{"source_id": s_b}], context_store=store)
+            self.assertNotIn("RepoB secret billing evidence", omitted_slices)
+            self.assertIsNone(store.read_lines(s_b))
+
+            # 4. Empty/whitespace/None server workspace on evidence path MUST fail closed
+            for bad_ws in (None, "", "   "):
+                res_req = read_slices(
+                    [{"source_id": s_b, "workspace": ws_b}],
+                    context_store=store,
+                    workspace=bad_ws,
+                    require_workspace=True,
+                )
+                self.assertIn("unavailable", res_req.lower())
+                self.assertNotIn("RepoB secret billing evidence", res_req)
+
+                res_ev = read_decision_evidence(s_b, workspace=bad_ws, context_store=store)
+                self.assertIn("unavailable", res_ev.lower())
+                self.assertNotIn("RepoB secret billing evidence", res_ev)
+
+                res_leg_ev = read_decision_evidence(s_legacy, workspace=bad_ws, context_store=store)
+                self.assertIn("unavailable", res_leg_ev.lower())
+                self.assertNotIn("Legacy unscoped archive content", res_leg_ev)
+
+            # 5. Positive control: server-bound RepoA opens RepoA evidence cleanly
+            ok_ev = read_decision_evidence(s_a, workspace=ws_a, context_store=store)
+            self.assertIn("RepoA confidential decision proof", ok_ev)
+            self.assertIn("unavailable", read_decision_evidence(s_b, workspace=ws_a, context_store=store).lower())
+            self.assertNotIn("RepoB secret billing evidence", read_decision_evidence(s_b, workspace=ws_a, context_store=store))
+
+            # 6. Legacy unscoped compatibility path STILL works for non-decision unowned sources
+            legacy_ok = read_slices([{"source_id": s_legacy}], context_store=store)
+            self.assertIn("Legacy unscoped archive content", legacy_ok)
+            self.assertIsNotNone(store.read_lines(s_legacy))
+            # ...but dedicated evidence path never falls back to legacy unowned sources
+            self.assertIn("unavailable", read_decision_evidence(s_legacy, workspace=ws_a, context_store=store).lower())
+
+            # 7. Defense-in-depth: even if DB row links an unowned legacy source to decision_records,
+            #    legacy unscoped read_lines() refuses to serve it as unguarded content.
+            with store._connect() as conn:
+                conn.execute("UPDATE decision_records SET evidence_source_id = ? WHERE id = ?", (s_legacy, d_b))
+            self.assertIsNone(store.read_lines(s_legacy))
+            self.assertNotIn("Legacy unscoped archive content", read_slices([{"source_id": s_legacy}], context_store=store))
 
     def test_empty_or_chunkless_source_marked_unavailable_and_refused(self) -> None:
         """Blocker 2 regression: metadata-only / chunkless / whitespace sources are unavailable."""

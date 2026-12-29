@@ -2199,11 +2199,19 @@ class ContextStore:
         When ``workspace`` is supplied, strictly verifies that the source has matching,
         non-empty workspace ownership AND non-empty readable chunk content; otherwise
         returns ``None`` (refusing legacy unowned, cross-workspace, and empty sources).
+
+        When ``workspace`` is omitted (legacy unscoped compatibility path), ONLY
+        unowned legacy sources that are not linked as decision evidence may be read;
+        workspace-owned sources and decision evidence are refused fail-closed.
         """
         if not self.db_path.exists():
             return None
         sid = int(source_id)
-        req_ws = _normalize_workspace_key(workspace) if workspace is not None else None
+        req_ws: str | None = None
+        if workspace is not None:
+            if not str(workspace).strip():
+                return None
+            req_ws = _normalize_workspace_key(workspace)
         with self._connect() as conn:
             src = conn.execute(
                 "SELECT id, label, source_type, raw_bytes, workspace FROM sources WHERE id = ?",
@@ -2211,9 +2219,18 @@ class ContextStore:
             ).fetchone()
             if src is None:
                 return None
+            src_ws = str(src["workspace"] or "")
             if req_ws is not None:
-                src_ws = str(src["workspace"] or "")
                 if not src_ws or src_ws != req_ws:
+                    return None
+            else:
+                if src_ws:
+                    return None
+                linked = conn.execute(
+                    "SELECT 1 FROM decision_records WHERE evidence_source_id = ? LIMIT 1",
+                    (sid,),
+                ).fetchone()
+                if linked is not None:
                     return None
             chunk_rows = conn.execute(
                 "SELECT body FROM chunks WHERE source_id = ? ORDER BY id ASC",

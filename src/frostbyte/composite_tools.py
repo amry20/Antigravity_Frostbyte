@@ -385,6 +385,27 @@ def _check_edited_syntax(path: Path, text: str) -> str | None:
     return "\n".join(snippet_lines)
 
 
+def read_decision_evidence(
+    source_id: int,
+    *,
+    workspace: str | None,
+    start_line: int = 1,
+    end_line: int = 200,
+    context_store: Any = None,
+    max_bytes: int | None = None,
+    read_tracker: ReadTracker | None = None,
+) -> str:
+    """Open decision evidence under server-enforced workspace ownership (never legacy unscoped)."""
+    return read_slices(
+        [{"source_id": source_id, "start_line": start_line, "end_line": end_line}],
+        max_bytes=max_bytes,
+        context_store=context_store,
+        read_tracker=read_tracker,
+        workspace=workspace,
+        require_workspace=True,
+    )
+
+
 def read_slices(
     requests: list[dict[str, Any]],
     *,
@@ -396,6 +417,7 @@ def read_slices(
     telemetry: dict[str, int] | None = None,
     read_tracker: ReadTracker | None = None,
     workspace: str | None = None,
+    require_workspace: bool = False,
 ) -> str:
     """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
     if not requests:
@@ -493,15 +515,17 @@ def read_slices(
                     from .context_store import ContextStore
 
                     resolved_store = ContextStore(default_data_dir() / "context.db")
-                req_ws = item.get("workspace") if item.get("workspace") is not None else workspace
-                if req_ws is not None:
+                # Server-authoritative workspace only: caller item["workspace"] is NEVER trusted.
+                if workspace is not None:
                     src_res = resolved_store.read_lines(
-                        sid, start_line=start_line, end_line=end_line, workspace=str(req_ws)
+                        sid, start_line=start_line, end_line=end_line, workspace=str(workspace)
                     )
+                elif require_workspace:
+                    src_res = None
                 else:
                     src_res = resolved_store.read_lines(sid, start_line=start_line, end_line=end_line)
                 if src_res is None:
-                    if req_ws is not None:
+                    if workspace is not None or require_workspace:
                         block = f"### source_id={sid}\n[error: evidence unavailable for workspace]\n"
                     else:
                         block = f"### source_id={sid}\n[error: source_id not found]\n"
