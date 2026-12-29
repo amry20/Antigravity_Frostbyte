@@ -2134,10 +2134,15 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 reqs.append({"path": str(p), "start_line": 1, "end_line": 60})
 
             out = read_slices(reqs)
-            self.assertLessEqual(len(out.encode("utf-8")), 6144)
+            # Four bounded slices (1..60 <= 120L) scale elastically up to 12 KB ceiling, still capping ~15.6 KB total
+            self.assertLessEqual(len(out.encode("utf-8")), 12288)
             self.assertTrue("[PARTIAL:" in out or "remaining slices omitted" in out)
-            self.assertNotIn("mod_2_line_059", out)
-            self.assertIn("mod_2.c", out)  # capped/omitted evidence remains discoverable
+            self.assertNotIn("mod_3_line_059", out)
+            self.assertIn("mod_3.c", out)  # capped/omitted evidence remains discoverable
+
+            # Single or unbounded request stays strictly capped at 6,144 B
+            out_unbounded = read_slices([{"path": str(root / "mod_0.c")}, {"path": str(root / "mod_1.c")}])
+            self.assertLessEqual(len(out_unbounded.encode("utf-8")), 6144)
 
             # MCP fb_read_slices must NOT re-chop at 8,800 B via _tool_text
             resp = handle_mcp_request(

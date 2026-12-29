@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "frostbyte"
-version = "1.8.5"
+version = "1.8.6"
 description = "AntigravityFrostByte: PreToolUse condenser and MITM prefix summarizer for Antigravity and Gemini CLI"
 readme = "README.md"
 requires-python = ">=3.11"

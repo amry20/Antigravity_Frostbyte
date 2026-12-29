@@ -514,3 +514,69 @@ def test_read_tracker_snapshot_and_state_summary_list_dict_malformed_and_cli(
     assert "ReadTracker (1 file(s))" in txt_out
     assert "L1-3" in txt_out
 
+
+def test_read_slices_elastic_bounded_multi_slice_avoids_reread_while_guarding_unbounded(
+    tmp_path: Path,
+) -> None:
+    # 3 short explicit ranges (~2.8 KB each = ~8.4 KB total): elastic cap (11,264 B) completes in 1 turn
+    files = []
+    for idx in range(3):
+        p = tmp_path / f"part_{idx}.py"
+        lines = [f"v_{idx}_{i} = {i}  # " + ("x" * 35) for i in range(1, 51)]
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        files.append(p)
+
+    tracker = ReadTracker()
+    out = read_slices(
+        [{"path": str(p), "start_line": 1, "end_line": 50} for p in files],
+        read_tracker=tracker,
+    )
+    assert "[PARTIAL:" not in out
+    for idx, p in enumerate(files):
+        assert f"v_{idx}_50 = 50" in out
+        assert tracker.check_edit(p, display_path=p.name, target_start=45, target_end=50, require_raw_read=True) is None
+
+    # Unbounded multi-slice (missing start_line/end_line) stays strictly at 6,144 B cap
+    out_unbounded = read_slices([{"path": str(p)} for p in files])
+    assert len(out_unbounded.encode("utf-8")) <= 6144
+    assert "[PARTIAL:" in out_unbounded
+
+    # Wide multi-slice (>120L) also stays strictly at 6,144 B cap
+    wide_a = tmp_path / "wide_a.py"
+    wide_b = tmp_path / "wide_b.py"
+    wide_a.write_text("\n".join(f"wa_{i} = {i}  # " + ("w" * 35) for i in range(1, 161)) + "\n", encoding="utf-8")
+    wide_b.write_text("\n".join(f"wb_{i} = {i}  # " + ("w" * 35) for i in range(1, 161)) + "\n", encoding="utf-8")
+    out_wide = read_slices([
+        {"path": str(wide_a), "start_line": 1, "end_line": 150},
+        {"path": str(wide_b), "start_line": 1, "end_line": 150},
+    ])
+    assert len(out_wide.encode("utf-8")) <= 6144
+    assert "[PARTIAL:" in out_wide
+    # Verify compact [PARTIAL:] notice stays concise (excluding absolute path length) and retains skeleton=true hint
+    partial_line = next(ln for ln in out_wide.splitlines() if ln.startswith("[PARTIAL:"))
+    assert (len(partial_line) - len(str(wide_a))) < 180
+    assert "start_line=" in partial_line
+    assert "skeleton=true" in partial_line
+
+
+def test_read_slices_sibling_tail_finish_avoids_tiny_chop(tmp_path: Path) -> None:
+    # With max_bytes=4096 and 2 slices: sibling_floor=1600 -> item_limit=2496.
+    # Slice 1 is ~2750 B (only ~254 B over item_limit <= 512 B) and Slice 2 is ~800 B -> both finish cleanly!
+    s1 = tmp_path / "s1.py"
+    s2 = tmp_path / "s2.py"
+    s1.write_text("\n".join(f"s1_{i:02d} = {i}  # " + ("a" * 36) for i in range(1, 51)) + "\n", encoding="utf-8")
+    s2.write_text("\n".join(f"s2_{i:02d} = {i}  # short" for i in range(1, 21)) + "\n", encoding="utf-8")
+
+    out = read_slices(
+        [
+            {"path": str(s1), "start_line": 1, "end_line": 50},
+            {"path": str(s2), "start_line": 1, "end_line": 20},
+        ],
+        max_bytes=4096,
+    )
+    assert "[PARTIAL:" not in out
+    assert "s1_50 = 50" in out
+    assert "s2_20 = 20" in out
+    assert len(out.encode("utf-8")) <= 4096
+
+

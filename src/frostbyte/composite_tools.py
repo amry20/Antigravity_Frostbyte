@@ -115,6 +115,10 @@ def _resolve_path(raw_path: str, root: Path | None) -> Path:
 
 SAFE_INLINE_OUTLINE_MAX_BYTES = 6144
 DEFAULT_SLICE_MAX_BYTES = 6144
+ELASTIC_BOUNDED_SLICE_STEP_BYTES = 2560
+ELASTIC_BOUNDED_SLICE_MAX_BYTES = 12288
+ELASTIC_BOUNDED_MAX_LINES = 120
+SIBLING_TAIL_FINISH_BYTES = 512
 
 
 def _is_outline_only_requests(requests: list[Any]) -> bool:
@@ -133,6 +137,45 @@ def _is_outline_only_requests(requests: list[Any]) -> bool:
         ):
             return False
     return True
+
+
+def _is_bounded_slice_request(req: Any) -> bool:
+    """Return True when a slice request targets a bounded symbol, summary view, or short explicit line range."""
+    if not isinstance(req, dict):
+        return False
+    if str(req.get("symbol") or "").strip():
+        return True
+    if (
+        bool(req.get("outline", False))
+        or bool(req.get("signatures_only", False))
+        or bool(req.get("skeleton", False))
+        or bool(str(req.get("query") or "").strip())
+    ):
+        return True
+    raw_s = req.get("start_line")
+    raw_e = req.get("end_line")
+    if raw_s is None or raw_e is None or isinstance(raw_s, bool) or isinstance(raw_e, bool):
+        return False
+    try:
+        s_ln = int(raw_s)
+        e_ln = int(raw_e)
+    except (TypeError, ValueError):
+        return False
+    return s_ln > 0 and e_ln >= s_ln and (e_ln - s_ln + 1) <= ELASTIC_BOUNDED_MAX_LINES
+
+
+def _compute_default_slice_max_bytes(reqs: list[Any]) -> int:
+    """Compute default read_slices cap: 6 KB single/unbounded, scaling elastically up to 12 KB for bounded multi-slice batches."""
+    base_cap = (
+        SAFE_INLINE_OUTLINE_MAX_BYTES
+        if _is_outline_only_requests(reqs)
+        else _env_max_bytes(DEFAULT_SLICE_MAX_BYTES)
+    )
+    valid = [r for r in reqs if isinstance(r, dict)]
+    if len(valid) >= 2 and all(_is_bounded_slice_request(r) for r in valid):
+        scaled = base_cap + ELASTIC_BOUNDED_SLICE_STEP_BYTES * (len(valid) - 1)
+        return max(base_cap, min(ELASTIC_BOUNDED_SLICE_MAX_BYTES, scaled))
+    return base_cap
 
 
 _IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{1,}\b")
@@ -414,7 +457,7 @@ def read_slices(
     tracker = read_tracker if read_tracker is not None else default_read_tracker
     reqs = requests[:25]
     if max_bytes is None:
-        default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(DEFAULT_SLICE_MAX_BYTES)
+        default_cap = _compute_default_slice_max_bytes(reqs)
         max_bytes = max(256, int(default_cap))
     else:
         max_bytes = max(256, int(max_bytes))
@@ -742,7 +785,13 @@ def read_slices(
             cap_hint = " — read only the needed range/symbol; increase max_bytes explicitly only when necessary"
             parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap{cap_hint}{omitted_tail}]")
             break
-        if b_len > item_limit or used_bytes + b_len > max_bytes:
+        can_finish_sibling_tail = (
+            b_len > item_limit
+            and (b_len - item_limit) <= SIBLING_TAIL_FINISH_BYTES
+            and (used_bytes + b_len) <= max_bytes
+            and (max_bytes - used_bytes - b_len) >= max(0, (remaining_items - 1) * 384)
+        )
+        if (b_len > item_limit and not can_finish_sibling_tail) or used_bytes + b_len > max_bytes:
             will_continue_siblings = reserve_for_siblings > 0 and (max_bytes - used_bytes - item_limit) >= 512
             trailing_omitted: list[str] = []
             if not will_continue_siblings:
@@ -768,7 +817,7 @@ def read_slices(
             kept: list[str] = []
             kept_bytes = 0
             trailing_bytes = len(trailing_note.encode("utf-8", errors="replace"))
-            reserve = (520 if will_continue_siblings else (650 if not parts else 520)) + trailing_bytes
+            reserve = (380 if will_continue_siblings else (580 if not parts else 400)) + trailing_bytes
             for line in block.splitlines(keepends=True):
                 line_bytes = len(line.encode("utf-8", errors="replace"))
                 if kept_bytes + line_bytes > max(0, remaining - reserve):
@@ -830,7 +879,7 @@ def read_slices(
             next_line = (last_kept_line + 1) if last_kept_line > 0 else start_line
             source = f"source_id={raw_sid}" if raw_sid is not None else raw_path
             skel_tip = (
-                ' Use skeleton=true for 3-4x denser logic digest or query="..." to filter sections.'
+                ' or skeleton=true/query="..."'
                 if (raw_sid is None and not want_skeleton and not slice_query and not want_outline and not signatures_only)
                 else ""
             )
@@ -847,11 +896,9 @@ def read_slices(
                     if _om_note:
                         omitted_sym_clause = f" {_om_note}"
             notice = (
-                f"\n[PARTIAL: {snap_prefix}capped at {cap_label}; not the full requested evidence. "
-                f"Continue {source} start_line={next_line}, end_line={next_line + 40}; "
-                f"or request a narrower symbol/outline page.{skel_tip}{omitted_sym_clause} For an oversized single line use "
-                "targeted search or native ByteOffset pagination. "
-                "Read omitted evidence before editing or exhaustive claims.]"
+                f"\n[PARTIAL: {snap_prefix}capped at {cap_label}; incomplete. "
+                f"Continue {source} start_line={next_line}, end_line={next_line + 40}{skel_tip}.{omitted_sym_clause} "
+                "Read omitted lines before editing.]"
             )
             entry = shown + notice + trailing_note
             parts.append(entry)
