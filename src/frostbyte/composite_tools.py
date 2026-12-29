@@ -589,6 +589,20 @@ def read_slices(
                         sym_lns = [int(n) for n in re.findall(r"(?m)^(\d+):", sym_out)]
                         if sym_lns:
                             tracker.record_raw(path, min(sym_lns), max(sym_lns))
+                        else:
+                            m_hdr = re.search(
+                                r"\[frostbyte symbol:[^\]]*\bL(\d+)-L(\d+)\b", sym_out
+                            )
+                            if m_hdr:
+                                s_ln, e_ln = int(m_hdr.group(1)), int(m_hdr.group(2))
+                                first_ln = sym_out.splitlines()[0] if sym_out else ""
+                                is_trunc = ("… [truncated" in sym_out) or (" of L" in first_ln)
+                                tracker.record_raw(
+                                    path,
+                                    s_ln,
+                                    e_ln,
+                                    partial_cutoff=e_ln if is_trunc else None,
+                                )
                 alt_note = f"\n[other definitions: {', '.join(alt_matches)}]" if alt_matches else ""
                 block = (
                     f"### {raw_path}::{symbol_query}\n{nav_banner}{sym_out}{alt_note}\n"

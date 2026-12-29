@@ -686,6 +686,65 @@ def build_continuity_bundle(
     return f"{header}\n{body_joined}\n{CONTINUITY_BUNDLE_END_MARKER}"
 
 
+def _reconcile_ground_truth_with_git_status(ground_truth_text: str, workspace_cwd: str) -> str:
+    """Strip or filter stale WRITES_SINCE_LAST_COMMIT entries when live git status proves files are clean."""
+    if not ground_truth_text or "WRITES_SINCE_LAST_COMMIT" not in ground_truth_text or not workspace_cwd:
+        return ground_truth_text
+    root = Path(workspace_cwd)
+    if not root.exists() or not root.is_dir():
+        return ground_truth_text
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ground_truth_text
+    except Exception:
+        return ground_truth_text
+
+    dirty_norm: set[str] = set()
+    for ln in (proc.stdout or "").splitlines():
+        if len(ln) >= 4:
+            rel = ln[3:].strip().strip('"')
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[-1].strip().strip('"')
+            if rel:
+                dirty_norm.add(rel.replace("\\", "/").lower())
+
+    out_lines: list[str] = []
+    in_uncommitted = False
+    header_line = ""
+    kept_items: list[str] = []
+    for ln in ground_truth_text.splitlines():
+        if ln.startswith("WRITES_SINCE_LAST_COMMIT"):
+            in_uncommitted = True
+            header_line = ln
+            kept_items = []
+            continue
+        if in_uncommitted:
+            if ln.startswith("  - [UNCOMMITTED] "):
+                raw_p = ln[len("  - [UNCOMMITTED] "):].strip().replace("\\", "/").lower()
+                if dirty_norm and any(raw_p == d or raw_p.endswith("/" + d) or d.endswith("/" + raw_p) for d in dirty_norm):
+                    kept_items.append(ln)
+                continue
+            if kept_items:
+                out_lines.append(header_line)
+                out_lines.extend(kept_items)
+            in_uncommitted = False
+        out_lines.append(ln)
+    if in_uncommitted and kept_items:
+        out_lines.append(header_line)
+        out_lines.extend(kept_items)
+    return "\n".join(out_lines)
+
+
 def capture_continuity_snapshot(
     contents: list[Any],
     *,
@@ -700,6 +759,7 @@ def capture_continuity_snapshot(
     tail_budget = max(1200, int(eff_budget * 0.60))
     ws_budget = max(800, int(eff_budget * 0.24))
 
+    reconciled_gt = _reconcile_ground_truth_with_git_status(ground_truth_text, workspace_cwd)
     touched = extract_touched_files_from_contents(contents)
     tail_text = extract_recent_working_tail(
         contents,
@@ -714,7 +774,7 @@ def capture_continuity_snapshot(
     bundle = build_continuity_bundle(
         tail_text=tail_text,
         working_set_text=working_set_text,
-        ground_truth_text=ground_truth_text,
+        ground_truth_text=reconciled_gt,
         resume_journal_text=resume_journal_text,
         max_chars=eff_budget,
     )
@@ -725,7 +785,7 @@ def capture_continuity_snapshot(
         "chars": len(bundle),
         "tail_chars": len(tail_text),
         "working_set_chars": len(working_set_text),
-        "ground_truth_chars": len(ground_truth_text or ""),
+        "ground_truth_chars": len(reconciled_gt or ""),
         "journal_chars": len(resume_journal_text or ""),
     }
 

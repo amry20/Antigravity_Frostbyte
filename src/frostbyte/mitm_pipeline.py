@@ -359,7 +359,7 @@ class MitmPipeline:
                 os.environ.get("FROSTBYTE_MITM_TAIL_EAGER_MIN_CHARS", DEFAULT_TAIL_EAGER_MIN_CHARS)
             ),
             presend_condense_min_chars=int(
-                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "4096")
+                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "12288")
             ),
             tail_read_dedup=os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
             in {"1", "true", "yes", "on"},
@@ -1116,9 +1116,13 @@ class MitmPipeline:
                     "unverified": list(mem_raw.get("unverified") or [])[-(8 if expanded else 4):],
                 }
                 epoch_cap = (
-                    min(9000, max(4400, int(self.post_compact_bundle_max_chars * 0.16)))
-                    if expanded
-                    else 4400
+                    min(3600, max(1800, int(self.post_compact_bundle_max_chars * 0.30)))
+                    if expanded and self.post_compact_bundle_max_chars <= 16_000
+                    else (
+                        min(6400, max(3600, int(self.post_compact_bundle_max_chars * 0.14)))
+                        if expanded
+                        else 3600
+                    )
                 )
                 epoch_block = render_epoch_memory_block(
                     compact_mem,
@@ -1473,10 +1477,10 @@ class MitmPipeline:
         self.frostshield_auto_slice_read = bool(cfg.get("frostshield_auto_slice_read", True))
         self.post_compact_continuity_enabled = bool(cfg.get("post_compact_continuity_enabled", True))
         self.post_compact_bundle_max_chars = max(
-            0, int(cfg.get("post_compact_bundle_max_chars", 56_000))
+            0, int(cfg.get("post_compact_bundle_max_chars", 10_000))
         )
         self.post_compact_tail_turns = max(
-            1, min(12, int(cfg.get("post_compact_tail_turns", 5)))
+            1, min(12, int(cfg.get("post_compact_tail_turns", 3)))
         )
         self.rewriter.context_store = self._get_context_store()
         self.rewriter.archive_tool_args_enabled = bool(

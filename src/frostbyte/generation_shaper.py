@@ -11,6 +11,12 @@ from typing import Any
 from .state_store import atomic_write_json, read_json_dict
 
 SHAPING_CONFIG_FILENAME = "shaping_config.json"
+SHAPING_CONFIG_SCHEMA_VERSION = 2
+_LEGACY_V1_DEFAULTS: dict[str, Any] = {
+    "post_compact_bundle_max_chars": 56_000,
+    "post_compact_tail_turns": 5,
+    "presend_condense_min_chars": 4096,
+}
 
 _ERROR_TEXT_RE = re.compile(
     r"(?i)\b(?:error|exception|traceback|assertionerror|failed|fatal|panic|errno|exit\s+code\s+[1-9]\d*|denied|timeout)\b"
@@ -827,9 +833,21 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
 def load_shaping_config(mitm_dir: Path, *, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
     """Load shaping config from ``mitm_dir/shaping_config.json`` with env defaults."""
     cfg = dict(defaults) if defaults is not None else default_shaping_config()
+    cfg["config_schema_version"] = SHAPING_CONFIG_SCHEMA_VERSION
     raw = read_json_dict(mitm_dir / SHAPING_CONFIG_FILENAME)
     if raw is not None:
-        cfg = _merge_shaping_overrides(cfg, raw)
+        raw_ver = raw.get("config_schema_version")
+        schema_ver = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 1
+        effective_raw = raw
+        if schema_ver < SHAPING_CONFIG_SCHEMA_VERSION:
+            # Migrate untouched legacy v1 defaults to current leaner defaults while preserving custom values.
+            effective_raw = {
+                k: v
+                for k, v in raw.items()
+                if not (k in _LEGACY_V1_DEFAULTS and v == _LEGACY_V1_DEFAULTS[k])
+            }
+        cfg = _merge_shaping_overrides(cfg, effective_raw)
+        cfg["config_schema_version"] = SHAPING_CONFIG_SCHEMA_VERSION
     return cfg
 
 
@@ -842,6 +860,7 @@ def save_shaping_config(
     """Persist validated shaping config updates atomically to ``mitm_dir/shaping_config.json``."""
     current = load_shaping_config(mitm_dir, defaults=defaults)
     updated = _merge_shaping_overrides(current, updates)
+    updated["config_schema_version"] = SHAPING_CONFIG_SCHEMA_VERSION
     atomic_write_json(mitm_dir / SHAPING_CONFIG_FILENAME, updated, indent=2, trailing_newline=True)
     return updated
 

@@ -616,11 +616,26 @@ def _should_skip_presend_condense(
         )
     ):
         return True
-    # Preserve bounded fb_execute / Code-Mode summaries (already capped & filtered locally).
+    # Preserve bounded FrostByte MCP / Code-Mode summaries (already capped & filtered locally;
+    # re-condensing them with BM25 produced a ~96% reread rate in telemetry).
     if len(raw_rendered) <= 16_384:
-        probe_txt = _raw_function_response_text(part) or raw_rendered
-        if re.match(r"^exit\s+\d+\s+·\s+[\d,]+\s+B\s+\(raw\s+[\d,]+\s+B,", probe_txt.lstrip()):
+        probe_txt = (_raw_function_response_text(part) or raw_rendered).lstrip()
+        if re.match(r"^exit\s+\d+\s+·\s+[\d,]+\s+B\s+\(raw\s+[\d,]+\s+B,", probe_txt):
             return True
+        if fr_name == "call_mcp_tool" or fr_name.startswith("fb_"):
+            if probe_txt.startswith(
+                (
+                    "### ",
+                    "## `",
+                    "[fb_diagnose ",
+                    "[SKELETON",
+                    "[OUTLINE",
+                    "[fb_map",
+                    "[fb_refs",
+                    "[fb_doc_drift",
+                )
+            ):
+                return True
     if len(raw_rendered) <= 36_864:
         probe_txt = _raw_function_response_text(part) or raw_rendered
         if detect_safe_mode(probe_txt).matched:

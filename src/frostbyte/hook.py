@@ -3994,8 +3994,11 @@ def _handle_pre_invocation_core(
                 )
                 if not cand_note:
                     break
+                _ntxt_all = str(cand_note.get("text") or "").strip()
+                if not _ntxt_all or re.match(r"^no\s+intervention\s+needed\b", _ntxt_all, re.IGNORECASE):
+                    continue
                 if not _is_collab_arch:
-                    _ntxt = str(cand_note.get("text") or "").strip()
+                    _ntxt = _ntxt_all
                     if _ntxt.startswith("[Review Incomplete"):
                         continue
                     if (

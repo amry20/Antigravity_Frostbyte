@@ -41,7 +41,10 @@ _STRIP_ENV_VARS = {
 
 
 def _sanitized_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in _STRIP_ENV_VARS}
+    env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV_VARS}
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
 
 
 class _WinJobObject:
@@ -312,7 +315,7 @@ def run_bounded_subprocess(
 def _resolve_runner(language: str, script_path: Path) -> list[str]:
     lang = language.strip().lower()
     if lang in {"py", "python", "python3"}:
-        return [sys.executable, "-I", str(script_path)]
+        return [sys.executable, "-I", "-X", "utf8", str(script_path)]
     if lang in {"js", "javascript", "node", "mjs"}:
         node = shutil.which("node")
         if not node:

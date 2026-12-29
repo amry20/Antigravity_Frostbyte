@@ -249,6 +249,7 @@ _NON_REPO_CHAT_OPINION_CONFIRM_RE = re.compile(
     r"|(?:(?:kasih|beri|berikan|tolong\s+(?:kasih|beri))\s+(?:nilai|skor|rating|angka)\b.*|(?:berapa|brp)\s+(?:nilai|skor|rating|harga|angka)\b.*)"
     r"|(?:(?:mau\s+)?konfirmasi(?:\s+dulu|\s+aja|\s+saja)?\b.*|(?:cuma|hanya)\s+(?:mau\s+)?(?:tanya|nanya|konfirmasi|mastikan|memastikan)\b.*)"
     r"|(?:setuju\s+(?:gak|nggak|tidak|ga|kah)\b.*|benar\s+(?:gak|nggak|tidak|ga|kah)\b.*|betul\s+(?:gak|nggak|tidak|ga|kah)\b.*)"
+    r"|(?:(?:saya|aku|gue|gw)\s+(?:belum\s+yakin|masih\s+(?:ragu|belum\s+yakin)|rasa|merasa|kira|melihat)\b.*|(?:belum\s+yakin|masih\s+ragu|menurut\s+(?:saya|aku|gue|gw)|kayaknya|sepertinya|rasanya)\b.*)"
     r")\s*$",
     re.IGNORECASE,
 )
@@ -616,7 +617,7 @@ def classify_prompt(prompt: str) -> PromptClassification:
                 norm_for_action,
                 re.IGNORECASE,
             )
-            and _REPO_TECHNICAL_CUE_RE.search(clean)
+            and (_REPO_TECHNICAL_CUE_RE.search(clean) or _has_repo_or_technical_work_intent(clean))
         )
         if not has_imperative_edit:
             return PromptClassification("skip_pure_question", "non_technical_or_opinion")

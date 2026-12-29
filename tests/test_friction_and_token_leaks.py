@@ -238,3 +238,139 @@ def test_mcp_fb_apply_edits_defaults_to_no_rollback_on_verify_fail(tmp_path: Pat
     assert f.read_text(encoding="utf-8") == "X = 2\n"
     txt = str(resp.get("result", {}).get("content", [{}])[0].get("text", ""))
     assert "rolled back on verify fail" not in txt
+
+
+def test_shaping_config_migrates_legacy_v1_defaults_but_preserves_custom(tmp_path: Path) -> None:
+    import json
+    from frostbyte.generation_shaper import (
+        SHAPING_CONFIG_FILENAME,
+        SHAPING_CONFIG_SCHEMA_VERSION,
+        load_shaping_config,
+    )
+
+    legacy = {
+        "post_compact_bundle_max_chars": 56000,
+        "post_compact_tail_turns": 5,
+        "presend_condense_min_chars": 4096,
+        "thinking_budget_cap": 2048,
+    }
+    (tmp_path / SHAPING_CONFIG_FILENAME).write_text(json.dumps(legacy), encoding="utf-8")
+    cfg = load_shaping_config(tmp_path)
+    assert cfg["config_schema_version"] == SHAPING_CONFIG_SCHEMA_VERSION
+    assert cfg["post_compact_bundle_max_chars"] == 10000
+    assert cfg["post_compact_tail_turns"] == 3
+    assert cfg["presend_condense_min_chars"] == 12288
+    assert cfg["thinking_budget_cap"] == 2048
+
+    v2 = {"config_schema_version": 2, "post_compact_bundle_max_chars": 20000}
+    (tmp_path / SHAPING_CONFIG_FILENAME).write_text(json.dumps(v2), encoding="utf-8")
+    cfg2 = load_shaping_config(tmp_path)
+    assert cfg2["post_compact_bundle_max_chars"] == 20000
+
+
+def test_presend_condense_skips_bounded_frostbyte_mcp_outputs() -> None:
+    sample_slices = "### src/frostbyte/hook.py:1-80 (of 5676)\n" + ("1: x = 1\n" * 600)
+    assert _should_skip_presend_condense("call_mcp_tool", "", sample_slices, None) is True
+    sample_search = "## `needle` (3 hits)\n" + ("src/a.py:1: needle\n" * 300)
+    assert _should_skip_presend_condense("call_mcp_tool", "", sample_search, None) is True
+
+
+def test_continuity_reconciles_stale_uncommitted_writes_on_clean_git_repo(tmp_path: Path) -> None:
+    import subprocess
+    from frostbyte.post_compact_continuity import _reconcile_ground_truth_with_git_status
+
+    subprocess.run(["git", "init"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(tmp_path), check=True, capture_output=True)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.py"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(tmp_path), check=True, capture_output=True)
+
+    stale_gt = (
+        "VERIFIED_WRITES:\n"
+        "  - [VERIFIED_WRITTEN] a.py\n"
+        "WRITES_SINCE_LAST_COMMIT (UNCOMMITTED — do NOT claim working tree is clean):\n"
+        "  - [UNCOMMITTED] a.py\n"
+        "RECENT_COMMAND_OUTCOMES:\n"
+        "  - [CMD_OK] pytest\n"
+    )
+    reconciled = _reconcile_ground_truth_with_git_status(stale_gt, str(tmp_path))
+    assert "WRITES_SINCE_LAST_COMMIT" not in reconciled
+    assert "[UNCOMMITTED] a.py" not in reconciled
+    assert "[VERIFIED_WRITTEN] a.py" in reconciled
+    assert "[CMD_OK] pytest" in reconciled
+
+
+def test_sandbox_execute_code_sets_utf8_on_windows() -> None:
+    from frostbyte.sandbox import execute_code
+
+    res = execute_code("python", "print('ok \\ufffd \\u2192 \\u2713')")
+    assert res.exit_code == 0
+    assert "ok" in res.output
+
+
+def test_prompt_improve_skips_skeptical_doubt_statement_without_imperative() -> None:
+    from frostbyte.prompt_improve import classify_prompt
+
+    res = classify_prompt(
+        "saya belum yakin tool_error dan boros token, serta AI tidak efektif dan efisien masih terjadi frostbyte."
+    )
+    assert res.action == "skip_pure_question"
+    res_imp = classify_prompt("saya belum yakin, tolong perbaiki tool_error di frostbyte")
+    assert res_imp.action == "improve"
+
+
+def test_read_slices_symbol_mode_unlocks_gate1_without_redundant_reread(tmp_path: Path) -> None:
+    from frostbyte.composite_tools import read_slices
+    from frostbyte.edit_guards import ReadTracker
+
+    f = tmp_path / "sym_unlock.py"
+    f.write_text("def greet(name: str) -> str:\n    return f'hi {name}'\n", encoding="utf-8")
+    tracker = ReadTracker()
+    out = read_slices(
+        [{"path": str(f), "symbol": "greet"}],
+        read_tracker=tracker,
+    )
+    assert "[frostbyte symbol: greet L1-L2" in out
+    res = apply_edits(
+        [{"path": str(f), "target": "return f'hi {name}'", "replacement": "return f'hello {name}'"}],
+        require_raw_read=True,
+        read_tracker=tracker,
+    )
+    assert res.get("error") is None
+    assert res.get("applied") == 1
+    assert "hello" in f.read_text(encoding="utf-8")
+
+
+def test_hook_drops_noop_smart_collab_advisory(tmp_path: Path, monkeypatch) -> None:
+    from frostbyte import collab_blackboard, hook
+
+    cdir = tmp_path / "collab"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    sid = "sess-noop-advisory"
+    collab_blackboard.add_advisory_note(
+        sid,
+        text="No intervention needed - continue current task.",
+        purpose="consult",
+        source="reviewer",
+        model="gemini-3-flash",
+        base_dir=cdir,
+    )
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "verifier")
+    monkeypatch.setattr(collab_blackboard, "resolve_collab_dir", lambda: cdir)
+    res = hook.handle_pre_invocation(
+        {
+            "conversationId": sid,
+            "invocationNumber": 1,
+            "prompt": "lanjut",
+            "cwd": str(ws),
+        }
+    )
+    injected = "\n".join(
+        str(s.get("systemMessage", {}).get("systemMessage", ""))
+        for s in (res.get("injectSteps") or [])
+        if isinstance(s, dict)
+    )
+    assert "No intervention needed" not in injected
+    assert "FrostByte Smart Collab Advisory" not in injected
