@@ -32,6 +32,7 @@ from frostbyte.refs import find_references
 from frostbyte.serena_tools import replace_in_files, restore_replacements
 from frostbyte.repo_map import build_repo_map, default_map_path
 from frostbyte.sandbox import execute_batch, execute_code
+from frostbyte.thrash_guard import append_nudge_within_budget, check_thrash, record_thrash_success
 
 
 _TURN_SLICE_BUDGET_LOCK = threading.Lock()
@@ -967,6 +968,31 @@ def handle_mcp_request(
                 ctx_lines = _opt_int(args, "context_lines", 8, minimum=1, maximum=20)
                 edit_cwd = str(Path.cwd())
                 edit_sid = _resolve_mcp_session_id(cfg, edit_cwd)
+                edit_targets = (
+                    [str(raw_batch_replace.get("path") or ".")]
+                    if raw_batch_replace is not None else
+                    [str(edit["path"]) for edit in raw_edits or [] if isinstance(edit, dict) and edit.get("path")]
+                )
+                edit_target_key = json.dumps(sorted(set(edit_targets)) or ["apply_edits"])
+
+                def _edit_thrash_nudge(
+                    text: str, rc: int, *, command: str, tool: str, output: str, budget: int,
+                ) -> str:
+                    decision = check_thrash(
+                        db_path=cfg.thrash_guard_db_path, tool_name=tool, command=command,
+                        output=output, exit_code=rc, session_id=edit_sid, cwd=edit_cwd,
+                        threshold=cfg.thrash_guard_threshold,
+                    )
+                    if not decision.nudge:
+                        return text
+                    nudged = append_nudge_within_budget(text, decision.nudge, max_bytes=budget)
+                    try:
+                        _get_store().record_dna_metric(
+                            "thrash_guard", "applied", raw_chars=len(text), out_chars=len(text), reason=decision.kind,
+                        )
+                    except Exception:
+                        pass
+                    return nudged
                 if raw_batch_replace is not None:
                     br_dry = bool(args.get("dry_run", raw_batch_replace.get("dry_run", False)))
                     br_occ = raw_batch_replace.get("occurrence_ids")
@@ -1042,6 +1068,10 @@ def handle_mcp_request(
                         exit_code=1,
                         session_id=edit_sid,
                     )
+                    if cfg.thrash_guard_enabled:
+                        err_text = _edit_thrash_nudge(
+                            err_text, 1, command=edit_target_key, tool="fb_apply_edits", output=err_text, budget=8800,
+                        )
                     result = {**_tool_text(err_text), "isError": True}
                 else:
                     if res.get("preview"):
@@ -1090,7 +1120,19 @@ def handle_mcp_request(
                             )
                         except Exception:
                             pass
-                    result = _tool_text(rendered_edit, max_bytes=12000 if has_verify else 8800)
+                    edit_budget = 12000 if has_verify else 8800
+                    if cfg.thrash_guard_enabled and not res.get("dry_run"):
+                        if edit_rc == 0:
+                            record_thrash_success(
+                                cfg.thrash_guard_db_path, session_id=edit_sid, cwd=edit_cwd,
+                                command=verify_cmd if has_verify else None,
+                            )
+                        else:
+                            rendered_edit = _edit_thrash_nudge(
+                                rendered_edit, edit_rc, command=str(verify_cmd or edit_target_key), tool="cmd",
+                                output=str((res.get("verify") or {}).get("output") or rendered_edit), budget=edit_budget,
+                            )
+                    result = _tool_text(rendered_edit, max_bytes=edit_budget)
             elif name == "fb_batch_search":
                 raw_qs = args.get("queries")
                 if raw_qs is not None and not isinstance(raw_qs, list):
@@ -1158,7 +1200,26 @@ def handle_mcp_request(
                     )
                 except Exception:
                     pass
-                result = _tool_text(text, max_bytes=req_max_bytes)
+                diag_budget = req_max_bytes
+                if cfg.thrash_guard_enabled and "exit_code" in diag_telemetry:
+                    decision = check_thrash(
+                        db_path=cfg.thrash_guard_db_path, tool_name="fb_diagnose", command=str(args["command"]),
+                        output=text, output_hash=diag_telemetry.get("raw_output_hash"), exit_code=diag_rc,
+                        session_id=diag_sid, cwd=diag_cwd, threshold=cfg.thrash_guard_threshold,
+                    )
+                    if decision.nudge:
+                        # Preserve diagnostic slices already registered by ReadTracker.
+                        suffix = "\n" + decision.nudge
+                        text += suffix
+                        diag_budget += len(suffix.encode("utf-8"))
+                        try:
+                            _get_store().record_dna_metric(
+                                "thrash_guard", "applied", raw_chars=diag_out_b,
+                                out_chars=len(text.encode("utf-8", errors="replace")), reason=decision.kind,
+                            )
+                        except Exception:
+                            pass
+                result = _tool_text(text, max_bytes=diag_budget)
             elif name == "fb_impact":
                 raw_syms = args.get("symbols")
                 req_max_bytes = _opt_int(args, "max_bytes", 8000, minimum=512, maximum=24576)

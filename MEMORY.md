@@ -1,6 +1,6 @@
 ﻿# AntigravityFrostByte (`frostbyte`) - Project Memory
 
-Diperbarui: 2026-12-28 (v1.6.5).
+Diperbarui: 2026-12-29 (v1.7.0).
 Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_read_slices(requests=[{"path": "MEMORY.md", "query": "<topik>"}])` untuk pembacaan terfokus.
 
 ## Prinsip & Aturan Wajib
@@ -46,6 +46,7 @@ Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_r
 
 ## Pitfall & Catatan Operasional
 
+- **Runtime Thrash Guard (DNA #5)**: `thrash_guard.py` memberi peringatan tanpa memblokir di runner, `fb_diagnose`, dan `fb_apply_edits`. State SQLite dipisah per sesi dan direktori kerja, hanya menyimpan hash, penghitung, dan timestamp. `FROSTBYTE_THRASH_GUARD=0` mematikan detektor; `FROSTBYTE_THRASH_GUARD_THRESHOLD` mengatur ambang (default 3, min 2).
 - **Editor BOM**: simpan UTF-8 BOM awal di luar teks pencocokan; pertahankan byte penanda bahkan ketika isi dihapus. Validasi `.py`/`.pyi`/`.pyw` dengan `compile` tanpa menjalankan kode. Untuk pembaca JSON/JSONL dari disk, `utf-8-sig` membuang satu BOM hanya di awal stream.
 - **Indeks simbol Python**: buang satu UTF-8 BOM hanya dari teks parser, bukan dari byte sumber. Perubahan parser harus menaikkan `_INDEX_PARSER_VERSION` agar hasil lama (termasuk indeks kosong) dibangun ulang.
 - **Path berspasi**: `D:\National Seismic Instrument\AI\Super RTK` â€” selalu quote path di perintah shell.

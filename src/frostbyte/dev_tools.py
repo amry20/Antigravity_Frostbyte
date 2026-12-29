@@ -33,6 +33,7 @@ from .runner import (
     _prepare_shell_argv,
 )
 from .symbol_reader import FileSymbolIndex, SymbolEntry, build_index_from_bytes, get_or_build_index
+from .thrash_guard import hash_text, normalize_output_for_hash
 
 # Error location extractors ordered from most specific to general
 _LOC_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -801,6 +802,12 @@ def diagnose_command(
     finally:
         _cleanup_temp_script(tmp_script)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    if telemetry is not None:
+        try:
+            telemetry["raw_output_hash"] = hash_text(normalize_output_for_hash(combined))
+        except Exception:
+            pass
 
     out, _ = format_diagnose_output(
         raw_cmd,

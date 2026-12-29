@@ -64,6 +64,8 @@ class Config:
     prefer_codebase_memory: bool = True
     guard_tool_loops: bool = True
     guard_repeat_failures: int = 2
+    thrash_guard_enabled: bool = True
+    thrash_guard_threshold: int = 3
     guard_discovery_burst: int = 3
     guard_max_no_diff_turns: int = 4
     guard_session_ttl_seconds: int = 300
@@ -95,6 +97,10 @@ class Config:
     def context_db_path(self) -> Path:
         return self.data_dir / "context.db"
 
+    @property
+    def thrash_guard_db_path(self) -> Path:
+        return self.data_dir / "thrash_guard.db"
+
     @classmethod
     def from_env(cls) -> "Config":
         return cls(
@@ -115,6 +121,8 @@ class Config:
             guard_destructive=_env_bool("FROSTBYTE_GUARD_DESTRUCTIVE", True),
             prefer_codebase_memory=_env_bool("FROSTBYTE_PREFER_CODEBASE_MEMORY", True),
             guard_tool_loops=_env_bool("FROSTBYTE_GUARD_TOOL_LOOPS", True),
+            thrash_guard_enabled=_env_bool("FROSTBYTE_THRASH_GUARD", True),
+            thrash_guard_threshold=max(2, _env_int("FROSTBYTE_THRASH_GUARD_THRESHOLD", 3)),
             guard_repeat_failures=max(2, _env_int("FROSTBYTE_GUARD_REPEAT_FAILURES", 2)),
             guard_discovery_burst=max(2, _env_int("FROSTBYTE_GUARD_DISCOVERY_BURST", 3)),
             guard_max_no_diff_turns=max(0, _env_int("FROSTBYTE_GUARD_MAX_NO_DIFF_TURNS", 4)),
