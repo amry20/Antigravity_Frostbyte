@@ -221,7 +221,7 @@ def build_reuse_symbol_map(
 def _extract_python_public_sigs(source: str) -> dict[str, dict[str, Any]]:
     """Extract top-level public function & class signatures from Python source via AST."""
     try:
-        tree = ast.parse(source)
+        tree = ast.parse(source.removeprefix("\ufeff"))
     except SyntaxError:
         return {}
     sigs: dict[str, dict[str, Any]] = {}

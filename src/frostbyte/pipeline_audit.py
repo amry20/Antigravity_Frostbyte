@@ -91,7 +91,7 @@ def _parse_cli(cli_path: Path) -> dict[str, Any]:
         return result
     try:
         src = cli_path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(cli_path))
+        tree = ast.parse(src.removeprefix("\ufeff"), filename=str(cli_path))
     except (OSError, SyntaxError, UnicodeDecodeError) as exc:
         result["parse_error"] = f"{type(exc).__name__}: {exc}"
         return result
@@ -266,7 +266,7 @@ def _analyze_module(mod_path: Path) -> dict[str, Any]:
 
     try:
         src = mod_path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(mod_path))
+        tree = ast.parse(src.removeprefix("\ufeff"), filename=str(mod_path))
     except (OSError, SyntaxError, UnicodeDecodeError) as exc:
         info["parse_error"] = f"{type(exc).__name__}: {exc}"
         return info

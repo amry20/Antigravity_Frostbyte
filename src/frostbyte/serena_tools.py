@@ -166,7 +166,7 @@ def _extract_python_docstrings(source: str, *, max_chars: int = 84) -> tuple[dic
     by_qual_line: dict[tuple[str, int], str] = {}
     by_line: dict[int, str] = {}
     try:
-        tree = ast.parse(source)
+        tree = ast.parse(source.removeprefix("\ufeff"))
     except SyntaxError:
         return by_qual_line, by_line
 
@@ -289,12 +289,12 @@ def _check_syntax_basic(path: Path, text: str) -> str | None:
     ext = path.suffix.lower()
     if ext in {".py", ".pyi", ".pyw"}:
         try:
-            ast.parse(text, filename=str(path))
+            ast.parse(text.removeprefix("\ufeff"), filename=str(path))
         except SyntaxError as exc:
             return f"SyntaxError at line {exc.lineno}: {exc.msg}"
     elif ext == ".json":
         try:
-            json.loads(text)
+            json.loads(text.removeprefix("\ufeff"))
         except json.JSONDecodeError as exc:
             return f"JSONDecodeError at line {exc.lineno}: {exc.msg}"
     return None

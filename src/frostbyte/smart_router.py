@@ -563,7 +563,7 @@ def _compact_symbol_outline(target: Path, full_text: str, max_chars: int = 420) 
     syms: list[str] = []
     if target.suffix.lower() == ".py":
         try:
-            tree = ast.parse(full_text)
+            tree = ast.parse(full_text.removeprefix("\ufeff"))
             for node in tree.body:
                 if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                     syms.append(f"{node.name}@L{int(node.lineno)}")
@@ -585,7 +585,7 @@ def _compact_symbol_outline(target: Path, full_text: str, max_chars: int = 420) 
 def _py_symbol_span(full_text: str, spec: str) -> tuple[int, int] | None:
     """AST span for `Class.member` or leaf symbol definitions in Python source."""
     try:
-        tree = ast.parse(full_text)
+        tree = ast.parse(full_text.removeprefix("\ufeff"))
     except SyntaxError:
         return None
     found: tuple[int, int] | None = None
@@ -636,7 +636,7 @@ def _regex_symbol_span(lines: list[str], leaf: str) -> tuple[int, int] | None:
 def _reexport_candidate_paths(full_text: str, target: Path, leaf: str, root: Path) -> list[Path]:
     """Workspace files that this Python module re-exports `leaf` from (incl. star imports)."""
     try:
-        tree = ast.parse(full_text)
+        tree = ast.parse(full_text.removeprefix("\ufeff"))
     except SyntaxError:
         return []
     out: list[Path] = []
@@ -1181,7 +1181,7 @@ def _build_symbol_and_search_index(
         lines_out: list[str] = [f"## {rel_posix}"]
         if fp.suffix.lower() == ".py":
             try:
-                tree = ast.parse(raw)
+                tree = ast.parse(raw.removeprefix("\ufeff"))
                 syms: list[str] = []
                 for node in ast.iter_child_nodes(tree):
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

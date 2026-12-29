@@ -420,7 +420,7 @@ def _get_module_exports(
     resolved = module_path.resolve()
     if staged and resolved in staged:
         try:
-            tree = ast.parse(staged[resolved])
+            tree = ast.parse(staged[resolved].removeprefix("\ufeff"))
         except SyntaxError:
             return None
         return _extract_module_exports_from_tree(tree, resolved)
@@ -436,7 +436,7 @@ def _get_module_exports(
 
     try:
         src = resolved.read_text(encoding="utf-8", errors="replace")
-        tree = ast.parse(src)
+        tree = ast.parse(src.removeprefix("\ufeff"))
     except (OSError, SyntaxError):
         return None
 
@@ -517,7 +517,7 @@ def _resolve_local_module_file(
 def _collect_from_imports(text: str) -> list[tuple[int, str, str, int]]:
     """Return list of ``(level, module, imported_name, lineno)`` from Python source."""
     try:
-        tree = ast.parse(text)
+        tree = ast.parse(text.removeprefix("\ufeff"))
     except SyntaxError:
         return []
     out: list[tuple[int, str, str, int]] = []
@@ -630,7 +630,7 @@ def _python_function_spans(path: Path, lines: list[str]) -> list[tuple[int, int,
             if cached is not None and cached[0] == sig:
                 return cached[1]
     try:
-        tree = ast.parse("\n".join(lines))
+        tree = ast.parse("\n".join(lines).removeprefix("\ufeff"))
     except SyntaxError:
         return []
     spans: list[tuple[int, int, str]] = []

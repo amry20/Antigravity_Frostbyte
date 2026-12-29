@@ -1220,7 +1220,7 @@ def _py_collect_args_names(args: ast.arguments, out: set[str]) -> None:
 
 def _build_py_file_context(text: str) -> _PyFileContext | None:
     try:
-        tree = ast.parse(text)
+        tree = ast.parse(text.removeprefix("\ufeff"))
     except SyntaxError:
         return None
     import_froms: list[tuple[int, int, str, int, set[str]]] = []

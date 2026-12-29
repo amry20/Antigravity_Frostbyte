@@ -317,7 +317,7 @@ def _skeleton_python(
     end_line: int | None,
 ) -> list[str] | None:
     try:
-        tree = ast.parse(text)
+        tree = ast.parse(text.removeprefix("\ufeff"))
     except SyntaxError:
         return None
     out: list[tuple[int, str]] = []

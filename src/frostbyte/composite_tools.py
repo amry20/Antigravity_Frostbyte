@@ -360,14 +360,14 @@ def _check_edited_syntax(path: Path, text: str) -> str | None:
     msg = ""
     if suf == ".py":
         try:
-            ast.parse(text, filename=str(path))
+            ast.parse(text.removeprefix("\ufeff"), filename=str(path))
             return None
         except SyntaxError as exc:
             lineno = exc.lineno or 1
             msg = f"SyntaxError: {exc.msg}"
     elif suf == ".json":
         try:
-            json.loads(text)
+            json.loads(text.removeprefix("\ufeff"))
             return None
         except json.JSONDecodeError as exc:
             lineno = exc.lineno or 1
@@ -932,6 +932,7 @@ def _apply_line_range_edit(
         return None, f"line range {start_line}-{end_line} out of bounds (file has {total} lines)"
 
     span_text = "".join(lines[start_line - 1 : end_line])
+    has_leading_bom = start_line == 1 and span_text.startswith("\ufeff")
     if target:
         updated_span, err = _apply_single_edit(span_text, target, replacement, replace_all)
         if updated_span is None:
@@ -944,6 +945,12 @@ def _apply_line_range_edit(
             new_span = _normalize_newlines(replacement, file_nl)
             if span_text.endswith(("\n", "\r")) and not new_span.endswith(("\n", "\r")):
                 new_span += file_nl
+
+    if has_leading_bom:
+        if new_span and not new_span.startswith("\ufeff"):
+            new_span = "\ufeff" + new_span
+        elif not new_span and lines[end_line:]:
+            new_span = "\ufeff"
 
     return "".join(lines[: start_line - 1]) + new_span + "".join(lines[end_line:]), None
 
@@ -996,13 +1003,16 @@ def _apply_symbol_edit(
 
     nl = "\r\n" if "\r\n" in content else "\n"
     old_span_lf = raw[sym.start_byte : sym.end_byte].decode("utf-8", errors="replace").replace("\r\n", "\n")
+    has_leading_bom = sym.start_byte == 0 and raw.startswith(b"\xef\xbb\xbf")
+    bom_offset = 3 if has_leading_bom else 0
 
     if pos == "before":
-        ins_lf = replacement.replace("\r\n", "\n")
+        ins_lf = replacement.replace("\r\n", "\n").removeprefix("\ufeff")
         if not ins_lf.endswith("\n"):
             ins_lf += "\n"
         ins_bytes = _normalize_newlines(ins_lf, nl).encode("utf-8")
-        updated_bytes = raw[: sym.start_byte] + ins_bytes + raw[sym.start_byte :]
+        insert_at = bom_offset if has_leading_bom else sym.start_byte
+        updated_bytes = raw[:insert_at] + ins_bytes + raw[insert_at:]
     elif pos == "after":
         ins_lf = replacement.replace("\r\n", "\n")
         sep_lf = ""
@@ -1014,11 +1024,13 @@ def _apply_symbol_edit(
         ins_bytes = _normalize_newlines(sep_lf + ins_lf, nl).encode("utf-8")
         updated_bytes = raw[: sym.end_byte] + ins_bytes + raw[sym.end_byte :]
     elif pos == "delete":
-        left = raw[: sym.start_byte]
+        left = raw[:bom_offset] if has_leading_bom else raw[: sym.start_byte]
         right = raw[sym.end_byte :]
         nl_b = nl.encode("utf-8")
         if left.endswith(nl_b + nl_b) and right.startswith(nl_b):
             right = right[len(nl_b) :]
+        if has_leading_bom and not right:
+            left = b""
         updated_bytes = left + right
     else:
         if target:
@@ -1036,6 +1048,9 @@ def _apply_symbol_edit(
         if (old_span_lf.endswith("\n") or sym.end_byte < len(raw)) and new_span_lf and not new_span_lf.endswith("\n"):
             new_span_lf += "\n"
 
+        if has_leading_bom and (new_span_lf or sym.end_byte < len(raw)) and not new_span_lf.startswith("\ufeff"):
+            new_span_lf = "\ufeff" + new_span_lf
+
         new_span_bytes = _normalize_newlines(new_span_lf, nl).encode("utf-8")
         updated_bytes = raw[: sym.start_byte] + new_span_bytes + raw[sym.end_byte :]
 
@@ -1043,7 +1058,7 @@ def _apply_symbol_edit(
 
     if path.suffix.lower() in {".py", ".pyi", ".pyw"}:
         try:
-            ast.parse(updated)
+            ast.parse(updated.removeprefix("\ufeff"))
         except SyntaxError as exc:
             return None, f"syntax check failed after symbol edit: {exc.msg} (line {exc.lineno})"
 

@@ -1606,7 +1606,7 @@ def _outline_single_file(workspace: Path, target: str) -> str:
         return f"{base}: (not found)"
     try:
         text = p.read_bytes()[:260_000].decode("utf-8", errors="replace")
-        tree = ast.parse(text)
+        tree = ast.parse(text.removeprefix("\ufeff"))
     except (OSError, SyntaxError, ValueError):
         return f"{base}: (unparseable)"
     syms: list[str] = []
@@ -1684,7 +1684,7 @@ def build_repo_map(
             continue
         try:
             raw_text = fpath.read_bytes()[:260_000].decode("utf-8", errors="replace")
-            tree = ast.parse(raw_text)
+            tree = ast.parse(raw_text.removeprefix("\ufeff"))
         except (OSError, SyntaxError, ValueError):
             continue
         pub_syms: list[str] = []

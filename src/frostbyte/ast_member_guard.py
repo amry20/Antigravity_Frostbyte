@@ -213,7 +213,7 @@ def _unwrap_type_name(ann: ast.expr | None) -> tuple[str, str]:
 
 def _parse_module_model(text: str) -> _ModuleModel | None:
     try:
-        tree = ast.parse(text)
+        tree = ast.parse(text.removeprefix("\ufeff"))
     except SyntaxError:
         return None
     model = _ModuleModel()
@@ -483,7 +483,7 @@ def _analyze_violations(
 ) -> list[tuple[tuple[str, str, str], str]]:
     """Return list of ``((kind, owner, bad_name), message)`` violations for *text*."""
     try:
-        tree = ast.parse(text)
+        tree = ast.parse(text.removeprefix("\ufeff"))
     except SyntaxError:
         return []
     mod_model = _parse_module_model(text)
