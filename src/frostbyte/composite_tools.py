@@ -395,6 +395,7 @@ def read_slices(
     hint_style: str = "mcp",
     telemetry: dict[str, int] | None = None,
     read_tracker: ReadTracker | None = None,
+    workspace: str | None = None,
 ) -> str:
     """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
     if not requests:
@@ -492,9 +493,18 @@ def read_slices(
                     from .context_store import ContextStore
 
                     resolved_store = ContextStore(default_data_dir() / "context.db")
-                src_res = resolved_store.read_lines(sid, start_line=start_line, end_line=end_line)
+                req_ws = item.get("workspace") if item.get("workspace") is not None else workspace
+                if req_ws is not None:
+                    src_res = resolved_store.read_lines(
+                        sid, start_line=start_line, end_line=end_line, workspace=str(req_ws)
+                    )
+                else:
+                    src_res = resolved_store.read_lines(sid, start_line=start_line, end_line=end_line)
                 if src_res is None:
-                    block = f"### source_id={sid}\n[error: source_id not found]\n"
+                    if req_ws is not None:
+                        block = f"### source_id={sid}\n[error: evidence unavailable for workspace]\n"
+                    else:
+                        block = f"### source_id={sid}\n[error: source_id not found]\n"
                 elif src_res["total_lines"] == 0:
                     block = f"### source_id={sid} ({src_res['label']}):0-0 (of 0)\n(empty source)\n"
                 else:

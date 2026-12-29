@@ -122,6 +122,7 @@ class DecisionHit:
     evidence_ref: str
     created_at: float
     score: float = 0.0
+    evidence_unavailable_reason: str = ""
 
 
 def _normalize_workspace_key(workspace: str) -> str:
@@ -500,6 +501,12 @@ class ContextStore:
             except sqlite3.OperationalError:
                 pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sources_session ON sources(session_id)")
+            # Idempotent migration for sources.workspace (empty = legacy/unverified ownership)
+            try:
+                conn.execute("ALTER TABLE sources ADD COLUMN workspace TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sources_workspace ON sources(workspace)")
             # Optional FTS5 trigram mirror for substring, path, and partial-symbol matching.
             try:
                 conn.executescript(
@@ -809,11 +816,16 @@ class ContextStore:
         source_type: str = "auto",
         max_chunk_chars: int = 2800,
         session_id: str | None = None,
+        workspace: str | None = None,
     ) -> IndexResult:
-        """Index text content into FTS5. Deduplicates by SHA-256 content hash."""
+        """Index text content into FTS5. Deduplicates by SHA-256 content hash (workspace-scoped when given)."""
         encoded = content.encode("utf-8", errors="replace")
         raw_bytes = len(encoded)
-        digest = hashlib.sha256(encoded).hexdigest()
+        ws_str = _normalize_workspace_key(workspace) if str(workspace or "").strip() else ""
+        if ws_str:
+            digest = hashlib.sha256(f"ws:{ws_str}\0".encode("utf-8") + encoded).hexdigest()
+        else:
+            digest = hashlib.sha256(encoded).hexdigest()
         now = time.time()
         sid_str = str(session_id or "").strip()
 
@@ -861,10 +873,10 @@ class ContextStore:
 
             cur = conn.execute(
                 """
-                INSERT INTO sources(label, source_type, content_hash, raw_bytes, chunk_count, created_at, last_accessed, session_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sources(label, source_type, content_hash, raw_bytes, chunk_count, created_at, last_accessed, session_id, workspace)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (label, detected, digest, raw_bytes, len(chunks), now, now, sid_str),
+                (label, detected, digest, raw_bytes, len(chunks), now, now, sid_str, ws_str),
             )
             source_id = int(cur.lastrowid)
             conn.executemany(
@@ -897,6 +909,7 @@ class ContextStore:
         label: str | None = None,
         source_type: str = "auto",
         max_bytes: int = 20_000_000,
+        workspace: str | None = None,
     ) -> IndexResult:
         """Read a file from disk and index it into FTS5."""
         p = Path(path)
@@ -918,7 +931,7 @@ class ContextStore:
                 source_type = "html"
             elif ext in {".json"}:
                 source_type = "json"
-        return self.index_text(label or str(p), text, source_type=source_type)
+        return self.index_text(label or str(p), text, source_type=source_type, workspace=workspace)
 
     def _record_read_telemetry(
         self,
@@ -1897,6 +1910,35 @@ class ContextStore:
                     raise ValueError(
                         f"supersedes_id={sup_id} is already superseded by dec#{int(prev['superseded_by_id'])}"
                     )
+            if ev_src_id is not None:
+                ev_src = conn.execute(
+                    """
+                    SELECT s.id, s.workspace,
+                           EXISTS(
+                               SELECT 1 FROM chunks c
+                               WHERE c.source_id = s.id
+                                 AND length(trim(c.body, ' ' || char(9) || char(10) || char(13))) > 0
+                           ) AS has_readable_content
+                    FROM sources s
+                    WHERE s.id = ?
+                    """,
+                    (ev_src_id,),
+                ).fetchone()
+                if ev_src is None:
+                    raise ValueError(f"evidence_source_id={ev_src_id} not found")
+                ev_ws = str(ev_src["workspace"] or "")
+                if not ev_ws:
+                    raise ValueError(
+                        f"evidence_source_id={ev_src_id} has no verified workspace ownership and cannot be linked"
+                    )
+                if ev_ws != ws_norm:
+                    raise ValueError(
+                        f"evidence_source_id={ev_src_id} belongs to a different workspace and cannot be linked across workspaces"
+                    )
+                if not bool(ev_src["has_readable_content"]):
+                    raise ValueError(
+                        f"evidence_source_id={ev_src_id} has no readable content and cannot be linked as evidence"
+                    )
 
             cur = conn.execute(
                 """
@@ -1930,10 +1972,31 @@ class ContextStore:
     @staticmethod
     def _row_to_decision_hit(row: sqlite3.Row, *, score: float = 0.0) -> DecisionHit:
         ev_sid = int(row["evidence_source_id"]) if row["evidence_source_id"] is not None else None
-        ev_avail = ev_sid is not None and row["live_source_id"] is not None
+        dec_ws = str(row["workspace"])
+        live_sid = row["live_source_id"]
+        live_ws = str(row["live_source_workspace"] or "")
+        has_readable = bool(row["has_readable_content"])
+        if ev_sid is None:
+            ev_avail = False
+            unavail_reason = ""
+        elif live_sid is None:
+            ev_avail = False
+            unavail_reason = "missing"
+        elif not live_ws:
+            ev_avail = False
+            unavail_reason = "unverified ownership"
+        elif live_ws != dec_ws:
+            ev_avail = False
+            unavail_reason = "workspace mismatch"
+        elif not has_readable:
+            ev_avail = False
+            unavail_reason = "unreadable/empty"
+        else:
+            ev_avail = True
+            unavail_reason = ""
         return DecisionHit(
             decision_id=int(row["id"]),
-            workspace=str(row["workspace"]),
+            workspace=dec_ws,
             session_id=str(row["session_id"]),
             topic_key=str(row["topic_key"] or ""),
             title=str(row["title"]),
@@ -1946,6 +2009,7 @@ class ContextStore:
             evidence_ref=str(row["evidence_ref"] or ""),
             created_at=float(row["created_at"] or 0.0),
             score=float(score),
+            evidence_unavailable_reason=unavail_reason,
         )
 
     def get_decision(self, decision_id: int, *, workspace: str | None = None) -> DecisionHit | None:
@@ -1957,7 +2021,8 @@ class ContextStore:
             "SELECT d.id, d.workspace, d.session_id, d.topic_key, d.title, d.decision_text,",
             "       d.status, d.supersedes_id, d.superseded_by_id,",
             "       d.evidence_source_id, d.evidence_ref, d.created_at,",
-            "       s.id AS live_source_id",
+            "       s.id AS live_source_id, s.workspace AS live_source_workspace,",
+            "       EXISTS(SELECT 1 FROM chunks c WHERE c.source_id = s.id AND length(trim(c.body, ' ' || char(9) || char(10) || char(13))) > 0) AS has_readable_content",
             "FROM decision_records d",
             "LEFT JOIN sources s ON s.id = d.evidence_source_id",
             "WHERE d.id = ?",
@@ -1982,8 +2047,9 @@ class ContextStore:
         if hit.evidence_available and hit.evidence_source_id is not None:
             ev_part = f"evidence: src#{hit.evidence_source_id}{ref_part}"
         elif hit.evidence_source_id is not None:
-            missing_ref = f"; {hit.evidence_ref}" if hit.evidence_ref else ""
-            ev_part = f"evidence: unavailable (src#{hit.evidence_source_id} missing{missing_ref})"
+            reason = hit.evidence_unavailable_reason or "unavailable"
+            extra_ref = f"; {hit.evidence_ref}" if hit.evidence_ref else ""
+            ev_part = f"evidence: unavailable (src#{hit.evidence_source_id} {reason}{extra_ref})"
         else:
             ev_part = f"evidence: unavailable{ref_part}"
         title_compact = hit.title[:120]
@@ -2024,7 +2090,8 @@ class ContextStore:
                     "SELECT d.id, d.workspace, d.session_id, d.topic_key, d.title, d.decision_text,",
                     "       d.status, d.supersedes_id, d.superseded_by_id,",
                     "       d.evidence_source_id, d.evidence_ref, d.created_at,",
-                    "       s.id AS live_source_id,",
+                    "       s.id AS live_source_id, s.workspace AS live_source_workspace,",
+                    "       EXISTS(SELECT 1 FROM chunks c WHERE c.source_id = s.id AND length(trim(c.body, ' ' || char(9) || char(10) || char(13))) > 0) AS has_readable_content,",
                     "       bm25(decision_records_fts, 3.0, 2.0, 1.5) AS rank",
                     "FROM decision_records_fts",
                     "JOIN decision_records d ON d.id = decision_records_fts.rowid",
@@ -2125,25 +2192,38 @@ class ContextStore:
         *,
         start_line: int = 1,
         end_line: int = 200,
+        workspace: str | None = None,
     ) -> dict[str, Any] | None:
-        """Read numbered line slices from an indexed ContextStore source."""
+        """Read numbered line slices from an indexed ContextStore source.
+
+        When ``workspace`` is supplied, strictly verifies that the source has matching,
+        non-empty workspace ownership AND non-empty readable chunk content; otherwise
+        returns ``None`` (refusing legacy unowned, cross-workspace, and empty sources).
+        """
         if not self.db_path.exists():
             return None
         sid = int(source_id)
+        req_ws = _normalize_workspace_key(workspace) if workspace is not None else None
         with self._connect() as conn:
             src = conn.execute(
-                "SELECT id, label, source_type, raw_bytes FROM sources WHERE id = ?",
+                "SELECT id, label, source_type, raw_bytes, workspace FROM sources WHERE id = ?",
                 (sid,),
             ).fetchone()
             if src is None:
                 return None
+            if req_ws is not None:
+                src_ws = str(src["workspace"] or "")
+                if not src_ws or src_ws != req_ws:
+                    return None
             chunk_rows = conn.execute(
                 "SELECT body FROM chunks WHERE source_id = ? ORDER BY id ASC",
                 (sid,),
             ).fetchall()
+        joined = "\n".join(str(r["body"]) for r in chunk_rows)
+        if req_ws is not None and not joined.strip():
+            return None
         self._record_read_telemetry(touched_source_ids=[sid])
 
-        joined = "\n".join(str(r["body"]) for r in chunk_rows)
         all_lines = joined.splitlines()
         total = len(all_lines)
         if total == 0:

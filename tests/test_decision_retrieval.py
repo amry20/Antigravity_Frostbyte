@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,8 +22,8 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = ContextStore(Path(tmp) / "ctx.db")
             ws = r"D:\Work\RepoA"
-            s1 = store.index_text("proof:1", "Decision 1 proof: keep SQLite WAL enabled.", session_id="s1").source_id
-            s2 = store.index_text("proof:2", "Decision 2 proof: also set busy_timeout=10000ms.", session_id="s2").source_id
+            s1 = store.index_text("proof:1", "Decision 1 proof: keep SQLite WAL enabled.", session_id="s1", workspace=ws).source_id
+            s2 = store.index_text("proof:2", "Decision 2 proof: also set busy_timeout=10000ms.", session_id="s2", workspace=ws).source_id
 
             d1 = store.record_decision(
                 workspace=ws,
@@ -70,8 +71,8 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
             ws_a_alt = "d:/work/repoa/"
             ws_b = r"D:\Work\RepoB"
 
-            s_old = store.index_text("proof:old", "Allow msg0 fallback for anonymous sessions.", session_id="s1").source_id
-            s_new = store.index_text("proof:new", "commit b5e56c8: reject msg0 fallback; require explicit v3 identity.", session_id="s2").source_id
+            s_old = store.index_text("proof:old", "Allow msg0 fallback for anonymous sessions.", session_id="s1", workspace=ws_a).source_id
+            s_new = store.index_text("proof:new", "commit b5e56c8: reject msg0 fallback; require explicit v3 identity.", session_id="s2", workspace=ws_a).source_id
 
             d_old = store.record_decision(
                 workspace=ws_a,
@@ -155,8 +156,8 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
             self.assertIn(f"dec#{d_old} [SUPERSEDED_BY=dec#{d_new}]", idx_text)
             self.assertIn(f"evidence: src#{s_new}", idx_text)
 
-            # Open original proof via production read_slices(source_id=...)
-            proof = read_slices([{"source_id": hits[0].evidence_source_id}], context_store=store)
+            # Open original proof via production read_slices(source_id=..., workspace=...)
+            proof = read_slices([{"source_id": hits[0].evidence_source_id}], context_store=store, workspace=ws_a)
             self.assertIn("commit b5e56c8", proof)
             self.assertIn("reject msg0 fallback", proof)
 
@@ -165,7 +166,7 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = ContextStore(Path(tmp) / "ctx.db")
             ws = "/repo/alpha"
-            s_temp = store.index_text("proof:temp", "Temporary proof text that will be purged.", session_id="s1").source_id
+            s_temp = store.index_text("proof:temp", "Temporary proof text that will be purged.", session_id="s1", workspace=ws).source_id
 
             d_no_src = store.record_decision(
                 workspace=ws,
@@ -201,9 +202,192 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
             self.assertIn("evidence: unavailable (src/frostbyte/quota_tracker.py:1367)", rendered)
             self.assertNotIn("[open proof:", rendered)
 
-            # Attempting to open the missing source via read_slices cleanly reports not found
-            missing_slice = read_slices([{"source_id": s_temp}], context_store=store)
-            self.assertIn("not found", missing_slice.lower())
+            # Attempting to open the missing source via read_slices cleanly reports unavailable
+            missing_slice = read_slices([{"source_id": s_temp}], context_store=store, workspace=ws)
+            self.assertIn("unavailable", missing_slice.lower())
+
+    def test_evidence_workspace_ownership_enforced_at_link_query_and_open(self) -> None:
+        """Blocker 1 regression: evidence cannot cross workspaces and legacy unowned sources are refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "ctx.db")
+            ws_a = r"D:\Work\RepoA"
+            ws_b = r"D:\Work\RepoB"
+
+            shared_body = "Identical proof text: require explicit v3 identity."
+            s_a = store.index_text("proof:a", shared_body, session_id="sa", workspace=ws_a).source_id
+            s_b = store.index_text("proof:b", shared_body, session_id="sb", workspace=ws_b).source_id
+            s_legacy = store.index_text("proof:legacy", shared_body, session_id="s0").source_id
+            self.assertEqual(len({s_a, s_b, s_legacy}), 3)
+
+            with self.assertRaises(ValueError):
+                store.record_decision(
+                    workspace=ws_a,
+                    session_id="sa",
+                    title="Cross-workspace evidence attempt",
+                    decision_text="Should reject RepoB evidence pointer.",
+                    evidence_source_id=s_b,
+                )
+            with self.assertRaises(ValueError):
+                store.record_decision(
+                    workspace=ws_a,
+                    session_id="sa",
+                    title="Legacy unowned evidence attempt",
+                    decision_text="Should reject legacy source with empty workspace.",
+                    evidence_source_id=s_legacy,
+                )
+            with self.assertRaises(ValueError):
+                store.record_decision(
+                    workspace=ws_a,
+                    session_id="sa",
+                    title="Missing source attempt",
+                    decision_text="Should reject non-existent source_id.",
+                    evidence_source_id=999999,
+                )
+
+            d_ok = store.record_decision(
+                workspace=ws_a,
+                session_id="sa",
+                title="Valid RepoA decision",
+                decision_text="Require explicit v3 identity in RepoA.",
+                evidence_source_id=s_a,
+                evidence_ref="commit:b5e56c8",
+                created_at=1000.0,
+            )
+            ok_proof = read_slices([{"source_id": s_a}], context_store=store, workspace=ws_a)
+            self.assertIn("Identical proof text", ok_proof)
+
+            # Open time: RepoA cannot open RepoB or legacy unowned sources; RepoB cannot open RepoA
+            self.assertIsNone(store.read_lines(s_b, workspace=ws_a))
+            self.assertIsNone(store.read_lines(s_legacy, workspace=ws_a))
+            self.assertIsNone(store.read_lines(s_a, workspace=ws_b))
+            refused_b = read_slices([{"source_id": s_b}], context_store=store, workspace=ws_a)
+            refused_legacy = read_slices([{"source_id": s_legacy}], context_store=store, workspace=ws_a)
+            self.assertIn("unavailable", refused_b.lower())
+            self.assertNotIn("Identical proof text", refused_b)
+            self.assertIn("unavailable", refused_legacy.lower())
+            self.assertNotIn("Identical proof text", refused_legacy)
+
+            # Query-time defense-in-depth even if DB row is tampered directly
+            with store._connect() as conn:
+                conn.execute("UPDATE decision_records SET evidence_source_id = ? WHERE id = ?", (s_b, d_ok))
+            tampered_b = store.get_decision(d_ok, workspace=ws_a)
+            assert tampered_b is not None
+            self.assertFalse(tampered_b.evidence_available)
+            self.assertEqual(tampered_b.evidence_unavailable_reason, "workspace mismatch")
+            rendered_b = store.format_decision_index([tampered_b])
+            self.assertIn("evidence: unavailable", rendered_b)
+            self.assertIn("workspace mismatch", rendered_b)
+            self.assertNotIn("[open proof:", rendered_b)
+
+            with store._connect() as conn:
+                conn.execute("UPDATE decision_records SET evidence_source_id = ? WHERE id = ?", (s_legacy, d_ok))
+            tampered_leg = store.get_decision(d_ok, workspace=ws_a)
+            assert tampered_leg is not None
+            self.assertFalse(tampered_leg.evidence_available)
+            self.assertEqual(tampered_leg.evidence_unavailable_reason, "unverified ownership")
+
+    def test_empty_or_chunkless_source_marked_unavailable_and_refused(self) -> None:
+        """Blocker 2 regression: metadata-only / chunkless / whitespace sources are unavailable."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "ctx.db")
+            ws = "/repo/alpha"
+
+            s_blank = store.index_text("proof:blank", "   \n\t\n  ", session_id="s1", workspace=ws).source_id
+            with self.assertRaises(ValueError):
+                store.record_decision(
+                    workspace=ws,
+                    session_id="s1",
+                    title="Blank proof attempt",
+                    decision_text="Should reject whitespace-only source.",
+                    evidence_source_id=s_blank,
+                )
+
+            s_valid = store.index_text("proof:real", "Real proof content for chunk-delete test.", session_id="s1", workspace=ws).source_id
+            d_id = store.record_decision(
+                workspace=ws,
+                session_id="s1",
+                title="Decision whose chunks get deleted",
+                decision_text="Verify chunkless metadata row is treated as unavailable.",
+                evidence_source_id=s_valid,
+                evidence_ref="commit:deadbeef",
+                created_at=1000.0,
+            )
+            with store._connect() as conn:
+                conn.execute("DELETE FROM chunks WHERE source_id = ?", (s_valid,))
+
+            hit = store.get_decision(d_id, workspace=ws)
+            assert hit is not None
+            self.assertFalse(hit.evidence_available)
+            self.assertEqual(hit.evidence_unavailable_reason, "unreadable/empty")
+
+            hits = store.search_decisions("chunkless metadata unavailable", workspace=ws)
+            self.assertEqual([h.decision_id for h in hits], [d_id])
+            self.assertFalse(hits[0].evidence_available)
+            idx_text = store.format_decision_index(hits)
+            self.assertIn(f"evidence: unavailable (src#{s_valid} unreadable/empty; commit:deadbeef)", idx_text)
+            self.assertNotIn("[open proof:", idx_text)
+
+            self.assertIsNone(store.read_lines(s_valid, workspace=ws))
+            opened = read_slices([{"source_id": s_valid}], context_store=store, workspace=ws)
+            self.assertIn("unavailable", opened.lower())
+            self.assertNotIn("(empty source)", opened)
+
+    def test_upgrade_from_legacy_schema_without_workspace_column(self) -> None:
+        """Upgrading a pre-prototype DB works idempotently and keeps legacy sources unverified."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    label TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    raw_bytes INTEGER NOT NULL,
+                    chunk_count INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    last_accessed REAL NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    has_code INTEGER NOT NULL DEFAULT 0,
+                    byte_len INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE VIRTUAL TABLE chunks_fts USING fts5(title, body, content='chunks', content_rowid='id', tokenize='porter unicode61');
+                INSERT INTO sources(id, label, source_type, content_hash, raw_bytes, chunk_count, created_at, last_accessed, session_id)
+                VALUES (1, 'legacy:note', 'text', 'abc123', 28, 1, 1000.0, 1000.0, 's0');
+                INSERT INTO chunks(id, source_id, title, body, has_code, byte_len)
+                VALUES (1, 1, 'legacy', 'legacy archived note content', 0, 28);
+                INSERT INTO chunks_fts(rowid, title, body) VALUES (1, 'legacy', 'legacy archived note content');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store1 = ContextStore(db_path)
+            store2 = ContextStore(db_path)
+            ws = "/repo/upgraded"
+
+            self.assertTrue(any(h.source_id == 1 for h in store2.search("legacy archived", scope="project")))
+            unscoped = store2.read_lines(1)
+            self.assertIsNotNone(unscoped)
+            assert unscoped is not None
+            self.assertIn("legacy archived note content", "\n".join(unscoped["lines"]))
+
+            with self.assertRaises(ValueError):
+                store2.record_decision(
+                    workspace=ws,
+                    session_id="s1",
+                    title="Attempt to claim legacy source",
+                    decision_text="Must not accept legacy unowned source.",
+                    evidence_source_id=1,
+                )
+            self.assertIsNone(store1.read_lines(1, workspace=ws))
 
     def test_mcp_tool_manifest_count_and_prefix_unchanged(self) -> None:
         """Prototype must not alter the 18 live MCP tool definitions or their schema prefix."""
@@ -225,8 +409,8 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
             ws_a = r"D:\Work\RepoA"
             ws_b = r"D:\Work\RepoB"
 
-            def add_src(label: str, text: str, ts: float, sid: str) -> int:
-                r = store.index_text(label, text, source_type="markdown", session_id=sid)
+            def add_src(label: str, text: str, ts: float, sid: str, ws: str | None = None) -> int:
+                r = store.index_text(label, text, source_type="markdown", session_id=sid, workspace=ws)
                 with store._connect() as conn:
                     conn.execute("UPDATE sources SET created_at = ? WHERE id = ?", (ts, r.source_id))
                 return r.source_id
@@ -236,18 +420,21 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
                 "# Pin Key v1\n" + ("Use post-compact pin key v1 with msg0: fallback when session_id is missing.\n") * 7,
                 t0 + 1 * day,
                 "sess-1",
+                ws_a,
             )
             s_pin_3 = add_src(
                 "proof:pin_v3",
                 "# Audit P1-01\ncommit b5e56c8: REJECT msg0: fallback; require explicit v3: session identity.",
                 t0 + 8 * day,
                 "sess-3",
+                ws_a,
             )
             s_repob = add_src(
                 "proof:repob_pin",
                 "# RepoB Pin Key\nKeep msg0: fallback enabled for RepoB post-compact pin key.",
                 t0 + 12 * day,
                 "sess-b1",
+                ws_b,
             )
             for i in range(1, 13):
                 add_src(
@@ -255,6 +442,7 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
                     f"# Diagnose #{i}\nChecked post-compact pin key msg0 fallback.\n" * 12,
                     t0 + (2 + i * 0.8) * day,
                     f"sess-{1 + (i % 3)}",
+                    ws_a,
                 )
 
             d1 = store.record_decision(
@@ -299,7 +487,7 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
             self.assertEqual(hits[1].status, "superseded")
 
             idx_text = store.format_decision_index(hits)
-            proof_text = read_slices([{"source_id": hits[0].evidence_source_id}], context_store=store)
+            proof_text = read_slices([{"source_id": hits[0].evidence_source_id}], context_store=store, workspace=ws_a)
             self.assertIn("commit b5e56c8", proof_text)
             self.assertNotIn("RepoB", idx_text)
 
