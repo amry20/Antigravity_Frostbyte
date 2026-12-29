@@ -59,6 +59,20 @@ def install_antigravity_pre_invocation_hook(
             }
         ]
     }
+    data["frostbyte-post-tool-use"] = {
+        "PostToolUse": [
+            {
+                "matcher": "call_mcp_tool|mcp__codebase-memory-mcp__get_code_snippet|get_code_snippet|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{py_q} {entry_q} --post-tool-use",
+                        "timeout": 5,
+                    }
+                ],
+            }
+        ]
+    }
     target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return target
 

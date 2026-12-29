@@ -5487,12 +5487,13 @@ def handle_post_tool_use(
         if cfg.bypass or not isinstance(payload, dict):
             return {}
         tool_name = str(payload.get("tool_name") or payload.get("toolName") or "").strip()
-        short_tool = tool_name.rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
-        if not short_tool or short_tool.startswith(("fb_", "ctx_")):
-            return {}
         tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
         if not isinstance(tool_input, dict):
             tool_input = {}
+        eff_tool_name, eff_tool_input = _mcp_inner_tool_and_args(tool_name, tool_input)
+        short_tool = (eff_tool_name or tool_name).rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
+        if not short_tool or short_tool.startswith(("fb_", "ctx_")):
+            return {}
         raw_resp = payload.get("tool_response")
         if raw_resp is None:
             raw_resp = payload.get("toolResponse")
@@ -5502,8 +5503,16 @@ def handle_post_tool_use(
                 or raw_resp.get("stdout")
                 or raw_resp.get("text")
                 or raw_resp.get("content")
+                or raw_resp.get("result")
                 or ""
             )
+        elif isinstance(raw_resp, list):
+            parts_txt = [
+                str(item.get("text") or item.get("content") or "")
+                for item in raw_resp
+                if isinstance(item, dict)
+            ]
+            raw_text = "\n".join(p for p in parts_txt if p)
         elif isinstance(raw_resp, str):
             raw_text = raw_resp
         else:
@@ -5512,14 +5521,14 @@ def handle_post_tool_use(
         conv_id = _extract_conversation_id(payload)
         sid = "" if conv_id == "default" else conv_id
         cmd_hint = str(
-            tool_input.get("command")
-            or tool_input.get("CommandLine")
-            or tool_input.get("cmd")
-            or tool_input.get("url")
-            or tool_input.get("path")
-            or tool_input.get("file_path")
-            or tool_input.get("TargetFile")
-            or tool_input.get("filePath")
+            eff_tool_input.get("command")
+            or eff_tool_input.get("CommandLine")
+            or eff_tool_input.get("cmd")
+            or eff_tool_input.get("url")
+            or eff_tool_input.get("path")
+            or eff_tool_input.get("file_path")
+            or eff_tool_input.get("TargetFile")
+            or eff_tool_input.get("filePath")
             or ""
         ).strip()
         prompt_hint = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("intent") or "").strip()
@@ -5557,7 +5566,7 @@ def handle_post_tool_use(
                 from .edit_guards import default_read_tracker
 
                 cwd_hint = str(payload.get("cwd") or os.getcwd() or "").strip()
-                parsed = parse_cbm_snippet_output(raw_text, tool_input=tool_input, cwd=cwd_hint)
+                parsed = parse_cbm_snippet_output(raw_text, tool_input=eff_tool_input, cwd=cwd_hint)
                 if parsed is not None:
                     snp_path, snp_start, snp_end = parsed
                     default_read_tracker.record_raw(snp_path, snp_start, snp_end)
@@ -5685,6 +5694,14 @@ def post_invocation_main() -> int:
     """PostInvocation hook CLI entrypoint: reads stdin, writes anti-stall JSON, always exits 0."""
     payload = _read_hook_stdin_dict()
     sys.stdout.write(json.dumps(handle_post_invocation(payload), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def post_tool_use_main() -> int:
+    """PostToolUse hook CLI entrypoint: credits CBM snippets, checks Gate #6, fail-open -> {}."""
+    payload = _read_hook_stdin_dict()
+    sys.stdout.write(json.dumps(handle_post_tool_use(payload), ensure_ascii=False) + "\n")
     sys.stdout.flush()
     return 0
 

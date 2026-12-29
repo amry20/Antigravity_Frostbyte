@@ -19,6 +19,18 @@
         ]
       }
     ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp__codebase-memory-mcp__get_code_snippet|get_code_snippet|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./scripts/hook_entry.py --post-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PostInvocation": [
       {
         "type": "command",

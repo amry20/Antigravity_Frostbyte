@@ -1883,11 +1883,12 @@ class MitmPipeline:
             else ""
         )
         cwd_tag = f" cwd={Path(effective_cwd).name}" if effective_cwd else " cwd=none"
+        logged_pi_model = pi_model if res.helper_used else "fast-path-ast"
         self._debug_req(
             method,
             host,
             path,
-            f"PROMPT-IMPROVE mode={mode} status={res.status} model={pi_model} "
+            f"PROMPT-IMPROVE mode={mode} status={res.status} model={logged_pi_model} "
             f"helper={res.helper_used} pt={m.get('prompt_tokens', 0)} ot={m.get('output_tokens', 0)} "
             f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{cwd_tag}{rej_meta_tag}{err_tag}",
         )
@@ -1901,7 +1902,7 @@ class MitmPipeline:
                 "action": res.action,
                 "evidence_mode": res.evidence_mode,
                 "cwd": str(effective_cwd or ""),
-                "model": pi_model,
+                "model": logged_pi_model,
                 "helper_used": bool(res.helper_used),
                 "prompt_tokens": int(m.get("prompt_tokens") or 0),
                 "output_tokens": int(m.get("output_tokens") or 0),

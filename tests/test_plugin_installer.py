@@ -113,6 +113,10 @@ def test_install_antigravity_pre_invocation_hook_merges_existing(tmp_path: Path)
     cmd = parsed["frostbyte-pre-invocation"]["PreInvocation"][0]["command"]
     assert "--pre-invocation" in cmd
     assert "hook_entry.py" in cmd
+    assert "frostbyte-post-tool-use" in parsed
+    ptu_entry = parsed["frostbyte-post-tool-use"]["PostToolUse"][0]
+    assert "call_mcp_tool" in ptu_entry["matcher"]
+    assert "--post-tool-use" in ptu_entry["hooks"][0]["command"]
 
 
 def test_removes_stale_agents_when_repo_agents_dir_deleted(tmp_path: Path) -> None:

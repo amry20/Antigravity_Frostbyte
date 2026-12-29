@@ -597,6 +597,53 @@ def _raw_function_response_text(part: dict[str, Any] | None) -> str:
     return ""
 
 
+def _is_cbm_snippet_text(text: str) -> bool:
+    """Fast check for ``codebase-memory-mcp/get_code_snippet`` raw YAML/JSON payloads."""
+    if not text or len(text) < 40:
+        return False
+    head = text[:1200]
+    return (
+        "file_path" in head
+        and "start_line" in head
+        and "end_line" in head
+        and ("source_mode" in head or "qualified_name" in head)
+        and "source" in head
+    )
+
+
+def _credit_cbm_snippet_from_function_response(
+    fr_name: str,
+    part: dict[str, Any],
+    *,
+    seen_hashes: OrderedDict[str, None] | None = None,
+) -> bool:
+    """MITM fallback: credit ``get_code_snippet`` (``source_mode: full``) responses to Gate #1 ReadTracker."""
+    if not (fr_name == "call_mcp_tool" or fr_name.endswith("get_code_snippet")):
+        return False
+    raw_text = _raw_function_response_text(part)
+    if not _is_cbm_snippet_text(raw_text):
+        return False
+    sig = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+    if seen_hashes is not None and sig in seen_hashes:
+        return False
+    try:
+        from .cbm_bridge import parse_cbm_snippet_output
+        from .edit_guards import default_read_tracker
+
+        parsed = parse_cbm_snippet_output(raw_text)
+        if parsed is None:
+            return False
+        snp_path, snp_start, snp_end = parsed
+        default_read_tracker.record_raw(snp_path, snp_start, snp_end)
+        if seen_hashes is not None:
+            seen_hashes[sig] = None
+            if len(seen_hashes) > 512:
+                seen_hashes.popitem(last=False)
+        return True
+    except Exception:
+        return False
+
+
 def _should_skip_presend_condense(
     fr_name: str,
     cmd_text: str,
@@ -616,6 +663,12 @@ def _should_skip_presend_condense(
         )
     ):
         return True
+    # Preserve raw codebase-memory-mcp full snippets so Gate #1 ReadTracker stays aligned
+    # and raw source code is never shredded by BM25.
+    if len(raw_rendered) <= 32_768 and (fr_name == "call_mcp_tool" or fr_name.endswith("get_code_snippet")):
+        probe_cbm = (_raw_function_response_text(part) or raw_rendered).lstrip()
+        if _is_cbm_snippet_text(probe_cbm):
+            return True
     # Preserve bounded FrostByte MCP / Code-Mode summaries (already capped & filtered locally;
     # re-condensing them with BM25 produced a ~96% reread rate in telemetry).
     if len(raw_rendered) <= 16_384:
@@ -633,6 +686,9 @@ def _should_skip_presend_condense(
                     "[fb_map",
                     "[fb_refs",
                     "[fb_doc_drift",
+                    "results_refs:",
+                    "results:",
+                    "project:",
                 )
             ):
                 return True
@@ -786,6 +842,7 @@ class PrefixRewriter:
         self._last_vault_archived = 0
         self._last_vault_saved = 0
         self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
+        self._credited_cbm_snippet_hashes: OrderedDict[str, None] = OrderedDict()
         self._model_summary_cache: OrderedDict[str, str] = OrderedDict()
         self._tail_frozen: OrderedDict[tuple[str, int, str], dict[str, Any]] = OrderedDict()
         self._tail_frozen_unchanged: OrderedDict[tuple[str, int, str], None] = OrderedDict()
@@ -1358,6 +1415,11 @@ class PrefixRewriter:
                 if not isinstance(fr, dict):
                     continue
                 fr_name = str(fr.get("name", ""))
+                _credit_cbm_snippet_from_function_response(
+                    fr_name,
+                    part,
+                    seen_hashes=self._credited_cbm_snippet_hashes,
+                )
 
                 fr_id = fr.get("id")
                 is_mcp_read = fr_name == "call_mcp_tool" and (
@@ -2008,6 +2070,11 @@ class PrefixRewriter:
                 if not isinstance(fr, dict):
                     continue
                 fr_name = str(fr.get("name", ""))
+                _credit_cbm_snippet_from_function_response(
+                    fr_name,
+                    part,
+                    seen_hashes=self._credited_cbm_snippet_hashes,
+                )
 
                 fr_id = fr.get("id")
                 is_mcp_read = fr_name == "call_mcp_tool" and (

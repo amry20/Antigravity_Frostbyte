@@ -25,6 +25,7 @@ def main() -> int:
     from frostbyte.hook import (
         main as hook_main,
         post_invocation_main,
+        post_tool_use_main,
         pre_invocation_main,
         session_start_main,
     )
@@ -35,6 +36,8 @@ def main() -> int:
         return pre_invocation_main()
     if sys.argv[1:] == ["--post-invocation"]:
         return post_invocation_main()
+    if sys.argv[1:] == ["--post-tool-use"]:
+        return post_tool_use_main()
     if len(sys.argv) > 1:
         return cli_main(sys.argv[1:])
     return hook_main()

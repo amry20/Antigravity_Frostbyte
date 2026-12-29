@@ -332,3 +332,134 @@ def test_external_url_study_skips_auto_improve_and_planner_prompt_stays_compact(
     agents_md = (REPO_ROOT / "plugin" / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     assert "codebase-memory-mcp/get_code_snippet" in agents_md
     assert "ReadTracker" in agents_md
+
+
+def test_post_tool_use_unwraps_call_mcp_tool_for_cbm_snippet_and_skips_bm25(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json as _json
+    import frostbyte.edit_guards as eg
+
+    src = tmp_path / "wrapped_sample.py"
+    src.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 51)) + "\n", encoding="utf-8")
+
+    persist = tmp_path / "read_tracker_state.json"
+    server_tracker = ReadTracker(persist_path=persist)
+    hook_tracker = ReadTracker(persist_path=persist)
+    monkeypatch.setattr(eg, "default_read_tracker", hook_tracker)
+
+    snippet_out = (
+        "name: target_fn\n"
+        "qualified_name: proj.wrapped_sample.target_fn\n"
+        "label: Function\n"
+        f'file_path: "{src.as_posix()}"\n'
+        "start_line: 12\n"
+        "end_line: 18\n"
+        "source_mode: full\n"
+        "source: |\n"
+        + ("  x = 1\n" * 600)
+    )
+    cfg = Config(data_dir=tmp_path / "fb_data")
+    res = handle_post_tool_use(
+        {
+            "tool_name": "call_mcp_tool",
+            "tool_input": {
+                "ServerName": "codebase-memory-mcp",
+                "ToolName": "get_code_snippet",
+                "Arguments": {"qualified_name": "proj.wrapped_sample.target_fn"},
+            },
+            "tool_response": [{"type": "text", "text": snippet_out}],
+            "cwd": str(tmp_path),
+        },
+        config=cfg,
+    )
+    assert res == {}
+    assert (
+        server_tracker.check_edit(
+            src, display_path="wrapped_sample.py", target_start=12, target_end=18, require_raw_read=True
+        )
+        is None
+    )
+    assert (
+        server_tracker.check_edit(
+            src, display_path="wrapped_sample.py", target_start=30, target_end=35, require_raw_read=True
+        )
+        is not None
+    )
+
+    hooks_cfg = _json.loads((REPO_ROOT / "plugin" / "hooks.json").read_text(encoding="utf-8"))
+    ptu = hooks_cfg["frostbyte"]["PostToolUse"][0]
+    assert "call_mcp_tool" in ptu["matcher"]
+    assert "--post-tool-use" in ptu["hooks"][0]["command"]
+
+
+def test_mitm_fallback_credits_cbm_snippet_and_skips_presend_condense(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from collections import OrderedDict
+    import frostbyte.edit_guards as eg
+    from frostbyte.mitm_summarizer import (
+        _credit_cbm_snippet_from_function_response,
+        _should_skip_presend_condense,
+    )
+
+    src = tmp_path / "mitm_cbm.py"
+    src.write_text("\n".join(f"val_{i} = {i}" for i in range(1, 61)) + "\n", encoding="utf-8")
+
+    persist = tmp_path / "read_tracker_state.json"
+    server_tracker = ReadTracker(persist_path=persist)
+    mitm_tracker = ReadTracker(persist_path=persist)
+    monkeypatch.setattr(eg, "default_read_tracker", mitm_tracker)
+
+    full_yaml = (
+        "name: compute\n"
+        "qualified_name: proj.mitm_cbm.compute\n"
+        "label: Function\n"
+        f'file_path: "{src.as_posix()}"\n'
+        "start_line: 20\n"
+        "end_line: 28\n"
+        "source_mode: full\n"
+        "source: |\n"
+        + ("  y = 2\n" * 1600)  # ~13 KB (>12 KB presend_condense_min_chars)
+    )
+    part = {"functionResponse": {"name": "call_mcp_tool", "response": {"output": full_yaml}}}
+
+    # Presend BM25 must never shred raw CBM snippets or structured CBM graph results
+    assert _should_skip_presend_condense("call_mcp_tool", "", full_yaml, part) is True
+    graph_out = "results_refs: 2\nresults: 15\n" + ("  @0+fn Function\n" * 200)
+    graph_part = {"functionResponse": {"name": "call_mcp_tool", "response": {"output": graph_out}}}
+    assert _should_skip_presend_condense("call_mcp_tool", "", graph_out, graph_part) is True
+
+    # MITM fallback credits full snippet once and deduplicates repeat turns
+    seen: OrderedDict[str, None] = OrderedDict()
+    assert _credit_cbm_snippet_from_function_response("call_mcp_tool", part, seen_hashes=seen) is True
+    assert _credit_cbm_snippet_from_function_response("call_mcp_tool", part, seen_hashes=seen) is False
+    assert (
+        server_tracker.check_edit(
+            src, display_path="mitm_cbm.py", target_start=20, target_end=28, require_raw_read=True
+        )
+        is None
+    )
+
+    # Outline-only snippet must NOT be credited via MITM fallback
+    outline_yaml = (
+        f'file_path: "{src.as_posix()}"\n'
+        "start_line: 40\n"
+        "end_line: 50\n"
+        "source_mode: outline\n"
+        "source: |\n  ...\n"
+    )
+    outline_part = {"functionResponse": {"name": "call_mcp_tool", "response": {"output": outline_yaml}}}
+    assert _credit_cbm_snippet_from_function_response("call_mcp_tool", outline_part, seen_hashes=seen) is False
+    assert (
+        server_tracker.check_edit(
+            src, display_path="mitm_cbm.py", target_start=40, target_end=50, require_raw_read=True
+        )
+        is not None
+    )
+
+
+def test_mitm_pipeline_logs_fast_path_ast_when_helper_not_used() -> None:
+    src = (REPO_ROOT / "src" / "frostbyte" / "mitm_pipeline.py").read_text(encoding="utf-8")
+    assert 'logged_pi_model = pi_model if res.helper_used else "fast-path-ast"' in src
+    assert '"model": logged_pi_model,' in src

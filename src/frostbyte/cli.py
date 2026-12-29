@@ -1142,13 +1142,16 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write("Plugin validation errors:\n" + "\n".join(f"- {i}" for i in issues) + "\n")
                 return 1
             sys.stdout.write(f"Installed frostbyte plugin to {dest}\n")
+            if target is None:
+                from .plugin_installer import install_antigravity_pre_invocation_hook
+
+                hooks_cfg = install_antigravity_pre_invocation_hook(plugin_dir=dest)
+                sys.stdout.write(f"Registered frostbyte Antigravity hooks in {hooks_cfg}\n")
             if not getattr(args, "no_mcp", False):
-                from .plugin_installer import install_antigravity_pre_invocation_hook, install_mcp_config
+                from .plugin_installer import install_mcp_config
 
                 mcp_path = install_mcp_config()
                 sys.stdout.write(f"Registered frostbyte MCP server in {mcp_path}\n")
-                hooks_cfg = install_antigravity_pre_invocation_hook(plugin_dir=dest)
-                sys.stdout.write(f"Registered frostbyte PreInvocation hook in {hooks_cfg}\n")
         if do_codex:
             res = install_codex_integration(enable_mcp=not getattr(args, "no_mcp", False))
             c_issues = validate_codex_integration(require_mcp=not getattr(args, "no_mcp", False))
