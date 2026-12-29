@@ -1159,17 +1159,29 @@ def _match_unpaired_renames(
 
 
 @dataclass
+class _PyScope:
+    start_line: int
+    end_line: int
+    kind: str  # "fn" | "lambda" | "comp" | "class"
+    local_shadows: set[str]
+    from_bindings: dict[str, list[tuple[str, int, str]]]
+    module_aliases: dict[str, list[tuple[str, int]]]
+    wildcard_imports: list[tuple[str, int]]
+
+
+@dataclass
 class _PyFileContext:
     import_froms: list[tuple[int, int, str, int, set[str]]]
     imports: list[tuple[int, int, list[tuple[str, str]]]]
     from_bindings: dict[str, list[tuple[str, int, str]]]
     wildcard_imports: list[tuple[str, int]]
-    module_aliases: dict[str, tuple[str, int]]
+    module_aliases: dict[str, list[tuple[str, int]]]
     imported_modules: set[str]
     top_level_defs: set[str]
+    top_level_rebound: set[str]
     var_types: dict[str, set[str]]
     calls_by_line: dict[int, list[tuple[str, str | None, bool]]]
-    fn_scopes: list[tuple[int, int, set[str]]]
+    scopes: list[_PyScope]
 
 
 def _dotted_attr_name(node: ast.AST) -> str | None:
@@ -1185,6 +1197,27 @@ def _dotted_attr_name(node: ast.AST) -> str | None:
     return None
 
 
+def _py_collect_target_names(node: ast.AST | None, out: set[str]) -> None:
+    if node is None:
+        return
+    if isinstance(node, ast.Name):
+        out.add(node.id)
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for el in node.elts:
+            _py_collect_target_names(el, out)
+    elif isinstance(node, ast.Starred):
+        _py_collect_target_names(node.value, out)
+
+
+def _py_collect_args_names(args: ast.arguments, out: set[str]) -> None:
+    for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+        out.add(arg.arg)
+    if args.vararg:
+        out.add(args.vararg.arg)
+    if args.kwarg:
+        out.add(args.kwarg.arg)
+
+
 def _build_py_file_context(text: str) -> _PyFileContext | None:
     try:
         tree = ast.parse(text)
@@ -1194,16 +1227,13 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
     imports: list[tuple[int, int, list[tuple[str, str]]]] = []
     from_bindings: dict[str, list[tuple[str, int, str]]] = {}
     wildcard_imports: list[tuple[str, int]] = []
-    module_aliases: dict[str, tuple[str, int]] = {}
+    module_aliases: dict[str, list[tuple[str, int]]] = {}
     imported_modules: set[str] = set()
     top_level_defs: set[str] = set()
+    top_level_rebound: set[str] = set()
     var_types: dict[str, set[str]] = {}
     calls_by_line: dict[int, list[tuple[str, str | None, bool]]] = {}
-    fn_scopes: list[tuple[int, int, set[str]]] = []
-
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            top_level_defs.add(stmt.name)
+    scopes: list[_PyScope] = []
 
     def _ann_type_names(node: ast.AST | None) -> set[str]:
         if node is None:
@@ -1224,97 +1254,203 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
             return res
         return set()
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            s_ln = getattr(node, "lineno", 0)
-            e_ln = getattr(node, "end_lineno", s_ln) or s_ln
-            mod = node.module or ""
-            lvl = int(node.level or 0)
-            names = {a.name for a in node.names}
-            import_froms.append((s_ln, e_ln, mod, lvl, names))
-            for a in node.names:
-                if a.name == "*":
-                    wildcard_imports.append((mod, lvl))
-                    continue
-                alias_name = a.asname or a.name
-                from_bindings.setdefault(alias_name, []).append((mod, lvl, a.name))
-                full_target = f"{mod}.{a.name}" if mod else a.name
-                module_aliases[alias_name] = (full_target, lvl)
-        elif isinstance(node, ast.Import):
-            s_ln = getattr(node, "lineno", 0)
-            e_ln = getattr(node, "end_lineno", s_ln) or s_ln
-            pairs: list[tuple[str, str]] = []
-            for a in node.names:
+    def _record_import_from(
+        node: ast.ImportFrom,
+        fb_map: dict[str, list[tuple[str, int, str]]],
+        ma_map: dict[str, list[tuple[str, int]]],
+        wc_list: list[tuple[str, int]],
+    ) -> None:
+        s_ln = getattr(node, "lineno", 0)
+        e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+        mod = node.module or ""
+        lvl = int(node.level or 0)
+        names = {a.name for a in node.names}
+        import_froms.append((s_ln, e_ln, mod, lvl, names))
+        for a in node.names:
+            if a.name == "*":
+                wc_list.append((mod, lvl))
+                continue
+            alias_name = a.asname or a.name
+            fb_map.setdefault(alias_name, []).append((mod, lvl, a.name))
+            full_target = f"{mod}.{a.name}" if mod else a.name
+            ma_map.setdefault(alias_name, []).append((full_target, lvl))
+
+    def _record_import(
+        node: ast.Import,
+        ma_map: dict[str, list[tuple[str, int]]],
+        record_mod_set: bool,
+    ) -> None:
+        s_ln = getattr(node, "lineno", 0)
+        e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+        pairs: list[tuple[str, str]] = []
+        for a in node.names:
+            if record_mod_set:
                 imported_modules.add(a.name)
-                alias_name = a.asname or a.name.split(".")[0]
-                pairs.append((a.name, alias_name))
-                module_aliases[alias_name] = (a.name, 0)
-            imports.append((s_ln, e_ln, pairs))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            s_ln = getattr(node, "lineno", 0)
-            e_ln = getattr(node, "end_lineno", s_ln) or s_ln
-            params: set[str] = set()
-            for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
-                params.add(arg.arg)
-                tnames = _ann_type_names(arg.annotation)
+            alias_name = a.asname or a.name.split(".")[0]
+            pairs.append((a.name, alias_name))
+            ma_map.setdefault(alias_name, []).append((a.name, 0))
+        imports.append((s_ln, e_ln, pairs))
+
+    def _record_decorators(decorators: list[ast.expr], fallback_ln: int) -> None:
+        for dec in decorators:
+            d_ln = getattr(dec, "lineno", fallback_ln)
+            if isinstance(dec, ast.Name):
+                calls_by_line.setdefault(d_ln, []).append((dec.id, None, False))
+            elif isinstance(dec, ast.Attribute):
+                recv_d = _dotted_attr_name(dec.value)
+                if recv_d:
+                    calls_by_line.setdefault(d_ln, []).append((dec.attr, recv_d, False))
+
+    def _scan_scope(
+        nodes: list[ast.AST],
+        *,
+        shadows: set[str],
+        fb_map: dict[str, list[tuple[str, int, str]]],
+        ma_map: dict[str, list[tuple[str, int]]],
+        wc_list: list[tuple[str, int]],
+        is_module: bool,
+        globals_decl: set[str] | None = None,
+    ) -> None:
+        for node in nodes:
+            if isinstance(node, ast.ImportFrom):
+                _record_import_from(node, fb_map, ma_map, wc_list)
+                continue
+            if isinstance(node, ast.Import):
+                _record_import(node, ma_map, record_mod_set=is_module)
+                continue
+            if isinstance(node, ast.Global):
+                if globals_decl is not None:
+                    globals_decl.update(node.names)
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                shadows.add(node.name)
+                if is_module:
+                    top_level_defs.add(node.name)
+                s_ln = getattr(node, "lineno", 0)
+                e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+                _record_decorators(node.decorator_list, s_ln)
+                for dec in node.decorator_list:
+                    _scan_scope([dec], shadows=shadows, fb_map=fb_map, ma_map=ma_map, wc_list=wc_list, is_module=is_module, globals_decl=globals_decl)
+                for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                    tnames = _ann_type_names(arg.annotation)
+                    if tnames:
+                        var_types.setdefault(arg.arg, set()).update(tnames)
+                for d_expr in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+                    _scan_scope([d_expr], shadows=shadows, fb_map=fb_map, ma_map=ma_map, wc_list=wc_list, is_module=is_module, globals_decl=globals_decl)
+                fn_shadows: set[str] = set()
+                _py_collect_args_names(node.args, fn_shadows)
+                fn_fb: dict[str, list[tuple[str, int, str]]] = {}
+                fn_ma: dict[str, list[tuple[str, int]]] = {}
+                fn_wc: list[tuple[str, int]] = []
+                fn_globals: set[str] = set()
+                _scan_scope(node.body, shadows=fn_shadows, fb_map=fn_fb, ma_map=fn_ma, wc_list=fn_wc, is_module=False, globals_decl=fn_globals)
+                for g_name in fn_globals:
+                    if g_name in fn_shadows:
+                        top_level_rebound.add(g_name)
+                scopes.append(_PyScope(s_ln, e_ln, "fn", fn_shadows, fn_fb, fn_ma, fn_wc))
+                continue
+            if isinstance(node, ast.ClassDef):
+                shadows.add(node.name)
+                if is_module:
+                    top_level_defs.add(node.name)
+                s_ln = getattr(node, "lineno", 0)
+                e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+                _record_decorators(node.decorator_list, s_ln)
+                for extra in list(node.decorator_list) + list(node.bases) + [kw.value for kw in node.keywords]:
+                    _scan_scope([extra], shadows=shadows, fb_map=fb_map, ma_map=ma_map, wc_list=wc_list, is_module=is_module, globals_decl=globals_decl)
+                cls_shadows: set[str] = set()
+                cls_fb: dict[str, list[tuple[str, int, str]]] = {}
+                cls_ma: dict[str, list[tuple[str, int]]] = {}
+                cls_wc: list[tuple[str, int]] = []
+                _scan_scope(node.body, shadows=cls_shadows, fb_map=cls_fb, ma_map=cls_ma, wc_list=cls_wc, is_module=False)
+                scopes.append(_PyScope(s_ln, e_ln, "class", cls_shadows, cls_fb, cls_ma, cls_wc))
+                continue
+            if isinstance(node, ast.Lambda):
+                s_ln = getattr(node, "lineno", 0)
+                e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+                lam_shadows: set[str] = set()
+                _py_collect_args_names(node.args, lam_shadows)
+                for d_expr in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+                    _scan_scope([d_expr], shadows=shadows, fb_map=fb_map, ma_map=ma_map, wc_list=wc_list, is_module=is_module, globals_decl=globals_decl)
+                _scan_scope([node.body], shadows=lam_shadows, fb_map={}, ma_map={}, wc_list=[], is_module=False)
+                scopes.append(_PyScope(s_ln, e_ln, "lambda", lam_shadows, {}, {}, []))
+                continue
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                s_ln = getattr(node, "lineno", 0)
+                e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+                comp_shadows: set[str] = set()
+                for gen in node.generators:
+                    _py_collect_target_names(gen.target, comp_shadows)
+                children = list(ast.iter_child_nodes(node))
+                # NamedExpr inside comprehensions binds in the enclosing non-comp scope.
+                for ch in ast.walk(node):
+                    if isinstance(ch, ast.NamedExpr):
+                        _py_collect_target_names(ch.target, shadows)
+                _scan_scope(children, shadows=comp_shadows, fb_map={}, ma_map={}, wc_list=[], is_module=False)
+                scopes.append(_PyScope(s_ln, e_ln, "comp", comp_shadows, {}, {}, []))
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                shadows.add(node.id)
+            elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
+                shadows.add(node.name)
+            elif hasattr(ast, "MatchAs") and isinstance(node, ast.MatchAs) and isinstance(node.name, str):
+                shadows.add(node.name)
+            elif hasattr(ast, "MatchStar") and isinstance(node, ast.MatchStar) and isinstance(node.name, str):
+                shadows.add(node.name)
+            elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and isinstance(node.rest, str):
+                shadows.add(node.rest)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                tnames = _ann_type_names(node.annotation)
                 if tnames:
-                    var_types.setdefault(arg.arg, set()).update(tnames)
-            if node.args.vararg:
-                params.add(node.args.vararg.arg)
-            if node.args.kwarg:
-                params.add(node.args.kwarg.arg)
-            fn_scopes.append((s_ln, e_ln, params))
-            for dec in node.decorator_list:
-                d_ln = getattr(dec, "lineno", s_ln)
-                if isinstance(dec, ast.Name):
-                    calls_by_line.setdefault(d_ln, []).append((dec.id, None, False))
-                elif isinstance(dec, ast.Attribute):
-                    recv_d = _dotted_attr_name(dec.value)
-                    if recv_d:
-                        calls_by_line.setdefault(d_ln, []).append((dec.attr, recv_d, False))
-        elif isinstance(node, ast.ClassDef):
-            for dec in node.decorator_list:
-                d_ln = getattr(dec, "lineno", getattr(node, "lineno", 0))
-                if isinstance(dec, ast.Name):
-                    calls_by_line.setdefault(d_ln, []).append((dec.id, None, False))
-                elif isinstance(dec, ast.Attribute):
-                    recv_d = _dotted_attr_name(dec.value)
-                    if recv_d:
-                        calls_by_line.setdefault(d_ln, []).append((dec.attr, recv_d, False))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            tnames = _ann_type_names(node.annotation)
-            if tnames:
-                var_types.setdefault(node.target.id, set()).update(tnames)
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            ctor_name: str | None = None
-            if isinstance(node.value.func, ast.Name) and node.value.func.id[:1].isupper():
-                ctor_name = node.value.func.id
-            elif isinstance(node.value.func, ast.Attribute) and node.value.func.attr[:1].isupper():
-                ctor_name = _dotted_attr_name(node.value.func) or node.value.func.attr
-            if ctor_name:
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
-                        var_types.setdefault(tgt.id, set()).add(ctor_name)
-        elif isinstance(node, ast.Call):
-            c_ln = getattr(node, "lineno", 0)
-            fn = node.func
-            if isinstance(fn, ast.Name):
-                calls_by_line.setdefault(c_ln, []).append((fn.id, None, False))
-            elif isinstance(fn, ast.Attribute):
-                dotted_recv = _dotted_attr_name(fn.value)
-                if dotted_recv:
-                    calls_by_line.setdefault(c_ln, []).append((fn.attr, dotted_recv, False))
-                elif isinstance(fn.value, ast.Call):
-                    inner = fn.value.func
-                    if isinstance(inner, ast.Name):
-                        ctor = inner.id
-                    elif isinstance(inner, ast.Attribute):
-                        ctor = _dotted_attr_name(inner) or inner.attr
+                    var_types.setdefault(node.target.id, set()).update(tnames)
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                ctor_name: str | None = None
+                if isinstance(node.value.func, ast.Name) and node.value.func.id[:1].isupper():
+                    ctor_name = node.value.func.id
+                elif isinstance(node.value.func, ast.Attribute) and node.value.func.attr[:1].isupper():
+                    ctor_name = _dotted_attr_name(node.value.func) or node.value.func.attr
+                if ctor_name:
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            var_types.setdefault(tgt.id, set()).add(ctor_name)
+            elif isinstance(node, ast.Call):
+                c_ln = getattr(node, "lineno", 0)
+                fn = node.func
+                if isinstance(fn, ast.Name):
+                    calls_by_line.setdefault(c_ln, []).append((fn.id, None, False))
+                elif isinstance(fn, ast.Attribute):
+                    dotted_recv = _dotted_attr_name(fn.value)
+                    if dotted_recv:
+                        calls_by_line.setdefault(c_ln, []).append((fn.attr, dotted_recv, False))
+                    elif isinstance(fn.value, ast.Call):
+                        inner = fn.value.func
+                        if isinstance(inner, ast.Name):
+                            ctor = inner.id
+                        elif isinstance(inner, ast.Attribute):
+                            ctor = _dotted_attr_name(inner) or inner.attr
+                        else:
+                            ctor = None
+                        calls_by_line.setdefault(c_ln, []).append((fn.attr, ctor, True))
                     else:
-                        ctor = None
-                    calls_by_line.setdefault(c_ln, []).append((fn.attr, ctor, True))
-                else:
-                    calls_by_line.setdefault(c_ln, []).append((fn.attr, "__expr__", False))
+                        calls_by_line.setdefault(c_ln, []).append((fn.attr, "__expr__", False))
+            _scan_scope(
+                list(ast.iter_child_nodes(node)),
+                shadows=shadows,
+                fb_map=fb_map,
+                ma_map=ma_map,
+                wc_list=wc_list,
+                is_module=is_module,
+                globals_decl=globals_decl,
+            )
+
+    _scan_scope(
+        list(tree.body),
+        shadows=top_level_rebound,
+        fb_map=from_bindings,
+        ma_map=module_aliases,
+        wc_list=wildcard_imports,
+        is_module=True,
+    )
 
     return _PyFileContext(
         import_froms=import_froms,
@@ -1324,10 +1460,27 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
         module_aliases=module_aliases,
         imported_modules=imported_modules,
         top_level_defs=top_level_defs,
+        top_level_rebound=top_level_rebound,
         var_types=var_types,
         calls_by_line=calls_by_line,
-        fn_scopes=fn_scopes,
+        scopes=scopes,
     )
+
+
+def _py_enclosing_scopes(ctx: _PyFileContext, lineno: int) -> list[_PyScope]:
+    """Return lexical lookup chain (innermost to outermost), skipping outer class scopes per Python rules."""
+    if lineno <= 0:
+        return []
+    hits = [s for s in ctx.scopes if s.start_line <= lineno <= s.end_line]
+    if not hits:
+        return []
+    hits.sort(key=lambda s: (s.end_line - s.start_line, -s.start_line))
+    chain: list[_PyScope] = [hits[0]]
+    for s in hits[1:]:
+        if s.kind == "class":
+            continue
+        chain.append(s)
+    return chain
 
 
 def _py_module_matches_rel(
@@ -1375,23 +1528,40 @@ def _py_receiver_matches_origin(
     recv: str,
     rel: str,
     origin_rel: str,
+    *,
+    lineno: int = 0,
 ) -> bool:
-    """Check if a module receiver (e.g. `leg` or `src.legacy`) resolves to `origin_rel`."""
+    """Check if a module receiver (e.g. `leg` or `src.legacy`) resolves to `origin_rel` at `lineno`."""
+    head, rest = recv.split(".", 1) if "." in recv else (recv, "")
+    for scope in _py_enclosing_scopes(ctx, lineno):
+        if head in scope.local_shadows:
+            return False
+        aliases = scope.module_aliases.get(head)
+        if aliases:
+            return all(
+                _py_module_matches_rel(
+                    f"{amod}.{rest}" if (amod and rest) else (amod or rest),
+                    alvl,
+                    origin_rel,
+                    importer_rel=rel,
+                )
+                for amod, alvl in aliases
+            )
+    if head in ctx.top_level_rebound:
+        return False
     if recv in ctx.imported_modules and _py_module_matches_rel(recv, 0, origin_rel, importer_rel=rel):
         return True
-    alias_info = ctx.module_aliases.get(recv)
-    if alias_info is not None:
-        aliased_mod, aliased_lvl = alias_info
-        if _py_module_matches_rel(aliased_mod, aliased_lvl, origin_rel, importer_rel=rel):
-            return True
-    if "." in recv:
-        head, rest = recv.split(".", 1)
-        head_info = ctx.module_aliases.get(head)
-        if head_info is not None:
-            head_mod, head_lvl = head_info
-            combined = f"{head_mod}.{rest}" if head_mod else rest
-            if _py_module_matches_rel(combined, head_lvl, origin_rel, importer_rel=rel):
-                return True
+    aliases = ctx.module_aliases.get(head)
+    if aliases:
+        return all(
+            _py_module_matches_rel(
+                f"{amod}.{rest}" if (amod and rest) else (amod or rest),
+                alvl,
+                origin_rel,
+                importer_rel=rel,
+            )
+            for amod, alvl in aliases
+        )
     return False
 
 
@@ -1400,20 +1570,40 @@ def _py_name_attributed_to_origin(
     name: str,
     rel: str,
     origin_rel: str,
+    *,
+    expected_orig_name: str | None = None,
+    lineno: int = 0,
 ) -> bool:
-    """Return True only when bare identifier `name` in `rel` can be linked to `origin_rel`."""
-    if rel != origin_rel and name in ctx.top_level_defs:
+    """Return True only when bare identifier `name` at `lineno` in `rel` resolves to `(origin_rel, expected_orig_name)`."""
+    target_orig = expected_orig_name or name
+    for scope in _py_enclosing_scopes(ctx, lineno):
+        if name in scope.local_shadows:
+            return False
+        bindings = scope.from_bindings.get(name)
+        if bindings:
+            return all(
+                orig_name == target_orig and _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel)
+                for mod, lvl, orig_name in bindings
+            )
+        if name in scope.module_aliases:
+            return False
+        if name == target_orig and any(
+            _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel) for mod, lvl in scope.wildcard_imports
+        ):
+            return True
+    if name in ctx.top_level_rebound:
         return False
     bindings = ctx.from_bindings.get(name, [])
     if bindings:
-        matches = [
-            orig_name == name and _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel)
+        return all(
+            orig_name == target_orig and _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel)
             for mod, lvl, orig_name in bindings
-        ]
-        return all(matches)
-    if any(_py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel) for mod, lvl in ctx.wildcard_imports):
+        )
+    if name == target_orig and any(
+        _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel) for mod, lvl in ctx.wildcard_imports
+    ):
         return True
-    if rel == origin_rel and name not in ctx.top_level_defs:
+    if rel == origin_rel and name == target_orig and name not in ctx.top_level_defs:
         return True
     return False
 
@@ -1424,16 +1614,23 @@ def _py_type_ref_matches_origin(
     owner: str,
     rel: str,
     origin_rel: str,
+    *,
+    lineno: int = 0,
 ) -> bool:
-    """Check if a recorded type/ctor reference (`Cls` or `mod.Cls`) refers to `origin_rel`'s `owner`."""
-    if type_ref == owner:
-        return _py_name_attributed_to_origin(ctx, owner, rel, origin_rel)
-    if "." in type_ref:
-        mod_recv, cls_leaf = type_ref.rsplit(".", 1)
-        if cls_leaf == owner:
-            return _py_receiver_matches_origin(ctx, mod_recv, rel, origin_rel)
+    """Check if a recorded type/ctor reference (`Cls`, alias `Fmt`, or `mod.Cls`) refers to `origin_rel`'s `owner`."""
+    if "." not in type_ref:
+        return _py_name_attributed_to_origin(
+            ctx,
+            type_ref,
+            rel,
+            origin_rel,
+            expected_orig_name=owner,
+            lineno=lineno,
+        )
+    mod_recv, cls_leaf = type_ref.rsplit(".", 1)
+    if cls_leaf == owner:
+        return _py_receiver_matches_origin(ctx, mod_recv, rel, origin_rel, lineno=lineno)
     return False
-
 
 _JS_TS_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
 _JS_TS_IMPORT_SPEC_RE = re.compile(
@@ -1470,23 +1667,643 @@ def _js_ts_spec_matches_rel(spec: str, importer_rel: str, origin_rel: str) -> bo
         return len(spec_parts) >= 2 or spec_parts[0] not in _GENERIC_MODULE_STEMS
     return False
 
+_JS_TS_ES_IMPORT_RE = re.compile(
+    r"""\b(?:import|export)\s+(?:type\s+)?([^;]{1,800}?)\s+from\s+['"]([^'"]+)['"]""",
+)
+_JS_TS_CJS_DESTRUCT_RE = re.compile(
+    r"""\b(?:const|let|var)\s*\{([^;{}]{1,500})\}\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)""",
+)
+_JS_TS_CJS_NS_RE = re.compile(
+    r"""\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)""",
+)
+_JS_TS_MODIFIER_WORDS = frozenset({"public", "private", "protected", "readonly", "override", "async", "export", "declare"})
+_JS_TS_NON_FN_HEADER_WORDS = frozenset({"if", "while", "switch", "with"})
 
-def _js_ts_file_imports_symbol(text: str, sym_name: str, importer_rel: str, origin_rel: str) -> bool:
-    """Check whether a JS/TS file imports `sym_name` from a module resolving to `origin_rel`."""
-    matched_origin = False
-    matched_other = False
-    sym_re = re.compile(rf"\b{re.escape(sym_name)}\b")
-    for ln in text.splitlines():
-        if not _NON_PY_IMPORT_LINE_RE.search(ln) or not sym_re.search(ln):
+
+def _js_ts_strip_comments(text: str, *, strip_strings: bool) -> str:
+    """Replace JS/TS comments (and optionally string contents) with spaces while preserving line numbers."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
             continue
-        m_spec = _JS_TS_IMPORT_SPEC_RE.search(ln)
-        if not m_spec:
+        if ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
             continue
-        if _js_ts_spec_matches_rel(m_spec.group(1), importer_rel, origin_rel):
-            matched_origin = True
-        else:
-            matched_other = True
-    return matched_origin and not matched_other
+        if ch in {"'", '"', "`"}:
+            quote = ch
+            out.append(" " if strip_strings else ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" " if strip_strings else c)
+                    c2 = text[i + 1]
+                    out.append("\n" if c2 == "\n" else (" " if strip_strings else c2))
+                    i += 2
+                    continue
+                if quote == "`" and c == "$" and i + 1 < n and text[i + 1] == "{":
+                    out.append("  " if strip_strings else "${")
+                    i += 2
+                    depth = 1
+                    while i < n and depth > 0:
+                        tc = text[i]
+                        if tc == "{":
+                            depth += 1
+                        elif tc == "}":
+                            depth -= 1
+                            if depth == 0:
+                                out.append(" " if strip_strings else "}")
+                                i += 1
+                                break
+                        out.append(tc)
+                        i += 1
+                    continue
+                if c == quote:
+                    out.append(" " if strip_strings else c)
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else (" " if strip_strings else c))
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _js_ts_split_top_level(src: str, sep: str = ",") -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    dp = db = dk = da = 0
+    for ch in src:
+        if ch == "(":
+            dp += 1
+        elif ch == ")" and dp > 0:
+            dp -= 1
+        elif ch == "{":
+            db += 1
+        elif ch == "}" and db > 0:
+            db -= 1
+        elif ch == "[":
+            dk += 1
+        elif ch == "]" and dk > 0:
+            dk -= 1
+        elif ch == "<":
+            da += 1
+        elif ch == ">" and da > 0:
+            da -= 1
+        elif ch == sep and dp == db == dk == da == 0:
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
+def _js_ts_strip_top_level_default_and_type(item: str) -> str:
+    """Strip top-level `= default` and `: Type` annotations from a JS/TS parameter or binding pattern."""
+    dp = db = dk = da = 0
+    for idx, ch in enumerate(item):
+        if ch == "(":
+            dp += 1
+        elif ch == ")" and dp > 0:
+            dp -= 1
+        elif ch == "{":
+            db += 1
+        elif ch == "}" and db > 0:
+            db -= 1
+        elif ch == "[":
+            dk += 1
+        elif ch == "]" and dk > 0:
+            dk -= 1
+        elif ch == "<":
+            da += 1
+        elif ch == ">" and da > 0:
+            da -= 1
+        elif dp == db == dk == da == 0 and ch in {"=", ":"}:
+            return item[:idx].strip()
+    return item.strip()
+
+
+def _js_ts_extract_binding_names(lhs: str) -> set[str]:
+    """Extract bound identifier names from a JS/TS parameter or destructuring pattern."""
+    out: set[str] = set()
+    s = _js_ts_strip_top_level_default_and_type(lhs)
+    if not s:
+        return out
+    while True:
+        s = s.lstrip()
+        if s.startswith("..."):
+            s = s[3:].lstrip()
+            continue
+        m_mod = re.match(r"^([A-Za-z_$]\w*)\s+", s)
+        if m_mod and m_mod.group(1) in _JS_TS_MODIFIER_WORDS:
+            s = s[m_mod.end() :]
+            continue
+        break
+    s = s.rstrip("?").strip()
+    if not s:
+        return out
+    if s.startswith("{") and s.endswith("}"):
+        for prop in _js_ts_split_top_level(s[1:-1], ","):
+            p = prop.strip()
+            if not p:
+                continue
+            if p.startswith("..."):
+                out |= _js_ts_extract_binding_names(p[3:])
+                continue
+            dp = db = dk = 0
+            colon_idx = -1
+            for idx, ch in enumerate(p):
+                if ch == "(":
+                    dp += 1
+                elif ch == ")" and dp > 0:
+                    dp -= 1
+                elif ch == "{":
+                    db += 1
+                elif ch == "}" and db > 0:
+                    db -= 1
+                elif ch == "[":
+                    dk += 1
+                elif ch == "]" and dk > 0:
+                    dk -= 1
+                elif dp == db == dk == 0:
+                    if ch == ":":
+                        colon_idx = idx
+                        break
+                    if ch == "=":
+                        break
+            target = p[colon_idx + 1 :] if colon_idx >= 0 else p
+            out |= _js_ts_extract_binding_names(target)
+        return out
+    if s.startswith("[") and s.endswith("]"):
+        for elem in _js_ts_split_top_level(s[1:-1], ","):
+            out |= _js_ts_extract_binding_names(elem)
+        return out
+    m_id = re.match(r"^([A-Za-z_$]\w*)$", s)
+    if m_id:
+        out.add(m_id.group(1))
+    return out
+
+
+def _js_ts_extract_param_names(param_src: str) -> set[str]:
+    names: set[str] = set()
+    for part in _js_ts_split_top_level(param_src, ","):
+        names |= _js_ts_extract_binding_names(part)
+    return names
+
+
+@dataclass
+class _JsTsImportEntry:
+    start_line: int
+    end_line: int
+    spec: str
+    local_to_orig: dict[str, str]
+    namespace_aliases: set[str]
+    is_require: bool
+
+
+@dataclass
+class _JsTsFileContext:
+    cleaned: str
+    line_starts: list[int]
+    imports: list[_JsTsImportEntry]
+
+
+def _build_js_ts_file_context(text: str) -> _JsTsFileContext:
+    no_comments = _js_ts_strip_comments(text, strip_strings=False)
+    cleaned = _js_ts_strip_comments(text, strip_strings=True)
+    line_starts: list[int] = [0]
+    for idx, ch in enumerate(cleaned):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    imports: list[_JsTsImportEntry] = []
+
+    def _line_of(pos: int) -> int:
+        return no_comments.count("\n", 0, pos) + 1
+
+    for m in _JS_TS_ES_IMPORT_RE.finditer(no_comments):
+        clause = m.group(1).strip()
+        spec = m.group(2)
+        if not clause or not spec:
+            continue
+        local_to_orig: dict[str, str] = {}
+        ns_aliases: set[str] = set()
+        for m_ns in re.finditer(r"\*\s+as\s+([A-Za-z_$]\w*)", clause):
+            ns_aliases.add(m_ns.group(1))
+        m_br = re.search(r"\{([^}]*)\}", clause)
+        if m_br:
+            for item in m_br.group(1).split(","):
+                part = re.sub(r"^\s*type\s+", "", item.strip())
+                if not part:
+                    continue
+                m_as = re.match(r"^([A-Za-z_$]\w*)\s+as\s+([A-Za-z_$]\w*)$", part)
+                if m_as:
+                    local_to_orig[m_as.group(2)] = m_as.group(1)
+                elif re.match(r"^[A-Za-z_$]\w*$", part):
+                    local_to_orig[part] = part
+        m_def = re.match(r"^([A-Za-z_$]\w*)(?:\s*,|\s*$)", clause)
+        if m_def and m_def.group(1) not in {"type", "default"}:
+            local_to_orig[m_def.group(1)] = "default"
+        imports.append(
+            _JsTsImportEntry(
+                start_line=_line_of(m.start()),
+                end_line=_line_of(m.end()),
+                spec=spec,
+                local_to_orig=local_to_orig,
+                namespace_aliases=ns_aliases,
+                is_require=False,
+            )
+        )
+
+    for m in _JS_TS_CJS_DESTRUCT_RE.finditer(no_comments):
+        inner, spec = m.group(1), m.group(2)
+        local_to_orig = {}
+        for item in _js_ts_split_top_level(inner, ","):
+            part = item.strip()
+            if not part:
+                continue
+            m_ren = re.match(r"^([A-Za-z_$]\w*)\s*:\s*([A-Za-z_$]\w*)", part)
+            if m_ren:
+                local_to_orig[m_ren.group(2)] = m_ren.group(1)
+            else:
+                m_bare = re.match(r"^([A-Za-z_$]\w*)", part)
+                if m_bare:
+                    local_to_orig[m_bare.group(1)] = m_bare.group(1)
+        imports.append(
+            _JsTsImportEntry(
+                start_line=_line_of(m.start()),
+                end_line=_line_of(m.end()),
+                spec=spec,
+                local_to_orig=local_to_orig,
+                namespace_aliases=set(),
+                is_require=True,
+            )
+        )
+
+    for m in _JS_TS_CJS_NS_RE.finditer(no_comments):
+        ns_name, spec = m.group(1), m.group(2)
+        imports.append(
+            _JsTsImportEntry(
+                start_line=_line_of(m.start()),
+                end_line=_line_of(m.end()),
+                spec=spec,
+                local_to_orig={},
+                namespace_aliases={ns_name},
+                is_require=True,
+            )
+        )
+
+    return _JsTsFileContext(cleaned=cleaned, line_starts=line_starts, imports=imports)
+
+
+def _js_ts_origin_bindings(
+    ctx: _JsTsFileContext,
+    sym_name: str,
+    importer_rel: str,
+    origin_rel: str,
+) -> tuple[bool, set[str], set[str], set[int]]:
+    """Return `(direct_imported, alias_names, namespace_aliases, origin_require_lines)` for `sym_name`."""
+    direct_origin = False
+    direct_other = False
+    alias_origin: set[str] = set()
+    alias_other: set[str] = set()
+    ns_origin: set[str] = set()
+    ns_other: set[str] = set()
+    origin_req_lines: set[int] = set()
+    for imp in ctx.imports:
+        matches = _js_ts_spec_matches_rel(imp.spec, importer_rel, origin_rel)
+        if matches and imp.is_require:
+            for ln in range(imp.start_line, imp.end_line + 1):
+                origin_req_lines.add(ln)
+        for local_name, orig_name in imp.local_to_orig.items():
+            if matches and orig_name == sym_name:
+                if local_name == sym_name:
+                    direct_origin = True
+                else:
+                    alias_origin.add(local_name)
+            elif not matches:
+                if local_name == sym_name:
+                    direct_other = True
+                alias_other.add(local_name)
+        for ns in imp.namespace_aliases:
+            if matches:
+                ns_origin.add(ns)
+            else:
+                ns_other.add(ns)
+    return (
+        direct_origin and not direct_other,
+        alias_origin - alias_other,
+        ns_origin - ns_other,
+        origin_req_lines,
+    )
+
+
+def _js_ts_find_balanced_paren_before(src: str, end_pos: int) -> tuple[int, int] | None:
+    """Find balanced `(...)` ending before `end_pos` (allowing `{}` destructuring inside `(...)` and optional `: Ret` / `=>`)."""
+    head = src[:end_pos].rstrip()
+    if head.endswith("=>"):
+        head = head[:-2].rstrip()
+    if not head:
+        return None
+    close_abs = -1
+    if head.endswith(")"):
+        close_abs = len(head) - 1
+    else:
+        dp = db = dk = da = 0
+        colon_pos = -1
+        for j in range(len(head) - 1, -1, -1):
+            ch = head[j]
+            if ch == ")":
+                dp += 1
+            elif ch == "(":
+                if dp == 0:
+                    break
+                dp -= 1
+            elif ch == "}":
+                db += 1
+            elif ch == "{":
+                if db == 0:
+                    break
+                db -= 1
+            elif ch == "]":
+                dk += 1
+            elif ch == "[":
+                if dk == 0:
+                    break
+                dk -= 1
+            elif ch == ">":
+                da += 1
+            elif ch == "<":
+                if da > 0:
+                    da -= 1
+            elif dp == db == dk == da == 0:
+                if ch == ";":
+                    break
+                if ch == ":":
+                    colon_pos = j
+                    k = j - 1
+                    while k >= 0 and head[k].isspace():
+                        k -= 1
+                    if k >= 0 and head[k] == ")":
+                        close_abs = k
+                        break
+        if close_abs < 0 or colon_pos < 0:
+            return None
+    depth = 0
+    for j in range(close_abs, -1, -1):
+        ch = src[j]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return (j, close_abs)
+    return None
+
+
+def _js_ts_header_params_before_brace(cleaned: str, open_brace: int) -> set[str]:
+    """Extract parameter/loop/catch names bound by the header immediately preceding `{` at `open_brace`."""
+    stop = max(cleaned.rfind(";", 0, open_brace), cleaned.rfind("{", 0, open_brace), cleaned.rfind("}", 0, open_brace))
+    seg = cleaned[stop + 1 : open_brace]
+    m_single_arrow = re.search(r"(?<![.\w$])([A-Za-z_$]\w*)\s*=>\s*$", seg)
+    if m_single_arrow:
+        return {m_single_arrow.group(1)}
+    paren = _js_ts_find_balanced_paren_before(cleaned, open_brace)
+    if paren is None:
+        return set()
+    p_open, p_close = paren
+    before_stop = max(cleaned.rfind(";", 0, p_open), cleaned.rfind("{", 0, p_open), cleaned.rfind("}", 0, p_open))
+    before_paren = cleaned[before_stop + 1 : p_open].rstrip()
+    if before_paren.endswith(">"):
+        da = 0
+        for j in range(len(before_paren) - 1, -1, -1):
+            if before_paren[j] == ">":
+                da += 1
+            elif before_paren[j] == "<":
+                da -= 1
+                if da == 0:
+                    before_paren = before_paren[:j].rstrip()
+                    break
+    m_kw = re.search(r"([A-Za-z_$]\w*)\s*$", before_paren)
+    kw = m_kw.group(1) if m_kw else ""
+    if kw in _JS_TS_NON_FN_HEADER_WORDS:
+        return set()
+    inner = cleaned[p_open + 1 : p_close]
+    if kw == "for":
+        m_for = re.match(r"^\s*(?:const|let|var)\s+([^;]+?)(?:\s+(?:of|in)\b|=|;|$)", inner)
+        return _js_ts_extract_binding_names(m_for.group(1)) if m_for else set()
+    return _js_ts_extract_param_names(inner)
+
+
+def _js_ts_direct_body_declares_or_rebinds(
+    cleaned: str,
+    block_start: int,
+    block_end: int,
+    name: str,
+    *,
+    is_top_level: bool,
+    skip_lines: set[int],
+) -> bool:
+    """Check whether direct statements (not nested `{}` sub-blocks) in `[block_start, block_end)` declare/rebind `name`."""
+    chars = list(cleaned[block_start:block_end])
+    depth = 0
+    for idx, ch in enumerate(chars):
+        if ch == "{":
+            depth += 1
+            chars[idx] = " "
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            chars[idx] = " "
+        elif depth > 0 and ch != "\n":
+            chars[idx] = " "
+    if skip_lines:
+        cur_ln = cleaned.count("\n", 0, block_start) + 1
+        for idx, ch in enumerate(chars):
+            if ch == "\n":
+                cur_ln += 1
+            elif cur_ln in skip_lines:
+                chars[idx] = " "
+    direct = "".join(chars)
+    if not re.search(rf"\b{re.escape(name)}\b", direct):
+        return False
+    if re.search(rf"\b(?:function\s*\*?|class)\s+{re.escape(name)}\b", direct):
+        return True
+    for m_var in re.finditer(r"\b(?:const|let|var)\s+([^;\n]+)", direct):
+        decl_str = m_var.group(1)
+        if not re.search(rf"\b{re.escape(name)}\b", decl_str):
+            continue
+        for declarator in _js_ts_split_top_level(decl_str, ","):
+            if name in _js_ts_extract_binding_names(declarator):
+                return True
+    if not is_top_level and re.search(rf"(?<![.\w$]){re.escape(name)}\s*=(?![=>])", direct):
+        return True
+    if is_top_level and re.search(rf"(?<![.\w$]){re.escape(name)}\s*=(?![=>])", direct):
+        for ln in direct.splitlines():
+            if re.match(r"^\s*(?:import|export\s+type|type|interface)\b", ln):
+                continue
+            if re.search(rf"(?<![.\w$]){re.escape(name)}\s*=(?![=>])", ln):
+                return True
+    return False
+
+
+def _js_ts_expr_arrow_shadows(cleaned: str, block_start: int, target_pos: int, name: str) -> bool:
+    """Check if `target_pos` sits inside a braceless arrow expression `(name) => ...` or `name => ...`."""
+    seg = cleaned[block_start:target_pos]
+    stop = max(seg.rfind(";"), seg.rfind("{"), seg.rfind("}"))
+    expr = seg[stop + 1 :]
+    pos = 0
+    while True:
+        idx = expr.find("=>", pos)
+        if idx < 0:
+            break
+        pos = idx + 2
+        after = expr[idx + 2 :]
+        if after.lstrip().startswith("{"):
+            continue
+        dp = dk = 0
+        escaped = False
+        for ch in after:
+            if ch == "(":
+                dp += 1
+            elif ch == ")":
+                dp -= 1
+                if dp < 0:
+                    escaped = True
+                    break
+            elif ch == "[":
+                dk += 1
+            elif ch == "]":
+                dk -= 1
+                if dk < 0:
+                    escaped = True
+                    break
+        if escaped:
+            continue
+        lhs = expr[:idx].rstrip()
+        m_id = re.search(r"(?<![.\w$])([A-Za-z_$]\w*)\s*$", lhs)
+        if m_id and m_id.group(1) == name:
+            return True
+        paren = _js_ts_find_balanced_paren_before(expr, idx)
+        if paren is not None:
+            p_open, p_close = paren
+            if name in _js_ts_extract_param_names(expr[p_open + 1 : p_close]):
+                return True
+    return False
+
+
+def _js_ts_is_pos_shadowed(
+    ctx: _JsTsFileContext,
+    name: str,
+    target_pos: int,
+    origin_require_lines: set[int],
+) -> bool:
+    """Return True if identifier `name` at offset `target_pos` in `ctx.cleaned` is shadowed by a local/top-level binding."""
+    cleaned = ctx.cleaned
+    stack: list[int] = []
+    enclosing: list[tuple[int, int]] = []
+    for idx, ch in enumerate(cleaned):
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}":
+            if stack:
+                op = stack.pop()
+                if op < target_pos < idx:
+                    enclosing.append((op, idx))
+    for op in stack:
+        if op < target_pos:
+            enclosing.append((op, len(cleaned)))
+
+    innermost_start = enclosing[0][0] + 1 if enclosing else 0
+    if _js_ts_expr_arrow_shadows(cleaned, innermost_start, target_pos, name):
+        return True
+
+    for op, cl in enclosing:
+        if name in _js_ts_header_params_before_brace(cleaned, op):
+            return True
+        if _js_ts_direct_body_declares_or_rebinds(
+            cleaned,
+            op + 1,
+            cl,
+            name,
+            is_top_level=False,
+            skip_lines=set(),
+        ):
+            return True
+
+    if _js_ts_direct_body_declares_or_rebinds(
+        cleaned,
+        0,
+        len(cleaned),
+        name,
+        is_top_level=True,
+        skip_lines=origin_require_lines,
+    ):
+        return True
+    return False
+
+
+def _js_ts_has_unshadowed_call_on_line(
+    ctx: _JsTsFileContext,
+    name: str,
+    lineno: int,
+    origin_require_lines: set[int],
+) -> bool:
+    """Return True iff `lineno` contains a call to `name(...)` or `new name` that is NOT shadowed."""
+    if lineno < 1 or lineno > len(ctx.line_starts):
+        return False
+    ln_start = ctx.line_starts[lineno - 1]
+    ln_end = ctx.line_starts[lineno] - 1 if lineno < len(ctx.line_starts) else len(ctx.cleaned)
+    line_clean = ctx.cleaned[ln_start:ln_end]
+    call_re = re.compile(rf"(?<![.\w$]){re.escape(name)}\s*(?:<[^>()\n]+>)?\s*\(|\bnew\s+{re.escape(name)}\b")
+    for m in call_re.finditer(line_clean):
+        before = line_clean[: m.start()].rstrip()
+        if re.search(r"\b(?:function\s*\*?|class|export|async|get|set|static|public|private|protected)\s*$", before):
+            continue
+        if not _js_ts_is_pos_shadowed(ctx, name, ln_start + m.start(), origin_require_lines):
+            return True
+    return False
+
+
+def _js_ts_has_unshadowed_ns_call_on_line(
+    ctx: _JsTsFileContext,
+    ns_aliases: set[str],
+    leaf: str,
+    lineno: int,
+    origin_require_lines: set[int],
+) -> bool:
+    """Return True iff `lineno` calls `<ns>.<leaf>(...)` where `<ns>` is an unshadowed namespace alias."""
+    if not ns_aliases or lineno < 1 or lineno > len(ctx.line_starts):
+        return False
+    ln_start = ctx.line_starts[lineno - 1]
+    ln_end = ctx.line_starts[lineno] - 1 if lineno < len(ctx.line_starts) else len(ctx.cleaned)
+    line_clean = ctx.cleaned[ln_start:ln_end]
+    for ns in ns_aliases:
+        ns_re = re.compile(rf"(?<![.\w$]){re.escape(ns)}\s*\??\.\s*{re.escape(leaf)}\s*(?:<[^>()\n]+>)?\s*\(")
+        for m in ns_re.finditer(line_clean):
+            if not _js_ts_is_pos_shadowed(ctx, ns, ln_start + m.start(), origin_require_lines):
+                return True
+    return False
 
 
 def _classify_deleted_symbol_hit(
@@ -1499,6 +2316,7 @@ def _classify_deleted_symbol_hit(
     *,
     file_cache: dict[Path, bytes],
     py_ctx_cache: dict[str, _PyFileContext | None],
+    js_ts_ctx_cache: dict[str, _JsTsFileContext] | None = None,
 ) -> str:
     """Classify a reference to a deleted symbol as 'caller', 'import', or 'name-ref:unverified'."""
     is_member = "." in sym
@@ -1522,39 +2340,68 @@ def _classify_deleted_symbol_hit(
                     for mod, _alias in pairs:
                         if _py_module_matches_rel(mod, 0, origin_rel, importer_rel=rel):
                             return "import"
-            shadowed = any(s_ln <= lineno <= e_ln and leaf in params for s_ln, e_ln, params in ctx.fn_scopes)
             for cname, recv, is_ctor in ctx.calls_by_line.get(lineno, ()):
                 if cname != leaf:
                     continue
                 if not is_member:
-                    if recv is None and not shadowed:
-                        if _py_name_attributed_to_origin(ctx, leaf, rel, origin_rel):
+                    if recv is None:
+                        if _py_name_attributed_to_origin(ctx, leaf, rel, origin_rel, lineno=lineno):
                             return "caller"
                     elif recv and recv != "__expr__":
-                        if _py_receiver_matches_origin(ctx, recv, rel, origin_rel):
+                        if _py_receiver_matches_origin(ctx, recv, rel, origin_rel, lineno=lineno):
                             return "caller"
                 else:
-                    if recv and _py_type_ref_matches_origin(ctx, recv, owner, rel, origin_rel):
+                    if recv and _py_type_ref_matches_origin(ctx, recv, owner, rel, origin_rel, lineno=lineno):
                         return "caller"
                     if recv and not is_ctor:
                         for tref in ctx.var_types.get(recv, ()):
-                            if _py_type_ref_matches_origin(ctx, tref, owner, rel, origin_rel):
+                            if _py_type_ref_matches_origin(ctx, tref, owner, rel, origin_rel, lineno=lineno):
                                 return "caller"
             return "name-ref:unverified"
 
-    if _NON_PY_IMPORT_LINE_RE.search(snippet):
-        if ext in _JS_TS_EXTS:
+    text = _read_cached_text(root_path / rel, file_cache) or ""
+    if ext in _JS_TS_EXTS:
+        if js_ts_ctx_cache is not None and rel in js_ts_ctx_cache:
+            jctx = js_ts_ctx_cache[rel]
+        else:
+            jctx = _build_js_ts_file_context(text)
+            if js_ts_ctx_cache is not None:
+                js_ts_ctx_cache[rel] = jctx
+        for imp in jctx.imports:
+            if imp.start_line <= lineno <= imp.end_line:
+                orig_vals = set(imp.local_to_orig.values())
+                if leaf in orig_vals or (owner and owner in orig_vals) or imp.namespace_aliases:
+                    return "import" if _js_ts_spec_matches_rel(imp.spec, rel, origin_rel) else "name-ref:unverified"
+        if _NON_PY_IMPORT_LINE_RE.search(snippet):
             m_spec = _JS_TS_IMPORT_SPEC_RE.search(snippet)
             if m_spec:
                 return "import" if _js_ts_spec_matches_rel(m_spec.group(1), rel, origin_rel) else "name-ref:unverified"
+            return "name-ref:unverified"
+        if not is_member:
+            direct_ok, _aliases, ns_aliases, origin_req_lines = _js_ts_origin_bindings(jctx, leaf, rel, origin_rel)
+            if (rel == origin_rel or direct_ok) and _js_ts_has_unshadowed_call_on_line(jctx, leaf, lineno, origin_req_lines):
+                return "caller"
+            if ns_aliases and _js_ts_has_unshadowed_ns_call_on_line(jctx, ns_aliases, leaf, lineno, origin_req_lines):
+                return "caller"
+            return "name-ref:unverified"
+        direct_owner, owner_aliases, _ns_owner, origin_req_lines = _js_ts_origin_bindings(jctx, owner, rel, origin_rel)
+        owner_names = ({owner} if (rel == origin_rel or direct_owner) else set()) | owner_aliases
+        if not owner_names:
+            return "name-ref:unverified"
+        recs = _extract_typed_receivers_in_text(text, owner_names)
+        m_call = re.search(rf"\b([A-Za-z_$]\w*)\s*\??\.\s*{re.escape(leaf)}\s*(?:<[^>()\n]+>)?\s*\(", snippet)
+        if m_call:
+            rname = m_call.group(1)
+            if rname in owner_names or rname in recs:
+                return "caller"
+        return "name-ref:unverified"
+
+    if _NON_PY_IMPORT_LINE_RE.search(snippet):
         return "import"
-    text = _read_cached_text(root_path / rel, file_cache) or ""
     if not is_member:
         if re.search(rf"(?<![.\w]){re.escape(leaf)}\s*(?:<[^>()\n]+>)?\s*\(|\bnew\s+{re.escape(leaf)}\b", snippet):
             if rel == origin_rel:
                 return "caller"
-            if ext in _JS_TS_EXTS:
-                return "caller" if _js_ts_file_imports_symbol(text, leaf, rel, origin_rel) else "name-ref:unverified"
             origin_stem = Path(origin_rel).stem
             if (
                 Path(rel).parent == Path(origin_rel).parent
@@ -1567,10 +2414,90 @@ def _classify_deleted_symbol_hit(
     if m_call:
         rname = m_call.group(1)
         if rname == owner or rname in recs:
-            if rel == origin_rel or ext not in _JS_TS_EXTS or _js_ts_file_imports_symbol(text, owner, rel, origin_rel):
-                return "caller"
+            return "caller"
     return "name-ref:unverified"
 
+
+def _find_aliased_symbol_calls(
+    root_path: Path,
+    rel: str,
+    sym: str,
+    origin_rel: str,
+    *,
+    file_cache: dict[Path, bytes],
+    py_ctx_cache: dict[str, _PyFileContext | None],
+    js_ts_ctx_cache: dict[str, _JsTsFileContext],
+) -> list[tuple[int, str]]:
+    """Find unshadowed calls made through file-local import aliases (e.g. `from .legacy import calc_tax as tax` -> `tax()`)."""
+    if "." in sym:
+        return []
+    leaf = sym
+    ext = Path(rel).suffix.lower()
+    text = _read_cached_text(root_path / rel, file_cache) or ""
+    if not text:
+        return []
+    lines = text.splitlines()
+    hits: list[tuple[int, str]] = []
+
+    if ext == ".py":
+        if rel not in py_ctx_cache:
+            py_ctx_cache[rel] = _build_py_file_context(text)
+        ctx = py_ctx_cache[rel]
+        if ctx is None:
+            return []
+        aliases: set[str] = set()
+        for local_name, bindings in ctx.from_bindings.items():
+            if local_name != leaf and any(
+                orig_name == leaf and _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel)
+                for mod, lvl, orig_name in bindings
+            ):
+                aliases.add(local_name)
+        for scope in ctx.scopes:
+            for local_name, bindings in scope.from_bindings.items():
+                if local_name != leaf and any(
+                    orig_name == leaf and _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel)
+                    for mod, lvl, orig_name in bindings
+                ):
+                    aliases.add(local_name)
+        if not aliases:
+            return []
+        for c_ln, calls in sorted(ctx.calls_by_line.items()):
+            for cname, recv, _is_ctor in calls:
+                if recv is None and cname in aliases:
+                    if _py_name_attributed_to_origin(
+                        ctx,
+                        cname,
+                        rel,
+                        origin_rel,
+                        expected_orig_name=leaf,
+                        lineno=c_ln,
+                    ):
+                        if 1 <= c_ln <= len(lines):
+                            hits.append((c_ln, lines[c_ln - 1].strip()[:140]))
+                        break
+        return hits
+
+    if ext in _JS_TS_EXTS:
+        if rel not in js_ts_ctx_cache:
+            js_ts_ctx_cache[rel] = _build_js_ts_file_context(text)
+        jctx = js_ts_ctx_cache[rel]
+        _direct, aliases, _ns, origin_req_lines = _js_ts_origin_bindings(jctx, leaf, rel, origin_rel)
+        if not aliases:
+            return []
+        import_lines: set[int] = set()
+        for imp in jctx.imports:
+            for ln in range(imp.start_line, imp.end_line + 1):
+                import_lines.add(ln)
+        for c_ln in range(1, len(lines) + 1):
+            if c_ln in import_lines:
+                continue
+            for alias in aliases:
+                if _js_ts_has_unshadowed_call_on_line(jctx, alias, c_ln, origin_req_lines):
+                    hits.append((c_ln, lines[c_ln - 1].strip()[:140]))
+                    break
+        return hits
+
+    return []
 
 def _find_stale_module_imports(
     root_path: Path,
@@ -2521,6 +3448,7 @@ def analyze_impact(
     shared_code_files = _iter_source_files(root_path, code_only=True) if need_code_scan else []
     shared_file_cache: dict[Path, bytes] = {}
     py_ctx_cache: dict[str, _PyFileContext | None] = {}
+    js_ts_ctx_cache: dict[str, _JsTsFileContext] = {}
 
     if deleted_symbols or moved_or_deleted_modules:
         del_section_lines: list[str] = []
@@ -2539,6 +3467,8 @@ def analyze_impact(
             )
             raw_d_hits = _parse_ref_hits(d_ref_text)
             classified: list[tuple[str, str, int, str]] = []
+            seen_locs: set[tuple[str, int]] = set()
+            alias_candidate_files: set[str] = set()
             for tag, rel, lineno, snippet in raw_d_hits:
                 if tag == "def":
                     continue
@@ -2553,10 +3483,29 @@ def analyze_impact(
                     item.old_rel,
                     file_cache=shared_file_cache,
                     py_ctx_cache=py_ctx_cache,
+                    js_ts_ctx_cache=js_ts_ctx_cache,
                 )
                 classified.append((kind_lbl, rel, lineno, snippet))
+                seen_locs.add((rel, lineno))
                 ref_files.add(rel)
-            classified.sort(key=lambda it: (rank_order.get(it[0], 3), it[1], it[2]))
+                if kind_lbl == "import":
+                    alias_candidate_files.add(rel)
+            if "." not in item.qualname:
+                for rel in sorted(alias_candidate_files):
+                    for a_ln, a_snip in _find_aliased_symbol_calls(
+                        root_path,
+                        rel,
+                        item.qualname,
+                        item.old_rel,
+                        file_cache=shared_file_cache,
+                        py_ctx_cache=py_ctx_cache,
+                        js_ts_ctx_cache=js_ts_ctx_cache,
+                    ):
+                        if (rel, a_ln) in seen_locs:
+                            continue
+                        seen_locs.add((rel, a_ln))
+                        classified.append(("caller", rel, a_ln, a_snip))
+                        ref_files.add(rel)
             n_call = sum(1 for k, _, _, _ in classified if k == "caller")
             n_imp = sum(1 for k, _, _, _ in classified if k == "import")
             n_ref = sum(1 for k, _, _, _ in classified if k == "name-ref:unverified")

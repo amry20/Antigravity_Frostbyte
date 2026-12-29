@@ -2633,6 +2633,97 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn("[import] src/app.py:2|", out)
             self.assertIn("[caller] src/app.py:5|", out)
 
+    def test_analyze_impact_local_shadowing_and_import_aliases_py_and_ts(self) -> None:
+        """Local assignment/param shadowing must not label [caller]; aliased imports must report alias call sites."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg" / "legacy.py").write_text(
+                "def keep_py():\n    return 1\n\n"
+                "def calc_tax(amount=0):\n    return amount * 0.1\n",
+                encoding="utf-8",
+            )
+            # Probe 1: Python local assignment shadows imported symbol
+            (root / "pkg" / "local_shadow.py").write_text(
+                "from .legacy import calc_tax\n\n"
+                "def run():\n"
+                "    calc_tax = lambda: 99\n"
+                "    return calc_tax()\n\n"
+                "def run_ok():\n"
+                "    return calc_tax(10)\n",
+                encoding="utf-8",
+            )
+            # Probe 2: Python aliased import (`as tax`), both true call and locally-shadowed alias
+            (root / "pkg" / "py_alias.py").write_text(
+                "from .legacy import calc_tax as tax\n\n"
+                "def run_alias():\n"
+                "    return tax(50)\n\n"
+                "def run_shadowed_alias():\n"
+                "    tax = lambda x: 0\n"
+                "    return tax(50)\n",
+                encoding="utf-8",
+            )
+            # Probe 3: TypeScript legacy + parameter/const/typed-arrow shadowing + aliased import
+            (root / "pkg" / "ts_legacy.ts").write_text(
+                "export function keepTs() { return 1; }\n"
+                "export function calcTax(x: number = 0) { return x * 0.1; }\n",
+                encoding="utf-8",
+            )
+            (root / "pkg" / "shadow.ts").write_text(
+                "import { calcTax } from './ts_legacy';\n"
+                "export function run(calcTax: () => number) { return calcTax(); }\n"
+                "export function runConst() { const calcTax = () => 9; return calcTax(); }\n"
+                "export const runArrow = (calcTax: () => number): number => calcTax();\n"
+                "export function runReal() { return calcTax(42); }\n",
+                encoding="utf-8",
+            )
+            (root / "pkg" / "ts_alias.ts").write_text(
+                "import {\n"
+                "  calcTax as tax,\n"
+                "} from './ts_legacy';\n"
+                "export function runAlias() { return tax(10); }\n"
+                "export function runShadowedAlias(tax: () => number) { return tax(); }\n"
+                "export function runDestructShadow({ tax }: { tax: () => number }) { return tax(); }\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            (root / "pkg" / "legacy.py").write_text("def keep_py():\n    return 1\n", encoding="utf-8")
+            (root / "pkg" / "ts_legacy.ts").write_text("export function keepTs() { return 1; }\n", encoding="utf-8")
+
+            out = analyze_impact(root=str(root), depth=1)
+
+            # Python local assignment shadowing -> must stay [name-ref:unverified], while unshadowed call stays [caller]
+            self.assertIn("[import] pkg/local_shadow.py:1|", out)
+            self.assertIn("[name-ref:unverified] pkg/local_shadow.py:5|", out)
+            self.assertNotIn("[caller] pkg/local_shadow.py:5|", out)
+            self.assertIn("[caller] pkg/local_shadow.py:8|", out)
+
+            # Python aliased call (`tax(50)`) -> reported as [caller], while shadowed alias is NOT [caller]
+            self.assertIn("[import] pkg/py_alias.py:1|", out)
+            self.assertIn("[caller] pkg/py_alias.py:4|", out)
+            self.assertNotIn("[caller] pkg/py_alias.py:8|", out)
+
+            # TypeScript parameter / const / typed-arrow shadowing -> NOT [caller], while real call IS [caller]
+            self.assertIn("[import] pkg/shadow.ts:1|", out)
+            self.assertIn("[name-ref:unverified] pkg/shadow.ts:2|", out)
+            self.assertNotIn("[caller] pkg/shadow.ts:2|", out)
+            self.assertIn("[name-ref:unverified] pkg/shadow.ts:3|", out)
+            self.assertNotIn("[caller] pkg/shadow.ts:3|", out)
+            self.assertIn("[name-ref:unverified] pkg/shadow.ts:4|", out)
+            self.assertNotIn("[caller] pkg/shadow.ts:4|", out)
+            self.assertIn("[caller] pkg/shadow.ts:5|", out)
+
+            # TypeScript aliased call (`tax(10)`) -> reported as [caller], while param/destructured shadowed alias is NOT [caller]
+            self.assertIn("[import] pkg/ts_alias.ts:2|", out)
+            self.assertIn("[caller] pkg/ts_alias.ts:4|", out)
+            self.assertNotIn("[caller] pkg/ts_alias.ts:5|", out)
+            self.assertNotIn("[caller] pkg/ts_alias.ts:6|", out)
 
 if __name__ == "__main__":
     unittest.main()
