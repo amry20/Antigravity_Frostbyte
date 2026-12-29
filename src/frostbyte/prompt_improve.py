@@ -2647,9 +2647,10 @@ def improve_prompt(
 
     use_one_line_briefing = compact and not fast_path_only
     briefing = TacticalBriefing()
+    _explicit_files: list[str] = []
     _explicit_syms: list[str] = []
     if evidence.mode != "no_repo" and evidence.cwd and evidence.known_files:
-        _, _explicit_syms = extract_explicit_code_anchors(raw, evidence.known_files)
+        _explicit_files, _explicit_syms = extract_explicit_code_anchors(raw, evidence.known_files)
         briefing = build_tactical_briefing(
             raw,
             cwd=evidence.cwd,
@@ -2659,7 +2660,6 @@ def improve_prompt(
             max_chars=520 if use_one_line_briefing else 900,
             one_line=use_one_line_briefing,
         )
-
     should_skip_helper_via_fast_path = (
         fast_path_only
         or (
@@ -2756,7 +2756,16 @@ def improve_prompt(
     if briefing.rendered:
         slots["_tactical_briefing"] = briefing.rendered
     if fast_path_only:
-        if not briefing.rendered:
+        explicit_sym_low = {s.lower() for s in _explicit_syms}
+        has_exact_anchor = bool(_explicit_files) or any(
+            t.get("qualname")
+            and (
+                str(t["qualname"]).lower() in explicit_sym_low
+                or str(t["qualname"]).split(".")[-1].lower() in explicit_sym_low
+            )
+            for t in briefing.targets
+        )
+        if not briefing.rendered or not has_exact_anchor:
             return PromptImproveResult(
                 original=raw,
                 improved=raw,
@@ -2774,7 +2783,6 @@ def improve_prompt(
                 metrics=metrics,
             )
         slots["_fast_path_only"] = True
-
     metrics["briefing_source"] = briefing.source
     metrics["briefing_targets"] = len(briefing.targets)
     metrics["briefing_tests"] = len(briefing.tests)

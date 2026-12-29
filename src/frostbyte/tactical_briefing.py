@@ -47,6 +47,8 @@ _IDENT_STOPWORDS = frozenset({
     "file", "code", "kode", "repo", "project", "proyek", "test", "tests", "pytest",
     "error", "errors", "bug", "fix", "issue", "token", "tokens", "turn", "turns",
     "prompt", "frostbyte", "read_only", "dry_run",
+    "routine_tool", "tool_error", "high_think", "cache_drop", "prompt_tokens",
+    "cached_tokens", "output_tokens", "uncached", "shaped", "stripped", "reasoning",
 })
 
 

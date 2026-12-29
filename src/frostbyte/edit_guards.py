@@ -93,14 +93,74 @@ class _FileReadState:
 class ReadTracker:
     """Thread-safe bounded LRU tracker of raw source lines returned to the LLM."""
 
-    def __init__(self, *, max_files: int = 512) -> None:
+    def __init__(self, *, max_files: int = 512, persist_path: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._max_files = max(32, int(max_files))
+        self._persist_path = persist_path
         self._files: OrderedDict[str, _FileReadState] = OrderedDict()
+        if persist_path is not None:
+            self._load_persisted_locked()
+
+    def _load_persisted_locked(self) -> None:
+        if self._persist_path is None:
+            return
+        try:
+            import json
+            if not self._persist_path.is_file():
+                return
+            data = json.loads(self._persist_path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                return
+            entries = data.get("files")
+            if not isinstance(entries, list):
+                return
+            for item in entries[-self._max_files :]:
+                if not isinstance(item, dict):
+                    continue
+                key = str(item.get("key") or "")
+                sig_raw = item.get("sig")
+                rng_raw = item.get("raw_ranges")
+                if not key or not isinstance(sig_raw, list) or len(sig_raw) != 2 or not isinstance(rng_raw, list):
+                    continue
+                sig = (int(sig_raw[0]), int(sig_raw[1]))
+                ranges = [
+                    (int(r[0]), int(r[1]))
+                    for r in rng_raw
+                    if isinstance(r, list) and len(r) == 2 and int(r[0]) > 0 and int(r[1]) >= int(r[0])
+                ]
+                if not ranges:
+                    continue
+                st = _FileReadState(sig)
+                st.raw_ranges = _merge_ranges(ranges)
+                self._files[key] = st
+        except Exception:
+            return
+
+    def _save_persisted_locked(self) -> None:
+        if self._persist_path is None or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            import json
+            items = []
+            for key, st in list(self._files.items())[-128:]:
+                if st.sig is None or not st.raw_ranges:
+                    continue
+                items.append({
+                    "key": key,
+                    "sig": [int(st.sig[0]), int(st.sig[1])],
+                    "raw_ranges": [[int(s), int(e)] for s, e in st.raw_ranges[-32:]],
+                })
+            self._persist_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._persist_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"v": 1, "files": items}, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self._persist_path)
+        except Exception:
+            return
 
     def clear(self) -> None:
         with self._lock:
             self._files.clear()
+            self._save_persisted_locked()
 
     def _get_or_create_locked(self, key: str, sig: tuple[int, int] | None) -> _FileReadState:
         st = self._files.get(key)
@@ -139,6 +199,7 @@ class ReadTracker:
             if partial_cutoff is not None:
                 if st.partial_cutoff is None or int(partial_cutoff) > st.partial_cutoff:
                     st.partial_cutoff = int(partial_cutoff)
+            self._save_persisted_locked()
 
     def record_nav_only(self, path: Path) -> None:
         key = _norm_key(path)
@@ -161,7 +222,7 @@ class ReadTracker:
                 st.sig = sig
             st.raw_ranges = _merge_ranges(st.raw_ranges + [(1, max(1, int(line_count)))])
             st.partial_cutoff = None
-
+            self._save_persisted_locked()
     def record_edited_ranges(
         self,
         path: Path,
@@ -211,7 +272,7 @@ class ReadTracker:
             else:
                 kept = []
             st.raw_ranges = _merge_ranges(kept + clean_ranges)
-
+            self._save_persisted_locked()
     def record_verified_slices(
         self,
         slices: list[tuple[Path, int, int, tuple[int, int] | None, str]],
@@ -238,7 +299,7 @@ class ReadTracker:
                     continue
                 state = self._get_or_create_locked(key, read_sig)
                 state.raw_ranges = _merge_ranges(state.raw_ranges + [(start, end)])
-
+                self._save_persisted_locked()
     def record_search_output(self, rendered: str, *, base_root: Path) -> None:
         """Register matched and context lines actually returned by fb_batch_search or fb_diagnose."""
         if not rendered:
@@ -351,8 +412,18 @@ class ReadTracker:
         return None
 
 
-default_read_tracker = ReadTracker()
+def _default_read_tracker_path() -> Path | None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        from .config import default_data_dir
 
+        return default_data_dir() / "read_tracker_state.json"
+    except Exception:
+        return None
+
+
+default_read_tracker = ReadTracker(persist_path=_default_read_tracker_path())
 
 def locate_target_line_span(content: str, target: str) -> tuple[int, int] | None:
     """Return 1-based inclusive (start_line, end_line) of *target* in *content*."""

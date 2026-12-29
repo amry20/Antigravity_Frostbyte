@@ -283,3 +283,44 @@ def test_scout_prompt_includes_ast_symbol_catalog_and_full_composer_renders_brie
     assert "src/frostbyte/generation_shaper.py::classify_turn_kind" in res_full.improved
     assert res_full.briefing["source"] == "local_fast_path"
     assert res_full.briefing["verify_cmd"].startswith("python -m pytest -q ")
+
+
+def test_read_tracker_persists_across_restart_and_invalidates_on_external_change(tmp_path: Path, monkeypatch) -> None:
+    """Persisted ReadTracker avoids Gate #1 amnesia after MCP restart while still
+    blocking edits if the file changed externally on disk."""
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    state_file = tmp_path / "read_tracker_state.json"
+    target = tmp_path / "sample.py"
+    target.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+
+    t1 = ReadTracker(persist_path=state_file)
+    t1.record_raw(target, 1, 3)
+    assert state_file.is_file()
+
+    # Simulate MCP server restart with a brand-new ReadTracker loading state_file
+    t2 = ReadTracker(persist_path=state_file)
+    assert t2.check_edit(target, display_path="sample.py", target_start=1, target_end=3, require_raw_read=True) is None
+
+    # External disk edit changes size/mtime -> Gate #1 MUST block again!
+    target.write_text("a = 1\nb = 999999\nc = 3\nd = 4\n", encoding="utf-8")
+    block = t2.check_edit(target, display_path="sample.py", target_start=1, target_end=3, require_raw_read=True)
+    assert block is not None and "Read-before-edit gate" in block
+
+
+def test_fast_path_only_skips_pasted_telemetry_without_exact_code_anchor() -> None:
+    """Pasted usage logs containing routine_tool/tool_error must NEVER trigger a bogus
+    fast_path_only briefing pointing at unrelated files like tool_policy.py."""
+    pasted = (
+        "sudah saya restart. tool error masiih terjadi, efektifitas frostbyte masih lemah:\n"
+        "17:25:51\troutine_tool shaped -13,580 stripped\tgemini-4-neon\t289,267\n"
+        "17:24:58\ttool_error shaped -13,580 stripped\tgemini-4-neon\t286,180\n"
+    )
+    res = improve_prompt(
+        pasted,
+        cwd=REPO_ROOT,
+        use_helper=False,
+        compact=True,
+        fast_path_only=True,
+    )
+    assert res.status == "skipped"
+    assert res.improved == pasted.strip()
