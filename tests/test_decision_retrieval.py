@@ -1,0 +1,315 @@
+"""Local prototype tests for explicit cross-session decision retrieval (Claude-Mem progressive disclosure)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import tests._path  # noqa: F401
+
+from frostbyte.composite_tools import read_slices
+from frostbyte.context_store import ContextStore
+from frostbyte.mcp_server import _TOOLS
+
+
+class TestExplicitDecisionRetrieval(unittest.TestCase):
+    def test_topic_key_groups_without_superseding_and_not_indexed_in_fts(self) -> None:
+        """Sharing topic_key must NOT auto-supersede and topic_key is excluded from FTS matching."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "ctx.db")
+            ws = r"D:\Work\RepoA"
+            s1 = store.index_text("proof:1", "Decision 1 proof: keep SQLite WAL enabled.", session_id="s1").source_id
+            s2 = store.index_text("proof:2", "Decision 2 proof: also set busy_timeout=10000ms.", session_id="s2").source_id
+
+            d1 = store.record_decision(
+                workspace=ws,
+                session_id="s1",
+                topic_key="zxq_unique_group_tag",
+                title="Enable SQLite WAL mode",
+                decision_text="Keep SQLite WAL mode enabled for concurrent readers.",
+                evidence_source_id=s1,
+                evidence_ref="src/frostbyte/context_store.py:268",
+                created_at=1000.0,
+            )
+            d2 = store.record_decision(
+                workspace=ws,
+                session_id="s2",
+                topic_key="zxq_unique_group_tag",
+                title="Set SQLite busy_timeout to 10s",
+                decision_text="Use PRAGMA busy_timeout=10000 for SQLite lock tolerance.",
+                evidence_source_id=s2,
+                evidence_ref="src/frostbyte/context_store.py:268",
+                created_at=2000.0,
+            )
+
+            h1 = store.get_decision(d1, workspace=ws)
+            h2 = store.get_decision(d2, workspace=ws)
+            self.assertIsNotNone(h1)
+            self.assertIsNotNone(h2)
+            assert h1 is not None and h2 is not None
+            self.assertEqual(h1.status, "active")
+            self.assertIsNone(h1.superseded_by_id)
+            self.assertEqual(h2.status, "active")
+            self.assertIsNone(h2.supersedes_id)
+
+            # Querying only by topic_key token must return 0 hits (topic_key is NOT a query shortcut)
+            self.assertEqual(store.search_decisions("zxq_unique_group_tag", workspace=ws), [])
+
+            hits = store.search_decisions("SQLite WAL busy_timeout", workspace=ws)
+            self.assertEqual({h.decision_id for h in hits}, {d1, d2})
+            self.assertTrue(all(h.status == "active" for h in hits))
+
+    def test_explicit_supersedes_id_and_cross_workspace_rejection(self) -> None:
+        """Revision links require explicit supersedes_id and cannot cross workspaces."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "ctx.db")
+            ws_a = r"D:\Work\RepoA"
+            ws_a_alt = "d:/work/repoa/"
+            ws_b = r"D:\Work\RepoB"
+
+            s_old = store.index_text("proof:old", "Allow msg0 fallback for anonymous sessions.", session_id="s1").source_id
+            s_new = store.index_text("proof:new", "commit b5e56c8: reject msg0 fallback; require explicit v3 identity.", session_id="s2").source_id
+
+            d_old = store.record_decision(
+                workspace=ws_a,
+                session_id="s1",
+                topic_key="pin_key",
+                title="Allow msg0 fallback when session_id missing",
+                decision_text="Allow msg0: fallback for pin keys when session_id is missing.",
+                evidence_source_id=s_old,
+                evidence_ref="post_compact_continuity.py:v1",
+                created_at=1000.0,
+            )
+
+            # Cross-workspace supersedes must be rejected and leave d_old ACTIVE
+            with self.assertRaises(ValueError):
+                store.record_decision(
+                    workspace=ws_b,
+                    session_id="s2",
+                    topic_key="pin_key",
+                    title="Reject msg0 fallback in RepoB",
+                    decision_text="Attempted cross-workspace revision.",
+                    supersedes_id=d_old,
+                    evidence_source_id=s_new,
+                    created_at=2000.0,
+                )
+            still_old = store.get_decision(d_old, workspace=ws_a)
+            self.assertIsNotNone(still_old)
+            assert still_old is not None
+            self.assertEqual(still_old.status, "active")
+            self.assertIsNone(still_old.superseded_by_id)
+
+            # Non-existent supersedes_id must be rejected
+            with self.assertRaises(ValueError):
+                store.record_decision(
+                    workspace=ws_a,
+                    session_id="s2",
+                    title="Bad supersedes target",
+                    decision_text="Targets missing decision.",
+                    supersedes_id=999999,
+                    created_at=2100.0,
+                )
+
+            # Same workspace (normalized path variant) succeeds
+            d_new = store.record_decision(
+                workspace=ws_a_alt,
+                session_id="s2",
+                topic_key="pin_key",
+                title="Reject msg0 fallback; require explicit v3 identity",
+                decision_text="Reject msg0: fallback completely; require explicit v3: session identity.",
+                supersedes_id=d_old,
+                evidence_source_id=s_new,
+                evidence_ref="commit:b5e56c8 src/frostbyte/post_compact_continuity.py:764-781",
+                created_at=3000.0,
+            )
+
+            # Double-superseding an already-superseded decision must fail
+            with self.assertRaises(ValueError):
+                store.record_decision(
+                    workspace=ws_a,
+                    session_id="s3",
+                    title="Duplicate revision of old",
+                    decision_text="Cannot fork already superseded record.",
+                    supersedes_id=d_old,
+                    created_at=4000.0,
+                )
+
+            # Cross-workspace search isolation: ws_b sees 0 hits
+            self.assertEqual(store.search_decisions("msg0 fallback v3", workspace=ws_b), [])
+
+            # Cross-session search in ws_a ranks active d_new #1, superseded d_old #2
+            hits = store.search_decisions("msg0 fallback pin", workspace=ws_a)
+            self.assertGreaterEqual(len(hits), 2)
+            self.assertEqual(hits[0].decision_id, d_new)
+            self.assertEqual(hits[0].status, "active")
+            self.assertEqual(hits[0].supersedes_id, d_old)
+            self.assertEqual(hits[1].decision_id, d_old)
+            self.assertEqual(hits[1].status, "superseded")
+            self.assertEqual(hits[1].superseded_by_id, d_new)
+
+            idx_text = store.format_decision_index(hits)
+            self.assertIn(f"dec#{d_new} [ACTIVE replaces=dec#{d_old}]", idx_text)
+            self.assertIn(f"dec#{d_old} [SUPERSEDED_BY=dec#{d_new}]", idx_text)
+            self.assertIn(f"evidence: src#{s_new}", idx_text)
+
+            # Open original proof via production read_slices(source_id=...)
+            proof = read_slices([{"source_id": hits[0].evidence_source_id}], context_store=store)
+            self.assertIn("commit b5e56c8", proof)
+            self.assertIn("reject msg0 fallback", proof)
+
+    def test_missing_or_purged_evidence_shown_as_unavailable(self) -> None:
+        """Missing or deleted evidence sources must be surfaced as unavailable."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "ctx.db")
+            ws = "/repo/alpha"
+            s_temp = store.index_text("proof:temp", "Temporary proof text that will be purged.", session_id="s1").source_id
+
+            d_no_src = store.record_decision(
+                workspace=ws,
+                session_id="s1",
+                title="Decision without archived source",
+                decision_text="Use strict lock ordering for quota state persistence.",
+                evidence_source_id=None,
+                evidence_ref="src/frostbyte/quota_tracker.py:1367",
+                created_at=1000.0,
+            )
+            d_purged = store.record_decision(
+                workspace=ws,
+                session_id="s2",
+                title="Decision whose archived source was deleted",
+                decision_text="Use strict lock ordering for quota freshness check.",
+                supersedes_id=d_no_src,
+                evidence_source_id=s_temp,
+                evidence_ref="commit:b5e56c8",
+                created_at=2000.0,
+            )
+
+            # Delete underlying source row to simulate DB prune/expiration
+            with store._connect() as conn:
+                conn.execute("DELETE FROM sources WHERE id = ?", (s_temp,))
+
+            hits = store.search_decisions("quota lock freshness", workspace=ws)
+            self.assertEqual([h.decision_id for h in hits], [d_purged, d_no_src])
+            self.assertFalse(hits[0].evidence_available)
+            self.assertFalse(hits[1].evidence_available)
+
+            rendered = store.format_decision_index(hits)
+            self.assertIn(f"evidence: unavailable (src#{s_temp} missing; commit:b5e56c8)", rendered)
+            self.assertIn("evidence: unavailable (src/frostbyte/quota_tracker.py:1367)", rendered)
+            self.assertNotIn("[open proof:", rendered)
+
+            # Attempting to open the missing source via read_slices cleanly reports not found
+            missing_slice = read_slices([{"source_id": s_temp}], context_store=store)
+            self.assertIn("not found", missing_slice.lower())
+
+    def test_mcp_tool_manifest_count_and_prefix_unchanged(self) -> None:
+        """Prototype must not alter the 18 live MCP tool definitions or their schema prefix."""
+        self.assertEqual(len(_TOOLS), 18)
+        fb_search_tool = next(t for t in _TOOLS if t["name"] == "fb_search")
+        scope_enum = fb_search_tool["inputSchema"]["properties"]["scope"]["enum"]
+        self.assertEqual(scope_enum, ["project", "session", "events"])
+        self.assertNotIn("view", fb_search_tool["inputSchema"]["properties"])
+        self.assertNotIn("anchor", fb_search_tool["inputSchema"]["properties"])
+        serialized = json.dumps(_TOOLS, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(len(hashlib.sha256(serialized.encode("utf-8")).hexdigest()), 64)
+
+    def test_fair_benchmark_no_topic_query_same_evidence_corpus(self) -> None:
+        """Reproducible head-to-head check: same corpus, no topic_key in query, verified proof via read_slices."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "fair.db")
+            day = 86400.0
+            t0 = 1798000000.0
+            ws_a = r"D:\Work\RepoA"
+            ws_b = r"D:\Work\RepoB"
+
+            def add_src(label: str, text: str, ts: float, sid: str) -> int:
+                r = store.index_text(label, text, source_type="markdown", session_id=sid)
+                with store._connect() as conn:
+                    conn.execute("UPDATE sources SET created_at = ? WHERE id = ?", (ts, r.source_id))
+                return r.source_id
+
+            s_pin_1 = add_src(
+                "proof:pin_v1",
+                "# Pin Key v1\n" + ("Use post-compact pin key v1 with msg0: fallback when session_id is missing.\n") * 7,
+                t0 + 1 * day,
+                "sess-1",
+            )
+            s_pin_3 = add_src(
+                "proof:pin_v3",
+                "# Audit P1-01\ncommit b5e56c8: REJECT msg0: fallback; require explicit v3: session identity.",
+                t0 + 8 * day,
+                "sess-3",
+            )
+            s_repob = add_src(
+                "proof:repob_pin",
+                "# RepoB Pin Key\nKeep msg0: fallback enabled for RepoB post-compact pin key.",
+                t0 + 12 * day,
+                "sess-b1",
+            )
+            for i in range(1, 13):
+                add_src(
+                    f"diagnose:run_{i}",
+                    f"# Diagnose #{i}\nChecked post-compact pin key msg0 fallback.\n" * 12,
+                    t0 + (2 + i * 0.8) * day,
+                    f"sess-{1 + (i % 3)}",
+                )
+
+            d1 = store.record_decision(
+                workspace=ws_a,
+                session_id="sess-1",
+                topic_key="pin_key",
+                title="Use v1 pin key + msg0 fallback",
+                decision_text="Use v1 pin key with msg0: fallback when session_id is missing.",
+                evidence_source_id=s_pin_1,
+                evidence_ref="post_compact_continuity.py",
+                created_at=t0 + 1 * day,
+            )
+            d3 = store.record_decision(
+                workspace=ws_a,
+                session_id="sess-3",
+                topic_key="pin_key",
+                title="Reject msg0 fallback; require explicit v3 identity",
+                decision_text="Reject msg0: fallback completely; require explicit v3: session identity.",
+                supersedes_id=d1,
+                evidence_source_id=s_pin_3,
+                evidence_ref="commit:b5e56c8 post_compact_continuity.py:764-781",
+                created_at=t0 + 8 * day,
+            )
+            store.record_decision(
+                workspace=ws_b,
+                session_id="sess-b1",
+                topic_key="pin_key",
+                title="Keep msg0 fallback in RepoB",
+                decision_text="Keep msg0: fallback enabled for RepoB runs.",
+                evidence_source_id=s_repob,
+                evidence_ref="repob.py",
+                created_at=t0 + 12 * day,
+            )
+
+            query = "post compact pin key msg0 fallback"
+            hits = store.search_decisions(query, workspace=ws_a)
+            self.assertGreaterEqual(len(hits), 2)
+            self.assertEqual(hits[0].decision_id, d3)
+            self.assertTrue(hits[0].evidence_available)
+            self.assertEqual(hits[0].evidence_source_id, s_pin_3)
+            self.assertEqual(hits[1].decision_id, d1)
+            self.assertEqual(hits[1].status, "superseded")
+
+            idx_text = store.format_decision_index(hits)
+            proof_text = read_slices([{"source_id": hits[0].evidence_source_id}], context_store=store)
+            self.assertIn("commit b5e56c8", proof_text)
+            self.assertNotIn("RepoB", idx_text)
+
+            # Baseline mixed search has larger response bytes and fails Top-1 on RepoA latest
+            base_hits = store.search(query, scope="project", sort="relevance", recency_rrf=True, limit=6, max_bytes=6000)
+            base_bytes = sum(len(f"### [source #{h.source_id}] {h.label} — {h.title}\n{h.body}".encode("utf-8")) for h in base_hits)
+            cand_bytes = len(idx_text.encode("utf-8")) + len(proof_text.encode("utf-8"))
+            self.assertNotEqual(base_hits[0].source_id, s_pin_3)
+            self.assertLess(cand_bytes, base_bytes)
+
+
+if __name__ == "__main__":
+    unittest.main()

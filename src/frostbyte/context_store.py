@@ -106,6 +106,40 @@ class SearchHit:
     created_at: float = 0.0
 
 
+@dataclass
+class DecisionHit:
+    decision_id: int
+    workspace: str
+    session_id: str
+    topic_key: str
+    title: str
+    decision_text: str
+    status: str
+    supersedes_id: int | None
+    superseded_by_id: int | None
+    evidence_source_id: int | None
+    evidence_available: bool
+    evidence_ref: str
+    created_at: float
+    score: float = 0.0
+
+
+def _normalize_workspace_key(workspace: str) -> str:
+    """Normalize a workspace path/identifier for strict isolation."""
+    raw = str(workspace or "").strip()
+    if not raw:
+        raise ValueError("workspace is required")
+    norm = raw.replace("\\", "/")
+    unc_prefix = "//" if norm.startswith("//") else ""
+    body = re.sub(r"/+", "/", norm[2:] if unc_prefix else norm)
+    norm = unc_prefix + body
+    if len(norm) > 1 and norm.endswith("/") and not re.fullmatch(r"[A-Za-z]:/", norm):
+        norm = norm.rstrip("/")
+    if re.match(r"^[A-Za-z]:(?:/|$)", norm):
+        norm = norm.lower()
+    return norm
+
+
 def _detect_source_type(text: str, hint: str = "auto") -> str:
     if hint and hint != "auto":
         return hint
@@ -412,6 +446,52 @@ class ContextStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_dna_metrics_name_ts ON dna_metrics(dna_name, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_dna_metrics_sid ON dna_metrics(source_id);
+
+                CREATE TABLE IF NOT EXISTS decision_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    topic_key TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    decision_text TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    supersedes_id INTEGER,
+                    superseded_by_id INTEGER,
+                    evidence_source_id INTEGER,
+                    evidence_ref TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_decision_records_ws_ts
+                    ON decision_records(workspace, created_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_decision_records_ws_topic
+                    ON decision_records(workspace, topic_key, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_decision_records_ws_status
+                    ON decision_records(workspace, status, created_at DESC);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS decision_records_fts USING fts5(
+                    title,
+                    decision_text,
+                    evidence_ref,
+                    content='decision_records',
+                    content_rowid='id',
+                    tokenize='porter unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS decision_records_ai AFTER INSERT ON decision_records BEGIN
+                    INSERT INTO decision_records_fts(rowid, title, decision_text, evidence_ref)
+                    VALUES (new.id, new.title, new.decision_text, new.evidence_ref);
+                END;
+                CREATE TRIGGER IF NOT EXISTS decision_records_ad AFTER DELETE ON decision_records BEGIN
+                    INSERT INTO decision_records_fts(decision_records_fts, rowid, title, decision_text, evidence_ref)
+                    VALUES('delete', old.id, old.title, old.decision_text, old.evidence_ref);
+                END;
+                CREATE TRIGGER IF NOT EXISTS decision_records_au
+                AFTER UPDATE OF title, decision_text, evidence_ref ON decision_records BEGIN
+                    INSERT INTO decision_records_fts(decision_records_fts, rowid, title, decision_text, evidence_ref)
+                    VALUES('delete', old.id, old.title, old.decision_text, old.evidence_ref);
+                    INSERT INTO decision_records_fts(rowid, title, decision_text, evidence_ref)
+                    VALUES (new.id, new.title, new.decision_text, new.evidence_ref);
+                END;
                 """
             )
             # Idempotent migration for sources.session_id
@@ -1754,6 +1834,277 @@ class ContextStore:
             return ""
         picked.sort(key=lambda x: x[0])
         return "\n".join([header, *[ln for _, ln in picked], footer])
+
+    def record_decision(
+        self,
+        *,
+        workspace: str,
+        session_id: str,
+        title: str,
+        decision_text: str,
+        topic_key: str = "",
+        supersedes_id: int | None = None,
+        evidence_source_id: int | None = None,
+        evidence_ref: str = "",
+        created_at: float | None = None,
+    ) -> int:
+        """Record an explicit cross-session decision with strict workspace and revision rules.
+
+        ``topic_key`` is informational grouping metadata ONLY and never marks an older
+        decision as superseded. Only an explicit ``supersedes_id`` within the exact same
+        workspace transitions the target record to ``status='superseded'``.
+        """
+        ws_norm = _normalize_workspace_key(workspace)
+        sid_str = str(session_id or "").strip()[:120]
+        if not sid_str:
+            raise ValueError("session_id is required")
+        title_clean = re.sub(r"\s+", " ", str(title or "").strip())[:200]
+        if not title_clean:
+            raise ValueError("title is required")
+        body_clean = re.sub(r"\s+", " ", str(decision_text or "").strip())[:2000]
+        if not body_clean:
+            raise ValueError("decision_text is required")
+        topic_clean = re.sub(r"\s+", " ", str(topic_key or "").strip())[:120]
+        ev_ref_clean = re.sub(r"\s+", " ", str(evidence_ref or "").strip())[:260]
+
+        sup_id: int | None = None
+        if supersedes_id is not None:
+            if isinstance(supersedes_id, bool) or not isinstance(supersedes_id, int) or supersedes_id <= 0:
+                raise ValueError("supersedes_id must be a positive integer")
+            sup_id = int(supersedes_id)
+
+        ev_src_id: int | None = None
+        if evidence_source_id is not None:
+            if isinstance(evidence_source_id, bool) or not isinstance(evidence_source_id, int) or evidence_source_id <= 0:
+                raise ValueError("evidence_source_id must be a positive integer")
+            ev_src_id = int(evidence_source_id)
+
+        ts = float(created_at if created_at is not None else time.time())
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if sup_id is not None:
+                prev = conn.execute(
+                    "SELECT id, workspace, status, superseded_by_id FROM decision_records WHERE id = ?",
+                    (sup_id,),
+                ).fetchone()
+                if prev is None:
+                    raise ValueError(f"supersedes_id={sup_id} not found")
+                if str(prev["workspace"]) != ws_norm:
+                    raise ValueError(
+                        f"supersedes_id={sup_id} belongs to a different workspace and cannot be superseded across workspaces"
+                    )
+                if prev["superseded_by_id"] is not None:
+                    raise ValueError(
+                        f"supersedes_id={sup_id} is already superseded by dec#{int(prev['superseded_by_id'])}"
+                    )
+
+            cur = conn.execute(
+                """
+                INSERT INTO decision_records(
+                    workspace, session_id, topic_key, title, decision_text,
+                    status, supersedes_id, superseded_by_id,
+                    evidence_source_id, evidence_ref, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'active', ?, NULL, ?, ?, ?)
+                """,
+                (
+                    ws_norm,
+                    sid_str,
+                    topic_clean,
+                    title_clean,
+                    body_clean,
+                    sup_id,
+                    ev_src_id,
+                    ev_ref_clean,
+                    ts,
+                ),
+            )
+            new_id = int(cur.lastrowid)
+            if sup_id is not None:
+                conn.execute(
+                    "UPDATE decision_records SET status = 'superseded', superseded_by_id = ? WHERE id = ?",
+                    (new_id, sup_id),
+                )
+            return new_id
+
+    @staticmethod
+    def _row_to_decision_hit(row: sqlite3.Row, *, score: float = 0.0) -> DecisionHit:
+        ev_sid = int(row["evidence_source_id"]) if row["evidence_source_id"] is not None else None
+        ev_avail = ev_sid is not None and row["live_source_id"] is not None
+        return DecisionHit(
+            decision_id=int(row["id"]),
+            workspace=str(row["workspace"]),
+            session_id=str(row["session_id"]),
+            topic_key=str(row["topic_key"] or ""),
+            title=str(row["title"]),
+            decision_text=str(row["decision_text"]),
+            status=str(row["status"] or "active"),
+            supersedes_id=int(row["supersedes_id"]) if row["supersedes_id"] is not None else None,
+            superseded_by_id=int(row["superseded_by_id"]) if row["superseded_by_id"] is not None else None,
+            evidence_source_id=ev_sid,
+            evidence_available=ev_avail,
+            evidence_ref=str(row["evidence_ref"] or ""),
+            created_at=float(row["created_at"] or 0.0),
+            score=float(score),
+        )
+
+    def get_decision(self, decision_id: int, *, workspace: str | None = None) -> DecisionHit | None:
+        """Fetch a single recorded decision with live evidence-availability status."""
+        if isinstance(decision_id, bool) or not isinstance(decision_id, int) or decision_id <= 0:
+            return None
+        ws_norm = _normalize_workspace_key(workspace) if workspace is not None else None
+        sql = [
+            "SELECT d.id, d.workspace, d.session_id, d.topic_key, d.title, d.decision_text,",
+            "       d.status, d.supersedes_id, d.superseded_by_id,",
+            "       d.evidence_source_id, d.evidence_ref, d.created_at,",
+            "       s.id AS live_source_id",
+            "FROM decision_records d",
+            "LEFT JOIN sources s ON s.id = d.evidence_source_id",
+            "WHERE d.id = ?",
+        ]
+        params: list[Any] = [int(decision_id)]
+        if ws_norm is not None:
+            sql.append("AND d.workspace = ?")
+            params.append(ws_norm)
+        with self._connect() as conn:
+            row = conn.execute("\n".join(sql), params).fetchone()
+        return self._row_to_decision_hit(row) if row is not None else None
+
+    @staticmethod
+    def _format_decision_index_line(hit: DecisionHit) -> str:
+        ts_str = time.strftime("%Y-%m-%d %H:%M", time.gmtime(hit.created_at)) if hit.created_at else "unknown"
+        if hit.status == "active":
+            st = f"ACTIVE replaces=dec#{hit.supersedes_id}" if hit.supersedes_id is not None else "ACTIVE"
+        else:
+            st = f"SUPERSEDED_BY=dec#{hit.superseded_by_id}" if hit.superseded_by_id is not None else "SUPERSEDED"
+        topic_part = f" | topic={hit.topic_key}" if hit.topic_key else ""
+        ref_part = f" ({hit.evidence_ref})" if hit.evidence_ref else ""
+        if hit.evidence_available and hit.evidence_source_id is not None:
+            ev_part = f"evidence: src#{hit.evidence_source_id}{ref_part}"
+        elif hit.evidence_source_id is not None:
+            missing_ref = f"; {hit.evidence_ref}" if hit.evidence_ref else ""
+            ev_part = f"evidence: unavailable (src#{hit.evidence_source_id} missing{missing_ref})"
+        else:
+            ev_part = f"evidence: unavailable{ref_part}"
+        title_compact = hit.title[:120]
+        return f"- dec#{hit.decision_id} [{st}] | {ts_str} | sess={hit.session_id}{topic_part} | {title_compact} | {ev_part}"
+
+    def search_decisions(
+        self,
+        queries: list[str] | str,
+        *,
+        workspace: str,
+        include_superseded: bool = True,
+        limit: int = 8,
+        max_bytes: int = 2400,
+    ) -> list[DecisionHit]:
+        """Cross-session FTS5 decision search within a single workspace (no topic_key filter).
+
+        Ranks active decisions ahead of explicitly superseded decisions. Within each
+        status group, ranks by BM25-weighted RRF with recency tie-break. Checks live
+        ``sources`` existence so missing/pruned evidence is flagged ``evidence_available=False``.
+        """
+        ws_norm = _normalize_workspace_key(workspace)
+        q_list = ([queries] if isinstance(queries, str) else list(queries))[:20]
+        eff_limit = max(1, int(limit))
+        eff_max_bytes = max(256, int(max_bytes))
+        fetch_limit = max(eff_limit * 4, 24)
+        hits: list[DecisionHit] = []
+        seen_ids: set[int] = set()
+        used_bytes = 0
+
+        with self._connect() as conn:
+            for q in q_list:
+                if len(hits) >= eff_limit:
+                    break
+                match_expr = _build_fts_match(str(q or ""))
+                if not match_expr:
+                    continue
+                sql = [
+                    "SELECT d.id, d.workspace, d.session_id, d.topic_key, d.title, d.decision_text,",
+                    "       d.status, d.supersedes_id, d.superseded_by_id,",
+                    "       d.evidence_source_id, d.evidence_ref, d.created_at,",
+                    "       s.id AS live_source_id,",
+                    "       bm25(decision_records_fts, 3.0, 2.0, 1.5) AS rank",
+                    "FROM decision_records_fts",
+                    "JOIN decision_records d ON d.id = decision_records_fts.rowid",
+                    "LEFT JOIN sources s ON s.id = d.evidence_source_id",
+                    "WHERE decision_records_fts MATCH ?",
+                    "  AND d.workspace = ?",
+                ]
+                params: list[Any] = [match_expr, ws_norm]
+                if not include_superseded:
+                    sql.append("  AND d.status = 'active'")
+                sql.append("ORDER BY rank ASC LIMIT ?")
+                params.append(fetch_limit)
+                rows = list(conn.execute("\n".join(sql), params).fetchall())
+                if not rows:
+                    continue
+
+                bm25_pos: dict[int, int] = {}
+                prev_r: float | None = None
+                cur_pos = 1
+                for i, r in enumerate(rows):
+                    rv = float(r["rank"])
+                    if prev_r is None or abs(rv - prev_r) > 1e-9:
+                        cur_pos = i + 1
+                        prev_r = rv
+                    bm25_pos[int(r["id"])] = cur_pos
+
+                by_recency = sorted(
+                    rows,
+                    key=lambda r: (float(r["created_at"] or 0.0), int(r["id"])),
+                    reverse=True,
+                )
+                rec_pos = {int(r["id"]): i + 1 for i, r in enumerate(by_recency)}
+
+                scored: list[tuple[int, float, float, int, sqlite3.Row]] = []
+                for r in rows:
+                    did = int(r["id"])
+                    status_bucket = 0 if str(r["status"]) == "active" else 1
+                    rrf = (2.0 / (60.0 + bm25_pos[did])) + (0.5 / (60.0 + rec_pos[did]))
+                    scored.append((status_bucket, -rrf, -float(r["created_at"] or 0.0), -did, r))
+                scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+                for _, neg_rrf, _, _, r in scored:
+                    did = int(r["id"])
+                    if did in seen_ids:
+                        continue
+                    seen_ids.add(did)
+                    hit = self._row_to_decision_hit(r, score=-neg_rrf)
+                    line_b = len((self._format_decision_index_line(hit) + "\n").encode("utf-8", errors="replace"))
+                    if hits and used_bytes + line_b > eff_max_bytes:
+                        break
+                    used_bytes += line_b
+                    hits.append(hit)
+                    if len(hits) >= eff_limit:
+                        break
+        return hits
+
+    @classmethod
+    def format_decision_index(cls, hits: list[DecisionHit], *, max_bytes: int = 2400) -> str:
+        """Render a compact Layer-1 cross-session decision index pointing to original evidence."""
+        if not hits:
+            return "No matching decisions found."
+        eff_max = max(256, int(max_bytes))
+        header = "# Decision Index (cross-session; active first)"
+        lines = [header]
+        used = len((header + "\n").encode("utf-8", errors="replace"))
+        first_avail_src: int | None = None
+        for h in hits:
+            ln = cls._format_decision_index_line(h)
+            lb = len((ln + "\n").encode("utf-8", errors="replace"))
+            if len(lines) > 1 and used + lb > eff_max:
+                break
+            lines.append(ln)
+            used += lb
+            if first_avail_src is None and h.evidence_available and h.evidence_source_id is not None:
+                first_avail_src = h.evidence_source_id
+        if first_avail_src is not None:
+            footer = f'[open proof: fb_read_slices(requests=[{{"source_id": {first_avail_src}}}])]'
+            if used + len((footer + "\n").encode("utf-8", errors="replace")) <= eff_max:
+                lines.append(footer)
+        return "\n".join(lines)
 
     def list_sources(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._connect() as conn:
