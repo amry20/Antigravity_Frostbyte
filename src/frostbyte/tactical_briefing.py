@@ -338,10 +338,11 @@ def build_tactical_briefing(
     scored_files: list[tuple[int, str]] = []
     for rel in source_files:
         sc = 0
+        is_src_core = rel.startswith("src/")
         if rel in explicit_file_set:
             sc += 14
         if rel in scout_file_set:
-            sc += 10
+            sc += 10 if is_src_core else 5
         stem_tokens = set(_split_ident_tokens(Path(rel).stem))
         path_low = rel.lower()
         for tok in all_sym_tokens:
@@ -354,6 +355,8 @@ def build_tactical_briefing(
                 sc += 3
             elif kw in path_low:
                 sc += 1
+        if sc > 0 and is_src_core:
+            sc += 2
         if sc > 0:
             scored_files.append((sc, rel))
 
@@ -421,17 +424,17 @@ def build_tactical_briefing(
                     },
                 ))
 
-        if best_in_file == 0 and (rel in explicit_file_set or rel in scout_file_set):
+        if best_in_file == 0 and (rel in explicit_file_set or (rel in scout_file_set and rel.startswith("src/"))):
             total_lines = raw.count(b"\n") + 1
             sym_candidates.append((
-                f_sc,
+                max(5, min(f_sc, 8)),
                 {
                     "path": rel,
                     "qualname": "",
                     "start_line": 1,
                     "end_line": min(total_lines, 120),
                     "kind": "file",
-                    "score": f_sc,
+                    "score": max(5, min(f_sc, 8)),
                 },
             ))
 

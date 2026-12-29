@@ -229,3 +229,31 @@ def test_build_tactical_briefing_returns_empty_when_nothing_matches(tmp_path: Pa
     assert b.rendered == ""
     assert "ghost.py" in b.scout_terms_dropped
     assert "ghost_fn" in b.scout_terms_dropped
+
+
+def test_classify_turn_kind_never_marks_exit_zero_inspection_as_tool_error() -> None:
+    """Successful exit-0 fb_execute / fb_apply_edits verify PASS outputs that inspect
+    traceback/SyntaxError/AssertionError text must stay routine_tool, while real exit-1
+    failures still classify as tool_error."""
+    from frostbyte.generation_shaper import classify_turn_kind
+
+    benign_outputs = [
+        "exit 0 · 220 B\nTraceback (most recent call last):\nValueError: simulated in log audit",
+        "exit 0 · 180 B\nSyntaxError: matched in test_foo.py",
+        "exit 0 · 180 B\nAssertionError: old log line",
+        "Applied 1 edit(s) across 1 file(s)\nverify exit=0\n[fb_apply_edits verify PASS | 500ms]\nAssertionError test passed",
+        "[fb_diagnose PASS | 100ms]\nSyntaxError regression test passed",
+    ]
+    for out_txt in benign_outputs:
+        contents = [
+            {"role": "model", "parts": [{"functionCall": {"name": "call_mcp_tool", "id": "c1", "args": {"ToolName": "fb_execute"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "call_mcp_tool", "id": "c1", "response": {"output": out_txt}}}]},
+        ]
+        assert classify_turn_kind(contents) == "routine_tool", f"False-positive tool_error on: {out_txt!r}"
+
+    # Real exit-1 traceback MUST still classify as tool_error
+    real_fail = [
+        {"role": "model", "parts": [{"functionCall": {"name": "call_mcp_tool", "id": "c2", "args": {"ToolName": "fb_execute"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "call_mcp_tool", "id": "c2", "response": {"output": "exit 1 · 120 B\nTraceback (most recent call last):\nValueError: boom"}}}]},
+    ]
+    assert classify_turn_kind(real_fail) == "tool_error"

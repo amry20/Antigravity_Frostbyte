@@ -49,10 +49,27 @@ _BENIGN_ZERO_ERR_RE = re.compile(
     r"(?i)\b(?:0|no)\s+(?:errors?|failed|failures?)\b"
     r"|(?:\\?[\"'])?\b(?:errors?|failed|failures?)\b(?:\\?[\"'])?\s*[=:]\s*(?:0|none|false|null|\[\]|\\?['\"]replace\\?['\"])"
 )
+_BENIGN_EXIT_ZERO_RE = re.compile(
+    r"(?i)^\s*(?:"
+    r"exit\s+0(?:\s*[·|\-:\n]|$)"
+    r"|\[(?:fb_diagnose|fb_apply_edits\s+verify)\s+PASS\b"
+    r"|Applied\s+\d+\s+edit\(s\)[^\n]*\r?\nverify\s+exit=0\b"
+    r")"
+)
+
+
+def _extract_tool_output_text(resp: Any) -> str:
+    if isinstance(resp, str):
+        return resp
+    if isinstance(resp, dict):
+        for key in ("output", "text", "result", "content", "stdout"):
+            val = resp.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return ""
 
 
 def classify_turn_kind(contents: list[Any]) -> str:
-    """Classify latest conversation turn into ``routine_tool``, ``tool_error``, or ``reasoning``."""
     if not isinstance(contents, list) or not contents:
         return "reasoning"
     last = contents[-1]
@@ -109,6 +126,11 @@ def classify_turn_kind(contents: list[Any]) -> str:
                 return "tool_error"
             if is_content_read:
                 continue
+            if resp.get("exit_code") == 0 or resp.get("returncode") == 0:
+                continue
+            plain_out = _extract_tool_output_text(resp)
+            if plain_out and _BENIGN_EXIT_ZERO_RE.match(plain_out[:300]):
+                continue
             try:
                 serialized = json.dumps(resp, ensure_ascii=False)[:4000]
             except (TypeError, ValueError):
@@ -119,6 +141,8 @@ def classify_turn_kind(contents: list[Any]) -> str:
             if _TOOL_FAIL_TEXT_RE.search(cleaned):
                 return "tool_error"
         elif isinstance(resp, str) and not is_content_read:
+            if _BENIGN_EXIT_ZERO_RE.match(resp[:300]):
+                continue
             cleaned_s = _BENIGN_ZERO_ERR_RE.sub("", resp[:4000])
             if _GATE_DENY_RE.search(cleaned_s):
                 continue
