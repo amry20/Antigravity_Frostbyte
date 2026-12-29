@@ -257,3 +257,29 @@ def test_classify_turn_kind_never_marks_exit_zero_inspection_as_tool_error() -> 
         {"role": "user", "parts": [{"functionResponse": {"name": "call_mcp_tool", "id": "c2", "response": {"output": "exit 1 · 120 B\nTraceback (most recent call last):\nValueError: boom"}}}]},
     ]
     assert classify_turn_kind(real_fail) == "tool_error"
+
+
+def test_scout_prompt_includes_ast_symbol_catalog_and_full_composer_renders_briefing() -> None:
+    """Scout prompt must include real AST SYMBOL_CATALOG (so Scout is not blind), and
+    full Composer mode (compact=False) must embed BRIEFING KOORDINAT."""
+    from frostbyte.prompt_improve import build_prompt_improve_slot_prompt, collect_prompt_evidence
+
+    ev = collect_prompt_evidence(REPO_ROOT)
+    scout_prompt = build_prompt_improve_slot_prompt(
+        "Audit dan perbaiki masalah tool error serta boros token di frostbyte",
+        ev,
+    )
+    assert "SYMBOL_CATALOG" in scout_prompt
+    assert "classify_turn_kind" in scout_prompt
+
+    res_full = improve_prompt(
+        "Perbaiki classify_turn_kind di generation_shaper.py agar exit 0 tidak dilabeli tool_error",
+        cwd=REPO_ROOT,
+        use_helper=False,
+        compact=False,
+    )
+    assert res_full.status == "improved"
+    assert "BRIEFING KOORDINAT (TERVERIFIKASI AST):" in res_full.improved
+    assert "src/frostbyte/generation_shaper.py::classify_turn_kind" in res_full.improved
+    assert res_full.briefing["source"] == "local_fast_path"
+    assert res_full.briefing["verify_cmd"].startswith("python -m pytest -q ")

@@ -1896,6 +1896,12 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     rel_files = _select_relevant_files(original, evidence, limit=12)
     if rel_files:
         ev_blocks.append("RELEVANT_FILES:\n" + "\n".join(f"- {f}" for f in rel_files))
+        if evidence.cwd:
+            from .tactical_briefing import build_scout_symbol_catalog
+
+            sym_cat = build_scout_symbol_catalog(evidence.cwd, rel_files, prompt=original)
+            if sym_cat:
+                ev_blocks.append(f"SYMBOL_CATALOG (real AST symbols — pick exact names for target_symbols):\n{sym_cat}")
     if evidence.git_status:
         ev_blocks.append(f"GIT_STATUS:\n{evidence.git_status[:300]}")
     if evidence.git_log:
@@ -1903,7 +1909,6 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     if evidence.repo_map:
         ev_blocks.append(f"REPO_MAP:\n{evidence.repo_map[:500]}")
     ev_text = "\n\n".join(ev_blocks) if ev_blocks else "(kosong)"
-
     is_explore_only = _is_exploration_only_prompt(original)
     audit_domain = _detect_open_audit_domain(original)
     if evidence.mode == "no_repo":
@@ -2525,6 +2530,10 @@ def render_improved_prompt(
         if str(x).strip():
             lines.append(f"- {str(x).strip()}")
 
+    briefing_text = str(slots.get("_tactical_briefing") or "").strip()
+    if briefing_text:
+        lines.extend(["", "BRIEFING KOORDINAT (TERVERIFIKASI AST):", briefing_text])
+
     stale_warnings = [str(x).strip() for x in (slots.get("stale_warnings") or []) if str(x).strip()]
     if stale_warnings:
         lines.extend(["", "CATATAN KESEGARAN MEMORY.md:"])
@@ -2540,7 +2549,6 @@ def render_improved_prompt(
         f"FORMAT LAPORAN (opsional, ikuti format pengguna bila diminta): {REPORT_FORMAT}",
     ])
     return "\n".join(lines)
-
 
 def check_preservation(original: str, improved: str) -> tuple[list[str], list[str], list[str]]:
     """Verify every original negation, number, and path is still present."""

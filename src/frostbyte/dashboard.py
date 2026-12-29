@@ -2343,6 +2343,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 rej_meta = summarize_rejection_meta(res.rejected_items)
                 if res.action != "flagged_secret" and res.status in {"improved", "fallback"}:
                     m = res.metrics or {}
+                    br = res.briefing if isinstance(res.briefing, dict) else {}
                     append_prompt_improve_log(
                         Path(m_dir) / "prompt_improve_log.jsonl",
                         {
@@ -2351,7 +2352,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             "status": res.status,
                             "action": res.action,
                             "evidence_mode": res.evidence_mode,
-                            "model": "deterministic" if not res.helper_used else "helper",
+                            "model": "fast-path-ast" if not res.helper_used else "scout+ast",
                             "helper_used": bool(res.helper_used),
                             "prompt_tokens": int(m.get("prompt_tokens") or 0),
                             "output_tokens": int(m.get("output_tokens") or 0),
@@ -2360,6 +2361,21 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             "rejected": int(m.get("rejected") or 0),
                             "rejected_meta": rej_meta,
                             "err_info": [str(m["helper_error"])] if m.get("helper_error") else [],
+                            "briefing_source": str(br.get("source") or m.get("briefing_source") or "none"),
+                            "briefing_targets": len(br.get("targets") or []),
+                            "briefing_tests": len(br.get("tests") or []),
+                            "briefing_ms": int(br.get("latency_ms") or m.get("briefing_ms") or 0),
+                            "scout_used": list(br.get("scout_terms_used") or []),
+                            "scout_dropped": list(br.get("scout_terms_dropped") or []),
+                            "briefing": {
+                                "source": str(br.get("source") or "none"),
+                                "targets": list(br.get("targets") or [])[:4],
+                                "tests": list(br.get("tests") or [])[:3],
+                                "verify_cmd": str(br.get("verify_cmd") or ""),
+                                "invariants": list(br.get("invariants") or [])[:2],
+                                "scout_terms_used": list(br.get("scout_terms_used") or []),
+                                "scout_terms_dropped": list(br.get("scout_terms_dropped") or []),
+                            },
                             "original": res.original,
                             "improved": res.improved,
                             "typo_warnings": list(res.typo_warnings or []),

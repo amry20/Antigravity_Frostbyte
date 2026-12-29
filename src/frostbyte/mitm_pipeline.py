@@ -1879,6 +1879,7 @@ class MitmPipeline:
             f"helper={res.helper_used} pt={m.get('prompt_tokens', 0)} ot={m.get('output_tokens', 0)} "
             f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{cwd_tag}{rej_meta_tag}{err_tag}",
         )
+        br = res.briefing if isinstance(res.briefing, dict) else {}
         append_prompt_improve_log(
             self._mitm_dir / "prompt_improve_log.jsonl",
             {
@@ -1897,13 +1898,27 @@ class MitmPipeline:
                 "rejected": int(m.get("rejected") or 0),
                 "rejected_meta": rej_meta,
                 "err_info": list(err_info[:2]),
+                "briefing_source": str(br.get("source") or m.get("briefing_source") or "none"),
+                "briefing_targets": len(br.get("targets") or []),
+                "briefing_tests": len(br.get("tests") or []),
+                "briefing_ms": int(br.get("latency_ms") or m.get("briefing_ms") or 0),
+                "scout_used": list(br.get("scout_terms_used") or []),
+                "scout_dropped": list(br.get("scout_terms_dropped") or []),
+                "briefing": {
+                    "source": str(br.get("source") or "none"),
+                    "targets": list(br.get("targets") or [])[:4],
+                    "tests": list(br.get("tests") or [])[:3],
+                    "verify_cmd": str(br.get("verify_cmd") or ""),
+                    "invariants": list(br.get("invariants") or [])[:2],
+                    "scout_terms_used": list(br.get("scout_terms_used") or []),
+                    "scout_terms_dropped": list(br.get("scout_terms_dropped") or []),
+                },
                 "original": res.original,
                 "improved": res.improved,
                 "typo_warnings": list(res.typo_warnings or []),
                 "stale_warnings": list(res.stale_warnings or []),
             },
         )
-        # Fail-open on helper error: leave original prompt untouched and enforce backoff
         if res.status == "fallback":
             _cooldown = 900.0 if any(c in (401, 403) for c in err_codes) else 300.0
             pi_backoff_map[scope] = _pi_now + _cooldown

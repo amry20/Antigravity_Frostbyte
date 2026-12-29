@@ -678,3 +678,67 @@ def build_tactical_briefing(
         latency_ms=int((time.perf_counter() - t0) * 1000),
         rendered=rendered,
     )
+
+
+def build_scout_symbol_catalog(
+    cwd: Path | str,
+    candidate_files: Sequence[str],
+    *,
+    prompt: str = "",
+    max_files: int = 8,
+    max_syms_per_file: int = 8,
+    max_chars: int = 1200,
+) -> str:
+    """Build a compact AST symbol catalog of top ``src/`` files so the flash-lite Scout
+    can pick real function/class names instead of guessing blindly."""
+    root = Path(cwd).resolve()
+    if not root.is_dir() or not candidate_files:
+        return ""
+    prompt_toks = set(_split_ident_tokens(prompt))
+    indexed = [
+        (idx, fp.replace("\\", "/"))
+        for idx, fp in enumerate(candidate_files)
+        if _is_code_rel(fp) and not _is_test_rel(fp)
+    ]
+    indexed.sort(key=lambda pair: (0 if pair[1].startswith("src/") else 1, pair[0]))
+    ordered = [p for _, p in indexed]
+    lines: list[str] = []
+    used = 0
+    for rel in ordered[:max_files]:
+        fpath = root / rel
+        raw = _safe_read_bytes(fpath)
+        if not raw:
+            continue
+        try:
+            syms = build_index_from_bytes(str(fpath), raw).symbols
+        except (ValueError, RecursionError):
+            continue
+        if not syms:
+            continue
+        scored_syms: list[tuple[int, int, str]] = []
+        seen_names: set[str] = set()
+        for sym in syms:
+            q = sym.qualname
+            if q in seen_names:
+                continue
+            seen_names.add(q)
+            stoks = set(_split_ident_tokens(q))
+            sc = sum(3 for t in prompt_toks if t in stoks)
+            if not sym.name.startswith("_"):
+                sc += 2
+            if sym.kind in ("function", "class"):
+                sc += 1
+            scored_syms.append((sc, int(sym.start_line), q))
+        scored_syms.sort(key=lambda item: (-item[0], item[1]))
+        picked = [q for _, _, q in scored_syms[:max_syms_per_file]]
+        if not picked:
+            continue
+        row = f"- {rel}: " + ", ".join(picked)
+        if len(row) > 180:
+            row = _trim_line(row, 180)
+        add = len(row) + (1 if lines else 0)
+        if used + add > max_chars:
+            break
+        lines.append(row)
+        used += add
+    return "\n".join(lines)

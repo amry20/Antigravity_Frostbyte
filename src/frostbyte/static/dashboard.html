@@ -2635,18 +2635,18 @@
     <article class="panel span-12">
       <div class="panel-head">
         <div class="panel-title-wrap">
-          <h2>Konfigurasi Prompt Improvement</h2>
-          <span id="pi-config-meta" class="panel-meta">Mode: prefix (live tanpa restart)</span>
+          <h2>Tactical Briefing &amp; Scout Composer</h2>
+          <span id="pi-config-meta" class="panel-meta">Mode: prefix · Fast-Path AST (0 LLM) + Scout Verifier</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <select id="pi-mode-select" class="cfg-input" style="width:auto;min-width:155px;" aria-label="Mode Prompt Improvement" onchange="setPromptImproveMode(this.value)">
+          <select id="pi-mode-select" class="cfg-input" style="width:auto;min-width:175px;" aria-label="Mode Tactical Briefing & Scout" onchange="setPromptImproveMode(this.value)">
             <option value="prefix">Mode: Prefix (++)</option>
-            <option value="auto">Mode: Auto (Gerbang)</option>
+            <option value="auto">Mode: Auto (Fast-Path + Scout)</option>
             <option value="off">Mode: Off (Mati)</option>
           </select>
-          <button id="btn-pi-toggle" type="button" class="btn active" aria-pressed="true" onclick="togglePromptImproveEnabled()" title="Aktifkan atau matikan Prompt Improvement (live, tanpa restart)">
+          <button id="btn-pi-toggle" type="button" class="btn active" aria-pressed="true" onclick="togglePromptImproveEnabled()" title="Aktifkan atau matikan Tactical Briefing & Scout (live, tanpa restart)">
             <span id="pi-toggle-dot" class="dot on" aria-hidden="true"></span>
-            <span id="pi-toggle-badge">Prompt Improvement: ON</span>
+            <span id="pi-toggle-badge">Briefing + Scout: ON</span>
           </button>
         </div>
       </div>
@@ -2654,14 +2654,14 @@
     <article class="panel span-5">
       <div class="panel-head">
         <div class="panel-title-wrap">
-          <h2>Prompt Composer</h2>
-          <span class="panel-meta">Tahap 1 · preview / edit / salin</span>
+          <h2>Uji Prompt &amp; Resolver Lokal</h2>
+          <span class="panel-meta">Fast-Path AST (0 LLM) · preview / salin</span>
         </div>
-        <button id="btn-composer-run" type="button" class="btn active" onclick="runPromptImprove()">Perbaiki Prompt</button>
+        <button id="btn-composer-run" type="button" class="btn active" onclick="runPromptImprove()">Buat Briefing</button>
       </div>
       <div class="pi-body">
-        <label class="cfg-label" for="composer-input">Prompt pendek</label>
-        <textarea id="composer-input" rows="10" class="mono pi-textarea" placeholder="Contoh: Perbaiki bug backoff 401 di mitm_pipeline.py, jangan ubah model default."></textarea>
+        <label class="cfg-label" for="composer-input">Prompt tugas teknis</label>
+        <textarea id="composer-input" rows="10" class="mono pi-textarea" placeholder="Contoh: Perbaiki classify_turn_kind di generation_shaper.py agar exit 0 tidak dilabeli tool_error."></textarea>
         <div class="pi-controls">
           <input id="composer-cwd" type="text" class="mono pi-input" placeholder="Repo dir (opsional)" />
           <span id="composer-status" class="panel-meta">Siap</span>
@@ -2672,29 +2672,30 @@
     <article class="panel span-7">
       <div class="panel-head">
         <div class="panel-title-wrap">
-          <h2>Hasil Terstruktur (Editable)</h2>
-          <span id="composer-metrics" class="panel-meta">helper=false · rejected=0</span>
+          <h2>Tactical Pointer Briefing &amp; Hasil Terstruktur</h2>
+          <span id="composer-metrics" class="panel-meta">briefing=none · targets=0 · tests=0</span>
         </div>
         <button id="btn-composer-copy" type="button" class="btn" onclick="copyImprovedPrompt()">Salin</button>
       </div>
       <div class="pi-body">
-        <textarea id="composer-output" rows="12" class="mono pi-textarea output" placeholder="Hasil improvement akan muncul di sini dan bisa diedit sebelum disalin."></textarea>
+        <div id="composer-briefing-card" class="pi-section" style="display:none;margin-bottom:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:rgba(56,189,248,0.06);"></div>
+        <textarea id="composer-output" rows="11" class="mono pi-textarea output" placeholder="Briefing koordinat (TARGETS / TESTS / VERIFY / INVARIANTS) dan hasil terstruktur akan muncul di sini."></textarea>
       </div>
     </article>
     <article class="panel span-12">
       <div class="panel-head">
         <div class="panel-title-wrap">
-          <h2>Riwayat &amp; Log Prompt Improvement</h2>
+          <h2>Riwayat Tactical Briefing &amp; Scout (Live MITM + Composer)</h2>
           <span id="composer-log-meta" class="panel-meta">Memuat...</span>
         </div>
         <button id="btn-composer-log-refresh" type="button" class="btn" onclick="loadPromptImproveLog()">Refresh</button>
       </div>
       <div class="pi-history-grid">
         <div id="composer-log-list" class="pi-log-list">
-          <div class="pi-detail-empty">Belum ada riwayat prompt improvement.</div>
+          <div class="pi-detail-empty">Belum ada riwayat Tactical Briefing / Scout.</div>
         </div>
         <div id="composer-log-detail" class="pi-detail">
-          <div class="pi-detail-empty">Pilih salah satu item di kiri untuk melihat detail hasil improvement &amp; alasan penolakan validator.</div>
+          <div class="pi-detail-empty">Pilih salah satu item di kiri untuk melihat Tactical Pointer Briefing, hasil Scout, halusinasi yang dibuang, &amp; hasil akhir.</div>
         </div>
       </div>
     </article>
@@ -3536,6 +3537,62 @@ function openConfigTab() {
   if (btn) setTab('config', btn);
 }
 
+function _renderBriefingCardHtml(br, fallbackImproved) {
+  const b = (br && typeof br === 'object') ? br : {};
+  let source = String(b.source || 'none');
+  const targets = Array.isArray(b.targets) ? b.targets : [];
+  const tests = Array.isArray(b.tests) ? b.tests : [];
+  const invariants = Array.isArray(b.invariants) ? b.invariants : [];
+  const verifyCmd = String(b.verify_cmd || '').trim();
+  const sUsed = Array.isArray(b.scout_terms_used) ? b.scout_terms_used : [];
+  const sDropped = Array.isArray(b.scout_terms_dropped) ? b.scout_terms_dropped : [];
+
+  if (source === 'none' && !targets.length && typeof fallbackImproved === 'string') {
+    const m = fallbackImproved.match(/TARGETS\s*\(([^)]+)\):\s*([^\n]+)/);
+    if (m) {
+      source = m[1].trim();
+      return `<div class="pi-badges" style="margin-bottom:6px;">` +
+        `<span class="pi-chip accent">${_escPi(source === 'scout_resolved' ? 'Scout + AST Verified' : 'Fast-Path AST (0 LLM)')}</span>` +
+      `</div>` +
+      `<pre class="pi-pre" style="margin:0;">${_escPi(m[0])}</pre>`;
+    }
+    return '';
+  }
+  if (source === 'none' && !targets.length && !tests.length) return '';
+
+  const srcLabel = source === 'scout_resolved' ? 'Scout + AST Verified' : 'Fast-Path AST (0 LLM)';
+  const srcTone = source === 'scout_resolved' ? 'accent' : 'ok';
+  const rows = [
+    `<div class="pi-badges" style="margin-bottom:6px;">` +
+      `<span class="pi-chip ${srcTone}">${_escPi(srcLabel)}</span>` +
+      `<span class="pi-chip">targets=${targets.length}</span>` +
+      `<span class="pi-chip">tests=${tests.length}</span>` +
+      (sUsed.length ? `<span class="pi-chip ok">scout valid=${sUsed.length}</span>` : '') +
+      (sDropped.length ? `<span class="pi-chip warn">halusinasi dibuang=${sDropped.length}</span>` : '') +
+    `</div>`,
+  ];
+  if (targets.length) {
+    rows.push(`<div class="mono" style="font-size:11.5px;line-height:1.5;"><b>TARGETS:</b><br>` +
+      targets.map(t => _escPi(t.qualname ? `${t.path}::${t.qualname} (L${t.start_line}-L${t.end_line})` : `${t.path} (L${t.start_line}-L${t.end_line})`)).join('<br>') +
+    `</div>`);
+  }
+  if (tests.length) {
+    rows.push(`<div class="mono" style="font-size:11.5px;line-height:1.5;margin-top:4px;"><b>TESTS:</b><br>` +
+      tests.map(t => _escPi(t.qualname ? `${t.path}::${t.qualname} (L${t.start_line}-L${t.end_line})` : t.path)).join('<br>') +
+    `</div>`);
+  }
+  if (verifyCmd) {
+    rows.push(`<div class="mono" style="font-size:11.5px;margin-top:4px;"><b>VERIFY:</b> <code>${_escPi(verifyCmd)}</code></div>`);
+  }
+  if (invariants.length) {
+    rows.push(`<div style="font-size:11.5px;margin-top:4px;opacity:0.9;"><b>INVARIANTS:</b> ${_escPi(invariants.join(' · '))}</div>`);
+  }
+  if (sDropped.length) {
+    rows.push(`<div style="font-size:11px;margin-top:4px;color:var(--warn);"><b>Scout ditolak (tidak ada di disk):</b> ${_escPi(sDropped.join(', '))}</div>`);
+  }
+  return rows.join('');
+}
+
 async function runPromptImprove() {
   const inp = document.getElementById('composer-input');
   const out = document.getElementById('composer-output');
@@ -3543,9 +3600,11 @@ async function runPromptImprove() {
   const st = document.getElementById('composer-status');
   const warn = document.getElementById('composer-warnings');
   const met = document.getElementById('composer-metrics');
+  const brCard = document.getElementById('composer-briefing-card');
   if (!inp || !out) return;
   if (st) st.textContent = 'Memproses...';
   if (warn) warn.textContent = '';
+  if (brCard) { brCard.style.display = 'none'; brCard.innerHTML = ''; }
   try {
     const resp = await fetch('/api/prompt-improve', {
       method: 'POST',
@@ -3560,7 +3619,18 @@ async function runPromptImprove() {
     out.value = data.improved || inp.value;
     if (st) st.textContent = `${data.status} · ${data.action} · ${data.evidence_mode}`;
     const m = data.metrics || {};
-    if (met) met.textContent = `helper=${data.helper_used} · pt=${m.prompt_tokens || 0} ot=${m.output_tokens || 0} · ms=${m.latency_ms || 0} · rejected=${m.rejected || 0}`;
+    const br = data.briefing || {};
+    const bSrc = br.source || m.briefing_source || 'none';
+    const bTgt = Array.isArray(br.targets) ? br.targets.length : (m.briefing_targets || 0);
+    const bTst = Array.isArray(br.tests) ? br.tests.length : (m.briefing_tests || 0);
+    if (met) met.textContent = `briefing=${bSrc} · targets=${bTgt} · tests=${bTst} · ${m.briefing_ms || m.latency_ms || 0}ms · helper=${data.helper_used}`;
+    if (brCard) {
+      const cardHtml = _renderBriefingCardHtml(br, data.improved || '');
+      if (cardHtml) {
+        brCard.innerHTML = cardHtml;
+        brCard.style.display = 'block';
+      }
+    }
     const notes = [];
     if (data.typo_warnings && data.typo_warnings.length) notes.push(...data.typo_warnings);
     if (data.rejected_items && data.rejected_items.length) {
@@ -3671,10 +3741,17 @@ function _renderComposerLogList() {
         ).join('')
       : '';
     const activeCls = idx === _composerLogSelectedIdx ? ' active' : '';
+    const brSrc = String(it.briefing_source || (it.briefing && it.briefing.source) || (String(it.improved || '').includes('TARGETS (scout_resolved)') ? 'scout_resolved' : (String(it.improved || '').includes('TARGETS (local_fast_path)') ? 'local_fast_path' : 'none')));
+    const brChip = brSrc === 'scout_resolved'
+      ? '<span class="pi-chip accent">Scout+AST</span>'
+      : (brSrc === 'local_fast_path' ? '<span class="pi-chip ok">Fast-Path AST</span>' : '');
+    const tgtCount = Number(it.briefing_targets || (it.briefing && Array.isArray(it.briefing.targets) ? it.briefing.targets.length : 0));
+    const dropCount = Array.isArray(it.scout_dropped) ? it.scout_dropped.length : 0;
     return `<button type="button" class="pi-log-item${activeCls}" onclick="selectPromptImproveLog(${idx})">` +
       `<div class="pi-log-top">` +
         `<span class="pi-log-ts">${ts}</span>` +
         `<div class="pi-badges">` +
+          brChip +
           `<span class="pi-chip">${mode}</span>` +
           `<span class="pi-chip ${statusTone}">${_escPi(status)}</span>` +
         `</div>` +
@@ -3684,7 +3761,8 @@ function _renderComposerLogList() {
         `<span>${model}</span>` +
         `<span>pt=${Number(it.prompt_tokens || 0)} ot=${Number(it.output_tokens || 0)}</span>` +
         `<span>${Number(it.latency_ms || 0)}ms</span>` +
-        `<span>acc=${Number(it.accepted || 0)} rej=${rejCount}</span>` +
+        (tgtCount ? `<span>targets=${tgtCount}</span>` : `<span>acc=${Number(it.accepted || 0)} rej=${rejCount}</span>`) +
+        (dropCount ? `<span>dropped=${dropCount}</span>` : '') +
       `</div>` +
       (rejChips ? `<div class="pi-badges">${rejChips}</div>` : '') +
       `</button>`;
@@ -3784,13 +3862,22 @@ function selectPromptImproveLog(idx) {
       `</div>`
     );
   }
+  const brHtml = _renderBriefingCardHtml(it.briefing, String(it.improved || ''));
+  if (brHtml) {
+    parts.push(
+      `<div class="pi-section">` +
+        `<div class="pi-section-title">Tactical Pointer Briefing &amp; Scout (Terverifikasi AST)</div>` +
+        brHtml +
+      `</div>`
+    );
+  }
   parts.push(
     `<div class="pi-section">` +
       `<div class="pi-section-title">Prompt Asli</div>` +
       `<pre class="pi-pre">${_escPi(it.original || '')}</pre>` +
     `</div>`,
     `<div class="pi-section">` +
-      `<div class="pi-section-title">Hasil Improvement</div>` +
+      `<div class="pi-section-title">Hasil Briefing / Improvement</div>` +
       `<pre class="pi-pre">${_escPi(it.improved || '')}</pre>` +
     `</div>`
   );
