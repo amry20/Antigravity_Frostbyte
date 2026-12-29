@@ -2305,6 +2305,196 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertEqual(len(dispatched), 1)
             self.assertEqual(dispatched[0]["purpose"], "post_fix_review")
 
+    def test_analyze_impact_deleted_symbols_unstaged_and_ref_classification(self) -> None:
+        """Deleted function/class/method (unstaged) finds cross-file refs and distinguishes caller/import/name-ref."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "billing.py").write_text(
+                "def keep_billing():\n    return 1\n\n"
+                "def calc_tax(amount: int) -> int:\n    return amount // 10\n\n"
+                "class InvoiceFormatter:\n    def format_line(self, x: str) -> str:\n        return x.strip()\n\n"
+                "def dead_helper():\n    return 0\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "checkout.py").write_text(
+                "from src.billing import calc_tax\n\n"
+                "TAX_CB = calc_tax\n\n"
+                "def checkout(v: int) -> int:\n    return calc_tax(v)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "report.py").write_text(
+                "from src.billing import InvoiceFormatter\n\n"
+                "def render(fmt: InvoiceFormatter) -> str:\n    return fmt.format_line('ok')\n\n"
+                "def make_fmt():\n    return InvoiceFormatter()\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "unrelated.py").write_text(
+                "# calc_tax was removed\n"
+                "NOTE = 'calc_tax InvoiceFormatter'\n"
+                "def other(obj):\n    return obj.calc_tax()\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_billing.py").write_text(
+                "from src.billing import calc_tax\n\n"
+                "def test_tax():\n    assert calc_tax(100) == 10\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            # Unstaged deletion of calc_tax, InvoiceFormatter, dead_helper
+            (root / "src" / "billing.py").write_text("def keep_billing():\n    return 1\n", encoding="utf-8")
+            out = analyze_impact(root=str(root), depth=1)
+
+            self.assertIn("## Deleted / Removed Symbols & Blast Radius", out)
+            self.assertNotIn("keep_billing (def", out)
+            self.assertIn("[caller] src/checkout.py:6|", out)
+            self.assertIn("[import] src/checkout.py:1|", out)
+            self.assertIn("[name-ref:unverified] src/checkout.py:3|", out)
+            # obj.calc_tax() has unverified receiver -> must NOT be labeled [caller]
+            self.assertIn("[name-ref:unverified] src/unrelated.py:4|", out)
+            self.assertNotIn("[caller] src/unrelated.py:4|", out)
+            # Comments & strings must not appear
+            self.assertNotIn("calc_tax was removed", out)
+            self.assertNotIn("NOTE =", out)
+            # Deleted class + typed method call
+            self.assertIn("[caller] src/report.py:7|", out)
+            self.assertIn("[import] src/report.py:1|", out)
+            self.assertIn("[name-ref:unverified] src/report.py:3|", out)
+            self.assertIn("[caller] src/report.py:4|", out)
+            # Unused deleted symbol reports 0 external refs
+            self.assertIn("`dead_helper`", out)
+            self.assertIn("0 external refs found", out)
+            # Related test file surfaced
+            self.assertIn("tests/test_billing.py", out)
+
+    def test_analyze_impact_deleted_symbols_staged_and_git_rm_cached(self) -> None:
+        """Staged symbol deletion, git rm --cached, multiline imports, and shadowed locals are handled accurately."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "auth.py").write_text(
+                "def active_auth(t):\n    return bool(t)\n\ndef legacy_auth(t):\n    return t == 'ok'\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "api.py").write_text(
+                "from src.auth import (\n    legacy_auth,\n)\n\n"
+                "def shadow(legacy_auth):\n    return legacy_auth()\n\n"
+                "def handle(t):\n    return legacy_auth(t)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "cached_mod.py").write_text("def cached_fn():\n    return 1\n", encoding="utf-8")
+            (root / "src" / "use_cached.py").write_text(
+                "from src.cached_mod import cached_fn\n\ndef go():\n    return cached_fn()\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            # Staged deletion + git rm --cached (file stays on disk!)
+            (root / "src" / "auth.py").write_text("def active_auth(t):\n    return bool(t)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/auth.py"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "rm", "--cached", "src/cached_mod.py"], cwd=str(root), check=True, capture_output=True)
+
+            out = analyze_impact(root=str(root), depth=1)
+            self.assertIn("[import] src/api.py:2|", out)
+            self.assertIn("[caller] src/api.py:9|", out)
+            self.assertIn("[name-ref:unverified] src/api.py:6|", out)
+            self.assertNotIn("[caller] src/api.py:6|", out)
+            # git rm --cached must NOT self-rename and must NOT self-match on-disk file
+            self.assertNotIn("`src/cached_mod.py` -> `src/cached_mod.py`", out)
+            self.assertIn("`src/cached_mod.py` (deleted file)", out)
+            self.assertIn("[caller] src/use_cached.py:4|", out)
+            self.assertIn("[import] src/use_cached.py:1|", out)
+
+    def test_analyze_impact_full_file_deletion_and_renames(self) -> None:
+        """Full-file deletion (staged & unstaged), pure rename, and rename+deletion (staged & unstaged)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "legacy_export.py").write_text(
+                "def export_csv(rows):\n    return ','.join(rows)\n\n"
+                "class CsvExporter:\n    def write_rows(self, rows):\n        return len(rows)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "cli_app.py").write_text(
+                "from src.legacy_export import export_csv, CsvExporter\n\n"
+                "def run_export(rows):\n    exp = CsvExporter()\n    return export_csv(rows), exp.write_rows(rows)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "math_ops.py").write_text(
+                "def add_nums(a, b):\n    return a + b\n\ndef mul_nums(a, b):\n    return a * b\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "consumer.py").write_text(
+                "from src.math_ops import add_nums\n\ndef use_math():\n    return add_nums(2, 3)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "fmt_old.py").write_text(
+                "def keep_fmt(s):\n    return s\n\ndef old_fmt(s):\n    return s.upper()\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "printer.py").write_text(
+                "from src.fmt_old import old_fmt\n\ndef show(s):\n    return old_fmt(s)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "ts_mod.ts").write_text(
+                "export function computeRate(x: number) {\n  return x * 2;\n}\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "ts_use.ts").write_text(
+                "import { computeRate } from './ts_mod';\n"
+                "const cb = computeRate;\n"
+                "export function runTs() { return computeRate(5); }\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            # 1. Pure staged rename: kept symbols must NOT be falsely reported deleted; stale module import must be caught
+            subprocess.run(["git", "mv", "src/math_ops.py", "src/num_ops.py"], cwd=str(root), check=True, capture_output=True)
+            out_rename = analyze_impact(root=str(root), depth=1)
+            self.assertIn("`src/math_ops.py` -> `src/num_ops.py` (renamed)", out_rename)
+            self.assertNotIn("`add_nums` (def", out_rename)
+            self.assertNotIn("`mul_nums` (def", out_rename)
+            self.assertIn("[import] src/consumer.py:1|", out_rename)
+
+            # 2. Full-file delete (unstaged) + unstaged rename with deleted symbol + TypeScript deleted function
+            (root / "src" / "legacy_export.py").unlink()
+            (root / "src" / "fmt_old.py").unlink()
+            (root / "src" / "fmt_new.py").write_text("def keep_fmt(s):\n    return s\n", encoding="utf-8")
+            (root / "src" / "ts_mod.ts").write_text("export function keepTs() { return 1; }\n", encoding="utf-8")
+
+            out_all = analyze_impact(root=str(root), depth=1)
+            # Unstaged full-file delete + constructor-inferred method call
+            self.assertIn("`export_csv` (def, deleted file)", out_all)
+            self.assertIn("`CsvExporter` (class, deleted file)", out_all)
+            self.assertIn("`CsvExporter.write_rows` (method, deleted file)", out_all)
+            self.assertIn("[caller] src/cli_app.py:4|", out_all)
+            self.assertIn("[caller] src/cli_app.py:5|", out_all)
+            # Unstaged rename + deleted symbol: keep_fmt NOT deleted, old_fmt IS deleted
+            self.assertIn("`src/fmt_old.py` -> `src/fmt_new.py` (renamed)", out_all)
+            self.assertNotIn("`keep_fmt` (def, removed", out_all)
+            self.assertIn("`old_fmt` (def, removed in rename -> `src/fmt_new.py`)", out_all)
+            self.assertIn("[caller] src/printer.py:4|", out_all)
+            self.assertIn("[import] src/printer.py:1|", out_all)
+            # Non-Python (TS) classification
+            self.assertIn("[caller] src/ts_use.ts:3|", out_all)
+            self.assertIn("[import] src/ts_use.ts:1|", out_all)
+            self.assertIn("[name-ref:unverified] src/ts_use.ts:2|", out_all)
+
 
 if __name__ == "__main__":
     unittest.main()

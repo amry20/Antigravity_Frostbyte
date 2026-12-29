@@ -1087,6 +1087,35 @@ def get_or_build_index(
     return index
 
 
+def build_index_from_bytes(
+    path: Path | str,
+    raw: bytes,
+    *,
+    max_bytes: int = 5_000_000,
+) -> FileSymbolIndex:
+    """Build a FileSymbolIndex directly from in-memory bytes (e.g. `git show HEAD:<rel>`)."""
+    cap = max(1024, int(max_bytes))
+    if len(raw) > cap:
+        raise ValueError(f"buffer exceeds {cap:,} byte symbol-index limit ({len(raw):,} B): {Path(path).name}")
+    p = Path(path)
+    lang = _CODE_EXT_LANG.get(p.suffix.lower(), "text")
+    spans = _line_byte_spans(raw)
+    text = raw.decode("utf-8", errors="replace")
+    if lang == "python":
+        symbols = _extract_python_symbols(text, spans)
+    else:
+        symbols = _extract_regex_symbols(text, spans, lang)
+    return FileSymbolIndex(
+        path=str(p),
+        sha256=hashlib.sha256(raw).hexdigest(),
+        lang=lang,
+        line_count=len(spans),
+        raw_bytes=len(raw),
+        symbols=tuple(symbols),
+        cache_hit=False,
+    )
+
+
 def resolve_symbol(
     index: FileSymbolIndex,
     symbol_query: str,

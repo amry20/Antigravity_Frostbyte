@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import os
 import re
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +32,7 @@ from .runner import (
     _normalize_box_drawing_ascii,
     _prepare_shell_argv,
 )
-from .symbol_reader import get_or_build_index
+from .symbol_reader import FileSymbolIndex, SymbolEntry, build_index_from_bytes, get_or_build_index
 
 # Error location extractors ordered from most specific to general
 _LOC_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -82,7 +85,7 @@ _SKIP_EXTERNAL_LOC_RE = re.compile(
 )
 
 _GIT_DIFF_FILE_RE = re.compile(r"^\+\+\+\s+b/(.+)$")
-_GIT_DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+_GIT_DIFF_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 
 _TEST_FILE_PATTERNS = (
     re.compile(r"^test_.+\.py$", re.IGNORECASE),
@@ -816,8 +819,10 @@ def diagnose_command(
     return out
 
 
-def _git_changed_file_lines(root: Path) -> tuple[dict[str, list[int]], str | None]:
-    """Return {rel_path: [changed_line_numbers]} from git diff HEAD (or unstaged diff)."""
+def _git_changed_file_hunks(
+    root: Path,
+) -> tuple[dict[str, list[int]], dict[str, list[int]], str | None]:
+    """Return (new_lines_map, old_deleted_lines_map, err) from git diff HEAD (or unstaged diff)."""
     for args in (["git", "diff", "-U0", "HEAD"], ["git", "diff", "-U0"]):
         try:
             proc = subprocess.run(
@@ -831,26 +836,517 @@ def _git_changed_file_lines(root: Path) -> tuple[dict[str, list[int]], str | Non
                 timeout=8,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return {}, f"git diff unavailable: {exc}"
+            return {}, {}, f"git diff unavailable: {exc}"
         if proc.returncode == 0:
-            changed: dict[str, list[int]] = {}
+            new_changed: dict[str, list[int]] = {}
+            old_changed: dict[str, list[int]] = {}
             cur_file: str | None = None
             for ln in (proc.stdout or "").splitlines():
                 mf = _GIT_DIFF_FILE_RE.match(ln)
                 if mf:
-                    cur_file = mf.group(1).strip()
-                    changed.setdefault(cur_file, [])
+                    cur_file = mf.group(1).strip().replace("\\", "/")
+                    new_changed.setdefault(cur_file, [])
+                    old_changed.setdefault(cur_file, [])
                     continue
                 mh = _GIT_DIFF_HUNK_RE.match(ln)
                 if mh and cur_file is not None:
-                    start = int(mh.group(1))
-                    count = int(mh.group(2)) if mh.group(2) is not None else 1
-                    if count == 0:
-                        changed[cur_file].append(max(1, start))
-                    else:
-                        changed[cur_file].extend(range(start, start + min(count, 200)))
-            return changed, None
-    return {}, "git diff failed (not a git repository or no commits)"
+                    old_start = int(mh.group(1))
+                    old_count = int(mh.group(2)) if mh.group(2) is not None else 1
+                    new_start = int(mh.group(3))
+                    new_count = int(mh.group(4)) if mh.group(4) is not None else 1
+                    if new_count > 0:
+                        new_changed[cur_file].extend(range(new_start, new_start + min(new_count, 200)))
+                    if old_count > 0:
+                        old_changed[cur_file].extend(range(old_start, old_start + min(old_count, 200)))
+            return new_changed, old_changed, None
+    return {}, {}, "git diff failed (not a git repository or no commits)"
+
+
+def _git_changed_file_lines(root: Path) -> tuple[dict[str, list[int]], str | None]:
+    """Return {rel_path: [changed_line_numbers]} from git diff HEAD (or unstaged diff)."""
+    new_map, old_map, err = _git_changed_file_hunks(root)
+    if err:
+        return {}, err
+    merged: dict[str, list[int]] = {}
+    for rel in set(new_map.keys()) | set(old_map.keys()):
+        lines = list(new_map.get(rel, []))
+        if not lines and old_map.get(rel):
+            lines = [max(1, old_map[rel][0])]
+        merged[rel] = lines
+    return merged, None
+
+
+def _parse_name_status_z(raw: str) -> list[tuple[str, str, str | None]]:
+    """Parse NUL-delimited `git diff -M --name-status -z` output into [(status, old_rel, new_rel)]."""
+    tokens = [t for t in raw.split("\x00") if t]
+    out: list[tuple[str, str, str | None]] = []
+    i = 0
+    while i < len(tokens):
+        code = tokens[i]
+        i += 1
+        kind = code[:1].upper()
+        if kind in {"R", "C"} and i + 1 < len(tokens):
+            old_p = tokens[i].replace("\\", "/")
+            new_p = tokens[i + 1].replace("\\", "/")
+            i += 2
+            out.append((kind, old_p, new_p))
+        elif i < len(tokens):
+            p = tokens[i].replace("\\", "/")
+            i += 1
+            out.append((kind, p, None))
+    return out
+
+
+def _git_name_status_changes(root: Path) -> list[tuple[str, str, str | None]]:
+    """Return combined HEAD->worktree and staged D/R file changes via `git diff -M --name-status -z`."""
+    entries: list[tuple[str, str, str | None]] = []
+    seen_old: set[str] = set()
+    for args in (
+        ["git", "diff", "-M", "--name-status", "-z", "HEAD"],
+        ["git", "diff", "--cached", "-M", "--name-status", "-z", "HEAD"],
+    ):
+        try:
+            proc = subprocess.run(
+                args,
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0:
+            continue
+        is_cached = "--cached" in args
+        for kind, old_p, new_p in _parse_name_status_z(proc.stdout or ""):
+            if is_cached and (kind not in {"D", "R"} or old_p in seen_old):
+                continue
+            if old_p in seen_old:
+                continue
+            seen_old.add(old_p)
+            entries.append((kind, old_p, new_p))
+    return entries
+
+
+def _git_show_head_bytes(root: Path, rel_path: str, *, max_bytes: int = 5_000_000) -> bytes | None:
+    """Read raw UTF-8/text bytes of `HEAD:<rel_path>` without writing temp files."""
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"HEAD:{rel_path}"],
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    raw = proc.stdout
+    if len(raw) > max_bytes or b"\x00" in raw[:1024]:
+        return None
+    return raw
+
+
+_GENERIC_SINGLE_RENAME_SYMS = frozenset({"main", "run", "init", "setup", "test", "helper", "utils", "config"})
+_GENERIC_MODULE_STEMS = frozenset({"__init__", "index", "main", "mod", "lib", "types", "utils", "common", "base"})
+_NON_PY_IMPORT_LINE_RE = re.compile(
+    r"^\s*(?:import\b|export\s+\{[^}]*\}\s+from\b|from\b|using\b|use\b|#include\b)|\brequire\s*\(",
+)
+
+
+@dataclass(frozen=True)
+class _DeletedSymbolItem:
+    qualname: str
+    kind: str
+    old_rel: str
+    reason: str
+    exclude_self_rel: bool = False
+
+
+def _comparable_symbol_map(idx: FileSymbolIndex) -> dict[str, SymbolEntry]:
+    """Return comparable non-container/non-dunder symbols keyed by qualname."""
+    out: dict[str, SymbolEntry] = {}
+    if idx.lang == "text":
+        return out
+    for sym in idx.symbols:
+        if sym.kind in {"namespace", "top_level"}:
+            continue
+        if len(sym.name) < 2:
+            continue
+        if "." in sym.qualname and sym.name.startswith("__") and sym.name.endswith("__"):
+            continue
+        out.setdefault(sym.qualname, sym)
+    return out
+
+
+def _match_unpaired_renames(
+    root: Path,
+    deleted_files: list[str],
+    candidate_new_files: list[str],
+    head_indices: dict[str, FileSymbolIndex],
+    *,
+    index_dir: Path | None = None,
+) -> tuple[list[tuple[str, str]], set[str], set[str]]:
+    """Pair deleted files with added/untracked same-ext files sharing hash or >=50% symbol overlap."""
+    new_info: dict[str, tuple[str, set[str], str]] = {}
+    for new_rel in candidate_new_files:
+        fpath = root / new_rel
+        if not fpath.is_file():
+            continue
+        try:
+            raw = fpath.read_bytes()
+        except OSError:
+            continue
+        if not raw or b"\x00" in raw[:1024]:
+            continue
+        try:
+            idx = get_or_build_index(fpath, index_dir=index_dir)
+        except (OSError, ValueError):
+            continue
+        syms = set(_comparable_symbol_map(idx).keys())
+        new_info[new_rel] = (hashlib.sha256(raw).hexdigest(), syms, fpath.suffix.lower())
+
+    renames: list[tuple[str, str]] = []
+    paired_old: set[str] = set()
+    paired_new: set[str] = set()
+    for old_rel in deleted_files:
+        old_idx = head_indices.get(old_rel)
+        if old_idx is None:
+            continue
+        old_ext = Path(old_rel).suffix.lower()
+        old_syms = set(_comparable_symbol_map(old_idx).keys())
+        best: tuple[float, str] | None = None
+        for new_rel, (new_sha, new_syms, new_ext) in new_info.items():
+            if new_rel == old_rel or new_rel in paired_new or new_ext != old_ext:
+                continue
+            if new_sha == old_idx.sha256:
+                best = (2.0, new_rel)
+                break
+            if not old_syms or not new_syms:
+                continue
+            shared = old_syms & new_syms
+            if not shared:
+                continue
+            ratio = len(shared) / max(1, len(old_syms))
+            if ratio < 0.5:
+                continue
+            if len(shared) == 1:
+                only_leaf = next(iter(shared)).rsplit(".", 1)[-1].lower()
+                if len(only_leaf) < 4 or only_leaf in _GENERIC_SINGLE_RENAME_SYMS:
+                    continue
+            if best is None or ratio > best[0]:
+                best = (ratio, new_rel)
+        if best is not None:
+            renames.append((old_rel, best[1]))
+            paired_old.add(old_rel)
+            paired_new.add(best[1])
+    return renames, paired_old, paired_new
+
+
+@dataclass
+class _PyFileContext:
+    import_froms: list[tuple[int, int, str, int, set[str]]]
+    imports: list[tuple[int, int, list[tuple[str, str]]]]
+    module_aliases: dict[str, str]
+    var_types: dict[str, set[str]]
+    calls_by_line: dict[int, list[tuple[str, str | None, bool]]]
+    fn_scopes: list[tuple[int, int, set[str]]]
+
+
+def _build_py_file_context(text: str) -> _PyFileContext | None:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    import_froms: list[tuple[int, int, str, int, set[str]]] = []
+    imports: list[tuple[int, int, list[tuple[str, str]]]] = []
+    module_aliases: dict[str, str] = {}
+    var_types: dict[str, set[str]] = {}
+    calls_by_line: dict[int, list[tuple[str, str | None, bool]]] = {}
+    fn_scopes: list[tuple[int, int, set[str]]] = []
+
+    def _ann_type_names(node: ast.AST | None) -> set[str]:
+        if node is None:
+            return set()
+        if isinstance(node, ast.Name):
+            return {node.id}
+        if isinstance(node, ast.Attribute):
+            return {node.attr}
+        if isinstance(node, ast.Subscript):
+            return _ann_type_names(node.value) | _ann_type_names(node.slice)
+        if isinstance(node, ast.BinOp):
+            return _ann_type_names(node.left) | _ann_type_names(node.right)
+        if isinstance(node, ast.Tuple):
+            res: set[str] = set()
+            for el in node.elts:
+                res |= _ann_type_names(el)
+            return res
+        return set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            s_ln = getattr(node, "lineno", 0)
+            e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+            mod = node.module or ""
+            lvl = int(node.level or 0)
+            names = {a.name for a in node.names}
+            import_froms.append((s_ln, e_ln, mod, lvl, names))
+            for a in node.names:
+                alias_name = a.asname or a.name
+                module_aliases[alias_name] = f"{mod}.{a.name}" if mod else a.name
+        elif isinstance(node, ast.Import):
+            s_ln = getattr(node, "lineno", 0)
+            e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+            pairs: list[tuple[str, str]] = []
+            for a in node.names:
+                alias_name = a.asname or a.name.split(".")[0]
+                pairs.append((a.name, alias_name))
+                module_aliases[alias_name] = a.name
+            imports.append((s_ln, e_ln, pairs))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            s_ln = getattr(node, "lineno", 0)
+            e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+            params: set[str] = set()
+            for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                params.add(arg.arg)
+                tnames = _ann_type_names(arg.annotation)
+                if tnames:
+                    var_types.setdefault(arg.arg, set()).update(tnames)
+            if node.args.vararg:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                params.add(node.args.kwarg.arg)
+            fn_scopes.append((s_ln, e_ln, params))
+            for dec in node.decorator_list:
+                d_ln = getattr(dec, "lineno", s_ln)
+                if isinstance(dec, ast.Name):
+                    calls_by_line.setdefault(d_ln, []).append((dec.id, None, False))
+                elif isinstance(dec, ast.Attribute) and isinstance(dec.value, ast.Name):
+                    calls_by_line.setdefault(d_ln, []).append((dec.attr, dec.value.id, False))
+        elif isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                d_ln = getattr(dec, "lineno", getattr(node, "lineno", 0))
+                if isinstance(dec, ast.Name):
+                    calls_by_line.setdefault(d_ln, []).append((dec.id, None, False))
+                elif isinstance(dec, ast.Attribute) and isinstance(dec.value, ast.Name):
+                    calls_by_line.setdefault(d_ln, []).append((dec.attr, dec.value.id, False))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            tnames = _ann_type_names(node.annotation)
+            if tnames:
+                var_types.setdefault(node.target.id, set()).update(tnames)
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            ctor_name: str | None = None
+            if isinstance(node.value.func, ast.Name) and node.value.func.id[:1].isupper():
+                ctor_name = node.value.func.id
+            elif isinstance(node.value.func, ast.Attribute) and node.value.func.attr[:1].isupper():
+                ctor_name = node.value.func.attr
+            if ctor_name:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        var_types.setdefault(tgt.id, set()).add(ctor_name)
+        elif isinstance(node, ast.Call):
+            c_ln = getattr(node, "lineno", 0)
+            fn = node.func
+            if isinstance(fn, ast.Name):
+                calls_by_line.setdefault(c_ln, []).append((fn.id, None, False))
+            elif isinstance(fn, ast.Attribute):
+                if isinstance(fn.value, ast.Name):
+                    calls_by_line.setdefault(c_ln, []).append((fn.attr, fn.value.id, False))
+                elif isinstance(fn.value, ast.Call):
+                    inner = fn.value.func
+                    ctor = inner.id if isinstance(inner, ast.Name) else (inner.attr if isinstance(inner, ast.Attribute) else None)
+                    calls_by_line.setdefault(c_ln, []).append((fn.attr, ctor, True))
+                else:
+                    calls_by_line.setdefault(c_ln, []).append((fn.attr, "__expr__", False))
+
+    return _PyFileContext(
+        import_froms=import_froms,
+        imports=imports,
+        module_aliases=module_aliases,
+        var_types=var_types,
+        calls_by_line=calls_by_line,
+        fn_scopes=fn_scopes,
+    )
+
+
+def _py_module_matches_rel(mod_str: str, level: int, origin_rel: str) -> bool:
+    """Check if a Python import module string could refer to `origin_rel`."""
+    p = Path(origin_rel)
+    parts = list(p.with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    if not parts:
+        return False
+    full_mod = ".".join(parts)
+    stem = parts[-1]
+    if not mod_str:
+        return level > 0
+    if mod_str == full_mod or mod_str.endswith("." + full_mod) or full_mod.endswith("." + mod_str):
+        return True
+    if mod_str == stem and stem not in _GENERIC_MODULE_STEMS:
+        return True
+    return False
+
+
+def _classify_deleted_symbol_hit(
+    root_path: Path,
+    rel: str,
+    lineno: int,
+    snippet: str,
+    sym: str,
+    origin_rel: str,
+    *,
+    file_cache: dict[Path, bytes],
+    py_ctx_cache: dict[str, _PyFileContext | None],
+) -> str:
+    """Classify a reference to a deleted symbol as 'caller', 'import', or 'name-ref:unverified'."""
+    is_member = "." in sym
+    leaf = sym.rsplit(".", 1)[-1]
+    owner = sym.rsplit(".", 1)[0].rsplit(".", 1)[-1] if is_member else ""
+    ext = Path(rel).suffix.lower()
+
+    if ext == ".py":
+        if rel not in py_ctx_cache:
+            txt = _read_cached_text(root_path / rel, file_cache) or ""
+            py_ctx_cache[rel] = _build_py_file_context(txt)
+        ctx = py_ctx_cache[rel]
+        if ctx is not None:
+            for s_ln, e_ln, mod, lvl, names in ctx.import_froms:
+                if s_ln <= lineno <= e_ln and (leaf in names or (owner and owner in names)):
+                    if _py_module_matches_rel(mod, lvl, origin_rel) or not mod:
+                        return "import"
+                    return "name-ref:unverified"
+            for s_ln, e_ln, pairs in ctx.imports:
+                if s_ln <= lineno <= e_ln:
+                    for mod, _alias in pairs:
+                        if mod == leaf or mod.endswith("." + leaf):
+                            return "import"
+            shadowed = any(s_ln <= lineno <= e_ln and leaf in params for s_ln, e_ln, params in ctx.fn_scopes)
+            for cname, recv, is_ctor in ctx.calls_by_line.get(lineno, ()):
+                if cname != leaf:
+                    continue
+                if not is_member:
+                    if recv is None and not shadowed:
+                        return "caller"
+                    if recv and recv != "__expr__":
+                        aliased_mod = ctx.module_aliases.get(recv, "")
+                        if aliased_mod and _py_module_matches_rel(aliased_mod, 0, origin_rel):
+                            return "caller"
+                else:
+                    if recv == owner or (is_ctor and recv == owner):
+                        return "caller"
+                    if recv and owner in ctx.var_types.get(recv, ()):
+                        return "caller"
+            return "name-ref:unverified"
+
+    if _NON_PY_IMPORT_LINE_RE.search(snippet):
+        return "import"
+    if not is_member:
+        if re.search(rf"(?<![.\w]){re.escape(leaf)}\s*(?:<[^>()\n]+>)?\s*\(|\bnew\s+{re.escape(leaf)}\b", snippet):
+            return "caller"
+        return "name-ref:unverified"
+    text = _read_cached_text(root_path / rel, file_cache) or ""
+    recs = _extract_typed_receivers_in_text(text, {owner}) if owner else {}
+    m_call = re.search(rf"\b([A-Za-z_]\w*)\s*\??\.\s*{re.escape(leaf)}\s*(?:<[^>()\n]+>)?\s*\(", snippet)
+    if m_call:
+        rname = m_call.group(1)
+        if rname == owner or rname in recs:
+            return "caller"
+    return "name-ref:unverified"
+
+
+def _find_stale_module_imports(
+    root_path: Path,
+    old_rel: str,
+    new_rel: str | None,
+    source_files: list[Path],
+    *,
+    file_cache: dict[Path, bytes],
+    py_ctx_cache: dict[str, _PyFileContext | None],
+    limit: int = 12,
+) -> list[tuple[str, int, str]]:
+    """Find cross-file `[import]` lines still referencing a renamed or deleted module path."""
+    old_p = Path(old_rel)
+    ext = old_p.suffix.lower()
+    parts = list(old_p.with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    if not parts:
+        return []
+    stem = parts[-1]
+    full_mod = ".".join(parts)
+    if stem in _GENERIC_MODULE_STEMS and len(parts) < 2:
+        return []
+    needle_bytes = stem.encode("utf-8")
+    hits: list[tuple[str, int, str]] = []
+    skip_rels = {old_rel}
+    if new_rel:
+        skip_rels.add(new_rel)
+
+    for fpath in source_files:
+        try:
+            rel = str(fpath.relative_to(root_path)).replace("\\", "/")
+        except ValueError:
+            continue
+        if rel in skip_rels:
+            continue
+        raw = file_cache.get(fpath)
+        if raw is None:
+            try:
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:1024]:
+                file_cache[fpath] = b""
+                continue
+            file_cache[fpath] = raw
+        if not raw or needle_bytes not in raw:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        fext = fpath.suffix.lower()
+        if fext == ".py" and ext == ".py":
+            if rel not in py_ctx_cache:
+                py_ctx_cache[rel] = _build_py_file_context(text)
+            ctx = py_ctx_cache[rel]
+            if ctx is None:
+                continue
+            for s_ln, _e_ln, mod, lvl, names in ctx.import_froms:
+                matched = False
+                if mod and _py_module_matches_rel(mod, lvl, old_rel):
+                    matched = True
+                elif stem in names:
+                    parent_mod = ".".join(parts[:-1])
+                    if (not parent_mod and lvl > 0) or (
+                        parent_mod and mod and _py_module_matches_rel(f"{mod}.{stem}", lvl, old_rel)
+                    ):
+                        matched = True
+                if matched and 1 <= s_ln <= len(lines):
+                    hits.append((rel, s_ln, lines[s_ln - 1].strip()[:140]))
+            for s_ln, _e_ln, pairs in ctx.imports:
+                for mod, _alias in pairs:
+                    if _py_module_matches_rel(mod, 0, old_rel) and 1 <= s_ln <= len(lines):
+                        hits.append((rel, s_ln, lines[s_ln - 1].strip()[:140]))
+                        break
+        else:
+            mod_re = re.compile(rf"(?:['\"][^'\"]*\b{re.escape(stem)}(?:\.\w+)?['\"]|\b{re.escape(full_mod)}\b)")
+            for idx_ln, ln in enumerate(lines, start=1):
+                if _NON_PY_IMPORT_LINE_RE.search(ln) and mod_re.search(ln):
+                    hits.append((rel, idx_ln, ln.strip()[:140]))
+        if len(hits) >= limit:
+            break
+    seen_h: set[tuple[str, int]] = set()
+    uniq: list[tuple[str, int, str]] = []
+    for h in hits:
+        k = (h[0], h[1])
+        if k not in seen_h:
+            seen_h.add(k)
+            uniq.append(h)
+    return uniq[:limit]
 
 
 def _git_untracked_files(root: Path) -> list[str]:
@@ -1475,13 +1971,131 @@ def analyze_impact(
     target_symbols: list[str] = [str(s).strip() for s in (symbols or []) if str(s).strip()]
     changed_files: list[str] = []
     changed_sym_lines: list[str] = []
+    deleted_symbols: list[_DeletedSymbolItem] = []
+    moved_or_deleted_modules: list[tuple[str, str | None]] = []
 
     if not target_symbols:
-        changed_map, err = _git_changed_file_lines(root_path)
+        new_map, old_del_map, err = _git_changed_file_hunks(root_path)
         if err:
             return f"[fb_impact: {err}; pass explicit symbols=[...] to analyze without git]"
         untracked_files = _git_untracked_files(root_path)
-        if not changed_map and not untracked_files:
+        ns_changes = _git_name_status_changes(root_path)
+
+        deleted_files_raw = [old_p for kind, old_p, _ in ns_changes if kind == "D"]
+        added_files_raw = [old_p for kind, old_p, _ in ns_changes if kind == "A"]
+        renamed_pairs: list[tuple[str, str]] = [
+            (old_p, new_p) for kind, old_p, new_p in ns_changes if kind == "R" and new_p
+        ]
+        head_indices: dict[str, FileSymbolIndex] = {}
+        head_reads = 0
+
+        def _load_head_index(rel_p: str) -> FileSymbolIndex | None:
+            nonlocal head_reads
+            if rel_p in head_indices:
+                return head_indices[rel_p]
+            if head_reads >= 40:
+                return None
+            head_reads += 1
+            raw_old = _git_show_head_bytes(root_path, rel_p)
+            if raw_old is None:
+                return None
+            try:
+                idx_old = build_index_from_bytes(rel_p, raw_old)
+            except ValueError:
+                return None
+            head_indices[rel_p] = idx_old
+            return idx_old
+
+        for d_rel in deleted_files_raw:
+            _load_head_index(d_rel)
+
+        unpaired_candidates = sorted(set(added_files_raw) | set(untracked_files))
+        inferred_renames, paired_old_set, paired_new_set = _match_unpaired_renames(
+            root_path,
+            deleted_files_raw,
+            unpaired_candidates,
+            head_indices,
+            index_dir=index_dir,
+        )
+        renamed_pairs.extend(inferred_renames)
+        renamed_new_to_old = {new_p: old_p for old_p, new_p in renamed_pairs}
+        deleted_files = [d for d in deleted_files_raw if d not in paired_old_set]
+        deleted_set = set(deleted_files)
+        untracked_files = [u for u in untracked_files if u not in paired_new_set and u not in deleted_set]
+
+        seen_del_keys: set[tuple[str, str]] = set()
+        seen_syms: set[str] = set()
+
+        def _add_deleted(sym_entry: SymbolEntry, old_rel: str, reason: str, exclude_self: bool = False) -> None:
+            key = (old_rel, sym_entry.qualname)
+            if key in seen_del_keys or len(deleted_symbols) >= 24:
+                return
+            seen_del_keys.add(key)
+            deleted_symbols.append(
+                _DeletedSymbolItem(
+                    qualname=sym_entry.qualname,
+                    kind=sym_entry.kind,
+                    old_rel=old_rel,
+                    reason=reason,
+                    exclude_self_rel=exclude_self,
+                )
+            )
+
+        # 1. Deleted files (staged git rm, unstaged rm, or staged git rm --cached)
+        for d_rel in deleted_files:
+            old_idx = _load_head_index(d_rel)
+            if old_idx is None or old_idx.lang == "text":
+                continue
+            old_syms = _comparable_symbol_map(old_idx)
+            on_disk = (root_path / d_rel).is_file()
+            for sym_e in old_syms.values():
+                _add_deleted(sym_e, d_rel, "deleted file", exclude_self=on_disk)
+            moved_or_deleted_modules.append((d_rel, None))
+            if old_syms:
+                names_preview = ", ".join(list(old_syms.keys())[:6])
+                changed_sym_lines.append(f"- `{d_rel}` (deleted file): removed {names_preview}")
+            else:
+                changed_sym_lines.append(f"- `{d_rel}` (deleted file)")
+
+        # 2. Renamed files (staged git mv or inferred unstaged/low-similarity rename)
+        for old_rel, new_rel in renamed_pairs:
+            old_idx = _load_head_index(old_rel)
+            new_fpath = root_path / new_rel
+            new_idx: FileSymbolIndex | None = None
+            if new_fpath.is_file():
+                try:
+                    new_idx = get_or_build_index(new_fpath, index_dir=index_dir)
+                except (OSError, ValueError):
+                    new_idx = None
+            old_syms = _comparable_symbol_map(old_idx) if old_idx is not None else {}
+            new_syms = _comparable_symbol_map(new_idx) if new_idx is not None else {}
+            removed_in_rename = [s for q, s in old_syms.items() if q not in new_syms]
+            for sym_e in removed_in_rename:
+                _add_deleted(sym_e, old_rel, f"removed in rename -> `{new_rel}`")
+            if (old_idx is not None and old_idx.lang != "text") or (new_idx is not None and new_idx.lang != "text"):
+                moved_or_deleted_modules.append((old_rel, new_rel))
+            mod_syms_in_rename: list[str] = []
+            if new_idx is not None and new_rel in new_map:
+                new_line_set = set(new_map.get(new_rel, ()))
+                for sym in new_idx.symbols:
+                    if sym.kind == "namespace":
+                        continue
+                    if any(sym.start_line <= ln <= sym.end_line for ln in new_line_set):
+                        mod_syms_in_rename.append(f"{sym.qualname} ({sym.kind} L{sym.start_line}-{sym.end_line})")
+                        if sym.qualname not in seen_syms and len(target_symbols) < 12:
+                            seen_syms.add(sym.qualname)
+                            target_symbols.append(sym.qualname)
+            note_parts: list[str] = []
+            if mod_syms_in_rename:
+                note_parts.append("modified " + ", ".join(mod_syms_in_rename[:4]))
+            if removed_in_rename:
+                note_parts.append("removed " + ", ".join(s.qualname for s in removed_in_rename[:6]))
+            suffix = f": {'; '.join(note_parts)}" if note_parts else ""
+            changed_sym_lines.append(f"- `{old_rel}` -> `{new_rel}` (renamed){suffix}")
+
+        # 3. Modified files (new hunks + deleted symbols from old_del_map)
+        all_hunk_files = sorted((set(new_map.keys()) | set(old_del_map.keys())) - set(renamed_new_to_old.keys()))
+        if not all_hunk_files and not untracked_files and not deleted_symbols and not moved_or_deleted_modules:
             status_entries = _git_status_entries(root_path)
             if status_entries:
                 preview_items = [f"{p} ({st})" for st, p in status_entries[:8]]
@@ -1494,33 +2108,61 @@ def analyze_impact(
                     "pass symbols=[...] to inspect specific symbols]"
                 )
             return "[fb_impact: working tree clean (no modified or untracked files); pass symbols=[...] to inspect specific symbols]"
-        changed_files = sorted(set(changed_map.keys()) | set(untracked_files))
-        seen_syms: set[str] = set()
-        for rel in sorted(changed_map.keys()):
+
+        changed_files = sorted(
+            set(all_hunk_files)
+            | set(untracked_files)
+            | set(deleted_files)
+            | {new_p for _, new_p in renamed_pairs}
+            | {old_p for old_p, _ in renamed_pairs}
+        )
+        for rel in all_hunk_files:
             fpath = root_path / rel
             if not fpath.is_file():
                 continue
-            line_set = set(changed_map[rel])
+            new_line_set = set(new_map.get(rel, ()))
+            old_line_set = set(old_del_map.get(rel, ()))
             try:
                 idx = get_or_build_index(fpath, index_dir=index_dir)
             except (OSError, ValueError):
                 continue
+
+            removed_in_file: list[SymbolEntry] = []
+            old_touched_quals: set[str] = set()
+            if old_line_set and idx.lang != "text":
+                old_idx = _load_head_index(rel)
+                if old_idx is not None:
+                    old_syms = _comparable_symbol_map(old_idx)
+                    new_syms = _comparable_symbol_map(idx)
+                    for q, old_s in old_syms.items():
+                        if q not in new_syms:
+                            removed_in_file.append(old_s)
+                            _add_deleted(old_s, rel, f"removed from `{rel}`")
+                        elif any(old_s.start_line <= ln <= old_s.end_line for ln in old_line_set):
+                            old_touched_quals.add(q)
+
             file_syms: list[str] = []
             for sym in idx.symbols:
-                if any(sym.start_line <= ln <= sym.end_line for ln in line_set):
-                    # Prefer innermost symbol (method/function) over broad namespace
-                    if sym.kind == "namespace":
-                        continue
+                if sym.kind == "namespace":
+                    continue
+                touched_new = any(sym.start_line <= ln <= sym.end_line for ln in new_line_set)
+                touched_old = sym.qualname in old_touched_quals
+                if touched_new or touched_old:
                     file_syms.append(f"{sym.qualname} ({sym.kind} L{sym.start_line}-{sym.end_line})")
                     if sym.qualname not in seen_syms and len(target_symbols) < 12:
                         seen_syms.add(sym.qualname)
                         target_symbols.append(sym.qualname)
-            if file_syms:
-                changed_sym_lines.append(f"- `{rel}`: {', '.join(file_syms[:6])}")
+            if file_syms or removed_in_file:
+                desc_parts: list[str] = []
+                if file_syms:
+                    desc_parts.append(", ".join(file_syms[:6]))
+                if removed_in_file:
+                    desc_parts.append("removed: " + ", ".join(s.qualname for s in removed_in_file[:6]))
+                changed_sym_lines.append(f"- `{rel}`: {'; '.join(desc_parts)}")
             else:
                 changed_sym_lines.append(f"- `{rel}`: (no enclosing code symbols)")
         for rel in untracked_files[:20]:
-            if rel in changed_map:
+            if rel in all_hunk_files:
                 continue
             fpath = root_path / rel
             if not fpath.is_file():
@@ -1558,13 +2200,101 @@ def analyze_impact(
     hop_frontier: list[tuple[str, str]] = []  # (caller_sym, via_sym)
     di_notes: list[str] = []
     di_extra_syms: list[tuple[str, str, set[str]]] = []
-    shared_code_files = _iter_source_files(root_path, code_only=True) if target_symbols else []
+    need_code_scan = bool(target_symbols or deleted_symbols or moved_or_deleted_modules)
+    shared_code_files = _iter_source_files(root_path, code_only=True) if need_code_scan else []
     shared_file_cache: dict[Path, bytes] = {}
+    py_ctx_cache: dict[str, _PyFileContext | None] = {}
 
-    parts.append("\n## Callers / References (hop 1)")
-    if not target_symbols:
+    if deleted_symbols or moved_or_deleted_modules:
+        del_section_lines: list[str] = []
+        rank_order = {"caller": 0, "import": 1, "name-ref:unverified": 2}
+        for item in deleted_symbols[:20]:
+            _, d_ref_text, _, _, _ = find_references(
+                item.qualname,
+                root_path,
+                limit=24,
+                max_bytes=2800,
+                index_dir=index_dir,
+                code_only=True,
+                truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
+                source_files=shared_code_files,
+                file_cache=shared_file_cache,
+            )
+            raw_d_hits = _parse_ref_hits(d_ref_text)
+            classified: list[tuple[str, str, int, str]] = []
+            for tag, rel, lineno, snippet in raw_d_hits:
+                if tag == "def":
+                    continue
+                if item.exclude_self_rel and rel == item.old_rel:
+                    continue
+                kind_lbl = _classify_deleted_symbol_hit(
+                    root_path,
+                    rel,
+                    lineno,
+                    snippet,
+                    item.qualname,
+                    item.old_rel,
+                    file_cache=shared_file_cache,
+                    py_ctx_cache=py_ctx_cache,
+                )
+                classified.append((kind_lbl, rel, lineno, snippet))
+                ref_files.add(rel)
+            classified.sort(key=lambda it: (rank_order.get(it[0], 3), it[1], it[2]))
+            n_call = sum(1 for k, _, _, _ in classified if k == "caller")
+            n_imp = sum(1 for k, _, _, _ in classified if k == "import")
+            n_ref = sum(1 for k, _, _, _ in classified if k == "name-ref:unverified")
+            if classified:
+                summary_bits: list[str] = []
+                if n_call:
+                    summary_bits.append(f"{n_call} caller(s)")
+                if n_imp:
+                    summary_bits.append(f"{n_imp} import(s)")
+                if n_ref:
+                    summary_bits.append(f"{n_ref} name-ref(s) (unverified)")
+                del_section_lines.append(
+                    f"- `{item.qualname}` ({item.kind}, {item.reason}) -- {', '.join(summary_bits)}"
+                )
+                for k_lbl, rel, lineno, snippet in classified[:12]:
+                    del_section_lines.append(f"  [{k_lbl}] {rel}:{lineno}|{snippet}")
+                if len(classified) > 12:
+                    del_section_lines.append(f"  (+{len(classified) - 12} more refs; use fb_refs)")
+            else:
+                del_section_lines.append(
+                    f"- `{item.qualname}` ({item.kind}, {item.reason}) -- 0 external refs found"
+                )
+
+        stale_import_lines: list[str] = []
+        for old_rel, new_rel in moved_or_deleted_modules[:12]:
+            stale_hits = _find_stale_module_imports(
+                root_path,
+                old_rel,
+                new_rel,
+                shared_code_files,
+                file_cache=shared_file_cache,
+                py_ctx_cache=py_ctx_cache,
+            )
+            if not stale_hits:
+                continue
+            hdr = f"`{old_rel}` -> `{new_rel}`" if new_rel else f"`{old_rel}` (deleted)"
+            stale_import_lines.append(f"- Stale module imports for {hdr} -- {len(stale_hits)} import(s)")
+            for rel, lineno, snippet in stale_hits[:10]:
+                stale_import_lines.append(f"  [import] {rel}:{lineno}|{snippet}")
+                ref_files.add(rel)
+
+        if del_section_lines or stale_import_lines:
+            parts.append("\n## Deleted / Removed Symbols & Blast Radius")
+            parts.append(
+                "Legend: `[caller]` direct/typed call | `[import]` import/re-export | `[name-ref:unverified]` non-call or unverified receiver/name match"
+            )
+            parts.extend(del_section_lines)
+            if stale_import_lines:
+                parts.extend(stale_import_lines)
+
+    if target_symbols or not (deleted_symbols or moved_or_deleted_modules):
+        parts.append("\n## Callers / References (hop 1)")
+    if not target_symbols and not (deleted_symbols or moved_or_deleted_modules):
         parts.append("(no symbols identified)")
-    else:
+    elif target_symbols:
         hop1_budget = int((max_bytes - 1600) * (0.62 if eff_depth > 1 else 1.0))
         per_sym_budget = max(512, hop1_budget // max(1, min(len(target_symbols), 8)))
         for sym in target_symbols[:10]:
