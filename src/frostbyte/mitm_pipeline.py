@@ -1851,6 +1851,7 @@ class MitmPipeline:
                 allow_helper_veto=(not has_prefix),
                 fast_path_skip_helper=(mode == "auto" and not has_prefix),
                 fast_path_only=auto_fast_path_only,
+                briefing_only=(mode == "auto" and not has_prefix),
             )
         except Exception as _exc:
             err_info.append(type(_exc).__name__)

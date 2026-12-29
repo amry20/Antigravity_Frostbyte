@@ -476,3 +476,111 @@ def test_scout_file_outside_known_files_resolves_on_disk(tmp_path: Path) -> None
     assert any(t["path"] == "src/mod.py" and t["qualname"] == "handler" for t in b.targets)
     assert "FOCUS: Perbaiki handler." in b.rendered
 
+
+def test_feature_map_and_content_search_bridge_gray_prompt_to_ui_and_api(tmp_path: Path) -> None:
+    """Gray symptom prompts must find UI/API entrypoints via Feature Map + real content search."""
+    from frostbyte.tactical_briefing import build_feature_map, search_workspace_content
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "app.py").write_text(
+        'LOG_FILE = "briefing_log.jsonl"\n'
+        "def serve():\n"
+        '    if path == "/api/briefing/log":\n'
+        "        return load_briefing_log()\n"
+        "def load_briefing_log():\n"
+        "    return []\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "ui.html").write_text(
+        "<h2>Tactical Briefing Log</h2>\n"
+        '<button id="btn-log-refresh" onclick="loadBriefingLog()">Refresh Log</button>\n'
+        '<div id="briefing-log-panel"></div>\n'
+        "<script>async function loadBriefingLog() { const items = []; }</script>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "catalog.py").write_text("# unrelated catalog module\nX = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_app.py").write_text(
+        "from src.app import load_briefing_log\n\n"
+        "def test_load_briefing_log():\n    assert load_briefing_log() == []\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_output_budget.py").write_text(
+        "def test_output_token():\n    assert True\n", encoding="utf-8"
+    )
+    known = [
+        "src/app.py",
+        "src/ui.html",
+        "src/catalog.py",
+        "tests/test_app.py",
+        "tests/test_output_budget.py",
+    ]
+    prompt = "saya tidak bisa melihat log output dari briefing"
+    fm = build_feature_map(tmp_path, known, prompt=prompt)
+    assert "src/ui.html" in fm and "loadBriefingLog" in fm
+    assert "/api/briefing/log" in fm
+
+    hits = search_workspace_content(prompt, tmp_path, known)
+    hit_paths = [h["path"] for h in hits]
+    assert "src/ui.html" in hit_paths
+    assert "src/app.py" in hit_paths
+    assert "src/catalog.py" not in hit_paths  # "log" must not match "catalog"
+
+    b = build_tactical_briefing(prompt, cwd=tmp_path, known_files=known, search_hits=hits)
+    assert any(t["path"] == "src/ui.html" for t in b.targets)
+    assert any(t["path"] == "src/app.py" for t in b.targets)
+    test_paths = [tt["path"] for tt in b.tests]
+    assert "tests/test_app.py" in test_paths
+    assert "tests/test_output_budget.py" not in test_paths
+
+
+def test_planner_prompt_uses_feature_map_and_search_without_prose_slots() -> None:
+    from frostbyte.prompt_improve import build_briefing_planner_prompt, collect_prompt_evidence
+
+    ev = collect_prompt_evidence(REPO_ROOT)
+    planner = build_briefing_planner_prompt(
+        "saya tidak bisa melihat log output dari briefing scout", ev
+    )
+    assert '"should_improve": bool' in planner
+    assert "FEATURE_MAP" in planner
+    assert "SEARCH_HITS" in planner
+    assert "dashboard.html" in planner
+    assert '"tugas"' not in planner
+    assert "BUKTI LULUS" not in planner
+
+
+def test_auto_briefing_only_returns_compact_coordinates_without_prose() -> None:
+    def _planner(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "should_improve": True,
+                "skip_reason": "",
+                "focus": "Perbaiki panel log riwayat briefing Scout di dashboard Composer.",
+                "lookup_terms": ["briefing", "composer", "log"],
+                "queries": ["prompt-improve/log", "loadPromptImproveLog", "_composerLogItems"],
+                "target_files": [],
+                "target_symbols": [],
+                "needs_tests": True,
+            }),
+            "prompt_tokens": 100,
+            "output_tokens": 60,
+            "latency_ms": 50,
+        }
+
+    res = improve_prompt(
+        "saya tidak bisa melihat log output dari briefing scout",
+        cwd=REPO_ROOT,
+        slot_filler=_planner,
+        use_helper=True,
+        compact=True,
+        briefing_only=True,
+        fast_path_skip_helper=True,
+    )
+    assert res.status == "improved"
+    assert "BUKTI LULUS" not in res.improved
+    assert "TUJUAN" not in res.improved
+    assert "dashboard.html" in res.improved
+    assert "VERIFY:" in res.improved
+    assert len([ln for ln in res.improved.splitlines() if ln.strip()]) == 1
+
+

@@ -1893,7 +1893,30 @@ def _normalize_light_typos(text: str) -> str:
     return re.sub(r"\b[A-Za-z]+\b", _repl, text)
 
 
-def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) -> str:
+def _collect_retrieval_bundle(
+    original: str,
+    evidence: PromptEvidence,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Build Feature/Entrypoint Map + deterministic content-search hits for a prompt."""
+    if evidence.mode == "no_repo" or not evidence.cwd or not evidence.known_files:
+        return "", []
+    try:
+        from .tactical_briefing import build_feature_map, search_workspace_content
+
+        feature_map = build_feature_map(evidence.cwd, evidence.known_files, prompt=original)
+        hits = search_workspace_content(original, evidence.cwd, evidence.known_files)
+        return feature_map, hits
+    except Exception:
+        return "", []
+
+
+def build_prompt_improve_slot_prompt(
+    original: str,
+    evidence: PromptEvidence,
+    *,
+    feature_map: str | None = None,
+    search_hits: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
     """Build relevance-focused prompt for the flash-lite helper to fill structured slots as JSON."""
     ev_blocks = []
     stale_lines, _ = check_memory_freshness(evidence)
@@ -1910,6 +1933,23 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         ev_blocks.append(f"MEMORY.md:\n{evidence.memory_md[:1400]}")
     if evidence.epoch_memory_text and not any(f.startswith("[") for f in curated_facts):
         ev_blocks.append(f"EPOCH_MEMORY:\n{evidence.epoch_memory_text[:1000]}")
+    if evidence.cwd and evidence.mode != "no_repo" and (feature_map is None or search_hits is None):
+        auto_fm, auto_hits = _collect_retrieval_bundle(original, evidence)
+        if feature_map is None:
+            feature_map = auto_fm
+        if search_hits is None:
+            search_hits = auto_hits
+    if feature_map:
+        ev_blocks.append(f"FEATURE_MAP (UI/API/CLI/artifact surface extracted from repo):\n{feature_map}")
+    if search_hits:
+        from .tactical_briefing import render_search_hits
+
+        hits_text = render_search_hits(search_hits)
+        if hits_text:
+            ev_blocks.append(
+                "SEARCH_HITS (local content matches — pick target_files/symbols from REAL lines here):\n"
+                + hits_text
+            )
     rel_files = _select_relevant_files(original, evidence, limit=12)
     if rel_files:
         ev_blocks.append("RELEVANT_FILES:\n" + "\n".join(f"- {f}" for f in rel_files))
@@ -2004,13 +2044,77 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     )
 
 
+def build_briefing_planner_prompt(
+    original: str,
+    evidence: PromptEvidence,
+    *,
+    feature_map: str | None = None,
+    search_hits: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
+    """Compact query-planner prompt: intent -> queries + candidate coordinates (no prose slots)."""
+    ev_blocks: list[str] = []
+    if evidence.cwd and evidence.mode != "no_repo" and (feature_map is None or search_hits is None):
+        auto_fm, auto_hits = _collect_retrieval_bundle(original, evidence)
+        if feature_map is None:
+            feature_map = auto_fm
+        if search_hits is None:
+            search_hits = auto_hits
+    if feature_map:
+        ev_blocks.append(f"FEATURE_MAP (UI/API/CLI/artifact surface):\n{feature_map}")
+    if search_hits:
+        from .tactical_briefing import render_search_hits
+
+        hits_text = render_search_hits(search_hits)
+        if hits_text:
+            ev_blocks.append(f"SEARCH_HITS (local real matches):\n{hits_text}")
+    rel_files = _select_relevant_files(original, evidence, limit=10)
+    if rel_files:
+        ev_blocks.append("RELEVANT_FILES:\n" + "\n".join(f"- {f}" for f in rel_files))
+    if evidence.cwd and evidence.mode != "no_repo" and len(search_hits or []) < 4:
+        from .tactical_briefing import build_scout_symbol_catalog
+
+        sym_cat = build_scout_symbol_catalog(
+            evidence.cwd,
+            rel_files,
+            all_known_files=evidence.known_files,
+            prompt=original,
+            extra_keywords=sorted(_extract_goal_keywords(original)),
+            max_chars=6000,
+        )
+        if sym_cat:
+            ev_blocks.append(f"SYMBOL_CATALOG:\n{sym_cat}")
+    ev_text = "\n\n".join(ev_blocks) if ev_blocks else "(kosong)"
+    return (
+        "Kamu adalah Scout perencana query untuk FrostByte. "
+        "Tugasmu HANYA menerjemahkan niat/gejala user menjadi koordinat kode yang bisa dicari lokal. "
+        "DILARANG menulis prosa tugas, larangan, atau aturan baru.\n"
+        "Jawab HANYA JSON valid dengan urutan kunci: "
+        '{"should_improve": bool, "skip_reason": str, "focus": str, '
+        '"lookup_terms": [str], "queries": [str], "target_files": [str], '
+        '"target_symbols": [str], "needs_tests": bool}.\n'
+        "Aturan ketat:\n"
+        "- Jika PROMPT hanya konfirmasi/obrolan/minta pendapat tanpa kerja teknis, set `should_improve: false` + `skip_reason` singkat, kosongkan field lain.\n"
+        "- `focus`: 1 kalimat padat berisi masalah + target akhir (bukan menyalin prompt).\n"
+        "- `queries`: 2-5 query pencarian isi kode (kata/identifier/route/label UI) berdasarkan FEATURE_MAP + SEARCH_HITS.\n"
+        "- `lookup_terms`: 2-5 istilah teknis Inggris hasil terjemahan gejala Indonesia.\n"
+        "- `target_files`: 2-4 path PERSIS dari SEARCH_HITS/FEATURE_MAP/RELEVANT_FILES.\n"
+        "- `target_symbols`: 2-4 nama fungsi/kelas/output-label yang paling mungkin perlu dibuka (dari SEARCH_HITS/SYMBOL_CATALOG).\n"
+        "- `needs_tests`: true bila perlu verifikasi test.\n"
+        "- Jangan mengarang path/simbol; semua kandidat diverifikasi ulang di disk.\n"
+        f"PROMPT:\n{original}\n\n"
+        f"EVIDENCE:\n{ev_text}"
+    )
+
+
 _SLOT_FILL_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
         "should_improve": {"type": "BOOLEAN"},
         "skip_reason": {"type": "STRING"},
+        "focus": {"type": "STRING"},
         "tujuan": {"type": "STRING"},
         "lookup_terms": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "queries": {"type": "ARRAY", "items": {"type": "STRING"}},
         "target_files": {"type": "ARRAY", "items": {"type": "STRING"}},
         "target_symbols": {"type": "ARRAY", "items": {"type": "STRING"}},
         "needs_tests": {"type": "BOOLEAN"},
@@ -2417,7 +2521,7 @@ def _parse_helper_json_lenient(cleaned: str) -> dict[str, Any] | None:
     m_bool = re.search(r'"should_improve"\s*:\s*(true|false)', cleaned)
     if m_bool:
         recovered["should_improve"] = m_bool.group(1) == "true"
-    for key in ("skip_reason", "tujuan"):
+    for key in ("skip_reason", "tujuan", "focus"):
         m_str = re.search(rf'"{re.escape(key)}"\s*:\s*("(?:[^"\\]|\\.)*")', cleaned)
         if m_str:
             try:
@@ -2427,7 +2531,7 @@ def _parse_helper_json_lenient(cleaned: str) -> dict[str, Any] | None:
             except (json.JSONDecodeError, ValueError):
                 pass
     for key in (
-        "lookup_terms", "target_files", "target_symbols", "needs_tests",
+        "lookup_terms", "queries", "target_files", "target_symbols", "needs_tests",
         "konteks", "batasan", "tugas", "bukti_lulus", "keraguan_typo",
     ):
         if key == "needs_tests":
@@ -2479,6 +2583,8 @@ def validate_and_merge_slots(
     merged = {k: (list(v) if isinstance(v, list) else v) for k, v in base_slots.items()}
 
     raw_goal = parsed.get("tujuan")
+    if not (isinstance(raw_goal, str) and raw_goal.strip()):
+        raw_goal = parsed.get("focus")
     if isinstance(raw_goal, str) and raw_goal.strip():
         cand_goal = " ".join(raw_goal.split()).strip()[:400]
         ok, rep = verify_summary_grounding(cand_goal, source_text)
@@ -2624,7 +2730,12 @@ def validate_and_merge_slots(
     focus_txt = " ".join(str(merged.get("tujuan") or "").split()).strip()
     if focus_txt:
         scout_hints["focus"] = focus_txt[:220]
-    for skey, cap_n in (("lookup_terms", 8), ("target_files", 6), ("target_symbols", 8)):
+    for skey, cap_n in (
+        ("lookup_terms", 8),
+        ("queries", 8),
+        ("target_files", 6),
+        ("target_symbols", 8),
+    ):
         raw_list = parsed.get(skey)
         if isinstance(raw_list, list):
             cleaned_list = [
@@ -2634,14 +2745,21 @@ def validate_and_merge_slots(
             ][:cap_n]
             if cleaned_list:
                 scout_hints[skey] = cleaned_list
+    if scout_hints.get("queries"):
+        merged_terms = list(dict.fromkeys([
+            *(scout_hints.get("lookup_terms") or []),
+            *scout_hints["queries"],
+        ]))
+        scout_hints["lookup_terms"] = merged_terms[:10]
     if isinstance(parsed.get("needs_tests"), bool):
         scout_hints["needs_tests"] = parsed["needs_tests"]
     if "target_files" not in scout_hints:
         derived_files: list[str] = []
+        parsed_focus = parsed.get("tujuan") or parsed.get("focus") or ""
         source_items = [
-            str(merged.get("tujuan") or ""),
-            *(str(x) for x in (merged.get("tugas") or [])),
-            *(str(x) for x in (merged.get("konteks") or [])),
+            str(parsed_focus),
+            *(str(x) for x in (parsed.get("tugas") or []) if isinstance(x, str)),
+            *(str(x) for x in (parsed.get("konteks") or []) if isinstance(x, str)),
         ]
         for item in source_items:
             for m in _FILE_PATH_RE.finditer(item):
@@ -2661,6 +2779,7 @@ def render_improved_prompt(
     evidence: PromptEvidence,
     *,
     compact: bool = False,
+    briefing_only: bool = False,
 ) -> str:
     """Deterministically assemble the structured working prompt.
 
@@ -2671,7 +2790,7 @@ def render_improved_prompt(
     """
     if compact:
         briefing_text = str(slots.get("_tactical_briefing") or "").strip()
-        if slots.get("_fast_path_only") and briefing_text:
+        if briefing_text and (briefing_only or slots.get("_fast_path_only")):
             return briefing_text
 
         lines: list[str] = []
@@ -2802,12 +2921,14 @@ def improve_prompt(
     allow_helper_veto: bool = True,
     fast_path_skip_helper: bool = False,
     fast_path_only: bool = False,
+    briefing_only: bool = False,
 ) -> PromptImproveResult:
     """Improve a short user prompt with fail-open safety, Tactical Pointer Briefing, and strict grounding."""
     from .tactical_briefing import (
         TacticalBriefing,
         build_tactical_briefing,
         extract_explicit_code_anchors,
+        search_workspace_content,
     )
 
     raw = str(original or "").strip()
@@ -2879,28 +3000,55 @@ def improve_prompt(
     briefing = TacticalBriefing()
     _explicit_files: list[str] = []
     _explicit_syms: list[str] = []
+    _feature_map = ""
+    _search_hits: list[dict[str, Any]] = []
     if evidence.mode != "no_repo" and evidence.cwd and evidence.known_files:
         _explicit_files, _explicit_syms = extract_explicit_code_anchors(raw, evidence.known_files)
+        if not _explicit_files and not _explicit_syms:
+            _feature_map, _search_hits = _collect_retrieval_bundle(raw, evidence)
         briefing = build_tactical_briefing(
             raw,
             cwd=evidence.cwd,
             known_files=evidence.known_files,
             memory_facts=evidence.memory_facts,
             memory_constraints=evidence.memory_constraints,
+            search_hits=_search_hits,
             max_chars=640 if use_one_line_briefing else 1000,
             one_line=use_one_line_briefing,
         )
+    explicit_sym_low_set = {s.lower() for s in _explicit_syms}
     should_skip_helper_via_fast_path = (
         fast_path_only
         or (
             fast_path_skip_helper
             and bool(_explicit_syms)
-            and any(t.get("qualname") and int(t.get("score") or 0) >= 24 for t in briefing.targets)
+            and any(
+                t.get("qualname")
+                and (
+                    str(t["qualname"]).lower() in explicit_sym_low_set
+                    or str(t["qualname"]).split(".")[-1].lower() in explicit_sym_low_set
+                )
+                and int(t.get("score") or 0) >= 24
+                for t in briefing.targets
+            )
         )
     )
 
     if use_helper and slot_filler is not None and not should_skip_helper_via_fast_path:
-        helper_prompt = build_prompt_improve_slot_prompt(raw, evidence)
+        if compact:
+            helper_prompt = build_briefing_planner_prompt(
+                raw,
+                evidence,
+                feature_map=_feature_map,
+                search_hits=_search_hits,
+            )
+        else:
+            helper_prompt = build_prompt_improve_slot_prompt(
+                raw,
+                evidence,
+                feature_map=_feature_map,
+                search_hits=_search_hits,
+            )
         metrics["helper_called"] = True
         t0 = time.monotonic()
         try:
@@ -2970,6 +3118,52 @@ def improve_prompt(
             and evidence.cwd
             and evidence.known_files
         ):
+            extra_terms: list[str] = []
+            for key in ("queries", "lookup_terms"):
+                vals = scout_hints.get(key)
+                if isinstance(vals, list):
+                    extra_terms.extend(str(v) for v in vals if str(v).strip())
+            refined_hits = (
+                search_workspace_content(
+                    raw,
+                    evidence.cwd,
+                    evidence.known_files,
+                    extra_terms=extra_terms,
+                )
+                if extra_terms
+                else []
+            )
+            merged_hits: list[dict[str, Any]] = []
+            seen_hk: set[tuple[str, int]] = set()
+            for h in [*refined_hits, *_search_hits]:
+                if not isinstance(h, Mapping):
+                    continue
+                try:
+                    hk = (str(h.get("path") or ""), int(h.get("line") or 0))
+                except (TypeError, ValueError):
+                    continue
+                if hk in seen_hk:
+                    continue
+                seen_hk.add(hk)
+                merged_hits.append(dict(h))
+            not_planner_queries = not scout_hints.get("queries")
+            if not scout_hints.get("target_files") and merged_hits and not_planner_queries:
+                hit_files = [
+                    str(h.get("path") or "")
+                    for h in merged_hits
+                    if str(h.get("path") or "")
+                ]
+                if hit_files:
+                    scout_hints["target_files"] = list(dict.fromkeys(hit_files))[:6]
+            if not scout_hints.get("target_symbols") and merged_hits and not_planner_queries:
+                hit_syms = [
+                    str(h.get("symbol") or "")
+                    for h in merged_hits
+                    if str(h.get("symbol") or "")
+                ]
+                if hit_syms:
+                    scout_hints["target_symbols"] = list(dict.fromkeys(hit_syms))[:6]
+            _search_hits = merged_hits[:20]
             scout_briefing = build_tactical_briefing(
                 raw,
                 cwd=evidence.cwd,
@@ -2977,6 +3171,7 @@ def improve_prompt(
                 memory_facts=evidence.memory_facts,
                 memory_constraints=evidence.memory_constraints,
                 scout_hints=scout_hints,
+                search_hits=_search_hits,
                 max_chars=640 if use_one_line_briefing else 1000,
                 one_line=use_one_line_briefing,
             )
@@ -3018,7 +3213,13 @@ def improve_prompt(
     metrics["briefing_tests"] = len(briefing.tests)
     metrics["briefing_ms"] = briefing.latency_ms
 
-    improved = render_improved_prompt(raw, slots, evidence, compact=compact)
+    improved = render_improved_prompt(
+        raw,
+        slots,
+        evidence,
+        compact=compact,
+        briefing_only=briefing_only,
+    )
     preservation_target = f"{raw}\n{improved}" if compact else improved
     m_neg, m_num, m_path = check_preservation(raw, preservation_target)
 

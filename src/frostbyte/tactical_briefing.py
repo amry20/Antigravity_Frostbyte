@@ -9,6 +9,7 @@ invariants) on Turn 1 without burning 2-4 blind search turns.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import re
@@ -21,6 +22,8 @@ _CODE_EXTS = frozenset({
     ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".go", ".rs", ".cs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
 })
+_UI_EXTS = frozenset({".html", ".htm", ".js", ".jsx", ".ts", ".tsx"})
+_SEARCH_EXTS = _CODE_EXTS | frozenset({".html", ".htm", ".json"})
 _MAX_SCAN_FILE_BYTES = 524_288
 _MAX_FAST_SCAN_FILES = 320
 _MAX_TEST_SCAN_FILES = 90
@@ -116,7 +119,10 @@ def _resolve_disk_rel(root: Path, candidate: str) -> str | None:
         rel = target.relative_to(root.resolve()).as_posix()
     except (OSError, ValueError):
         return None
-    if target.is_file() and (_is_code_rel(rel) or rel.lower().endswith(".md")):
+    if target.is_file() and (
+        _is_code_rel(rel)
+        or Path(rel).suffix.lower() in (_UI_EXTS | {".json", ".md"})
+    ):
         return rel
     return None
 
@@ -295,6 +301,7 @@ def build_tactical_briefing(
     memory_facts: Sequence[str] = (),
     memory_constraints: Sequence[str] = (),
     scout_hints: Mapping[str, Any] | None = None,
+    search_hits: Sequence[Mapping[str, Any]] | None = None,
     max_targets: int = 4,
     max_tests: int = 2,
     max_invariants: int = 2,
@@ -322,6 +329,44 @@ def build_tactical_briefing(
                     prompt_tokens.append(tok)
     except Exception:
         pass
+
+    search_files_set: set[str] = set()
+    search_symbols: list[str] = []
+    search_targets_raw: list[dict[str, Any]] = []
+    if search_hits:
+        for h in search_hits:
+            if not isinstance(h, Mapping):
+                continue
+            hp = str(h.get("path") or "").replace("\\", "/").strip()
+            if not hp:
+                continue
+            resolved = _match_known_file(hp, norm_files, root=root) or _resolve_disk_rel(root, hp)
+            hp_norm = resolved or hp
+            if not (root / hp_norm).is_file():
+                continue
+            if hp_norm not in norm_files:
+                norm_files.append(hp_norm)
+                if _is_code_rel(hp_norm):
+                    if _is_test_rel(hp_norm):
+                        if hp_norm not in test_files:
+                            test_files.append(hp_norm)
+                    elif hp_norm not in source_files:
+                        source_files.append(hp_norm)
+            search_files_set.add(hp_norm)
+            sym = str(h.get("symbol") or "").strip()
+            if sym and sym not in search_symbols:
+                search_symbols.append(sym)
+            try:
+                line = int(h.get("line") or 0)
+            except (TypeError, ValueError):
+                line = 0
+            if line > 0:
+                search_targets_raw.append({
+                    "path": hp_norm,
+                    "qualname": sym,
+                    "line": line,
+                    "score": int(h.get("score") or 0),
+                })
 
     scout_files_verified: list[str] = []
     scout_symbols: list[str] = []
@@ -377,14 +422,16 @@ def build_tactical_briefing(
                 source_files.append(sf)
 
     all_keywords = list(dict.fromkeys(prompt_tokens + scout_terms))
-    all_symbols = list(dict.fromkeys(explicit_symbols + scout_symbols))
+    all_symbols = list(dict.fromkeys(explicit_symbols + scout_symbols + search_symbols))
     all_sym_tokens = list(dict.fromkeys(t for s in all_symbols for t in _split_ident_tokens(s)))
     explicit_file_set = set(explicit_files)
     scout_file_set = set(scout_files_verified)
     explicit_sym_low = {s.lower() for s in explicit_symbols}
     scout_sym_low = {s.lower() for s in scout_symbols}
+    search_sym_low = {s.lower() for s in search_symbols}
     explicit_leaf_low = {s.split(".")[-1].lower() for s in explicit_symbols}
     scout_leaf_low = {s.split(".")[-1].lower() for s in scout_symbols}
+    search_leaf_low = {s.split(".")[-1].lower() for s in search_symbols}
 
     scored_files: list[tuple[int, str]] = []
     for rel in source_files:
@@ -394,6 +441,8 @@ def build_tactical_briefing(
             sc += 14
         if rel in scout_file_set:
             sc += 10 if is_src_core else 5
+        if rel in search_files_set:
+            sc += 8 if is_src_core else 5
         stem_tokens = set(_split_ident_tokens(Path(rel).stem))
         path_low = rel.lower()
         for tok in all_sym_tokens:
@@ -454,6 +503,8 @@ def build_tactical_briefing(
                 sc += 18
                 resolved_scout_syms.add(name_low)
                 resolved_scout_syms.add(qual_low)
+            if name_low in search_sym_low or qual_low in search_sym_low or name_low in search_leaf_low:
+                sc += 14
             for tok in all_sym_tokens:
                 if tok in sym_toks:
                     sc += 1 if tok in _GENERIC_SYM_TOKENS else 5
@@ -504,19 +555,25 @@ def build_tactical_briefing(
     sym_candidates.sort(key=lambda item: (-item[0], item[1]["path"], item[1]["start_line"]))
     top_sym_score = sym_candidates[0][0] if sym_candidates else 0
     min_keep_score = max(12, top_sym_score // 2) if top_sym_score >= 24 else 5
-    pinned_keys: set[tuple[str, str]] = set()
-    for _sc, tgt in sym_candidates:
-        if not tgt["qualname"]:
-            continue
-        low_q = tgt["qualname"].lower()
-        low_n = low_q.split(".")[-1]
-        if (
-            low_q in explicit_sym_low
-            or low_n in explicit_leaf_low
-            or low_q in scout_sym_low
-            or low_n in scout_leaf_low
-        ):
-            pinned_keys.add((tgt["path"], tgt["qualname"]))
+    pinned_priority: list[dict[str, Any]] = []
+    seen_pin: set[tuple[str, str]] = set()
+    for sym_low, leaf_low in (
+        (explicit_sym_low, explicit_leaf_low),
+        (scout_sym_low, scout_leaf_low),
+        (search_sym_low, search_leaf_low),
+    ):
+        for _sc, tgt in sym_candidates:
+            if not tgt["qualname"]:
+                continue
+            low_q = tgt["qualname"].lower()
+            low_n = low_q.split(".")[-1]
+            if not (low_q in sym_low or low_n in leaf_low):
+                continue
+            key = (tgt["path"], tgt["qualname"])
+            if key in seen_pin:
+                continue
+            seen_pin.add(key)
+            pinned_priority.append(tgt)
     targets: list[dict[str, Any]] = []
     seen_target_keys: set[tuple[str, str]] = set()
     per_file_count: dict[str, int] = {}
@@ -530,8 +587,44 @@ def build_tactical_briefing(
         targets.append(tgt)
         return len(targets) >= max_targets
 
-    for _sc, tgt in sym_candidates:
-        if (tgt["path"], tgt["qualname"]) in pinned_keys and _take_target(tgt):
+    if search_targets_raw:
+        has_strong_hints = bool(
+            explicit_symbols or explicit_files or scout_files_verified or scout_symbols
+        )
+        search_cap = 1 if has_strong_hints else max(2, max_targets - 1)
+        added_sr = 0
+        sr_paths: set[str] = set()
+        for ht in sorted(search_targets_raw, key=lambda x: (-x["score"], len(x["path"]), x["path"], x["line"])):
+            if added_sr >= search_cap:
+                break
+            hp = ht["path"]
+            qual = str(ht["qualname"] or "")
+            if hp in sr_paths or (hp, qual) in seen_target_keys:
+                continue
+            raw = _safe_read_bytes(root / hp)
+            if not raw:
+                continue
+            total_lines = raw.count(b"\n") + 1
+            line = int(ht["line"])
+            if line < 1 or line > total_lines:
+                continue
+            tgt = {
+                "path": hp,
+                "qualname": qual,
+                "start_line": max(1, line - 1),
+                "end_line": min(total_lines, line + 7),
+                "kind": "search_hit",
+                "score": 16 + min(int(ht["score"] or 0), 20),
+            }
+            sr_paths.add(hp)
+            added_sr += 1
+            if _take_target(tgt):
+                break
+
+    for tgt in pinned_priority:
+        if len(targets) >= max_targets:
+            break
+        if _take_target(tgt):
             break
     if len(targets) < max_targets:
         for sc, tgt in sym_candidates:
@@ -557,6 +650,19 @@ def build_tactical_briefing(
                 test_pool_set.add(rel_tf)
                 test_files.append(rel_tf)
 
+    target_mod_needles = [st.encode("utf-8") for st in sorted(target_stems) if len(st) >= 4]
+    target_sym_needles = [s.encode("utf-8") for s in target_sym_names if len(s) >= 4]
+    test_ref: dict[str, tuple[bool, int]] = {}
+    for trel in test_files[:_MAX_TEST_SCAN_FILES]:
+        raw_t = _safe_read_bytes(root / trel)
+        if not raw_t:
+            test_ref[trel] = (False, 0)
+            continue
+        low_t = raw_t.lower()
+        mod_hit = any(st in low_t for st in target_mod_needles)
+        sym_hits = sum(1 for nd in target_sym_needles if nd in raw_t)
+        test_ref[trel] = (mod_hit, sym_hits)
+
     scored_tests: list[tuple[int, str]] = []
     has_direct_stem_test = False
     for trel in test_files:
@@ -567,30 +673,26 @@ def build_tactical_briefing(
             sc += 12
         tstem = Path(trel).stem.lower()
         tstem_core = tstem.removeprefix("test_").removesuffix("_test")
-        if tstem_core in target_stems:
+        direct_stem = tstem_core in target_stems
+        if direct_stem:
             sc += 16
             has_direct_stem_test = True
+        mod_ref, sym_hits = test_ref.get(trel, (False, 0))
+        if mod_ref:
+            sc += 12
+        if sym_hits:
+            sc += min(sym_hits, 4) * 10
         t_tokens = set(_split_ident_tokens(tstem))
         for st in target_stems:
             if st in t_tokens or any(part in t_tokens for part in st.split("_") if len(part) >= 4):
-                sc += 5
+                sc += 4
         for kw in all_keywords:
             if kw in t_tokens:
-                sc += 2
+                sc += 1
+        if not (mod_ref or sym_hits or direct_stem or trel in explicit_file_set or trel in scout_file_set):
+            continue
         if sc > 0:
             scored_tests.append((sc, trel))
-
-    if not has_direct_stem_test and target_sym_names:
-        scan_needles = [s.encode("utf-8") for s in target_sym_names[:4] if len(s) >= 5]
-        existing_test_scores = {trel: sc for sc, trel in scored_tests}
-        for trel in test_files[:_MAX_TEST_SCAN_FILES]:
-            raw = _safe_read_bytes(root / trel)
-            if not raw:
-                continue
-            hits = sum(1 for nd in scan_needles if nd in raw)
-            if hits > 0:
-                existing_test_scores[trel] = existing_test_scores.get(trel, 0) + hits * 10
-        scored_tests = [(sc, trel) for trel, sc in existing_test_scores.items()]
 
     scored_tests.sort(key=lambda pair: (-pair[0], len(pair[1]), pair[1]))
     top_test_score = scored_tests[0][0] if scored_tests else 0
@@ -681,7 +783,7 @@ def build_tactical_briefing(
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
 
-    source = "scout_resolved" if (has_scout and scout_used) else "local_fast_path"
+    source = "scout_resolved" if (has_scout and (scout_used or scout_terms)) else "local_fast_path"
     if one_line:
         segments: list[str] = []
         if targets:
@@ -915,4 +1017,431 @@ def build_scout_symbol_catalog(
     for rel in sorted(extra_src, key=lambda p: (p.count("/"), 1 if Path(p).name.startswith("_") else 0, p)):
         if not _emit_file(rel, 4, 190):
             break
+    return "\n".join(lines)
+
+
+_FEATURE_DATA_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], list[dict[str, Any]]] = {}
+
+_HTML_ID_RE = re.compile(r'\bid=["\']([A-Za-z0-9_-]{2,60})["\']')
+_HTML_LABEL_RE = re.compile(
+    r"<(button|label|option|h[1-4]|th)\b[^>]*>([^<>{}]{2,60})</\1>",
+    re.IGNORECASE,
+)
+_HTML_ONCLICK_RE = re.compile(
+    r'\bon(?:click|change|input|submit)\s*=\s*["\'][^"\']*?\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(',
+    re.IGNORECASE,
+)
+_JS_FUNC_RE = re.compile(r"(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]{2,})\s*\(")
+_JS_ARROW_RE = re.compile(
+    r"(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]{2,})\s*=\s*(?:async\s*)?"
+    r"(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*=>"
+)
+_ROUTE_LIT_RE = re.compile(r"""["'](/(?:api|v1|v1beta)/[A-Za-z0-9_./{}:-]{2,90})["']""")
+_SUBCMD_LIT_RE = re.compile(r"""add_parser\(\s*["']([A-Za-z0-9_-]{2,30})["']""")
+_ARTIFACT_LIT_RE = re.compile(r"""["']([A-Za-z0-9_./-]{2,60}\.(?:jsonl|json|log|db|sqlite))["']""")
+
+_STRUCT_LINE_RE = re.compile(
+    r'(?:id|onclick|onchange|class)\s*=|<\s*(?:button|label|option|h[1-4]|th)\b|'
+    r'/api/|add_parser\s*\(|\b(?:async\s+)?def\s+|\bclass\s+|\bfunction\s+|'
+    r'\b(?:const|let|var)\s+\w+\s*=|path\s*==|startswith\s*\(',
+    re.IGNORECASE,
+)
+_SYMBOL_LINE_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    re.compile(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    re.compile(r"\b(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*="),
+    re.compile(
+        r"""\bon(?:click|change|input|submit)\s*=\s*["'][^"']*?\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(""",
+        re.IGNORECASE,
+    ),
+    re.compile(r"""\bid=["']([A-Za-z0-9_-]{2,60})["']"""),
+)
+_SEARCH_IMPORTANT_WORDS = frozenset({
+    "prompt", "token", "error", "bug", "fix", "test", "tests", "file", "code",
+    "tool", "log", "briefing", "scout", "composer", "config", "output",
+})
+_SEARCH_EXTRA_STOPWORDS = frozenset({
+    "saya", "kami", "kita", "kamu", "anda", "melihat", "lihat", "tampil", "muncul",
+    "terjadi", "seperti", "masih", "sama", "buat", "tidak", "bisa", "akan", "dari",
+    "untuk", "dengan", "pada", "yang", "dan", "atau", "juga", "saja", "sudah",
+    "lagi", "saat", "ini", "itu", "ada", "kok", "sih", "deh", "punya", "bagi",
+})
+_GENERIC_SEARCH_TERMS = frozenset({
+    "output", "log", "error", "tool", "code", "file", "test", "tests", "token",
+    "prompt", "debug", "result", "data", "value", "name", "line", "text", "state",
+    "config", "true", "false", "none", "null", "http", "https", "json",
+})
+
+
+def _rank_unique(items: Sequence[str], prompt_toks: set[str], limit: int) -> list[str]:
+    uniq: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        s = " ".join(str(it or "").split()).strip()
+        if not s or s.lower() in seen:
+            continue
+        seen.add(s.lower())
+        uniq.append(s)
+
+    def _score(pair: tuple[int, str]) -> tuple[int, int]:
+        idx, s = pair
+        low = s.lower()
+        return (-sum(1 for t in prompt_toks if t in low), idx)
+
+    return [s for _, s in sorted(enumerate(uniq), key=_score)[:limit]]
+
+
+def _collect_feature_data(root: Path, rels: Sequence[str]) -> list[dict[str, Any]]:
+    stats: list[tuple[str, int, int]] = []
+    eligible: list[str] = []
+    for rel in rels:
+        norm = str(rel or "").replace("\\", "/").strip()
+        if not norm:
+            continue
+        ext = Path(norm).suffix.lower()
+        if ext not in _UI_EXTS and ext != ".py":
+            continue
+        fp = root / norm
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0 or st.st_size > 600_000:
+            continue
+        stats.append((norm, int(st.st_mtime_ns), int(st.st_size)))
+        eligible.append(norm)
+    key = (str(root), tuple(sorted(stats)))
+    cached = _FEATURE_DATA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rows: list[dict[str, Any]] = []
+    for rel in sorted(eligible):
+        raw = _safe_read_bytes(root / rel)
+        if not raw:
+            continue
+        text = raw[: min(len(raw), 600_000)].decode("utf-8", errors="replace")
+        ext = Path(rel).suffix.lower()
+        if ext in _UI_EXTS:
+            labels = [m.group(2) for m in _HTML_LABEL_RE.finditer(text)]
+            ids = _HTML_ID_RE.findall(text)
+            funcs = (
+                _HTML_ONCLICK_RE.findall(text)
+                + _JS_FUNC_RE.findall(text)
+                + _JS_ARROW_RE.findall(text)
+            )
+            if labels or ids or funcs:
+                rows.append({
+                    "rel": rel,
+                    "kind": "ui",
+                    "labels": labels,
+                    "ids": ids,
+                    "funcs": funcs,
+                })
+        elif ext == ".py":
+            routes = _ROUTE_LIT_RE.findall(text)
+            cli = _SUBCMD_LIT_RE.findall(text)
+            artifacts = _ARTIFACT_LIT_RE.findall(text)
+            if routes or cli or artifacts:
+                rows.append({
+                    "rel": rel,
+                    "kind": "py",
+                    "routes": routes,
+                    "cli": cli,
+                    "artifacts": artifacts,
+                })
+    if len(_FEATURE_DATA_CACHE) >= 6:
+        _FEATURE_DATA_CACHE.clear()
+    _FEATURE_DATA_CACHE[key] = rows
+    return rows
+
+
+def build_feature_map(
+    cwd: Path | str,
+    known_files: Sequence[str],
+    *,
+    prompt: str = "",
+    max_chars: int = 2400,
+) -> str:
+    """Extract a generic UI/API/CLI/artifact map so symptom-language prompts can find entrypoints."""
+    root = Path(cwd).resolve()
+    if not root.is_dir():
+        return ""
+    rels = [str(fp or "").replace("\\", "/") for fp in known_files if str(fp or "").strip()]
+    if not rels:
+        try:
+            for p in sorted(root.rglob("*"))[:2000]:
+                if p.is_file() and p.suffix.lower() in (_UI_EXTS | {".py"}):
+                    rels.append(p.relative_to(root).as_posix())
+                    if len(rels) >= 160:
+                        break
+        except OSError:
+            pass
+    rows = _collect_feature_data(root, rels)
+    if not rows:
+        return ""
+    prompt_toks = set(_split_ident_tokens(prompt))
+    lines: list[str] = []
+    for row in rows:
+        rel = str(row["rel"])
+        parts: list[str] = []
+        if row["kind"] == "ui":
+            funcs = _rank_unique(row["funcs"], prompt_toks, 10)
+            ids = _rank_unique(row["ids"], prompt_toks, 8)
+            labels = _rank_unique(row["labels"], prompt_toks, 8)
+            if funcs:
+                parts.append("funcs=" + ", ".join(funcs))
+            if ids:
+                parts.append("ids=" + ", ".join(ids))
+            if labels:
+                parts.append("labels=" + ", ".join(labels))
+            if parts:
+                lines.append(f"UI {rel} | " + " | ".join(parts))
+        else:
+            routes = _rank_unique(row["routes"], prompt_toks, 10)
+            cli = _rank_unique(row["cli"], prompt_toks, 8)
+            artifacts = _rank_unique(row["artifacts"], prompt_toks, 6)
+            if routes:
+                parts.append("routes=" + ", ".join(routes))
+            if cli:
+                parts.append("cli=" + ", ".join(cli))
+            if artifacts:
+                parts.append("artifacts=" + ", ".join(artifacts))
+            if parts:
+                lines.append(f"SURFACE {rel} | " + " | ".join(parts))
+
+    def _row_score(pair: tuple[int, str]) -> tuple[int, int, int]:
+        idx, line = pair
+        low = line.lower()
+        hits = sum(1 for t in prompt_toks if t in low)
+        return (0 if line.startswith("UI ") else 1, -hits, idx)
+
+    ranked = [line for _, line in sorted(enumerate(lines), key=_row_score)]
+    out: list[str] = []
+    used = 0
+    for line in ranked:
+        trimmed = _trim_line(line, 420)
+        add = len(trimmed) + (1 if out else 0)
+        if used + add > max_chars:
+            continue
+        out.append(trimmed)
+        used += add
+    return "\n".join(out)
+
+
+def _expand_search_terms(prompt: str, extra_terms: Sequence[str] = ()) -> list[str]:
+    toks: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        for t in _split_ident_tokens(str(raw or "")):
+            if t in _SEARCH_EXTRA_STOPWORDS:
+                continue
+            if t not in seen:
+                seen.add(t)
+                toks.append(t)
+
+    text = str(prompt or "")
+    _add(text)
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", text.lower()):
+        if w in _SEARCH_IMPORTANT_WORDS and w not in seen:
+            seen.add(w)
+            toks.append(w)
+    for e in extra_terms:
+        _add(str(e or ""))
+        s = str(e or "").strip().lower()
+        if len(s) >= 3 and s not in seen:
+            seen.add(s)
+            toks.append(s)
+    try:
+        from .prompt_improve import _extract_goal_keywords
+
+        for kw in sorted(_extract_goal_keywords(text)):
+            _add(kw)
+    except Exception:
+        pass
+    return toks[:32]
+
+
+def _symbol_from_hit_line(line: str) -> str:
+    for rx in _SYMBOL_LINE_RES:
+        m = rx.search(line)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def search_workspace_content(
+    prompt: str,
+    cwd: Path | str,
+    known_files: Sequence[str],
+    *,
+    extra_terms: Sequence[str] = (),
+    max_hits: int = 16,
+    max_files: int = 260,
+) -> list[dict[str, Any]]:
+    """Local deterministic grep over real code/UI/JSON content for symptom-language prompts."""
+    root = Path(cwd).resolve()
+    if not root.is_dir():
+        return []
+    terms = _expand_search_terms(prompt, extra_terms)
+    if not terms:
+        return []
+    exact_terms: list[str] = []
+    for e in [*extra_terms, *re.findall(r"`([^`\n]{4,60})`", str(prompt or ""))]:
+        s = str(e or "").strip().strip("`'\"()[]{}")
+        if 4 <= len(s) <= 80 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_./-]*", s):
+            low = s.lower()
+            if low not in exact_terms:
+                exact_terms.append(low)
+    term_weights = {t: (1 if t in _GENERIC_SEARCH_TERMS else 3) for t in terms}
+    for et in exact_terms:
+        term_weights[et] = 4
+    skip_parts = {
+        ".git", ".hg", ".svn", "node_modules", "dist", "build", "coverage",
+        "reports", "__pycache__", ".pytest_cache", ".mypy_cache", ".venv", "venv",
+    }
+    seen_paths: set[str] = set()
+    candidates: list[str] = []
+    for fp in known_files:
+        norm = str(fp or "").replace("\\", "/").strip()
+        if not norm or norm in seen_paths or _is_test_rel(norm):
+            continue
+        parts = [p for p in norm.split("/") if p]
+        if any(p.startswith(".") or p.lower() in skip_parts for p in parts[:-1]):
+            continue
+        if Path(norm).suffix.lower() not in _SEARCH_EXTS:
+            continue
+        seen_paths.add(norm)
+        candidates.append(norm)
+        if len(candidates) >= max_files:
+            break
+    hits: list[dict[str, Any]] = []
+    term_bytes = [t.encode("utf-8") for t in [*terms, *exact_terms]]
+    for rel in candidates:
+        rel_low = rel.lower()
+        path_terms = [
+            t for t in terms
+            if re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", rel_low)
+        ]
+        path_terms.extend(et for et in exact_terms if et in rel_low)
+        raw = _safe_read_bytes(root / rel)
+        if not raw:
+            continue
+        raw_low = raw.lower()
+        if not path_terms and not any(tb in raw_low for tb in term_bytes):
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        is_ui = Path(rel).suffix.lower() in _UI_EXTS
+        raw_lines = text.splitlines(keepends=True)
+        starts: list[int] = []
+        pos = 0
+        for rl in raw_lines:
+            starts.append(pos)
+            pos += len(rl)
+        text_low = text.lower()
+        line_terms: dict[int, set[str]] = {}
+        for t in terms:
+            tl = t.lower()
+            start = 0
+            while True:
+                idx = text_low.find(tl, start)
+                if idx < 0:
+                    break
+                start = idx + len(tl)
+                before = text_low[idx - 1] if idx > 0 else ""
+                after = text_low[idx + len(tl)] if (idx + len(tl)) < len(text_low) else ""
+                if before.isalnum() or after.isalnum():
+                    continue
+                li = bisect_right(starts, idx) - 1
+                if 0 <= li < len(raw_lines):
+                    line_terms.setdefault(li, set()).add(tl)
+        for et in exact_terms:
+            start = 0
+            while True:
+                idx = text_low.find(et, start)
+                if idx < 0:
+                    break
+                start = idx + len(et)
+                li = bisect_right(starts, idx) - 1
+                if 0 <= li < len(raw_lines):
+                    line_terms.setdefault(li, set()).add(et)
+        per_file_hits: list[dict[str, Any]] = []
+        for li in sorted(line_terms):
+            stripped = raw_lines[li].rstrip("\r\n").strip()
+            if not stripped or len(stripped) > 1200:
+                continue
+            found_set = line_terms[li]
+            uniq_found = sorted(found_set)
+            sc = sum(term_weights.get(f, 3) for f in found_set)
+            if _STRUCT_LINE_RE.search(stripped):
+                sc += 3
+            if is_ui:
+                sc += 2
+            if path_terms:
+                sc += 4 + sum(min(term_weights.get(t, 3), 3) for t in path_terms)
+            per_file_hits.append({
+                "path": rel,
+                "line": li + 1,
+                "snippet": _trim_line(stripped, 140),
+                "score": sc + (4 if _symbol_from_hit_line(stripped) else 0),
+                "terms": uniq_found[:4],
+                "symbol": _symbol_from_hit_line(stripped),
+            })
+        best_hits = per_file_hits
+        if not best_hits and path_terms:
+            first_line = next((ln.strip() for ln in raw_lines if ln.strip()), rel)
+            best_hits.append({
+                "path": rel,
+                "line": 1,
+                "snippet": _trim_line(first_line, 140),
+                "score": 6 + min(len(path_terms), 4),
+                "terms": path_terms[:4],
+                "symbol": "",
+            })
+        if best_hits:
+            best_hits.sort(key=lambda h: -h["score"])
+            hits.extend(best_hits[:4])
+    hits.sort(key=lambda h: (-h["score"], len(h["path"]), h["path"], h["line"]))
+    out: list[dict[str, Any]] = []
+    per_path: dict[str, int] = {}
+    for h in hits:
+        p = h["path"]
+        if per_path.get(p, 0) >= 3:
+            continue
+        per_path[p] = per_path.get(p, 0) + 1
+        out.append(h)
+        if len(out) >= max_hits:
+            break
+    return out
+
+
+def render_search_hits(
+    hits: Sequence[Mapping[str, Any]] | None,
+    *,
+    max_chars: int = 2400,
+) -> str:
+    if not hits:
+        return ""
+    lines: list[str] = []
+    used = 0
+    for h in hits:
+        if not isinstance(h, Mapping):
+            continue
+        path = str(h.get("path") or "").strip()
+        try:
+            line = int(h.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        snippet = str(h.get("snippet") or "").strip()
+        sym = str(h.get("symbol") or "").strip()
+        if not path:
+            continue
+        sym_tag = f" [{sym}]" if sym else ""
+        row = _trim_line(f"- {path}:{line}{sym_tag}: {snippet}", 220)
+        add = len(row) + (1 if lines else 0)
+        if used + add > max_chars:
+            break
+        lines.append(row)
+        used += add
     return "\n".join(lines)
