@@ -134,6 +134,7 @@ class CacheEntry:
     out_bytes: int
     strategy: str
     ts: float
+    raw_output_hash: str | None = None
 
 
 class CommandCache:
@@ -173,6 +174,7 @@ class CommandCache:
             out_bytes=int(data.get("out_bytes", 0)),
             strategy=str(data.get("strategy", "cache")),
             ts=ts,
+            raw_output_hash=data.get("raw_output_hash"),
         )
 
     def put(
@@ -185,6 +187,7 @@ class CommandCache:
         raw_bytes: int,
         out_bytes: int,
         strategy: str,
+        raw_output_hash: str | None = None,
         now: float | None = None,
     ) -> bool:
         if self.ttl_seconds <= 0 or exit_code != 0 or not is_idempotent_command(cmd):
@@ -199,6 +202,7 @@ class CommandCache:
             "raw_bytes": raw_bytes,
             "out_bytes": out_bytes,
             "strategy": strategy,
+            "raw_output_hash": raw_output_hash,
             "ts": time.time() if now is None else now,
         }
         tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")

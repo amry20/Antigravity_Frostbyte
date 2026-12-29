@@ -20,7 +20,7 @@ from .ledger import SavingsLedger
 from .llm_condenser import condense_with_optional_llm
 from .safe_mode import detect_safe_mode
 from .symbol_reader import extract_symbol, format_outline
-from .thrash_guard import append_nudge_within_budget, check_thrash
+from .thrash_guard import append_nudge_within_budget, check_thrash, output_digest
 
 _LISTING_CMD_RE = re.compile(
     r"^\s*(?:Get-ChildItem|gci|ls|dir|tree|find|git\s+(?:status|ls-files|branch|tag)|rg\s+--files)\b",
@@ -384,24 +384,25 @@ def destructive_command_reason(cmd: str) -> str:
 
 def _maybe_append_thrash_nudge(
     config: Config, *, cmd: str, output_for_hash: str, out_text: str,
-    exit_code: int, session_id: str, cwd: str,
+    exit_code: int, session_id: str, cwd: str, raw_output_hash: str | None = None,
 ) -> str:
     if not config.thrash_guard_enabled:
         return out_text
     decision = check_thrash(
         db_path=config.thrash_guard_db_path, tool_name="cmd", command=cmd,
-        output=output_for_hash, exit_code=exit_code, session_id=session_id,
+        output=output_for_hash, output_hash=raw_output_hash, exit_code=exit_code, session_id=session_id,
         cwd=cwd, threshold=config.thrash_guard_threshold,
     )
     if not decision.nudge:
         return out_text
+    rendered = append_nudge_within_budget(out_text, decision.nudge)
     try:
         ContextStore(config.context_db_path).record_dna_metric(
-            "thrash_guard", "applied", raw_chars=len(out_text), out_chars=len(out_text), reason=decision.kind,
+            "thrash_guard", "applied", raw_chars=len(out_text), out_chars=len(rendered), reason=decision.kind,
         )
     except Exception:
         pass
-    return append_nudge_within_budget(out_text, decision.nudge)
+    return rendered
 
 
 def run_wrapped_command(
@@ -446,6 +447,10 @@ def run_wrapped_command(
     if not re.match(r"^\s*(?:Get-Content|cat|head|tail)(?:\s|$)", cmd, re.IGNORECASE):
         cache = CommandCache(config.cache_dir, ttl_seconds=config.cache_ttl_seconds)
     cached = cache.get(cmd, effective_cwd) if cache is not None and not fresh else None
+    # Legacy entries have no raw digest. Refresh once rather than treating a
+    # condensed preview as the original observation.
+    if cached is not None and config.thrash_guard_enabled and not cached.raw_output_hash:
+        cached = None
     if cached is not None:
         est_saved = max(0, (cached.raw_bytes - cached.out_bytes) // 4)
         SavingsLedger(config.ledger_path).record(
@@ -460,7 +465,7 @@ def run_wrapped_command(
             session_id=session_id,
         )
         return cached.exit_code, _maybe_append_thrash_nudge(
-            config, cmd=cmd, output_for_hash=cached.output, out_text=cached.output,
+            config, cmd=cmd, output_for_hash=cached.output, raw_output_hash=cached.raw_output_hash, out_text=cached.output,
             exit_code=cached.exit_code, session_id=session_id, cwd=effective_cwd,
         )
 
@@ -512,6 +517,7 @@ def run_wrapped_command(
             except (OSError, sqlite3.Error, ValueError):
                 pass
 
+    digest = output_digest(raw_output) if config.thrash_guard_enabled else None
     if cache is not None and not result.strategy.startswith("safe_mode"):
         cache.put(
             cmd,
@@ -521,6 +527,7 @@ def run_wrapped_command(
             raw_bytes=result.raw_bytes,
             out_bytes=out_bytes,
             strategy=result.strategy,
+            raw_output_hash=digest,
         )
     SavingsLedger(config.ledger_path).record(
         cmd=cmd,
@@ -534,7 +541,7 @@ def run_wrapped_command(
         session_id=session_id,
     )
     return exit_code, _maybe_append_thrash_nudge(
-        config, cmd=cmd, output_for_hash=raw_output, out_text=out_text,
+        config, cmd=cmd, output_for_hash=raw_output, raw_output_hash=digest, out_text=out_text,
         exit_code=exit_code, session_id=session_id, cwd=effective_cwd,
     )
 

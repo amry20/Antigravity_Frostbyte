@@ -33,7 +33,7 @@ from .runner import (
     _prepare_shell_argv,
 )
 from .symbol_reader import FileSymbolIndex, SymbolEntry, build_index_from_bytes, get_or_build_index
-from .thrash_guard import hash_text, normalize_output_for_hash
+from .thrash_guard import output_digest
 
 # Error location extractors ordered from most specific to general
 _LOC_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -805,7 +805,7 @@ def diagnose_command(
 
     if telemetry is not None:
         try:
-            telemetry["raw_output_hash"] = hash_text(normalize_output_for_hash(combined))
+            telemetry["raw_output_hash"] = output_digest(combined)
         except Exception:
             pass
 

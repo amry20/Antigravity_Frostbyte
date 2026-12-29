@@ -99,9 +99,13 @@ def test_persistence_only_accepts_hashes(observe, tmp_path):
 
 def test_budget_and_fail_open(tmp_path):
     nudge = "[frostbyte thrash-guard: reuse prior output]"
-    result = append_nudge_within_budget("🌋" * 100, nudge, max_bytes=80)
-    assert result.startswith("🌋") and result.endswith(nudge) and len(result.encode()) <= 80
-    assert len(append_nudge_within_budget("🌋" * 100, nudge, max_bytes=7).encode()) <= 7
+    body = "\U0001f30b\u4e2dEND"
+    full = body + "\n" + nudge
+    size = len(full.encode())
+    for limit in (0, 1, 7, size - 1):
+        assert append_nudge_within_budget(body, nudge, max_bytes=limit) == body
+    assert append_nudge_within_budget(body, nudge, max_bytes=size) == full
+    assert append_nudge_within_budget("", nudge, max_bytes=1) == ""
     corrupt = tmp_path / "corrupt.db"
     corrupt.write_bytes(b"not sqlite")
     for unusable in (tmp_path, corrupt):
@@ -144,24 +148,31 @@ def mcp_context(tmp_path, monkeypatch):
     return Config(data_dir=tmp_path / "data")
 
 
-def test_diagnose_keeps_full_evidence_and_records_nudge(mcp_context, tmp_path, monkeypatch):
+@pytest.mark.parametrize("size,budget,visible", [(512, 512, True), (1300, 512, False), (512, 800, True)])
+def test_diagnose_evidence_matches_response(mcp_context, tmp_path, monkeypatch, size, budget, visible):
     evidence = tmp_path / "sample.py"
     evidence.write_text("x = 0\ny = 1\n", encoding="utf-8")
     head, tail = "[fb_diagnose FAIL]\n", "\n### sample.py:1-2\n1: x = 0\n2: y = 1\n"
-    text = head + "x" * (512 - len(head) - len(tail)) + tail
+    text = head + "x" * (size - len(head) - len(tail)) + tail
 
     def diagnose(command, *, telemetry, **kwargs):
-        telemetry.update(exit_code=1, raw_bytes=512, out_bytes=512)
+        telemetry.update(exit_code=1, raw_bytes=size, out_bytes=size)
         return text
 
     monkeypatch.setattr(mcp_server, "diagnose_command", diagnose)
-    results = [_call(mcp_context, "fb_diagnose", command="test", max_bytes=512)[1] for _ in range(3)]
-    assert results[:2] == [text, text]
-    assert results[2].startswith(text + "\n[frostbyte thrash-guard:")
-    assert mcp_server.default_read_tracker.check_edit(evidence, display_path="sample.py", target_start=1, target_end=2, require_raw_read=True) is None
+    results = [_call(mcp_context, "fb_diagnose", command="test", max_bytes=budget)[1] for _ in range(3)]
+    body = mcp_server.cap_utf8_bytes(text, max_bytes=budget)
+    assert results[:2] == [body, body]
+    if budget == 800:
+        assert results[2].startswith(body + "\n[frostbyte thrash-guard:")
+    else:
+        assert results[2] == body
+    assert len(results[2].encode()) <= budget
+    permission = mcp_server.default_read_tracker.check_edit(evidence, display_path="sample.py", target_start=1, target_end=2, require_raw_read=True)
+    assert (permission is None) == visible == (tail in results[2])
     with closing(sqlite3.connect(mcp_context.context_db_path)) as conn:
         rows = conn.execute("SELECT outcome, reason FROM dna_metrics WHERE dna_name='thrash_guard'").fetchall()
-    assert rows == [("applied", "identical_output")]
+    assert rows == [("applied" if budget == 800 else "skipped", "identical_output")]
 
 
 @pytest.mark.parametrize("same", [True, False])
@@ -200,7 +211,8 @@ def test_edit_failures_and_successful_verify_reset(mcp_context, tmp_path, monkey
     outcome["error"] = "edit failed"
     error_results = [_call(mcp_context, "fb_apply_edits", edits=arguments["edits"]) for _ in range(3)]
     assert all(result.get("isError") for result, _ in error_results)
-    assert "identical failing output 3x" in error_results[-1][1]
+    assert ["thrash-guard" in text for _, text in error_results] == [False, True, False]
+    assert "5 consecutive failing" in error_results[1][1]
 
 
 def test_config_toggle(tmp_path, monkeypatch):
@@ -213,3 +225,74 @@ def test_config_toggle(tmp_path, monkeypatch):
     for _ in range(3):
         assert "thrash-guard" not in runner.run_wrapped_command("test", config=cfg, cwd=str(tmp_path), fresh=True)[1]
     assert not cfg.thrash_guard_db_path.exists()
+
+
+def test_shared_cooldown_and_exit_class(observe):
+    kinds = [observe(output=c, exit_code=1).kind for c in "xyyyzzz"]
+    assert kinds == ["", "", "burn_fail", "", "burn_fail", "", "identical_output"]
+    assert all(not observe(command="mixed", output="", exit_code=i % 2).nudge for i in range(7))
+    assert normalize_command("cmd", 'echo "a  b"') != normalize_command("cmd", 'echo "a b"')
+
+
+def test_hex_marker_never_persisted_including_live_wal(observe, tmp_path):
+    marker = "a1" * 32
+    observe()
+    db = tmp_path / "guard.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("BEGIN"); conn.execute("SELECT * FROM cmd_streaks").fetchall()
+        outcomes = [observe(command=marker, output=marker, output_hash=marker) for _ in range(3)]
+        assert outcomes[-1].kind == "identical_output" and marker not in outcomes[-1].nudge
+        files = list(tmp_path.glob("guard.db*"))
+        assert {f.name for f in files} == {"guard.db", "guard.db-wal", "guard.db-shm"}
+        assert all(marker.encode() not in f.read_bytes() for f in files)
+    assert marker.encode() not in db.read_bytes()
+
+
+def test_cache_and_fresh_share_raw_digest(mcp_context, tmp_path, monkeypatch):
+    raw = "\n".join(f"line {i}: repeated error context" for i in range(3000))
+    runs = []
+    def execute(*args, **kwargs):
+        runs.append(1)
+        return 0, raw
+    monkeypatch.setattr(runner, "execute_raw_command", execute)
+    cmd = "git status -sb"
+    texts = [runner.run_wrapped_command(cmd, config=mcp_context, fresh=fresh, cwd=str(tmp_path))[1]
+             for fresh in (False, False, False, False, True, True, True)]
+    assert len(runs) == 4 and len(texts[0]) < len(raw)
+    assert [i+1 for i,t in enumerate(texts) if "thrash-guard" in t] == [3,5,7]
+    entry = CommandCache(mcp_context.cache_dir).get(cmd, str(tmp_path))
+    assert entry.raw_output_hash and "thrash-guard" not in entry.output
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_real_edit_success_and_preview_do_not_poison_state(mcp_context, tmp_path, batch):
+    f = tmp_path / "sample.txt"
+    f.write_text("apple\n")
+    def edit(old, new, **opts):
+        _call(mcp_context, "fb_read_slices", requests=[dict(path=f.name,start_line=1,end_line=1)])
+        args = (dict(batch_replace=dict(path=f.name,needle=old,repl=new,expected_count=1)) if batch else
+                dict(edits=[dict(path=f.name,target=old,replacement=new)]))
+        return _call(mcp_context, "fb_apply_edits", **args, **opts)[1]
+    for _ in range(3):
+        assert "thrash-guard" not in edit("missing", "y", dry_run=True)
+    assert not mcp_context.thrash_guard_db_path.exists()
+    for _ in range(2):
+        assert "thrash-guard" not in edit("missing", "y")
+    for a,b in [("apple","melon"),("melon","lime"),("lime","pear")]:
+        assert "thrash-guard" not in edit(a,b) and f.read_text().strip() == b
+    assert "thrash-guard" not in edit("missing","y")
+    cmd = 'python -c "print(123);raise SystemExit(1)"'
+    assert "rolled back" in edit("pear","x",verify=cmd) and f.read_text().strip() == "pear"
+    # A different validation failure can generate a cascade advisory before this
+    # sequence. Isolate the verify/diagnose contract from that scope cooldown.
+    reset_thrash_scope(mcp_context.thrash_guard_db_path, session_id="thrash-test", cwd=str(tmp_path))
+    assert "rolled back" in edit("pear","x",verify=cmd)
+    _call(mcp_context, "fb_diagnose", command=cmd)
+    assert "identical failing output 3x" in _call(mcp_context, "fb_diagnose", command=cmd)[1]
+
+
+def test_edit_nudge_never_evicts_tail(mcp_context, monkeypatch):
+    error = "E" * 8700 + "TAIL_EVIDENCE"
+    monkeypatch.setattr(mcp_server, "apply_edits", lambda *a, **kw: {"error": error})
+    args = dict(edits=[dict(path="file.txt",target="a",replacement="b")])
+    assert [_call(mcp_context,"fb_apply_edits",**args)[1] for _ in range(3)] == [error] * 3

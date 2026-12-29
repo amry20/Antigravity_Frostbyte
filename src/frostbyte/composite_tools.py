@@ -1347,7 +1347,9 @@ def apply_edits(
                     "output": f"Verify command timed out after {eff_timeout}s",
                 }
             else:
-                combined = ((v_out or "") + ("\n" + v_err if v_err else "")).strip()
+                from .thrash_guard import output_digest
+                raw = (v_out or "") + ("\n" + v_err if v_err else "")
+                combined = raw.strip()
                 try:
                     from .dev_tools import format_diagnose_output
 
@@ -1378,6 +1380,7 @@ def apply_edits(
                         "output": cap_utf8_bytes(combined, max_bytes=3500),
                         "raw_bytes": len(combined.encode("utf-8", errors="replace")),
                     }
+                verify_res["raw_output_hash"] = output_digest(raw)
         except OSError as exc:
             verify_res = {"exit_code": -1, "passed": False, "output": f"Verify command failed to launch: {exc}"}
 
