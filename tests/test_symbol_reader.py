@@ -2,13 +2,38 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
 import tests._path  # noqa: F401
-from frostbyte.symbol_reader import extract_symbol, format_outline, get_or_build_index
+from frostbyte.symbol_reader import build_index_from_bytes, extract_symbol, format_outline, get_or_build_index
+
+
+def test_python_bom_symbols_keep_raw_spans_and_rebuild_old_cache(tmp_path: Path) -> None:
+    source = tmp_path / "fixture.py"
+    index_dir = tmp_path / "index"
+    raw = b"\xef\xbb\xbfdef first():\r\n    return 1\r\n\r\ndef second():\r\n    return 2\r\n"
+    source.write_bytes(raw)
+    disk = get_or_build_index(source, index_dir=index_dir)
+    memory = build_index_from_bytes(source, raw)
+    assert disk.symbols == memory.symbols
+    first, second = disk.symbols
+    assert (first.name, first.start_line, first.end_line) == ("first", 1, 2)
+    assert first.sig == "def first()"
+    assert raw[first.start_byte:first.end_byte] == raw[:raw.index(b"\r\n\r\n") + 2]
+    assert raw[second.start_byte:second.end_byte] == b"def second():\r\n    return 2\r\n"
+
+    cache_file, = index_dir.glob("*.json")
+    stale = json.loads(cache_file.read_text(encoding="utf-8"))
+    stale.update(parser_version=10, symbols=[])
+    cache_file.write_text(json.dumps(stale), encoding="utf-8")
+    rebuilt = get_or_build_index(source, index_dir=index_dir)
+    assert not rebuilt.cache_hit
+    assert rebuilt.symbols == disk.symbols
+    assert get_or_build_index(source, index_dir=index_dir).cache_hit
 
 
 def test_powershell_outline_cache_tracks_content(tmp_path: Path) -> None:

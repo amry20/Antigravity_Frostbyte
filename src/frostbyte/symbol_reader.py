@@ -39,7 +39,7 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
-_INDEX_PARSER_VERSION = 10
+_INDEX_PARSER_VERSION = 11
 
 _MEM_INDEX_CACHE_LOCK = threading.Lock()
 _MEM_INDEX_CACHE_MAX = 128
@@ -191,6 +191,8 @@ def _python_header_sig(lines: list[str], node: ast.AST) -> str:
 
 
 def _extract_python_symbols(text: str, spans: list[tuple[int, int]]) -> list[SymbolEntry]:
+    # Strip the BOM only for parsing; byte spans still refer to the original file.
+    text = text.removeprefix("\ufeff")
     try:
         tree = ast.parse(text)
     except SyntaxError:

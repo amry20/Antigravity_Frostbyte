@@ -45,6 +45,8 @@ Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_r
 - **Serena (v1.6.4)**: tetap 18 tool; Gate #1 wajib untuk edit MCP termasuk batch, syntax guard wajib, rollback verify default MCP, penulisan via staging sibling atomik per file, dan `ReadTracker.record_edited_ranges` menyegarkan `sig` pasca-edit tanpa mempromosikan baris yang belum dibaca.
 
 ## Pitfall & Catatan Operasional
+
+- **Indeks simbol Python**: buang satu UTF-8 BOM hanya dari teks parser, bukan dari byte sumber. Perubahan parser harus menaikkan `_INDEX_PARSER_VERSION` agar hasil lama (termasuk indeks kosong) dibangun ulang.
 - **Path berspasi**: `D:\National Seismic Instrument\AI\Super RTK` â€” selalu quote path di perintah shell.
 - **Git push**: SSH/wincredman butuh interaksi; user (Bokir) yang menjalankan `git push`.
 - **PowerShell 5.1**: hindari `&&`/`||` di shell command; periksa `$LASTEXITCODE`.
