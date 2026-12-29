@@ -20,7 +20,13 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ._edit_text import BOM, bom_error, replacement_at, split_bom, syntax_error
-from .edit_guards import ReadTracker, check_python_local_imports, check_python_members_and_kwargs, default_read_tracker
+from .edit_guards import (
+    ReadTracker,
+    check_python_local_imports,
+    check_python_members_and_kwargs,
+    check_python_scope_and_control_flow,
+    default_read_tracker,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -342,6 +348,7 @@ def replace_in_files(
     check_syntax: bool = True,
     check_imports: bool = True,
     check_members: bool = True,
+    check_scope: bool = True,
     max_bytes: int = 6144,
     max_files: int = 200,
     require_raw_read: bool = False,
@@ -666,6 +673,25 @@ def replace_in_files(
                     "occurrences_replaced": 0,
                     "files": [],
                     "error": "Member/kwarg validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in mem_errors),
+                }
+
+        if check_scope:
+            sc_errors: list[str] = []
+            for fpath, new_text in staged.items():
+                sc_errors.extend(
+                    check_python_scope_and_control_flow(
+                        fpath,
+                        new_text,
+                        file_raws[fpath].decode("utf-8"),
+                        display_name=rel_map[fpath],
+                    )
+                )
+            if sc_errors:
+                return {
+                    "applied": 0,
+                    "occurrences_replaced": 0,
+                    "files": [],
+                    "error": "Scope/control-flow validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in sc_errors),
                 }
 
     # Commit atomically with rollback on write failure

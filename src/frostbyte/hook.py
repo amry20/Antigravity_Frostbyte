@@ -5517,6 +5517,8 @@ def handle_post_tool_use(
             or tool_input.get("url")
             or tool_input.get("path")
             or tool_input.get("file_path")
+            or tool_input.get("TargetFile")
+            or tool_input.get("filePath")
             or ""
         ).strip()
         prompt_hint = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("intent") or "").strip()
@@ -5554,23 +5556,39 @@ def handle_post_tool_use(
             or "source_id=" in raw_text[:240]
             or (safe_match is not None and safe_match.matched)
         ):
-            if sid and short_tool in _WRITE_TOOL_NAMES and cmd_hint:
+            if short_tool in _WRITE_TOOL_NAMES and cmd_hint:
                 from .ponytail_tools import _SRC_EXTS, is_test_source_path
 
-                if Path(cmd_hint).suffix.lower() in _SRC_EXTS and not is_test_source_path(cmd_hint):
+                target_p = Path(cmd_hint)
+                gate6_notes: list[str] = []
+                if target_p.suffix.lower() in {".py", ".pyi"} and target_p.is_file():
+                    try:
+                        from .ast_scope_guard import check_python_file_integrity
+
+                        gate6_errs = check_python_file_integrity(target_p, display_name=target_p.name)
+                        if gate6_errs:
+                            gate6_notes.append(
+                                "[GATE #6 INTEGRITY ERROR] Fix immediately before continuing:\n"
+                                + "\n".join(f"- {e}" for e in gate6_errs[:4])
+                            )
+                    except Exception:
+                        pass
+                if sid and target_p.suffix.lower() in _SRC_EXTS and not is_test_source_path(cmd_hint):
                     _record_session_edit_guard(cfg, sid, file_paths=[cmd_hint])
                     dirty = get_dirty_untested_files(cfg, sid)
                     if dirty:
                         shown = ", ".join(Path(p).name for p in dirty[:3])
                         extra = f" (+{len(dirty) - 3})" if len(dirty) > 3 else ""
-                        return {
-                            "hookSpecificOutput": {
-                                "hookEventName": "PostToolUse",
-                                "additionalContext": (
-                                    f"[test-nudge] Dirty untested source file(s): {shown}{extra} — run tests before finishing."
-                                ),
-                            }
+                        gate6_notes.append(
+                            f"[test-nudge] Dirty untested source file(s): {shown}{extra} — run tests before finishing."
+                        )
+                if gate6_notes:
+                    return {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PostToolUse",
+                            "additionalContext": "\n".join(gate6_notes),
                         }
+                    }
             return {}
         trigger_b = int(os.environ.get("FROSTBYTE_POST_TOOL_REPLACE_BYTES", "4096") or 4096)
         rep = store.replace_output_with_bm25_chunks(

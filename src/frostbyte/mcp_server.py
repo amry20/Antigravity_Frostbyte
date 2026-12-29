@@ -270,7 +270,7 @@ _TOOLS = [
     },
     {
         "name": "fb_apply_edits",
-        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr & kwarg AST guards) and apply up to 50 literal, line-range (start_line/end_line), granular symbol-level (replace/before/after/delete), create_if_missing edits, OR safe multi-file batch_replace (dry_run, occurrence_ids, expected_count) with optional diagnose-grade verify in 1 turn.",
+        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr/kwarg + Gate #6 symtable/AST undefined-name, unreachable-code & duplicate-dict-key guards) and apply up to 50 literal (PREFER exact 'target' or 'symbol' over raw start_line/end_line to avoid clipping neighbor lines), line-range, granular symbol-level (replace/before/after/delete), create_if_missing edits, OR safe multi-file batch_replace with optional diagnose-grade verify in 1 turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1020,6 +1020,7 @@ def handle_mcp_request(
                         max_bytes=int(raw_batch_replace.get("max_bytes", 6144)),
                         check_imports=True,
                         check_members=True,
+                        check_scope=True,
                     )
                     if not res.get("error") and not res.get("dry_run") and has_verify and res.get("applied", 0) > 0:
                         v_tel: dict[str, Any] = {}

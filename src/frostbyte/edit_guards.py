@@ -841,3 +841,7 @@ def snap_end_line_to_function(
 
 
 from .ast_member_guard import check_python_members_and_kwargs  # noqa: E402,F401
+from .ast_scope_guard import (  # noqa: E402,F401
+    check_python_file_integrity,
+    check_python_scope_and_control_flow,
+)

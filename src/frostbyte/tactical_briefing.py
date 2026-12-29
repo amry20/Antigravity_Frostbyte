@@ -51,6 +51,12 @@ _IDENT_STOPWORDS = frozenset({
     "cached_tokens", "output_tokens", "uncached", "shaped", "stripped", "reasoning",
 })
 
+_GENERIC_SYM_TOKENS = frozenset({
+    "model", "mode", "load", "save", "check", "get", "set", "run", "read", "write",
+    "data", "config", "path", "line", "lines", "status", "info", "name", "value",
+    "item", "items", "list", "dict", "text", "body", "make", "build", "parse", "init",
+})
+
 
 @dataclass
 class TacticalBriefing:
@@ -406,13 +412,13 @@ def build_tactical_briefing(
                 resolved_scout_syms.add(qual_low)
             for tok in all_sym_tokens:
                 if tok in sym_toks:
-                    sc += 5
+                    sc += 1 if tok in _GENERIC_SYM_TOKENS else 5
             for kw in all_keywords:
                 if kw in sym_toks:
-                    sc += 3
-            if sc > 0 and f_sc >= 10:
+                    sc += 1 if kw in _GENERIC_SYM_TOKENS else 3
+            if sc >= 4 and f_sc >= 10:
                 sc += 4
-            if sc >= 5:
+            if sc >= 6:
                 best_in_file = max(best_in_file, sc)
                 sym_candidates.append((
                     sc,

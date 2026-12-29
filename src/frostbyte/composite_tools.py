@@ -28,6 +28,7 @@ from .edit_guards import (
     SNAP_FUNCTION_SLACK_BYTES,
     check_python_local_imports,
     check_python_members_and_kwargs,
+    check_python_scope_and_control_flow,
     default_read_tracker,
     locate_target_line_span,
     snap_end_line_to_function,
@@ -1071,6 +1072,7 @@ def apply_edits(
     check_syntax: bool = True,
     check_imports: bool = True,
     check_members: bool = True,
+    check_scope: bool = True,
     require_raw_read: bool = False,
     rollback_on_verify_fail: bool = False,
     context_lines: int = 8,
@@ -1329,6 +1331,28 @@ def apply_edits(
                     + "\n".join(f"- {e}" for e in member_errors),
                 }
 
+        if check_scope:
+            scope_errors: list[str] = []
+            for path, new_text in staged.items():
+                if path not in created_files and new_text.encode("utf-8") == originals[path]:
+                    continue
+                orig_text = "" if path in created_files else originals[path].decode("utf-8", errors="replace")
+                scope_errors.extend(
+                    check_python_scope_and_control_flow(
+                        path,
+                        new_text,
+                        orig_text,
+                        display_name=display_names[path],
+                    )
+                )
+            if scope_errors:
+                return {
+                    "applied": 0,
+                    "files": [],
+                    "error": "Scope/control-flow validation failed (no files modified):\n"
+                    + "\n".join(f"- {e}" for e in scope_errors),
+                }
+
     from .serena_tools import atomic_replace_bytes
 
     def restore_paths(paths: list[Path]) -> list[str]:
@@ -1508,6 +1532,25 @@ def apply_edits(
                     display_names=display_names,
                 )
             )
+            # Nudge when verify ran specific test files but omitted the matching test_<module>.py
+            if verify and verify.strip() and "test_" in verify:
+                base_dir_chk = root.resolve() if root is not None else Path.cwd().resolve()
+                v_low = verify.replace("\\", "/").lower()
+                missing_tests: list[str] = []
+                for p in staged:
+                    if p.suffix.lower() != ".py":
+                        continue
+                    disp_p = display_names.get(p, str(p)).replace("\\", "/")
+                    if "/tests/" in f"/{disp_p.lower()}" or p.name.startswith("test_") or p.name == "__init__.py":
+                        continue
+                    cand_test = base_dir_chk / "tests" / f"test_{p.stem}.py"
+                    if cand_test.is_file() and f"test_{p.stem}.py".lower() not in v_low:
+                        missing_tests.append(f"tests/test_{p.stem}.py")
+                if missing_tests:
+                    shown_mt = ", ".join(list(dict.fromkeys(missing_tests))[:4])
+                    caller_warnings.append(
+                        f"[test-coverage-nudge] Verify omitted matching module test(s): {shown_mt} — run them before finishing."
+                    )
         except Exception:
             caller_warnings = []
 

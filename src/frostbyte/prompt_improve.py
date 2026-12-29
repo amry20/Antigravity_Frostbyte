@@ -130,6 +130,14 @@ _AUDIT_SAFE_MODE_RE = re.compile(
     r"\b(safe[_\s-]?mode|keamanan|security|kredensial|credential|secret|pem|kebocoran\s+rahasia|redaction|bypass\s+safe)\b",
     re.IGNORECASE,
 )
+_EDIT_GATE_INTENT_RE = re.compile(
+    r"\b(gate|gates|guard|guards|fb_apply_edits|edit_guards|ast_scope_guard|ast_member_guard|symtable|linter|validator|menimpa\s+baris|potong(?:an)?\s+baris)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_TELEMETRY_AUDIT_RE = re.compile(
+    r"\b(usage\.jsonl|debug\.jsonl|cache\s+drop|uncached|audit\s+token)\b",
+    re.IGNORECASE,
+)
 
 _NEGATION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(rf"\b{w}\b", re.IGNORECASE)
@@ -1045,6 +1053,8 @@ def _detect_open_audit_domain(goal: str) -> str:
     has_audit_intent = bool(_AUDIT_INTENT_RE.search(pos))
     has_token_quality_complaint = bool(_COMPLAINT_TOKEN_QUALITY_RE.search(pos))
     if not has_audit_intent and not has_token_quality_complaint:
+        return ""
+    if _EDIT_GATE_INTENT_RE.search(pos) and not _EXPLICIT_TELEMETRY_AUDIT_RE.search(pos):
         return ""
     if _AUDIT_SAFE_MODE_RE.search(pos) and not _AUDIT_TOKEN_STRONG_RE.search(pos):
         return "safe_mode_security"
@@ -2700,7 +2710,7 @@ def improve_prompt(
         or (
             fast_path_skip_helper
             and bool(_explicit_syms)
-            and any(t.get("qualname") for t in briefing.targets)
+            and any(t.get("qualname") and int(t.get("score") or 0) >= 24 for t in briefing.targets)
         )
     )
 
