@@ -8,10 +8,10 @@ import os
 import re
 import subprocess
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
 from .batch_tools import unwrap_windows_shell_wrapper
 from .composite_tools import (
     _IgnoreMatcher,
@@ -982,17 +982,88 @@ def _comparable_symbol_map(idx: FileSymbolIndex) -> dict[str, SymbolEntry]:
         out.setdefault(sym.qualname, sym)
     return out
 
+_TRIVIAL_BODY_LINES = frozenset(
+    {
+        "pass",
+        "...",
+        "return",
+        "return none",
+        "return true",
+        "return false",
+        "return 0",
+        "return 1",
+        "return ''",
+        'return ""',
+        "return []",
+        "return {}",
+        "return;",
+        "return null;",
+        "return true;",
+        "return false;",
+        "return 0;",
+        "return 1;",
+    }
+)
+
+
+def _normalized_code_lines(
+    text: str,
+    start_line: int = 1,
+    end_line: int | None = None,
+) -> list[str]:
+    """Return stripped non-empty, non-comment code lines in 1-based [start_line, end_line]."""
+    lines = text.splitlines()
+    lo = max(0, start_line - 1)
+    hi = len(lines) if end_line is None else min(len(lines), end_line)
+    out: list[str] = []
+    for raw_ln in lines[lo:hi]:
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if s.startswith(("#", "//", "/*", "*", "*/")):
+            continue
+        out.append(re.sub(r"\s+", " ", s))
+    return out
+
+
+def _symbol_body_lines(text: str, sym: SymbolEntry) -> list[str]:
+    """Extract normalized body lines of `sym`, excluding decorator and signature header lines."""
+    lines = _normalized_code_lines(text, sym.start_line, sym.end_line)
+    if not lines:
+        return []
+    idx = 0
+    while idx < len(lines) and lines[idx].startswith("@"):
+        idx += 1
+    if idx >= len(lines):
+        return []
+    if len(lines) - idx == 1:
+        single = lines[idx]
+        for sep in (":", "{"):
+            if sep in single:
+                tail = single.split(sep, 1)[1].strip().rstrip("}").strip()
+                return [tail] if tail else []
+        return []
+    hdr_end = idx
+    while hdr_end < len(lines) - 1:
+        cur = lines[hdr_end]
+        if cur.endswith(":") or cur.endswith("{"):
+            break
+        hdr_end += 1
+    return lines[hdr_end + 1 :]
+
 
 def _match_unpaired_renames(
     root: Path,
     deleted_files: list[str],
     candidate_new_files: list[str],
     head_indices: dict[str, FileSymbolIndex],
+    head_raw_bytes: dict[str, bytes] | None = None,
     *,
     index_dir: Path | None = None,
 ) -> tuple[list[tuple[str, str]], set[str], set[str]]:
-    """Pair deleted files with added/untracked same-ext files sharing hash or >=50% symbol overlap."""
-    new_info: dict[str, tuple[str, set[str], str]] = {}
+    """Pair deleted files with added/untracked same-ext files backed by exact hash or content+body similarity."""
+    raw_old_map = head_raw_bytes or {}
+    new_info: dict[str, tuple[str, dict[str, SymbolEntry], str, str]] = {}
     for new_rel in candidate_new_files:
         fpath = root / new_rel
         if not fpath.is_file():
@@ -1007,8 +1078,9 @@ def _match_unpaired_renames(
             idx = get_or_build_index(fpath, index_dir=index_dir)
         except (OSError, ValueError):
             continue
-        syms = set(_comparable_symbol_map(idx).keys())
-        new_info[new_rel] = (hashlib.sha256(raw).hexdigest(), syms, fpath.suffix.lower())
+        sym_map = _comparable_symbol_map(idx)
+        new_text = raw.decode("utf-8", errors="replace")
+        new_info[new_rel] = (hashlib.sha256(raw).hexdigest(), sym_map, fpath.suffix.lower(), new_text)
 
     renames: list[tuple[str, str]] = []
     paired_old: set[str] = set()
@@ -1018,28 +1090,67 @@ def _match_unpaired_renames(
         if old_idx is None:
             continue
         old_ext = Path(old_rel).suffix.lower()
-        old_syms = set(_comparable_symbol_map(old_idx).keys())
+        old_sym_map = _comparable_symbol_map(old_idx)
+        old_syms = set(old_sym_map.keys())
+        old_raw = raw_old_map.get(old_rel)
+        old_text = old_raw.decode("utf-8", errors="replace") if old_raw else ""
+        old_file_cnt = Counter(_normalized_code_lines(old_text)) if old_text else Counter()
+        old_file_total = sum(old_file_cnt.values())
         best: tuple[float, str] | None = None
-        for new_rel, (new_sha, new_syms, new_ext) in new_info.items():
+        for new_rel, (new_sha, new_sym_map, new_ext, new_text) in new_info.items():
             if new_rel == old_rel or new_rel in paired_new or new_ext != old_ext:
                 continue
             if new_sha == old_idx.sha256:
                 best = (2.0, new_rel)
                 break
-            if not old_syms or not new_syms:
+            if not old_text or not new_text or not old_syms or not new_sym_map:
                 continue
-            shared = old_syms & new_syms
+            shared = old_syms & set(new_sym_map.keys())
             if not shared:
                 continue
-            ratio = len(shared) / max(1, len(old_syms))
-            if ratio < 0.5:
+            sym_ratio = len(shared) / max(1, len(old_syms))
+            if sym_ratio < 0.5:
                 continue
             if len(shared) == 1:
                 only_leaf = next(iter(shared)).rsplit(".", 1)[-1].lower()
                 if len(only_leaf) < 4 or only_leaf in _GENERIC_SINGLE_RENAME_SYMS:
                     continue
-            if best is None or ratio > best[0]:
-                best = (ratio, new_rel)
+
+            # Require actual body/content similarity so name-only overlap never hides deleted symbols.
+            old_body_cnt: Counter[str] = Counter()
+            new_body_cnt: Counter[str] = Counter()
+            for q in shared:
+                old_body_cnt.update(_symbol_body_lines(old_text, old_sym_map[q]))
+                new_body_cnt.update(_symbol_body_lines(new_text, new_sym_map[q]))
+            old_body_total = sum(old_body_cnt.values())
+            new_body_total = sum(new_body_cnt.values())
+            if old_body_total <= 0 or new_body_total <= 0:
+                continue
+            body_overlap = old_body_cnt & new_body_cnt
+            matched_body = sum(body_overlap.values())
+            body_ratio = matched_body / max(old_body_total, new_body_total)
+            if body_ratio < 0.6:
+                continue
+            if matched_body == 1:
+                only_line = next(iter(body_overlap.keys())).lower()
+                if only_line in _TRIVIAL_BODY_LINES:
+                    continue
+
+            new_file_cnt = Counter(_normalized_code_lines(new_text))
+            new_file_total = sum(new_file_cnt.values())
+            if old_file_total <= 0 or new_file_total <= 0:
+                continue
+            matched_file = sum((old_file_cnt & new_file_cnt).values())
+            if matched_file < 2:
+                continue
+            if matched_file / min(old_file_total, new_file_total) < 0.6:
+                continue
+            if matched_file / max(old_file_total, new_file_total) < 0.4:
+                continue
+
+            score = 0.5 * sym_ratio + 0.5 * body_ratio
+            if best is None or score > best[0]:
+                best = (score, new_rel)
         if best is not None:
             renames.append((old_rel, best[1]))
             paired_old.add(old_rel)
@@ -1051,10 +1162,27 @@ def _match_unpaired_renames(
 class _PyFileContext:
     import_froms: list[tuple[int, int, str, int, set[str]]]
     imports: list[tuple[int, int, list[tuple[str, str]]]]
-    module_aliases: dict[str, str]
+    from_bindings: dict[str, list[tuple[str, int, str]]]
+    wildcard_imports: list[tuple[str, int]]
+    module_aliases: dict[str, tuple[str, int]]
+    imported_modules: set[str]
+    top_level_defs: set[str]
     var_types: dict[str, set[str]]
     calls_by_line: dict[int, list[tuple[str, str | None, bool]]]
     fn_scopes: list[tuple[int, int, set[str]]]
+
+
+def _dotted_attr_name(node: ast.AST) -> str | None:
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return ".".join(parts)
+    return None
 
 
 def _build_py_file_context(text: str) -> _PyFileContext | None:
@@ -1064,10 +1192,18 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
         return None
     import_froms: list[tuple[int, int, str, int, set[str]]] = []
     imports: list[tuple[int, int, list[tuple[str, str]]]] = []
-    module_aliases: dict[str, str] = {}
+    from_bindings: dict[str, list[tuple[str, int, str]]] = {}
+    wildcard_imports: list[tuple[str, int]] = []
+    module_aliases: dict[str, tuple[str, int]] = {}
+    imported_modules: set[str] = set()
+    top_level_defs: set[str] = set()
     var_types: dict[str, set[str]] = {}
     calls_by_line: dict[int, list[tuple[str, str | None, bool]]] = {}
     fn_scopes: list[tuple[int, int, set[str]]] = []
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            top_level_defs.add(stmt.name)
 
     def _ann_type_names(node: ast.AST | None) -> set[str]:
         if node is None:
@@ -1075,7 +1211,8 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
         if isinstance(node, ast.Name):
             return {node.id}
         if isinstance(node, ast.Attribute):
-            return {node.attr}
+            dotted = _dotted_attr_name(node)
+            return {dotted} if dotted else {node.attr}
         if isinstance(node, ast.Subscript):
             return _ann_type_names(node.value) | _ann_type_names(node.slice)
         if isinstance(node, ast.BinOp):
@@ -1096,16 +1233,22 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
             names = {a.name for a in node.names}
             import_froms.append((s_ln, e_ln, mod, lvl, names))
             for a in node.names:
+                if a.name == "*":
+                    wildcard_imports.append((mod, lvl))
+                    continue
                 alias_name = a.asname or a.name
-                module_aliases[alias_name] = f"{mod}.{a.name}" if mod else a.name
+                from_bindings.setdefault(alias_name, []).append((mod, lvl, a.name))
+                full_target = f"{mod}.{a.name}" if mod else a.name
+                module_aliases[alias_name] = (full_target, lvl)
         elif isinstance(node, ast.Import):
             s_ln = getattr(node, "lineno", 0)
             e_ln = getattr(node, "end_lineno", s_ln) or s_ln
             pairs: list[tuple[str, str]] = []
             for a in node.names:
+                imported_modules.add(a.name)
                 alias_name = a.asname or a.name.split(".")[0]
                 pairs.append((a.name, alias_name))
-                module_aliases[alias_name] = a.name
+                module_aliases[alias_name] = (a.name, 0)
             imports.append((s_ln, e_ln, pairs))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             s_ln = getattr(node, "lineno", 0)
@@ -1125,15 +1268,19 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
                 d_ln = getattr(dec, "lineno", s_ln)
                 if isinstance(dec, ast.Name):
                     calls_by_line.setdefault(d_ln, []).append((dec.id, None, False))
-                elif isinstance(dec, ast.Attribute) and isinstance(dec.value, ast.Name):
-                    calls_by_line.setdefault(d_ln, []).append((dec.attr, dec.value.id, False))
+                elif isinstance(dec, ast.Attribute):
+                    recv_d = _dotted_attr_name(dec.value)
+                    if recv_d:
+                        calls_by_line.setdefault(d_ln, []).append((dec.attr, recv_d, False))
         elif isinstance(node, ast.ClassDef):
             for dec in node.decorator_list:
                 d_ln = getattr(dec, "lineno", getattr(node, "lineno", 0))
                 if isinstance(dec, ast.Name):
                     calls_by_line.setdefault(d_ln, []).append((dec.id, None, False))
-                elif isinstance(dec, ast.Attribute) and isinstance(dec.value, ast.Name):
-                    calls_by_line.setdefault(d_ln, []).append((dec.attr, dec.value.id, False))
+                elif isinstance(dec, ast.Attribute):
+                    recv_d = _dotted_attr_name(dec.value)
+                    if recv_d:
+                        calls_by_line.setdefault(d_ln, []).append((dec.attr, recv_d, False))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             tnames = _ann_type_names(node.annotation)
             if tnames:
@@ -1143,7 +1290,7 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
             if isinstance(node.value.func, ast.Name) and node.value.func.id[:1].isupper():
                 ctor_name = node.value.func.id
             elif isinstance(node.value.func, ast.Attribute) and node.value.func.attr[:1].isupper():
-                ctor_name = node.value.func.attr
+                ctor_name = _dotted_attr_name(node.value.func) or node.value.func.attr
             if ctor_name:
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name):
@@ -1154,11 +1301,17 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
             if isinstance(fn, ast.Name):
                 calls_by_line.setdefault(c_ln, []).append((fn.id, None, False))
             elif isinstance(fn, ast.Attribute):
-                if isinstance(fn.value, ast.Name):
-                    calls_by_line.setdefault(c_ln, []).append((fn.attr, fn.value.id, False))
+                dotted_recv = _dotted_attr_name(fn.value)
+                if dotted_recv:
+                    calls_by_line.setdefault(c_ln, []).append((fn.attr, dotted_recv, False))
                 elif isinstance(fn.value, ast.Call):
                     inner = fn.value.func
-                    ctor = inner.id if isinstance(inner, ast.Name) else (inner.attr if isinstance(inner, ast.Attribute) else None)
+                    if isinstance(inner, ast.Name):
+                        ctor = inner.id
+                    elif isinstance(inner, ast.Attribute):
+                        ctor = _dotted_attr_name(inner) or inner.attr
+                    else:
+                        ctor = None
                     calls_by_line.setdefault(c_ln, []).append((fn.attr, ctor, True))
                 else:
                     calls_by_line.setdefault(c_ln, []).append((fn.attr, "__expr__", False))
@@ -1166,30 +1319,174 @@ def _build_py_file_context(text: str) -> _PyFileContext | None:
     return _PyFileContext(
         import_froms=import_froms,
         imports=imports,
+        from_bindings=from_bindings,
+        wildcard_imports=wildcard_imports,
         module_aliases=module_aliases,
+        imported_modules=imported_modules,
+        top_level_defs=top_level_defs,
         var_types=var_types,
         calls_by_line=calls_by_line,
         fn_scopes=fn_scopes,
     )
 
 
-def _py_module_matches_rel(mod_str: str, level: int, origin_rel: str) -> bool:
+def _py_module_matches_rel(
+    mod_str: str,
+    level: int,
+    origin_rel: str,
+    importer_rel: str = "",
+) -> bool:
     """Check if a Python import module string could refer to `origin_rel`."""
     p = Path(origin_rel)
-    parts = list(p.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    if not parts:
+    origin_parts = list(p.with_suffix("").parts)
+    if origin_parts and origin_parts[-1] == "__init__":
+        origin_parts = origin_parts[:-1]
+    if not origin_parts:
         return False
-    full_mod = ".".join(parts)
-    stem = parts[-1]
+
+    if level > 0:
+        if importer_rel:
+            imp_parts = list(Path(importer_rel).with_suffix("").parts)
+            pkg_parts = imp_parts[:-1]
+            up = level - 1
+            if up > len(pkg_parts):
+                return False
+            base_parts = pkg_parts[: len(pkg_parts) - up]
+            resolved = base_parts + (mod_str.split(".") if mod_str else [])
+            return resolved == origin_parts
+        if not mod_str:
+            return True
+
     if not mod_str:
-        return level > 0
-    if mod_str == full_mod or mod_str.endswith("." + full_mod) or full_mod.endswith("." + mod_str):
+        return False
+    mod_parts = mod_str.split(".")
+    if mod_parts == origin_parts:
         return True
-    if mod_str == stem and stem not in _GENERIC_MODULE_STEMS:
+    if len(origin_parts) > len(mod_parts) and origin_parts[-len(mod_parts) :] == mod_parts:
+        if len(mod_parts) >= 2:
+            return True
+        if origin_parts[0] in {"src", "lib"} and mod_parts[0] not in _GENERIC_MODULE_STEMS:
+            return True
+    return False
+
+
+def _py_receiver_matches_origin(
+    ctx: _PyFileContext,
+    recv: str,
+    rel: str,
+    origin_rel: str,
+) -> bool:
+    """Check if a module receiver (e.g. `leg` or `src.legacy`) resolves to `origin_rel`."""
+    if recv in ctx.imported_modules and _py_module_matches_rel(recv, 0, origin_rel, importer_rel=rel):
+        return True
+    alias_info = ctx.module_aliases.get(recv)
+    if alias_info is not None:
+        aliased_mod, aliased_lvl = alias_info
+        if _py_module_matches_rel(aliased_mod, aliased_lvl, origin_rel, importer_rel=rel):
+            return True
+    if "." in recv:
+        head, rest = recv.split(".", 1)
+        head_info = ctx.module_aliases.get(head)
+        if head_info is not None:
+            head_mod, head_lvl = head_info
+            combined = f"{head_mod}.{rest}" if head_mod else rest
+            if _py_module_matches_rel(combined, head_lvl, origin_rel, importer_rel=rel):
+                return True
+    return False
+
+
+def _py_name_attributed_to_origin(
+    ctx: _PyFileContext,
+    name: str,
+    rel: str,
+    origin_rel: str,
+) -> bool:
+    """Return True only when bare identifier `name` in `rel` can be linked to `origin_rel`."""
+    if rel != origin_rel and name in ctx.top_level_defs:
+        return False
+    bindings = ctx.from_bindings.get(name, [])
+    if bindings:
+        matches = [
+            orig_name == name and _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel)
+            for mod, lvl, orig_name in bindings
+        ]
+        return all(matches)
+    if any(_py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel) for mod, lvl in ctx.wildcard_imports):
+        return True
+    if rel == origin_rel and name not in ctx.top_level_defs:
         return True
     return False
+
+
+def _py_type_ref_matches_origin(
+    ctx: _PyFileContext,
+    type_ref: str,
+    owner: str,
+    rel: str,
+    origin_rel: str,
+) -> bool:
+    """Check if a recorded type/ctor reference (`Cls` or `mod.Cls`) refers to `origin_rel`'s `owner`."""
+    if type_ref == owner:
+        return _py_name_attributed_to_origin(ctx, owner, rel, origin_rel)
+    if "." in type_ref:
+        mod_recv, cls_leaf = type_ref.rsplit(".", 1)
+        if cls_leaf == owner:
+            return _py_receiver_matches_origin(ctx, mod_recv, rel, origin_rel)
+    return False
+
+
+_JS_TS_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
+_JS_TS_IMPORT_SPEC_RE = re.compile(
+    r"""(?:from\s+|require\s*\(\s*)['"]([^'"]+)['"]""",
+)
+
+
+def _js_ts_spec_matches_rel(spec: str, importer_rel: str, origin_rel: str) -> bool:
+    """Check if a JS/TS import specifier (e.g. `./ts_mod`) resolves to `origin_rel`."""
+    origin_p = Path(origin_rel)
+    origin_no_ext = origin_p.with_suffix("")
+    origin_parts = list(origin_no_ext.parts)
+    if origin_parts and origin_parts[-1] == "index":
+        origin_parts = origin_parts[:-1]
+    if not origin_parts:
+        return False
+    spec_clean = spec.split("?", 1)[0].split("#", 1)[0]
+    if spec_clean.startswith("."):
+        base_dir = Path(importer_rel).parent
+        resolved = Path(os.path.normpath(str(base_dir / spec_clean)))
+        res_parts = list(resolved.with_suffix("").parts) if resolved.suffix.lower() in _JS_TS_EXTS else list(resolved.parts)
+        if res_parts and res_parts[-1] == "index":
+            res_parts = res_parts[:-1]
+        return res_parts == origin_parts
+    spec_p = Path(spec_clean)
+    spec_parts = list(spec_p.with_suffix("").parts) if spec_p.suffix.lower() in _JS_TS_EXTS else list(spec_p.parts)
+    if spec_parts and spec_parts[-1] == "index":
+        spec_parts = spec_parts[:-1]
+    if not spec_parts:
+        return False
+    if spec_parts == origin_parts:
+        return True
+    if len(origin_parts) > len(spec_parts) and origin_parts[-len(spec_parts) :] == spec_parts:
+        return len(spec_parts) >= 2 or spec_parts[0] not in _GENERIC_MODULE_STEMS
+    return False
+
+
+def _js_ts_file_imports_symbol(text: str, sym_name: str, importer_rel: str, origin_rel: str) -> bool:
+    """Check whether a JS/TS file imports `sym_name` from a module resolving to `origin_rel`."""
+    matched_origin = False
+    matched_other = False
+    sym_re = re.compile(rf"\b{re.escape(sym_name)}\b")
+    for ln in text.splitlines():
+        if not _NON_PY_IMPORT_LINE_RE.search(ln) or not sym_re.search(ln):
+            continue
+        m_spec = _JS_TS_IMPORT_SPEC_RE.search(ln)
+        if not m_spec:
+            continue
+        if _js_ts_spec_matches_rel(m_spec.group(1), importer_rel, origin_rel):
+            matched_origin = True
+        else:
+            matched_other = True
+    return matched_origin and not matched_other
 
 
 def _classify_deleted_symbol_hit(
@@ -1217,13 +1514,13 @@ def _classify_deleted_symbol_hit(
         if ctx is not None:
             for s_ln, e_ln, mod, lvl, names in ctx.import_froms:
                 if s_ln <= lineno <= e_ln and (leaf in names or (owner and owner in names)):
-                    if _py_module_matches_rel(mod, lvl, origin_rel) or not mod:
+                    if _py_module_matches_rel(mod, lvl, origin_rel, importer_rel=rel):
                         return "import"
                     return "name-ref:unverified"
             for s_ln, e_ln, pairs in ctx.imports:
                 if s_ln <= lineno <= e_ln:
                     for mod, _alias in pairs:
-                        if mod == leaf or mod.endswith("." + leaf):
+                        if _py_module_matches_rel(mod, 0, origin_rel, importer_rel=rel):
                             return "import"
             shadowed = any(s_ln <= lineno <= e_ln and leaf in params for s_ln, e_ln, params in ctx.fn_scopes)
             for cname, recv, is_ctor in ctx.calls_by_line.get(lineno, ()):
@@ -1231,31 +1528,47 @@ def _classify_deleted_symbol_hit(
                     continue
                 if not is_member:
                     if recv is None and not shadowed:
-                        return "caller"
-                    if recv and recv != "__expr__":
-                        aliased_mod = ctx.module_aliases.get(recv, "")
-                        if aliased_mod and _py_module_matches_rel(aliased_mod, 0, origin_rel):
+                        if _py_name_attributed_to_origin(ctx, leaf, rel, origin_rel):
+                            return "caller"
+                    elif recv and recv != "__expr__":
+                        if _py_receiver_matches_origin(ctx, recv, rel, origin_rel):
                             return "caller"
                 else:
-                    if recv == owner or (is_ctor and recv == owner):
+                    if recv and _py_type_ref_matches_origin(ctx, recv, owner, rel, origin_rel):
                         return "caller"
-                    if recv and owner in ctx.var_types.get(recv, ()):
-                        return "caller"
+                    if recv and not is_ctor:
+                        for tref in ctx.var_types.get(recv, ()):
+                            if _py_type_ref_matches_origin(ctx, tref, owner, rel, origin_rel):
+                                return "caller"
             return "name-ref:unverified"
 
     if _NON_PY_IMPORT_LINE_RE.search(snippet):
+        if ext in _JS_TS_EXTS:
+            m_spec = _JS_TS_IMPORT_SPEC_RE.search(snippet)
+            if m_spec:
+                return "import" if _js_ts_spec_matches_rel(m_spec.group(1), rel, origin_rel) else "name-ref:unverified"
         return "import"
+    text = _read_cached_text(root_path / rel, file_cache) or ""
     if not is_member:
         if re.search(rf"(?<![.\w]){re.escape(leaf)}\s*(?:<[^>()\n]+>)?\s*\(|\bnew\s+{re.escape(leaf)}\b", snippet):
-            return "caller"
+            if rel == origin_rel:
+                return "caller"
+            if ext in _JS_TS_EXTS:
+                return "caller" if _js_ts_file_imports_symbol(text, leaf, rel, origin_rel) else "name-ref:unverified"
+            origin_stem = Path(origin_rel).stem
+            if (
+                Path(rel).parent == Path(origin_rel).parent
+                or (origin_stem not in _GENERIC_MODULE_STEMS and re.search(rf"\b{re.escape(origin_stem)}\b", text))
+            ):
+                return "caller"
         return "name-ref:unverified"
-    text = _read_cached_text(root_path / rel, file_cache) or ""
     recs = _extract_typed_receivers_in_text(text, {owner}) if owner else {}
     m_call = re.search(rf"\b([A-Za-z_]\w*)\s*\??\.\s*{re.escape(leaf)}\s*(?:<[^>()\n]+>)?\s*\(", snippet)
     if m_call:
         rname = m_call.group(1)
         if rname == owner or rname in recs:
-            return "caller"
+            if rel == origin_rel or ext not in _JS_TS_EXTS or _js_ts_file_imports_symbol(text, owner, rel, origin_rel):
+                return "caller"
     return "name-ref:unverified"
 
 
@@ -1317,22 +1630,23 @@ def _find_stale_module_imports(
                 continue
             for s_ln, _e_ln, mod, lvl, names in ctx.import_froms:
                 matched = False
-                if mod and _py_module_matches_rel(mod, lvl, old_rel):
+                if mod and _py_module_matches_rel(mod, lvl, old_rel, importer_rel=rel):
                     matched = True
                 elif stem in names:
                     parent_mod = ".".join(parts[:-1])
-                    if (not parent_mod and lvl > 0) or (
-                        parent_mod and mod and _py_module_matches_rel(f"{mod}.{stem}", lvl, old_rel)
-                    ):
+                    if lvl > 0:
+                        target_mod = f"{mod}.{stem}" if mod else stem
+                        if _py_module_matches_rel(target_mod, lvl, old_rel, importer_rel=rel):
+                            matched = True
+                    elif parent_mod and mod and _py_module_matches_rel(f"{mod}.{stem}", 0, old_rel, importer_rel=rel):
                         matched = True
                 if matched and 1 <= s_ln <= len(lines):
                     hits.append((rel, s_ln, lines[s_ln - 1].strip()[:140]))
             for s_ln, _e_ln, pairs in ctx.imports:
                 for mod, _alias in pairs:
-                    if _py_module_matches_rel(mod, 0, old_rel) and 1 <= s_ln <= len(lines):
+                    if _py_module_matches_rel(mod, 0, old_rel, importer_rel=rel) and 1 <= s_ln <= len(lines):
                         hits.append((rel, s_ln, lines[s_ln - 1].strip()[:140]))
                         break
-        else:
             mod_re = re.compile(rf"(?:['\"][^'\"]*\b{re.escape(stem)}(?:\.\w+)?['\"]|\b{re.escape(full_mod)}\b)")
             for idx_ln, ln in enumerate(lines, start=1):
                 if _NON_PY_IMPORT_LINE_RE.search(ln) and mod_re.search(ln):
@@ -1987,6 +2301,7 @@ def analyze_impact(
             (old_p, new_p) for kind, old_p, new_p in ns_changes if kind == "R" and new_p
         ]
         head_indices: dict[str, FileSymbolIndex] = {}
+        head_raw_bytes: dict[str, bytes] = {}
         head_reads = 0
 
         def _load_head_index(rel_p: str) -> FileSymbolIndex | None:
@@ -1999,6 +2314,7 @@ def analyze_impact(
             raw_old = _git_show_head_bytes(root_path, rel_p)
             if raw_old is None:
                 return None
+            head_raw_bytes[rel_p] = raw_old
             try:
                 idx_old = build_index_from_bytes(rel_p, raw_old)
             except ValueError:
@@ -2015,6 +2331,7 @@ def analyze_impact(
             deleted_files_raw,
             unpaired_candidates,
             head_indices,
+            head_raw_bytes,
             index_dir=index_dir,
         )
         renamed_pairs.extend(inferred_renames)

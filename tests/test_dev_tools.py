@@ -2495,6 +2495,144 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn("[import] src/ts_use.ts:1|", out_all)
             self.assertIn("[name-ref:unverified] src/ts_use.ts:2|", out_all)
 
+    def test_analyze_impact_cross_module_caller_not_falsely_labeled_caller(self) -> None:
+        """Calls to a same-named symbol imported from another module (or unimported) stay [name-ref:unverified]."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "legacy.py").write_text(
+                "def keep_legacy():\n    return 1\n\n"
+                "def calc_tax(amount):\n    return amount * 0.1\n\n"
+                "class InvoiceFormatter:\n    def render(self, x):\n        return str(x)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "other.py").write_text(
+                "def calc_tax(amount):\n    return amount * 0.2\n\n"
+                "class InvoiceFormatter:\n    def render(self, x):\n        return f'other:{x}'\n",
+                encoding="utf-8",
+            )
+            # Imports from `other` (NOT `legacy`) -> must NOT be labeled [caller] or [import]
+            (root / "src" / "wrong_caller.py").write_text(
+                "from src.other import calc_tax, InvoiceFormatter\n\n"
+                "def run_other(fmt: InvoiceFormatter):\n"
+                "    a = calc_tax(100)\n"
+                "    return a, fmt.render('ok')\n",
+                encoding="utf-8",
+            )
+            # Bare call with NO import from `legacy` -> must NOT be labeled [caller]
+            (root / "src" / "unimported_caller.py").write_text(
+                "def run_dynamic():\n    return calc_tax(50)\n",
+                encoding="utf-8",
+            )
+            # True callers: direct import + module alias import
+            (root / "src" / "true_caller.py").write_text(
+                "from src.legacy import calc_tax\n\n"
+                "def run_true():\n    return calc_tax(100)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "alias_caller.py").write_text(
+                "import src.legacy as leg\n\n"
+                "def run_alias():\n    return leg.calc_tax(200)\n",
+                encoding="utf-8",
+            )
+            # TypeScript cross-module check
+            (root / "src" / "ts_legacy.ts").write_text(
+                "export function computeRate(x: number) { return x * 2; }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "ts_other_use.ts").write_text(
+                "import { computeRate } from './ts_other';\n"
+                "export function go() { return computeRate(5); }\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            (root / "src" / "legacy.py").write_text("def keep_legacy():\n    return 1\n", encoding="utf-8")
+            (root / "src" / "ts_legacy.ts").write_text("export function keepTs() { return 1; }\n", encoding="utf-8")
+            out = analyze_impact(root=str(root), depth=1)
+
+            # Wrong-module Python calls & imports must stay [name-ref:unverified]
+            self.assertIn("[name-ref:unverified] src/wrong_caller.py:1|", out)
+            self.assertNotIn("[import] src/wrong_caller.py:1|", out)
+            self.assertIn("[name-ref:unverified] src/wrong_caller.py:4|", out)
+            self.assertNotIn("[caller] src/wrong_caller.py:4|", out)
+            self.assertIn("[name-ref:unverified] src/wrong_caller.py:5|", out)
+            self.assertNotIn("[caller] src/wrong_caller.py:5|", out)
+            # Unimported bare call must stay [name-ref:unverified]
+            self.assertIn("[name-ref:unverified] src/unimported_caller.py:2|", out)
+            self.assertNotIn("[caller] src/unimported_caller.py:2|", out)
+            # True callers linked to src.legacy remain [caller] / [import]
+            self.assertIn("[import] src/true_caller.py:1|", out)
+            self.assertIn("[caller] src/true_caller.py:4|", out)
+            self.assertIn("[caller] src/alias_caller.py:4|", out)
+            # Wrong-module TS import & call must stay [name-ref:unverified]
+            self.assertIn("[name-ref:unverified] src/ts_other_use.ts:1|", out)
+            self.assertNotIn("[import] src/ts_other_use.ts:1|", out)
+            self.assertIn("[name-ref:unverified] src/ts_other_use.ts:2|", out)
+            self.assertNotIn("[caller] src/ts_other_use.ts:2|", out)
+
+    def test_analyze_impact_false_rename_does_not_hide_deleted_symbol(self) -> None:
+        """Deleting legacy.py and adding unrelated.py with a same-named function must not pair as rename or hide deletion."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "legacy.py").write_text(
+                "def do_billing(order_id, amount):\n"
+                "    tax = amount * 0.1\n"
+                "    return {'order': order_id, 'total': amount + tax}\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "stub_legacy.py").write_text(
+                "def send_alert(order):\n"
+                "    charge_card(order)\n"
+                "    return True\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "app.py").write_text(
+                "from src.legacy import do_billing\n"
+                "from src.stub_legacy import send_alert\n\n"
+                "def checkout():\n"
+                "    send_alert('A1')\n"
+                "    return do_billing('A1', 100)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            # Delete legacy.py + stub_legacy.py and add unrelated files sharing only function names (and trivial `return True`)
+            (root / "src" / "legacy.py").unlink()
+            (root / "src" / "unrelated.py").write_text(
+                "def do_billing(x):\n"
+                "    return x * 999\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "stub_legacy.py").unlink()
+            (root / "src" / "stub_unrelated.py").write_text(
+                "def send_alert(invoice):\n"
+                "    send_email(invoice)\n"
+                "    return True\n",
+                encoding="utf-8",
+            )
+            out = analyze_impact(root=str(root), depth=1)
+
+            self.assertNotIn("`src/legacy.py` -> `src/unrelated.py` (renamed)", out)
+            self.assertNotIn("`src/stub_legacy.py` -> `src/stub_unrelated.py` (renamed)", out)
+            self.assertIn("`src/legacy.py` (deleted file)", out)
+            self.assertIn("`do_billing` (def, deleted file)", out)
+            self.assertIn("`send_alert` (def, deleted file)", out)
+            self.assertIn("[import] src/app.py:1|", out)
+            self.assertIn("[caller] src/app.py:6|", out)
+            self.assertIn("[import] src/app.py:2|", out)
+            self.assertIn("[caller] src/app.py:5|", out)
+
 
 if __name__ == "__main__":
     unittest.main()
