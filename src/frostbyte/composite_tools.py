@@ -1381,8 +1381,12 @@ def apply_edits(
 
     verify_res: dict[str, Any] | None = None
     rolled_back = False
+    verify_diag_text = ""
+    verify_diag_telemetry: dict[str, Any] = {}
+    verify_base_dir: Path | None = None
     if verify and verify.strip() and not dry_run:
         base_dir = root.resolve() if root is not None else Path.cwd().resolve()
+        verify_base_dir = base_dir
         cwd = str(base_dir)
         eff_timeout = max(1, int(verify_timeout or 30))
         t0 = time.perf_counter()
@@ -1420,8 +1424,9 @@ def apply_edits(
                         session_id=session_id,
                         header_prefix="fb_apply_edits verify",
                         index_dir=index_dir,
+                        telemetry=verify_diag_telemetry,
                     )
-                    tracker.record_search_output(diag_text, base_root=base_dir)
+                    verify_diag_text = diag_text
                     verify_res = {
                         "exit_code": int(v_code) if (passed or int(v_code) != 0) else 1,
                         "passed": passed,
@@ -1469,6 +1474,15 @@ def apply_edits(
                 created=(path in created_files),
                 total_lines=new_line_count,
             )
+
+    if verify_diag_text and verify_base_dir is not None:
+        if verify_diag_telemetry.get("verified_slices"):
+            tracker.record_verified_slices(
+                verify_diag_telemetry["verified_slices"],
+                rendered=verify_diag_text,
+                base_root=verify_base_dir,
+            )
+        tracker.record_search_output(verify_diag_text, base_root=verify_base_dir)
 
     caller_warnings: list[str] = []
     if not rolled_back:

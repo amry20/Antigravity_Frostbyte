@@ -112,13 +112,26 @@ _OPEN_TASK_INLINE_RE = re.compile(
     r")"
 )
 
+_HOOK_NOISE_LINE_RE = re.compile(
+    r"(?i)(?:"
+    r"\[FrostByte\s+(?:Live\s+Git\s+State|Mini-Team|Tactical\s+Briefing)"
+    r"|\[/?FROSTBYTE_(?:CONTINUITY_BUNDLE|PROMPT_IMPROVE|TACTICAL_BRIEFING)"
+    r"|</?(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|frostbyte_verified_ground_truth|frostbyte_resume)\b"
+    r"|The\s+following\s+(?:is\s+a\s+<SYSTEM_MESSAGE>|system\s+message\s+was\s+injected\s+by\s+a\s+PreInvocation\s+hook)"
+    r"|STRICT\s+RULE:\s+(?:Prior-turn\s+git/working-tree|Do\s+NOT\s+assert\s+git/working-tree)"
+    r")"
+)
+_TELEMETRY_ROW_RE = re.compile(r"^\s*\d{2}:\d{2}:\d{2}\s+(?:\S+\s+){1,6}.*\d[\d,._]*ms\b")
+_BARE_MS_RE = re.compile(r"^\d[\d,._]*(?:\.\d+)?\s*ms$", re.IGNORECASE)
+
 
 def _normalize_ws(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").strip())
 
 
 def _norm_key(text: str) -> str:
-    return _normalize_ws(text).lower().strip(" .,:;-•*")
+    cleaned = re.sub(r"[`*]+", "", _normalize_ws(text))
+    return cleaned.lower().strip(" .,:;-•")
 
 
 def _is_commit_hash(token: str) -> bool:
@@ -257,9 +270,14 @@ def extract_structured_memory(
                 continue
             in_eval_table = False
 
-        # Skip previously injected memory blocks to avoid self-recursion
+        # Skip previously injected memory / hook / wrapper blocks to avoid self-recursion & noise
         if EPOCH_MEMORY_MARKER in ln or EPOCH_MEMORY_END_MARKER in ln:
             cur_section = None
+            continue
+        if _HOOK_NOISE_LINE_RE.search(ln):
+            cur_section = None
+            continue
+        if _TELEMETRY_ROW_RE.match(ln):
             continue
 
         hm = _SECTION_HEADING_RE.match(ln)
@@ -285,23 +303,25 @@ def extract_structured_memory(
 
         if cur_section in {"ideas", "decisions", "risks", "unverified", "open_tasks", "constraints"}:
             item = _BULLET_PREFIX_RE.sub("", ln).strip()
-            if item and not _TABLE_SEP_RE.match(item):
+            if item and not _TABLE_SEP_RE.match(item) and not item.startswith("|"):
                 _add_to_section(mem, cur_section, item, source=source, ts=ts)
         else:
             stripped_ln = _BULLET_PREFIX_RE.sub("", ln).strip()
-            if _CONSTRAINT_INLINE_RE.search(stripped_ln):
-                _append_unique(mem["constraints"], stripped_ln, cap=DEFAULT_MAX_CONSTRAINTS)
-            if _DECISION_INLINE_RE.search(stripped_ln):
-                _append_unique(mem["decisions"], stripped_ln, cap=DEFAULT_MAX_DECISIONS)
-            if _OPEN_TASK_INLINE_RE.search(stripped_ln):
-                _append_unique(mem["open_tasks"], stripped_ln, cap=DEFAULT_MAX_OPEN_TASKS)
-            if _IDEA_INLINE_RE.search(stripped_ln):
-                _add_idea(mem, stripped_ln, source=f"{source}_inline", ts=ts)
+            is_table_row = stripped_ln.startswith("|") or _TABLE_SEP_RE.match(stripped_ln)
+            is_question = stripped_ln.endswith("?")
+            if not is_table_row:
+                if not is_question and _CONSTRAINT_INLINE_RE.search(stripped_ln):
+                    _append_unique(mem["constraints"], stripped_ln, cap=DEFAULT_MAX_CONSTRAINTS)
+                if not is_question and _DECISION_INLINE_RE.search(stripped_ln):
+                    _append_unique(mem["decisions"], stripped_ln, cap=DEFAULT_MAX_DECISIONS)
+                if not is_question and _OPEN_TASK_INLINE_RE.search(stripped_ln):
+                    _append_unique(mem["open_tasks"], stripped_ln, cap=DEFAULT_MAX_OPEN_TASKS)
+                if _IDEA_INLINE_RE.search(stripped_ln):
+                    _add_idea(mem, stripped_ln, source=f"{source}_inline", ts=ts)
 
         _extract_inline_facts(mem, ln)
 
     return mem
-
 
 def _add_idea(mem: dict[str, Any], text: str, *, source: str, ts: float, status: str = "open") -> None:
     clean = _normalize_ws(text)
@@ -343,6 +363,8 @@ def _add_to_section(mem: dict[str, Any], section: str, text: str, *, source: str
 
 
 def _extract_inline_facts(mem: dict[str, Any], line: str) -> None:
+    if _HOOK_NOISE_LINE_RE.search(line) or _TELEMETRY_ROW_RE.match(line):
+        return
     for m in _HASH_RE.finditer(line):
         tok = m.group(1).lower()
         if _is_commit_hash(tok):
@@ -352,9 +374,15 @@ def _extract_inline_facts(mem: dict[str, Any], line: str) -> None:
         tok = m.group(1).replace("\\", "/")
         if len(tok) >= 4:
             _append_unique(mem["files"], tok, max_len=160, cap=DEFAULT_MAX_FILES)
+    is_tabbed_dump = "\t" in line
+    ms_count = sum(1 for n in mem["numbers"] if _BARE_MS_RE.match(str(n)))
     for m in _UNIT_NUMBER_RE.finditer(line):
-        _append_unique(mem["numbers"], m.group(0), max_len=48, cap=DEFAULT_MAX_NUMBERS)
-
+        tok = m.group(0)
+        if _BARE_MS_RE.match(tok):
+            if is_tabbed_dump or ms_count >= 3:
+                continue
+            ms_count += 1
+        _append_unique(mem["numbers"], tok, max_len=48, cap=DEFAULT_MAX_NUMBERS)
 
 def extract_memory_from_contents(
     contents: list[Any],

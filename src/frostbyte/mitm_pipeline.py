@@ -1768,10 +1768,14 @@ class MitmPipeline:
             return reapplied_any
         if not clean_prompt:
             return reapplied_any
+        auto_fast_path_only = False
         if mode == "auto" and not has_prefix:
             should_trigger, _auto_cls = should_trigger_auto_improve(clean_prompt)
             if not should_trigger:
-                return reapplied_any
+                if _auto_cls.action == "skip_already_clear" and _auto_cls.reason == "already_clear_prompt":
+                    auto_fast_path_only = True
+                else:
+                    return reapplied_any
 
         step_hash = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
         cache_key = f"{scope}::{step_hash}"
@@ -1784,7 +1788,7 @@ class MitmPipeline:
             self._prompt_improve_backoff_until = pi_backoff_map
         _pi_now = time.monotonic()
         pi_model = os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip() or "gemini-3.5-flash-lite"
-        if _pi_now < float(pi_backoff_map.get(scope, 0.0)):
+        if not auto_fast_path_only and _pi_now < float(pi_backoff_map.get(scope, 0.0)):
             self._debug_req(
                 method,
                 host,
@@ -1829,11 +1833,13 @@ class MitmPipeline:
                 clean_prompt,
                 cwd=effective_cwd,
                 sid=fb_sid,
-                slot_filler=_invoke_pi if pretty_url else None,
-                use_helper=bool(pretty_url),
+                slot_filler=_invoke_pi if (pretty_url and not auto_fast_path_only) else None,
+                use_helper=bool(pretty_url and not auto_fast_path_only),
                 compact=(mode == "auto" and not has_prefix),
                 allow_cwd_fallback=allow_cwd_fallback,
                 allow_helper_veto=(not has_prefix),
+                fast_path_skip_helper=(mode == "auto" and not has_prefix),
+                fast_path_only=auto_fast_path_only,
             )
         except Exception as _exc:
             err_info.append(type(_exc).__name__)

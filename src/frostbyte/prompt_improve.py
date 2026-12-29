@@ -23,8 +23,7 @@ import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
-
+from typing import Any, Callable, Mapping, Sequence
 from .context_store import ContextStore
 from .epoch_memory import verify_summary_grounding
 from .safe_mode import detect_safe_mode
@@ -517,10 +516,10 @@ class PromptImproveResult:
     missing_paths: list[str]
     metrics: dict[str, Any]
     stale_warnings: list[str] = field(default_factory=list)
+    briefing: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
 
 def classify_prompt(prompt: str) -> PromptClassification:
     """Classify whether a user prompt should be improved, skipped, or flagged."""
@@ -654,6 +653,28 @@ def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification
         return False, PromptClassification("skip_already_clear", "simple_clear_doc_creation")
     return True, cls
 
+
+def should_trigger_tactical_briefing(
+    prompt: str,
+    known_files: Sequence[str] = (),
+) -> tuple[bool, str]:
+    """Decide whether a prompt should receive a Tactical Pointer Briefing (fast_path vs scout_path)."""
+    from .tactical_briefing import has_strong_local_anchors
+
+    ok_auto, cls = should_trigger_auto_improve(prompt)
+    clean = str(prompt or "").strip()
+    if ok_auto:
+        if known_files and has_strong_local_anchors(clean, known_files):
+            return True, "fast_path"
+        return True, "scout_path"
+    if (
+        cls.action == "skip_already_clear"
+        and cls.reason == "already_clear_prompt"
+        and known_files
+        and has_strong_local_anchors(clean, known_files)
+    ):
+        return True, "fast_path"
+    return False, cls.reason
 
 def _extract_negations(text: str) -> list[str]:
     found: list[str] = []
@@ -1936,10 +1957,12 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         "atau hanya pertanyaan konfirmasi, minta pendapat/tanggapan, reaksi atas kutipan, atau obrolan singkat. "
         "Jawab HANYA JSON valid dengan kunci: "
         '{"should_improve": bool, "skip_reason": str, "tujuan": str, "konteks": [str], "batasan": [str], '
-        '"tugas": [str], "bukti_lulus": [str], "keraguan_typo": [str]}.\n'
+        '"tugas": [str], "bukti_lulus": [str], "keraguan_typo": [str], '
+        '"lookup_terms": [str], "target_files": [str], "target_symbols": [str], "needs_tests": bool}.\n'
         "Aturan ketat:\n"
         "- Jika PROMPT hanya pertanyaan konfirmasi (mis. memastikan sisa PR/status), diskusi/minta pendapat, obrolan tanpa permintaan eksekusi nyata, atau perintah singkat satu tujuan yang sudah sangat jelas tanpa ambiguitas/batasan rumit (mis. membuat file dokumentasi standar seperti MEMORY.md), WAJIB set `should_improve: false`, isi `skip_reason` ringkas (mis. `confirmation_question` / `opinion_or_discussion` / `already_clear_short_prompt`), dan kosongkan slot lain.\n"
         "- Jika PROMPT memang meminta eksekusi, perbaikan, audit, investigasi, atau perubahan nyata, set `should_improve: true`, `skip_reason: \"\"`, dan isi slot secara luwes, konkret, serta siap dieksekusi engineer.\n"
+        "- SCOUT LOOKUP (sangat penting agar AI utama tidak buta di Turn 1): isi `lookup_terms` (2-5 istilah teknis Inggris yang relevan dengan gejala/permintaan), `target_files` (maks 4 path dari RELEVANT_FILES/REPO_MAP), `target_symbols` (maks 4 nama fungsi/kelas yang paling mungkin perlu dibuka AI utama), dan `needs_tests` (`true` bila tugas mengubah kode/bugfix). Semua tebakan akan diverifikasi lokal terhadap AST di disk.\n"
         "- Jangan mengarang hash commit, path file, atau angka yang tidak ada di PROMPT atau EVIDENCE.\n"
         "- Pertahankan semua kata larangan/negasi (jangan, tidak, tanpa, dilarang, dll.) dan angka asli.\n"
         f"{konteks_rule}"
@@ -2378,8 +2401,24 @@ def validate_and_merge_slots(
     if llm_tugas:
         merged["tugas"] = llm_tugas
 
-    return merged, stats
+    # Extract optional Scout lookup hints (verified later against disk AST by tactical_briefing)
+    scout_hints: dict[str, Any] = {}
+    for skey, cap_n in (("lookup_terms", 6), ("target_files", 6), ("target_symbols", 6)):
+        raw_list = parsed.get(skey)
+        if isinstance(raw_list, list):
+            cleaned_list = [
+                " ".join(str(x).split()).strip()[:100]
+                for x in raw_list
+                if isinstance(x, str) and str(x).strip()
+            ][:cap_n]
+            if cleaned_list:
+                scout_hints[skey] = cleaned_list
+    if isinstance(parsed.get("needs_tests"), bool):
+        scout_hints["needs_tests"] = parsed["needs_tests"]
+    if scout_hints:
+        merged["_scout_hints"] = scout_hints
 
+    return merged, stats
 
 def render_improved_prompt(
     original: str,
@@ -2396,6 +2435,10 @@ def render_improved_prompt(
     non-empty) without re-echoing the verbatim prompt or generic step templates.
     """
     if compact:
+        briefing_text = str(slots.get("_tactical_briefing") or "").strip()
+        if slots.get("_fast_path_only") and briefing_text:
+            return briefing_text
+
         lines: list[str] = []
         is_explore_only = _is_exploration_only_prompt(original)
         tujuan = " ".join(str(slots.get("tujuan") or original).split()).strip()
@@ -2407,15 +2450,14 @@ def render_improved_prompt(
             if str(x).strip()
             and not str(x).strip().startswith(("Git: ", "Commit terakhir: ", "MEMORY.md: tidak ditemukan"))
         ]
-        if konteks:
+        if konteks and not briefing_text:
             lines.append(f"KONTEKS ({evidence.mode}): {_trim_at_boundary(konteks[0], 210)}")
 
         tugas = [str(x).strip() for x in (slots.get("tugas") or []) if str(x).strip()]
         if is_explore_only and tugas:
             joined_explore = "; ".join(_trim_at_boundary(t, 110) for t in tugas[:2])
             lines.append(f"PANDUAN (checklist opsional, non-eksklusif): {joined_explore}")
-        else:
-            # Only surface a 1-line starting anchor if it names a concrete file/artifact and isn't generic filler
+        elif not briefing_text:
             specific_tugas = [
                 t for t in tugas
                 if not _GENERIC_INSPECT_TASK_RE.search(t)
@@ -2445,8 +2487,14 @@ def render_improved_prompt(
         if typos:
             lines.append(f"KERAGUAN: {' | '.join(typos[:2])}")
 
-        return "\n".join(lines)
+        if briefing_text and len(lines) < 4:
+            base_len = sum(len(l) + 1 for l in lines)
+            remain = max(0, 1340 - base_len)
+            if remain >= 120:
+                brief_line = " ".join(briefing_text.splitlines()).strip()
+                lines.append(_trim_at_boundary(brief_line, remain))
 
+        return "\n".join(lines)
     lines: list[str] = [
         "PROMPT ASLI (verbatim — menang bila terjadi konflik):",
         f"> {original.strip()}",
@@ -2514,8 +2562,16 @@ def improve_prompt(
     compact: bool = False,
     allow_cwd_fallback: bool = True,
     allow_helper_veto: bool = True,
+    fast_path_skip_helper: bool = False,
+    fast_path_only: bool = False,
 ) -> PromptImproveResult:
-    """Improve a short user prompt with fail-open safety and strict grounding."""
+    """Improve a short user prompt with fail-open safety, Tactical Pointer Briefing, and strict grounding."""
+    from .tactical_briefing import (
+        TacticalBriefing,
+        build_tactical_briefing,
+        extract_explicit_code_anchors,
+    )
+
     raw = str(original or "").strip()
     cls = classify_prompt(raw)
     evidence = collect_prompt_evidence(
@@ -2534,6 +2590,10 @@ def improve_prompt(
         "accepted": 0,
         "rejected": 0,
         "parse_ok": False,
+        "briefing_source": "none",
+        "briefing_targets": 0,
+        "briefing_tests": 0,
+        "briefing_ms": 0,
     }
 
     if cls.action in {"skip_short_continuation", "skip_pure_question"}:
@@ -2577,7 +2637,31 @@ def improve_prompt(
     status = "improved"
     rejected_items: list[dict[str, Any]] = []
 
-    if use_helper and slot_filler is not None:
+    use_one_line_briefing = compact and not fast_path_only
+    briefing = TacticalBriefing()
+    _explicit_syms: list[str] = []
+    if evidence.mode != "no_repo" and evidence.cwd and evidence.known_files:
+        _, _explicit_syms = extract_explicit_code_anchors(raw, evidence.known_files)
+        briefing = build_tactical_briefing(
+            raw,
+            cwd=evidence.cwd,
+            known_files=evidence.known_files,
+            memory_facts=evidence.memory_facts,
+            memory_constraints=evidence.memory_constraints,
+            max_chars=520 if use_one_line_briefing else 900,
+            one_line=use_one_line_briefing,
+        )
+
+    should_skip_helper_via_fast_path = (
+        fast_path_only
+        or (
+            fast_path_skip_helper
+            and bool(_explicit_syms)
+            and any(t.get("qualname") for t in briefing.targets)
+        )
+    )
+
+    if use_helper and slot_filler is not None and not should_skip_helper_via_fast_path:
         helper_prompt = build_prompt_improve_slot_prompt(raw, evidence)
         metrics["helper_called"] = True
         t0 = time.monotonic()
@@ -2623,7 +2707,6 @@ def improve_prompt(
             metrics["latency_ms"] = int((time.monotonic() - t0) * 1000)
             metrics["helper_error"] = type(exc).__name__
             status = "fallback"
-            # Fail-open: return verbatim original when helper fails outright
             return PromptImproveResult(
                 original=raw,
                 improved=raw,
@@ -2640,6 +2723,54 @@ def improve_prompt(
                 missing_paths=[],
                 metrics=metrics,
             )
+
+        scout_hints = slots.get("_scout_hints")
+        if (
+            isinstance(scout_hints, dict)
+            and scout_hints
+            and evidence.mode != "no_repo"
+            and evidence.cwd
+            and evidence.known_files
+        ):
+            scout_briefing = build_tactical_briefing(
+                raw,
+                cwd=evidence.cwd,
+                known_files=evidence.known_files,
+                memory_facts=evidence.memory_facts,
+                memory_constraints=evidence.memory_constraints,
+                scout_hints=scout_hints,
+                max_chars=520 if use_one_line_briefing else 900,
+                one_line=use_one_line_briefing,
+            )
+            if scout_briefing.rendered:
+                briefing = scout_briefing
+
+    if briefing.rendered:
+        slots["_tactical_briefing"] = briefing.rendered
+    if fast_path_only:
+        if not briefing.rendered:
+            return PromptImproveResult(
+                original=raw,
+                improved=raw,
+                status="skipped",
+                action="skip_no_briefing_targets",
+                reason="no_verified_targets",
+                evidence_mode=evidence.mode,
+                helper_used=False,
+                slots={},
+                typo_warnings=[],
+                rejected_items=[],
+                missing_negations=[],
+                missing_numbers=[],
+                missing_paths=[],
+                metrics=metrics,
+            )
+        slots["_fast_path_only"] = True
+
+    metrics["briefing_source"] = briefing.source
+    metrics["briefing_targets"] = len(briefing.targets)
+    metrics["briefing_tests"] = len(briefing.tests)
+    metrics["briefing_ms"] = briefing.latency_ms
 
     improved = render_improved_prompt(raw, slots, evidence, compact=compact)
     preservation_target = f"{raw}\n{improved}" if compact else improved
@@ -2661,6 +2792,7 @@ def improve_prompt(
         missing_paths=m_path,
         metrics=metrics,
         stale_warnings=list(slots.get("stale_warnings") or []),
+        briefing=briefing.to_dict(),
     )
 
 

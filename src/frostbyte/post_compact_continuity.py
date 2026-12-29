@@ -59,10 +59,11 @@ _STRIP_WRAPPER_RES = (
     re.compile(r"\[FROSTBYTE_EPOCH_MEMORY[^\]]*\].*?\[/FROSTBYTE_EPOCH_MEMORY\]", re.DOTALL),
     re.compile(r"\[FROSTBYTE_CONTINUITY_BUNDLE[^\]]*\].*?\[/FROSTBYTE_CONTINUITY_BUNDLE\]", re.DOTALL),
     re.compile(r"\[FROSTBYTE_PROMPT_IMPROVE\].*?\[/FROSTBYTE_PROMPT_IMPROVE\]", re.DOTALL),
+    re.compile(r"\[FROSTBYTE_TACTICAL_BRIEFING[^\]]*\].*?\[/FROSTBYTE_TACTICAL_BRIEFING\]", re.DOTALL),
+    re.compile(r"\[FrostByte\s+(?:Live\s+Git\s+State|Mini-Team)[^\]]*\][^\n]*", re.IGNORECASE),
     re.compile(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", re.DOTALL | re.IGNORECASE),
     re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL | re.IGNORECASE),
 )
-
 _SECRET_LINE_RE = re.compile(
     r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
     r"\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|password|passwd|client[_-]?secret)\b\s*[:=]\s*['\"]?[^\s'\"]{8,}|"

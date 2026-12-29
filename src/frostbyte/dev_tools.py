@@ -227,6 +227,59 @@ def _extract_error_locations_detailed(
     return [found[key] for key in ordered[:max_locations]], matched_line_indices, len(found), label
 
 
+_PYTEST_FAILED_NODEID_RE = re.compile(
+    r"^\s*(?:FAILED|ERROR)\s+([^\s:]+\.py)::([A-Za-z0-9_.:/\[\]-]+)(?:\s+-\s+(.*))?$"
+)
+
+
+def _is_test_file_path(path: Path) -> bool:
+    name_low = path.name.lower()
+    stem_low = path.stem.lower()
+    if name_low.startswith("test_") or stem_low.endswith(("_test", ".test", ".spec")):
+        return True
+    return any(part.lower() in {"tests", "test", "__tests__"} for part in path.parts)
+
+
+def _extract_pytest_failed_test_loc(
+    raw_text: str,
+    *,
+    base_dir: Path,
+    skip_paths: set[str],
+) -> tuple[Path, int, str] | None:
+    """Resolve at most one pytest ``FAILED path::test_name`` nodeid to its file/start line."""
+    for ln in raw_text.splitlines():
+        m = _PYTEST_FAILED_NODEID_RE.match(ln)
+        if not m:
+            continue
+        raw_p, nodeid, detail = m.group(1), m.group(2), (m.group(3) or "").strip()
+        resolved = _resolve_error_path(raw_p, base_dir)
+        if resolved is None or os.path.normcase(str(resolved)) in skip_paths:
+            continue
+        clean_node = nodeid.split("[", 1)[0]
+        parts = [p for p in clean_node.split("::") if p]
+        if not parts:
+            continue
+        func_name = parts[-1]
+        qual_suffix = ".".join(parts)
+        try:
+            raw_bytes = resolved.read_bytes()
+            syms = build_index_from_bytes(str(resolved), raw_bytes).symbols
+        except (OSError, ValueError, RecursionError):
+            continue
+        chosen = None
+        for sym in syms:
+            if sym.qualname == qual_suffix or sym.qualname.endswith(f".{qual_suffix}"):
+                chosen = sym
+                break
+        if chosen is None:
+            for sym in syms:
+                if sym.name == func_name:
+                    chosen = sym
+                    break
+        if chosen is not None and chosen.start_line > 0:
+            note = f"FAILED {nodeid}" + (f" - {detail}" if detail else "")
+            return (resolved, int(chosen.start_line), note[:140])
+    return None
 def _extract_error_locations_with_indices(
     raw_text: str,
     *,
@@ -465,9 +518,16 @@ def _render_merged_error_slices(
         by_file[fpath].append((lineno, detail))
 
     blocks: list[str] = []
+    blocks: list[str] = []
     used = used_bytes
     capped = False
     primary = (locs[0][0], locs[0][1]) if locs else None
+    primary_test = (
+        next(((p, ln) for p, ln, _ in locs if _is_test_file_path(p)), None)
+        if primary and not _is_test_file_path(primary[0])
+        else None
+    )
+    expanded_bytes_total = 0
 
     for fpath in file_order:
         entries = sorted(by_file[fpath], key=lambda item: item[0])
@@ -546,27 +606,35 @@ def _render_merged_error_slices(
                     if det:
                         rendered.append(f"    ^ L{ln}: {det}")
             block = "\n".join(rendered)
-            if expand_primary_symbol and primary and primary[0] == fpath and primary[1] in hit_lines:
+            is_primary_hit = bool(expand_primary_symbol and primary and primary[0] == fpath and primary[1] in hit_lines)
+            is_test_hit = bool(expand_primary_symbol and primary_test and primary_test[0] == fpath and primary_test[1] in hit_lines)
+            if is_primary_hit or is_test_hit:
+                target_ln = primary[1] if is_primary_hit else primary_test[1]  # type: ignore[index]
+                sym_line_cap = max_primary_symbol_lines if is_primary_hit else 45
+                sym_byte_cap = min(3600, max(1600, max_bytes // 2)) if is_primary_hit else 1600
                 try:
-                    symbol = _enclosing_callable_symbol(build_index_from_bytes(str(fpath), raw).symbols, primary[1])
+                    symbol = _enclosing_callable_symbol(build_index_from_bytes(str(fpath), raw).symbols, target_ln)
                 except (ValueError, RecursionError):
                     symbol = None
-                if symbol and 0 < symbol.end_line - symbol.start_line + 1 <= max_primary_symbol_lines:
+                if symbol and 0 < symbol.end_line - symbol.start_line + 1 <= sym_line_cap:
                     lo, hi = min(start, symbol.start_line), max(end, symbol.end_line)
                     if 1 <= lo <= hi <= total:
                         err_lbl = (
-                            f"error at L{primary[1]}"
+                            f"error at L{target_ln}"
                             if len(hit_lines) <= 1
                             else f"errors at {', '.join(f'L{n}' for n in sorted(hit_lines))}"
                         )
+                        kind_lbl = "full symbol body" if is_primary_hit else "failing test body"
                         expanded = "\n".join([
-                            f"### {rel}:{lo}-{hi} ({err_lbl} in {symbol.qualname}, full symbol body of {total})",
+                            f"### {rel}:{lo}-{hi} ({err_lbl} in {symbol.qualname}, {kind_lbl} of {total})",
                             *(f"{'>>>' if i in hit_lines else '   '} {i}: {file_lines[i - 1]}" for i in range(lo, hi + 1)),
                             *(row for row in rendered[1:] if row.startswith("    ^")),
                         ])
                         size = len(expanded.encode("utf-8"))
-                        if used + size + 64 <= max_bytes and size <= min(3600, max(1600, max_bytes // 2)):
+                        combo_ok = is_primary_hit or (expanded_bytes_total + size <= 3200)
+                        if used + size + 64 <= max_bytes and size <= sym_byte_cap and combo_ok:
                             block, start, end, full_body = expanded, lo, hi, True
+                            expanded_bytes_total += size
             b_len = len(block.encode("utf-8", errors="replace"))
             if used + b_len + 64 > max_bytes:
                 blocks.append("[... additional error slices omitted at byte cap]")
@@ -576,15 +644,16 @@ def _render_merged_error_slices(
             used += b_len + 1
             if stats is not None:
                 stats["rendered_locs"] = stats.get("rendered_locs", 0) + len(grp_items)
-                if full_body:
+                if full_body and is_primary_hit:
                     stats["primary_full_body"] = True
+                if full_body and is_test_hit:
+                    stats["test_full_body"] = True
                 if b"\x00" not in raw and "\ufffd" not in block:
                     stats.setdefault("verified_slices", []).append((fpath, start, end, sig, block))
         if capped:
             break
 
     return blocks, used, capped
-
 
 _DIAG_PWSH_WRAP_RE = re.compile(
     r"^\s*(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+"
@@ -782,6 +851,15 @@ def format_diagnose_output(
         base_dir=base_dir,
         max_locations=6,
     )
+    if not any(_is_test_file_path(p) for p, _, _ in locs):
+        extra_test_loc = _extract_pytest_failed_test_loc(
+            cleaned,
+            base_dir=base_dir,
+            skip_paths={os.path.normcase(str(p)) for p, _, _ in locs},
+        )
+        if extra_test_loc is not None:
+            locs.append(extra_test_loc)
+            total_locs += 1
     proj_contexts = _extract_project_error_contexts(
         cleaned,
         base_dir=base_dir,
