@@ -1913,6 +1913,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     },
                 )
                 return
+            if path == "/api/epoch-memory":
                 from urllib.parse import parse_qs
                 from .context_store import ContextStore
 
@@ -2391,6 +2392,8 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             "action": res.action,
                             "evidence_mode": res.evidence_mode,
                             "model": req_model if res.helper_used else "fast-path-ast",
+                            "helper_used": bool(res.helper_used),
+                            "prompt_tokens": int(m.get("prompt_tokens") or 0),
                             "output_tokens": int(m.get("output_tokens") or 0),
                             "latency_ms": int(m.get("latency_ms") or 0),
                             "accepted": int(m.get("accepted") or 0),
@@ -2583,6 +2586,8 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         {"ok": False, "error": "prompt_improve_model must be a non-empty string (<= 120 chars)"},
                     )
                     return
+            if "model_condense_mode" in body:
+                mcm = body["model_condense_mode"]
                 if not isinstance(mcm, str) or mcm.strip().lower() not in {"deterministic", "llm_fallback"}:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,

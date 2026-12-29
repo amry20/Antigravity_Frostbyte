@@ -1823,6 +1823,7 @@ class MitmPipeline:
                     mitm_dir=self._mitm_dir,
                 )
             except urllib.error.HTTPError as _he:
+                _code = int(getattr(_he, "code", 0) or 0)
                 err_codes.append(_code)
                 err_info.append(f"HTTP:{_code}")
                 raise

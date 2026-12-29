@@ -506,6 +506,43 @@ class TestDashboard(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx8:
                     urllib.request.urlopen(bad_fs, timeout=3)
                 self.assertEqual(ctx8.exception.code, 400)
+
+                # Regression: saving prompt_improve_model must return 200 (not drop connection with UnboundLocalError mcm)
+                pm_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"prompt_improve_model": "byom/chatgpt/gpt-6-luna"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(pm_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    pm_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(pm_body["ok"])
+                    self.assertEqual(pm_body["shaping_config"]["prompt_improve_model"], "byom/chatgpt/gpt-6-luna")
+
+                bad_pm = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"prompt_improve_model": "   "}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx9:
+                    urllib.request.urlopen(bad_pm, timeout=3)
+                self.assertEqual(ctx9.exception.code, 400)
+
+                # Regression: model_condense_mode validation and /api/epoch-memory route remain intact
+                bad_mcm = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"model_condense_mode": "invalid_mode"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx10:
+                    urllib.request.urlopen(bad_mcm, timeout=3)
+                self.assertEqual(ctx10.exception.code, 400)
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/epoch-memory", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
             finally:
                 server.shutdown()
                 server.server_close()
