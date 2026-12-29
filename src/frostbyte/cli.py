@@ -139,6 +139,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_debt.add_argument("--marker", default="shortcut", help="Comment marker word to harvest (default: shortcut)")
     p_debt.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON debt ledger")
 
+    p_rt = sub.add_parser("read-tracker", help="Inspect persisted Gate #1 ReadTracker state (read-only)")
+    p_rt.add_argument("--json", action="store_true", dest="as_json", help="Emit normalized JSON summary")
+    p_rt.add_argument("--path", default="", help="Optional custom read_tracker_state.json path")
+
     p_plan_vote = sub.add_parser("plan-vote", help="Record pre-execution 3-party plan consensus vote")
     p_plan_vote.add_argument("--sid", required=True, help="Collab blackboard session key")
     p_plan_vote.add_argument("--vote", required=True, choices=["agree", "object"], help="Vote value")
@@ -1841,6 +1845,27 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         else:
             sys.stdout.write(format_shortcut_debt_report(report) + "\n")
+        return 0
+
+    if args.subcommand == "read-tracker":
+        from .edit_guards import load_read_tracker_state_summary
+
+        rt_path = Path(args.path).expanduser() if args.path else (cfg.data_dir / "read_tracker_state.json")
+        summary = load_read_tracker_state_summary(rt_path)
+        if args.as_json:
+            sys.stdout.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+        else:
+            files_map = summary.get("files") or {}
+            sys.stdout.write(f"ReadTracker ({summary.get('count', 0)} file(s)) [{rt_path}]\n")
+            for key, info in files_map.items():
+                rngs = ", ".join(f"L{r[0]}-{r[1]}" for r in (info.get("raw_ranges") or [])) or "none"
+                extra = []
+                if info.get("nav_only"):
+                    extra.append("nav_only")
+                if info.get("partial_cutoff") is not None:
+                    extra.append(f"partial>{info['partial_cutoff']}")
+                suffix = f" ({', '.join(extra)})" if extra else ""
+                sys.stdout.write(f"  {key}: {rngs}{suffix}\n")
         return 0
 
     if args.subcommand == "doctor":

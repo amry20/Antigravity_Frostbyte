@@ -631,14 +631,15 @@ def _credit_cbm_snippet_from_function_response(
         from .edit_guards import default_read_tracker
 
         parsed = parse_cbm_snippet_output(raw_text)
+        if seen_hashes is not None:
+            # Cache both credited and rejected snippet hashes to avoid repeated disk checks on history replay.
+            seen_hashes[sig] = None
+            if len(seen_hashes) > 512:
+                seen_hashes.popitem(last=False)
         if parsed is None:
             return False
         snp_path, snp_start, snp_end = parsed
         default_read_tracker.record_raw(snp_path, snp_start, snp_end)
-        if seen_hashes is not None:
-            seen_hashes[sig] = None
-            if len(seen_hashes) > 512:
-                seen_hashes.popitem(last=False)
         return True
     except Exception:
         return False

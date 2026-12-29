@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sqlite3
+import textwrap
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -33,6 +34,8 @@ _SNIPPET_START_RE = re.compile(r"^\s*start_line\s*:\s*(\d+)\s*$", re.MULTILINE)
 _SNIPPET_END_RE = re.compile(r"^\s*end_line\s*:\s*(\d+)\s*$", re.MULTILINE)
 _SNIPPET_MODE_RE = re.compile(r"^\s*source_mode\s*:\s*([A-Za-z0-9_-]+)\s*$", re.MULTILINE)
 _SNIPPET_HAS_SOURCE_RE = re.compile(r"^\s*source\s*:\s*", re.MULTILINE)
+_SNIPPET_YAML_BLOCK_SOURCE_RE = re.compile(r"^([ \t]*)source\s*:\s*[|>][-+]?\d*\s*$")
+_SNIPPET_YAML_INLINE_SOURCE_RE = re.compile(r"^[ \t]*source\s*:\s*(.+?)\s*$")
 
 
 def _norm_path_key(p: Path | str) -> str:
@@ -630,6 +633,117 @@ def resolve_cbm_snippet_range(
     return None
 
 
+def _normalize_code_block_lines(lines: Sequence[str]) -> list[str]:
+    """Normalize BOM, line endings, trailing horizontal space, and uniform block indent."""
+    cleaned: list[str] = []
+    for idx, raw_ln in enumerate(lines):
+        ln = str(raw_ln)
+        if idx == 0:
+            ln = ln.lstrip("\ufeff")
+        cleaned.append(ln.rstrip(" \t"))
+    while cleaned and cleaned[-1] == "":
+        cleaned.pop()
+    if not cleaned:
+        return []
+    dedented = textwrap.dedent("\n".join(cleaned)).split("\n")
+    return [ln.rstrip(" \t") for ln in dedented]
+
+
+def extract_cbm_snippet_source(raw_text: str) -> str | None:
+    """Extract raw source text from a ``get_code_snippet`` JSON or YAML response."""
+    text = str(raw_text or "")
+    if not text.strip():
+        return None
+
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        src = obj.get("source")
+        if isinstance(src, str) and src.strip():
+            return src
+        return None
+
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.split("\n")
+    for idx, line in enumerate(lines):
+        m_block = _SNIPPET_YAML_BLOCK_SOURCE_RE.match(line)
+        if m_block:
+            key_indent = len(m_block.group(1))
+            block_lines: list[str] = []
+            for sub in lines[idx + 1 :]:
+                if sub.strip() == "":
+                    block_lines.append("")
+                    continue
+                sub_indent = len(sub) - len(sub.lstrip(" \t"))
+                if sub_indent > key_indent:
+                    block_lines.append(sub)
+                else:
+                    break
+            while block_lines and block_lines[-1] == "":
+                block_lines.pop()
+            if not block_lines:
+                return None
+            non_empty_indents = [len(ln) - len(ln.lstrip(" \t")) for ln in block_lines if ln.strip()]
+            if not non_empty_indents:
+                return None
+            min_indent = min(non_empty_indents)
+            dedented = [ln[min_indent:] if len(ln) >= min_indent else "" for ln in block_lines]
+            return "\n".join(dedented)
+
+        m_inline = _SNIPPET_YAML_INLINE_SOURCE_RE.match(line)
+        if m_inline:
+            val = m_inline.group(1).strip()
+            if not val or val[0] in ("|", ">"):
+                return None
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                try:
+                    decoded = json.loads(val)
+                    return decoded if isinstance(decoded, str) and decoded.strip() else None
+                except (ValueError, TypeError):
+                    return val[1:-1] or None
+            if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+                inner = val[1:-1].replace("''", "'")
+                return inner if inner.strip() else None
+            return val if val.strip() else None
+    return None
+
+
+def verify_cbm_snippet_matches_disk(
+    raw_text: str,
+    path: Path | str,
+    start_line: int,
+    end_line: int,
+) -> bool:
+    """Return True iff the snippet's extracted source matches ``path`` lines ``[start_line..end_line]`` on disk."""
+    if start_line <= 0 or end_line < start_line:
+        return False
+    snippet_src = extract_cbm_snippet_source(raw_text)
+    if snippet_src is None:
+        return False
+    target = Path(path)
+    if not target.is_file():
+        return False
+    try:
+        disk_text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    disk_lines = disk_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    if end_line > len(disk_lines):
+        return False
+    disk_slice = disk_lines[start_line - 1 : end_line]
+    snip_lines = snippet_src.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    norm_snip = _normalize_code_block_lines(snip_lines)
+    norm_disk = _normalize_code_block_lines(disk_slice)
+    if not norm_snip or not norm_disk:
+        return False
+    return norm_snip == norm_disk
+
+
 def parse_cbm_snippet_output(
     raw_text: str,
     *,
@@ -638,8 +752,8 @@ def parse_cbm_snippet_output(
 ) -> tuple[Path, int, int] | None:
     """Parse ``(abs_path, start_line, end_line)`` from ``get_code_snippet`` output.
 
-    Only returns a range when the snippet actually delivered full raw source
-    (never for outline-only / truncated / error responses).
+    Fail-closed: only returns a range when the snippet delivered ``source_mode: full``
+    AND its extracted source block matches the current file contents on disk.
     """
     text = str(raw_text or "")
     if not text.strip():
@@ -659,10 +773,11 @@ def parse_cbm_snippet_output(
                     cand = Path(fp)
                     if not cand.is_absolute() and cwd:
                         cand = (Path(cwd) / cand).resolve()
-                    if cand.is_file():
+                    if cand.is_file() and verify_cbm_snippet_matches_disk(text, cand, s_ln, e_ln):
                         return (cand.resolve(), s_ln, e_ln)
         except (ValueError, TypeError):
             pass
+        return None
 
     mode_m = _SNIPPET_MODE_RE.search(text)
     if mode_m and mode_m.group(1).lower() != "full":
@@ -681,12 +796,15 @@ def parse_cbm_snippet_output(
             cand = Path(fp)
             if not cand.is_absolute() and cwd:
                 cand = (Path(cwd) / cand).resolve()
-            if cand.is_file():
+            if cand.is_file() and verify_cbm_snippet_matches_disk(text, cand, s_ln, e_ln):
                 return (cand.resolve(), s_ln, e_ln)
+        return None
 
     if isinstance(tool_input, Mapping):
         qn = str(tool_input.get("qualified_name") or "").strip()
         proj = str(tool_input.get("project") or "").strip()
         if qn:
-            return resolve_cbm_snippet_range(cwd, qualified_name=qn, project_hint=proj)
+            resolved = resolve_cbm_snippet_range(cwd, qualified_name=qn, project_hint=proj)
+            if resolved is not None and verify_cbm_snippet_matches_disk(text, resolved[0], resolved[1], resolved[2]):
+                return resolved
     return None

@@ -440,6 +440,113 @@ class ReadTracker:
 
         return None
 
+    def snapshot(self) -> dict[str, Any]:
+        """Return a normalized, thread-safe snapshot of tracked files in memory."""
+        with self._lock:
+            self._sync_persisted_locked()
+            files_map: dict[str, dict[str, Any]] = {}
+            for key, st in self._files.items():
+                files_map[key] = {
+                    "raw_ranges": [[int(s), int(e)] for s, e in st.raw_ranges],
+                    "nav_only": bool(st.nav_only),
+                    "partial_cutoff": int(st.partial_cutoff) if st.partial_cutoff is not None else None,
+                    "sig": [int(st.sig[0]), int(st.sig[1])] if st.sig is not None else None,
+                }
+            return {"v": 1, "count": len(files_map), "files": files_map}
+
+
+def load_read_tracker_state_summary(persist_path: Path | str | None = None) -> dict[str, Any]:
+    """Load and normalize ``read_tracker_state.json`` into ``{"v": 1, "count": N, "files": {key: ...}}``.
+
+    Tolerates both the canonical persisted list format (``{"v": 1, "files": [{"key": ...}, ...]}``)
+    and legacy/dict mappings (``{"v": 1, "files": {key: {...}}}``), failing safe on missing or
+    malformed files.
+    """
+    import json
+
+    empty: dict[str, Any] = {"v": 1, "count": 0, "files": {}}
+    target: Path | None
+    if persist_path is not None:
+        target = Path(persist_path)
+    else:
+        try:
+            from .config import default_data_dir
+
+            target = default_data_dir() / "read_tracker_state.json"
+        except Exception:
+            target = None
+    if target is None or not target.is_file():
+        return empty
+    try:
+        data = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+
+    raw_ver = data.get("v")
+    version = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) and raw_ver > 0 else 1
+    raw_files = data.get("files")
+    pairs: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_files, list):
+        for item in raw_files:
+            if isinstance(item, dict):
+                key = str(item.get("key") or "").strip()
+                if key:
+                    pairs.append((key, item))
+    elif isinstance(raw_files, dict):
+        for k, item in raw_files.items():
+            key = str(k or "").strip()
+            if key and isinstance(item, dict):
+                pairs.append((key, item))
+    else:
+        return {"v": version, "count": 0, "files": {}}
+
+    files_map: dict[str, dict[str, Any]] = {}
+    for key, item in pairs:
+        rng_raw = item.get("raw_ranges")
+        parsed_ranges: list[tuple[int, int]] = []
+        if isinstance(rng_raw, list):
+            for r in rng_raw:
+                if isinstance(r, (list, tuple)) and len(r) == 2:
+                    try:
+                        s, e = int(r[0]), int(r[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if s > 0 and e >= s:
+                        parsed_ranges.append((s, e))
+        sig_raw = item.get("sig")
+        sig_norm: list[int] | None = None
+        if isinstance(sig_raw, (list, tuple)) and len(sig_raw) == 2:
+            try:
+                sig_norm = [int(sig_raw[0]), int(sig_raw[1])]
+            except (TypeError, ValueError):
+                sig_norm = None
+        pc_raw = item.get("partial_cutoff")
+        partial_cutoff = (
+            int(pc_raw)
+            if isinstance(pc_raw, int) and not isinstance(pc_raw, bool) and pc_raw > 0
+            else None
+        )
+        nav_only = bool(item.get("nav_only", False))
+        existing = files_map.get(key)
+        if existing is not None:
+            merged_in = [(int(a), int(b)) for a, b in existing["raw_ranges"]] + parsed_ranges
+            existing["raw_ranges"] = [[s, e] for s, e in _merge_ranges(merged_in)]
+            if sig_norm is not None:
+                existing["sig"] = sig_norm
+            existing["nav_only"] = bool(existing["nav_only"] or nav_only)
+            if partial_cutoff is not None:
+                existing["partial_cutoff"] = partial_cutoff
+        else:
+            files_map[key] = {
+                "raw_ranges": [[s, e] for s, e in _merge_ranges(parsed_ranges)],
+                "nav_only": nav_only,
+                "partial_cutoff": partial_cutoff,
+                "sig": sig_norm,
+            }
+    return {"v": version, "count": len(files_map), "files": files_map}
+
 
 def _default_read_tracker_path() -> Path | None:
     if os.environ.get("PYTEST_CURRENT_TEST"):

@@ -246,7 +246,10 @@ def test_get_code_snippet_credits_gate1_read_tracker_across_processes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     src = tmp_path / "sample.py"
-    src.write_text("\n".join(f"x_{i} = {i}" for i in range(1, 31)) + "\n", encoding="utf-8")
+    # Pad lines so L10-L15 exceeds 4KB (verifies PostToolUse skips BM25 while matching real disk content)
+    pad = " " + ("# " + ("a" * 800))
+    file_lines = [f"x_{i} = {i}{pad}" for i in range(1, 31)]
+    src.write_text("\n".join(file_lines) + "\n", encoding="utf-8")
     persist = tmp_path / "read_tracker_state.json"
 
     # Simulated MCP server process (long-lived ReadTracker)
@@ -261,6 +264,7 @@ def test_get_code_snippet_credits_gate1_read_tracker_across_processes(
     import frostbyte.edit_guards as eg
 
     monkeypatch.setattr(eg, "default_read_tracker", hook_tracker)
+    real_slice = "\n".join(f"  {ln}" for ln in file_lines[9:15]) + "\n"
     snippet_out = (
         "name: fn\n"
         "qualified_name: proj.sample.fn\n"
@@ -270,8 +274,10 @@ def test_get_code_snippet_credits_gate1_read_tracker_across_processes(
         "end_line: 15\n"
         "source_mode: full\n"
         "source: |\n"
-        + ("  x = 1\n" * 600)  # >4KB to verify PostToolUse skips BM25 replacement
+        + real_slice
+        + "callers: 1\n"
     )
+    assert len(snippet_out) > 4096
     cfg = Config(data_dir=tmp_path / "fb_data")
     res = handle_post_tool_use(
         {
@@ -341,7 +347,9 @@ def test_post_tool_use_unwraps_call_mcp_tool_for_cbm_snippet_and_skips_bm25(
     import frostbyte.edit_guards as eg
 
     src = tmp_path / "wrapped_sample.py"
-    src.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 51)) + "\n", encoding="utf-8")
+    pad = "  # " + ("w" * 700)
+    file_lines = [f"line_{i} = {i}{pad}" for i in range(1, 51)]
+    src.write_text("\n".join(file_lines) + "\n", encoding="utf-8")
 
     persist = tmp_path / "read_tracker_state.json"
     server_tracker = ReadTracker(persist_path=persist)
@@ -357,8 +365,10 @@ def test_post_tool_use_unwraps_call_mcp_tool_for_cbm_snippet_and_skips_bm25(
         "end_line: 18\n"
         "source_mode: full\n"
         "source: |\n"
-        + ("  x = 1\n" * 600)
+        + "\n".join(f"  {ln}" for ln in file_lines[11:18])
+        + "\n"
     )
+    assert len(snippet_out) > 4096
     cfg = Config(data_dir=tmp_path / "fb_data")
     res = handle_post_tool_use(
         {
@@ -404,7 +414,9 @@ def test_mitm_fallback_credits_cbm_snippet_and_skips_presend_condense(
     )
 
     src = tmp_path / "mitm_cbm.py"
-    src.write_text("\n".join(f"val_{i} = {i}" for i in range(1, 61)) + "\n", encoding="utf-8")
+    pad = "  # " + ("m" * 1600)
+    file_lines = [f"val_{i} = {i}{pad}" for i in range(1, 61)]
+    src.write_text("\n".join(file_lines) + "\n", encoding="utf-8")
 
     persist = tmp_path / "read_tracker_state.json"
     server_tracker = ReadTracker(persist_path=persist)
@@ -420,8 +432,10 @@ def test_mitm_fallback_credits_cbm_snippet_and_skips_presend_condense(
         "end_line: 28\n"
         "source_mode: full\n"
         "source: |\n"
-        + ("  y = 2\n" * 1600)  # ~13 KB (>12 KB presend_condense_min_chars)
+        + "\n".join(f"  {ln}" for ln in file_lines[19:28])
+        + "\ncallers: 2\n"
     )
+    assert len(full_yaml) > 12_288  # >12 KB presend_condense_min_chars
     part = {"functionResponse": {"name": "call_mcp_tool", "response": {"output": full_yaml}}}
 
     # Presend BM25 must never shred raw CBM snippets or structured CBM graph results
@@ -463,3 +477,105 @@ def test_mitm_pipeline_logs_fast_path_ast_when_helper_not_used() -> None:
     src = (REPO_ROOT / "src" / "frostbyte" / "mitm_pipeline.py").read_text(encoding="utf-8")
     assert 'logged_pi_model = pi_model if res.helper_used else "fast-path-ast"' in src
     assert '"model": logged_pi_model,' in src
+
+
+def test_cbm_snippet_disk_verification_json_yaml_and_stale_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+    from collections import OrderedDict
+    import frostbyte.edit_guards as eg
+    from frostbyte.cbm_bridge import extract_cbm_snippet_source, verify_cbm_snippet_matches_disk
+    from frostbyte.mitm_summarizer import _credit_cbm_snippet_from_function_response
+
+    src = tmp_path / "verified.py"
+    original_code = (
+        "class Worker:\n"
+        "    def run(self, x: int) -> int:\n"
+        "        # compute result\n"
+        "\n"
+        "        return x + 1\n"
+    )
+    # Write with UTF-8 BOM and CRLF to verify normalization tolerance
+    src.write_bytes(b"\xef\xbb\xbf" + original_code.replace("\n", "\r\n").encode("utf-8"))
+
+    # 1. Matching YAML snippet (method indented inside class, with internal blank line + trailing keys)
+    yaml_snippet = (
+        "name: run\n"
+        f'file_path: "{src.as_posix()}"\n'
+        "start_line: 2\n"
+        "end_line: 5\n"
+        "source_mode: full\n"
+        "source: |\n"
+        "      def run(self, x: int) -> int:\n"
+        "          # compute result\n"
+        "\n"
+        "          return x + 1\n"
+        "callers: 1\n"
+        "callees: 0\n"
+    )
+    assert extract_cbm_snippet_source(yaml_snippet) is not None
+    assert verify_cbm_snippet_matches_disk(yaml_snippet, src, 2, 5) is True
+    assert parse_cbm_snippet_output(yaml_snippet) == (src.resolve(), 2, 5)
+
+    # 2. Matching JSON snippet
+    json_snippet = _json.dumps({
+        "file_path": src.as_posix(),
+        "start_line": 2,
+        "end_line": 5,
+        "source_mode": "full",
+        "source": "def run(self, x: int) -> int:\n    # compute result\n\n    return x + 1\n",
+    })
+    assert extract_cbm_snippet_source(json_snippet) is not None
+    assert verify_cbm_snippet_matches_disk(json_snippet, src, 2, 5) is True
+    assert parse_cbm_snippet_output(json_snippet) == (src.resolve(), 2, 5)
+
+    # 3. Unparseable / missing source block fails closed
+    no_source_yaml = (
+        f'file_path: "{src.as_posix()}"\n'
+        "start_line: 2\n"
+        "end_line: 5\n"
+        "source_mode: full\n"
+        "source: |\n"
+        "callers: 1\n"
+    )
+    assert extract_cbm_snippet_source(no_source_yaml) is None
+    assert parse_cbm_snippet_output(no_source_yaml) is None
+
+    # 4. Mutate file on disk after snippet capture -> stale snippet rejected everywhere and Gate #1 stays blocked
+    src.write_text(original_code.replace("return x + 1", "return x + 999"), encoding="utf-8")
+    assert verify_cbm_snippet_matches_disk(yaml_snippet, src, 2, 5) is False
+    assert parse_cbm_snippet_output(yaml_snippet) is None
+    assert parse_cbm_snippet_output(json_snippet) is None
+
+    persist = tmp_path / "read_tracker_state.json"
+    server_tracker = ReadTracker(persist_path=persist)
+    mitm_tracker = ReadTracker(persist_path=persist)
+    monkeypatch.setattr(eg, "default_read_tracker", mitm_tracker)
+
+    # Hook rejects stale snippet
+    cfg = Config(data_dir=tmp_path / "fb_data")
+    handle_post_tool_use(
+        {
+            "tool_name": "mcp__codebase-memory-mcp__get_code_snippet",
+            "tool_input": {"qualified_name": "proj.verified.Worker.run"},
+            "tool_response": yaml_snippet,
+            "cwd": str(tmp_path),
+        },
+        config=cfg,
+    )
+    assert (
+        server_tracker.check_edit(src, display_path="verified.py", target_start=2, target_end=5, require_raw_read=True)
+        is not None
+    )
+
+    # MITM fallback rejects stale snippet AND caches rejected hash in seen_hashes
+    stale_part = {"functionResponse": {"name": "call_mcp_tool", "response": {"output": yaml_snippet}}}
+    seen: OrderedDict[str, None] = OrderedDict()
+    assert _credit_cbm_snippet_from_function_response("call_mcp_tool", stale_part, seen_hashes=seen) is False
+    assert len(seen) == 1
+    assert (
+        server_tracker.check_edit(src, display_path="verified.py", target_start=2, target_end=5, require_raw_read=True)
+        is not None
+    )
+

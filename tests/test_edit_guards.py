@@ -442,3 +442,75 @@ def test_read_slices_multi_slice_fairness_does_not_drop_second_slice(tmp_path: P
     assert "### " in out and "first.py" in out and "second.py" in out
     assert "b_0 = 0" in out
     assert "[PARTIAL:" in out
+
+
+def test_read_tracker_snapshot_and_state_summary_list_dict_malformed_and_cli(
+    tmp_path: Path, capsys
+) -> None:
+    import json
+    from frostbyte.cli import main as cli_main
+    from frostbyte.edit_guards import load_read_tracker_state_summary
+
+    f1 = tmp_path / "alpha.py"
+    f2 = tmp_path / "beta.py"
+    f1.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+    f2.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    persist = tmp_path / "read_tracker_state.json"
+
+    # 1. In-memory snapshot + canonical persisted list format
+    tracker = ReadTracker(persist_path=persist)
+    tracker.record_raw(f1, 1, 3, partial_cutoff=3)
+    tracker.record_nav_only(f2)
+    snap = tracker.snapshot()
+    assert snap["v"] == 1
+    assert snap["count"] == 2
+    assert any(k.endswith("alpha.py") and v["raw_ranges"] == [[1, 3]] and v["partial_cutoff"] == 3 for k, v in snap["files"].items())
+    assert any(k.endswith("beta.py") and v["nav_only"] is True for k, v in snap["files"].items())
+
+    # Persisted format remains backward-compatible list schema
+    raw_disk = json.loads(persist.read_text(encoding="utf-8"))
+    assert isinstance(raw_disk["files"], list)
+    summary_list = load_read_tracker_state_summary(persist)
+    assert summary_list["v"] == 1
+    assert summary_list["count"] == 1
+    assert isinstance(summary_list["files"], dict)
+    only_entry = next(iter(summary_list["files"].values()))
+    assert only_entry["raw_ranges"] == [[1, 3]]
+    assert isinstance(only_entry["sig"], list) and len(only_entry["sig"]) == 2
+
+    # 2. Dict format tolerance
+    dict_path = tmp_path / "dict_state.json"
+    dict_path.write_text(
+        json.dumps({
+            "v": 1,
+            "files": {
+                "src/foo.py": {"raw_ranges": [[10, 20], [21, 30]], "nav_only": False, "partial_cutoff": 30, "sig": [100, 50]},
+            },
+        }),
+        encoding="utf-8",
+    )
+    summary_dict = load_read_tracker_state_summary(dict_path)
+    assert summary_dict["count"] == 1
+    assert summary_dict["files"]["src/foo.py"]["raw_ranges"] == [[10, 30]]
+    assert summary_dict["files"]["src/foo.py"]["partial_cutoff"] == 30
+
+    # 3. Malformed / missing file fail-safe
+    bad_path = tmp_path / "bad_state.json"
+    bad_path.write_text("{not valid json", encoding="utf-8")
+    assert load_read_tracker_state_summary(bad_path) == {"v": 1, "count": 0, "files": {}}
+    assert load_read_tracker_state_summary(tmp_path / "missing.json") == {"v": 1, "count": 0, "files": {}}
+
+    # 4. CLI frostbyte read-tracker --json and plain text output
+    rc_json = cli_main(["read-tracker", "--json", "--path", str(persist)])
+    assert rc_json == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["v"] == 1
+    assert cli_out["count"] == 1
+    assert any(k.endswith("alpha.py") for k in cli_out["files"])
+
+    rc_txt = cli_main(["read-tracker", "--path", str(persist)])
+    assert rc_txt == 0
+    txt_out = capsys.readouterr().out
+    assert "ReadTracker (1 file(s))" in txt_out
+    assert "L1-3" in txt_out
+
