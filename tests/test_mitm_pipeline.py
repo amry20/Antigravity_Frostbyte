@@ -532,3 +532,76 @@ def test_sys_pin_defers_mid_session_user_rules_edit_and_diagnoses_system_changed
         if ln.strip()
     ]
     assert usage_lines[-1]["cache_drop_reason"] == "system_changed"
+
+
+def test_mid_session_msg0_mutation_diagnosed_as_msg0_changed(tmp_path: Path) -> None:
+    """When contents[0] mutates mid-session while msg[1:] continues, diagnose msg[0]_changed (not None)."""
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+
+    def _make_req(msg0_text: str, tail_msgs: list[dict]) -> str:
+        return json.dumps({
+            "model": "gemini-4-neon",
+            "request": {
+                "systemInstruction": {"parts": [{"text": "Conversation ID: msg0-diag-1\nStatic system"}]},
+                "contents": [{"role": "user", "parts": [{"text": msg0_text}]}] + tail_msgs,
+            },
+        })
+
+    def _sse_usage(pt: int, ct: int) -> bytes:
+        evt = {
+            "response": {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": pt, "cachedContentTokenCount": ct, "candidatesTokenCount": 10, "totalTokenCount": pt + 10},
+            }
+        }
+        return f"data: {json.dumps(evt)}\n\n".encode("utf-8")
+
+    shared_tail = [
+        {"role": "model", "parts": [{"text": "step 1 reply"}]},
+        {"role": "user", "parts": [{"text": "step 2 follow up"}]},
+    ]
+    out1 = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            headers={"content-type": "application/json"},
+            raw_text=_make_req("Original root prompt v1", shared_tail),
+        )
+    )
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "text/event-stream"},
+        raw_content=_sse_usage(120_000, 118_000),
+        metadata=out1.metadata,
+    )
+
+    # Turn 2: contents[0] mutates to a brand-new hash while shared_tail continues & grows
+    msgs2_tail = shared_tail + [
+        {"role": "model", "parts": [{"text": "step 2 reply"}]},
+        {"role": "user", "parts": [{"text": "step 3 follow up"}]},
+    ]
+    out2 = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            headers={"content-type": "application/json"},
+            raw_text=_make_req("Mutated root prompt v2", msgs2_tail),
+        )
+    )
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "text/event-stream"},
+        raw_content=_sse_usage(121_000, 0),
+        metadata=out2.metadata,
+    )
+    usage_lines = [
+        json.loads(ln)
+        for ln in (tmp_path / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert usage_lines[-1]["cache_drop_reason"] == "msg[0]_changed"
+

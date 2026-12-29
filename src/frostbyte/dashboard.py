@@ -1195,7 +1195,7 @@ def build_cache_resilience_report(
 
     from collections import defaultdict
 
-    by_session: dict[str, list[tuple[float, int, int, str, str, bool]]] = defaultdict(list)
+    by_session: dict[str, list[tuple[float, int, int, str, str, bool, int, bool, bool, str]]] = defaultdict(list)
     try:
         with usage_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -1208,7 +1208,12 @@ def build_cache_resilience_report(
                     continue
                 if not isinstance(ev, dict):
                     continue
-                if ev.get("status_code") != 200 or ev.get("is_helper") or ev.get("is_checkpoint"):
+                if (
+                    ev.get("status_code") != 200
+                    or ev.get("is_helper")
+                    or ev.get("is_checkpoint")
+                    or str(ev.get("turn_kind") or "").strip().lower() == "checkpoint"
+                ):
                     continue
                 sid = str(ev.get("session_id") or "").strip()
                 ts = _parse_usage_ts(ev.get("ts"))
@@ -1221,7 +1226,13 @@ def build_cache_resilience_report(
                 model = str(ev.get("model") or "unknown").strip() or "unknown"
                 reason = str(ev.get("cache_drop_reason") or "").strip()
                 auth_chg = bool(ev.get("auth_changed"))
-                by_session[sid].append((ts, pt, ct, model, reason, auth_chg))
+                msg_cnt = int(ev.get("messages") or 0)
+                compacted = bool(ev.get("compacted"))
+                compact_new_epoch = bool(ev.get("compact_new_epoch"))
+                wire_root = str(ev.get("wire_root_msg_hash") or "").strip()
+                by_session[sid].append(
+                    (ts, pt, ct, model, reason, auth_chg, msg_cnt, compacted, compact_new_epoch, wire_root)
+                )
     except OSError:
         return empty
 
@@ -1234,13 +1245,18 @@ def build_cache_resilience_report(
     for items in by_session.values():
         items.sort(key=lambda x: x[0])
         for idx in range(1, len(items)):
-            pts, ppt, pct, pmodel, _, _ = items[idx - 1]
-            ts, pt, ct, model, reason, auth_chg = items[idx]
+            pts, ppt, pct, pmodel, _, _, pmsg, _, _, proot = items[idx - 1]
+            ts, pt, ct, model, reason, auth_chg, msg_cnt, compacted, compact_new_epoch, wroot = items[idx]
             gap = ts - pts
             if gap < 0.0 or gap > 21600.0 or ppt < 50_000 or pct < 10_000 or model != pmodel:
                 continue
+            # Native /compact resets (e.g. 188 -> 3 messages) or new compact epochs start a fresh prefix
+            # intentionally and are not cache drops on the previous warm prefix.
+            if (pmsg >= 10 and 0 < msg_cnt <= 4 and not reason) or (compact_new_epoch and not reason):
+                continue
             total_events += 1
-            is_drop = (ct == 0) or (ct < int(pct * 0.7))
+            ref_ct = min(pct, pt) if compacted else pct
+            is_drop = (ct == 0) or (ct < int(ref_ct * 0.7))
             unc = max(0, pt - ct)
             bname = _bucket_for_idle_sec(gap)
             rec = model_bucket[model][bname]
@@ -1254,7 +1270,16 @@ def build_cache_resilience_report(
                     day,
                     {"day": day, "total_drops": 0, "total_uncached": 0, "auth_changed_companion": 0, "by_label": {}},
                 )
-                label = reason or ("ttl_idle_ge_180s" if gap >= 180.0 else "unlabeled")
+                if reason:
+                    label = reason
+                elif gap >= 180.0:
+                    label = "ttl_idle_ge_180s"
+                elif compacted:
+                    label = "compacted"
+                elif proot and wroot and proot != wroot and (pmsg == 0 or msg_cnt >= pmsg):
+                    label = "msg[0]_changed"
+                else:
+                    label = "unlabeled"
                 lbl_rec = d_entry["by_label"].setdefault(label, {"count": 0, "uncached_tokens": 0})
                 lbl_rec["count"] += 1
                 lbl_rec["uncached_tokens"] += unc

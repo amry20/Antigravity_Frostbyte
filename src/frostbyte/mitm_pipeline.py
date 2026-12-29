@@ -5193,6 +5193,14 @@ class MitmPipeline:
                         # instead of falsely blaming upstream_eviction on a stale track.
                         prev_snap = tracks.get(best_warm_root)
                         prev_snap_is_stale = False
+                    elif prev_snap is None:
+                        # Brand-new msg[0] hash mid-session while sharing the same conversation history
+                        # (msg[1] identical and message count non-shrinking): adopt warm track so
+                        # cache_drop_reason is accurately diagnosed as msg[0]_changed.
+                        cand_snap_warm = tracks.get(best_warm_root)
+                        cand_hashes = list(cand_snap_warm.get("msg_hashes") or []) if isinstance(cand_snap_warm, dict) else []
+                        if len(curr_hashes) >= len(cand_hashes) >= 2 and curr_hashes[1] == cand_hashes[1]:
+                            prev_snap = tracks.pop(best_warm_root)
                 elif prev_snap_is_stale:
                     # Matched lane is TTL-expired and no other lane is warm.
                     prev_snap = None

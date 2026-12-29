@@ -1607,6 +1607,39 @@ class TestDashboard(unittest.TestCase):
             self.assertIn("panel-cache-resilience", html)
             self.assertIn("/api/cache-resilience", html)
 
+    def test_cache_resilience_excludes_native_compact_resets_byom_checkpoints_and_compacted_hits(self) -> None:
+        from frostbyte.dashboard import build_cache_resilience_report
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            usage_path = Path(tmp_str) / "usage.jsonl"
+            rows = [
+                # 1. Native /compact reset (188 -> 3 msgs): NOT a cache drop
+                {"ts": "2026-12-29T10:00:00Z", "status_code": 200, "model": "gemini-4-neon", "session_id": "s1", "messages": 188, "prompt_tokens": 290_000, "cached_tokens": 287_000, "wire_root_msg_hash": "r1"},
+                {"ts": "2026-12-29T10:01:30Z", "status_code": 200, "model": "gemini-4-neon", "session_id": "s1", "messages": 3, "prompt_tokens": 36_000, "cached_tokens": 0, "wire_root_msg_hash": "r2"},
+                # 2. Mid-session wire_root_msg_hash mutation (178 -> 180 msgs, 17s gap): labeled msg[0]_changed
+                {"ts": "2026-12-29T11:00:00Z", "status_code": 200, "model": "gemini-4-neon", "session_id": "s2", "messages": 178, "prompt_tokens": 257_000, "cached_tokens": 254_000, "wire_root_msg_hash": "rA"},
+                {"ts": "2026-12-29T11:00:17Z", "status_code": 200, "model": "gemini-4-neon", "session_id": "s2", "messages": 180, "prompt_tokens": 258_000, "cached_tokens": 0, "wire_root_msg_hash": "rB"},
+                # 3. BYOM compacted turn with 95.7% cache hit (100k -> 49k): NOT a cache drop
+                {"ts": "2026-12-29T12:00:00Z", "status_code": 200, "model": "byom/chatgpt/gpt-6.2-sol", "session_id": "s3", "messages": 81, "prompt_tokens": 100_774, "cached_tokens": 100_648},
+                {"ts": "2026-12-29T12:00:30Z", "status_code": 200, "model": "byom/chatgpt/gpt-6.2-sol", "session_id": "s3", "messages": 83, "prompt_tokens": 49_635, "cached_tokens": 47_483, "compacted": True},
+                # 4. BYOM turn_kind=checkpoint with is_checkpoint=None: skipped completely
+                {"ts": "2026-12-29T13:00:00Z", "status_code": 200, "model": "byom/chatgpt/gpt-6.2-sol", "session_id": "s4", "messages": 184, "prompt_tokens": 222_000, "cached_tokens": 220_000, "turn_kind": "tool_error"},
+                {"ts": "2026-12-29T13:01:00Z", "status_code": 200, "model": "byom/chatgpt/gpt-6.2-sol", "session_id": "s4", "messages": 191, "prompt_tokens": 61_000, "cached_tokens": 0, "is_checkpoint": None, "turn_kind": "checkpoint"},
+                # 5. Compacted turn with real partial cache miss (35% hit) -> labeled compacted (not unlabeled)
+                {"ts": "2026-12-29T14:00:00Z", "status_code": 200, "model": "byom/chatgpt/gpt-6.2-sol", "session_id": "s5", "messages": 78, "prompt_tokens": 98_000, "cached_tokens": 97_000},
+                {"ts": "2026-12-29T14:00:20Z", "status_code": 200, "model": "byom/chatgpt/gpt-6.2-sol", "session_id": "s5", "messages": 81, "prompt_tokens": 39_000, "cached_tokens": 13_000, "compacted": True},
+            ]
+            usage_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            rep = build_cache_resilience_report(usage_path, max_days=7)
+            self.assertEqual(len(rep["drops_by_day"]), 1)
+            by_label = rep["drops_by_day"][0]["by_label"]
+            self.assertNotIn("unlabeled", by_label)
+            self.assertEqual(by_label["msg[0]_changed"]["count"], 1)
+            self.assertEqual(by_label["msg[0]_changed"]["uncached_tokens"], 258_000)
+            self.assertEqual(by_label["compacted"]["count"], 1)
+            self.assertEqual(rep["drops_by_day"][0]["total_drops"], 2)
+
     def test_zero_token_unreported_rows_do_not_corrupt_cache_metrics_or_resilience(self) -> None:
         from frostbyte.config import Config
         from frostbyte.dashboard import (
