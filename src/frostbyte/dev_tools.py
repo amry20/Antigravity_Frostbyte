@@ -554,8 +554,13 @@ def _render_merged_error_slices(
                 if symbol and 0 < symbol.end_line - symbol.start_line + 1 <= max_primary_symbol_lines:
                     lo, hi = min(start, symbol.start_line), max(end, symbol.end_line)
                     if 1 <= lo <= hi <= total:
+                        err_lbl = (
+                            f"error at L{primary[1]}"
+                            if len(hit_lines) <= 1
+                            else f"errors at {', '.join(f'L{n}' for n in sorted(hit_lines))}"
+                        )
                         expanded = "\n".join([
-                            f"### {rel}:{lo}-{hi} (error at L{primary[1]} in {symbol.qualname}, full symbol body of {total})",
+                            f"### {rel}:{lo}-{hi} ({err_lbl} in {symbol.qualname}, full symbol body of {total})",
                             *(f"{'>>>' if i in hit_lines else '   '} {i}: {file_lines[i - 1]}" for i in range(lo, hi + 1)),
                             *(row for row in rendered[1:] if row.startswith("    ^")),
                         ])

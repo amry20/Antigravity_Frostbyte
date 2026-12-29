@@ -1040,7 +1040,7 @@ def handle_mcp_request(
                             "raw_bytes": int(v_tel.get("raw_bytes") or 0),
                             "raw_output_hash": v_tel.get("raw_output_hash"),
                         }
-                        if v_rc != 0:
+                        if v_rc != 0 and bool(args.get("rollback_on_verify_fail", False)):
                             rollback_errors = restore_replacements(res.get("backups") or {})
                             if rollback_errors:
                                 res["error"] = "Verify failed and rollback was incomplete: " + "; ".join(rollback_errors)
@@ -1054,7 +1054,8 @@ def handle_mcp_request(
                         dry_run=bool(args.get("dry_run", False)),
                         check_syntax=True,
                         require_raw_read=True,
-                        rollback_on_verify_fail=bool(args.get("rollback_on_verify_fail", True)),
+                        rollback_on_verify_fail=bool(args.get("rollback_on_verify_fail", False)),
+                        context_lines=ctx_lines,
                         store=_get_store() if has_verify else None,
                         session_id=edit_sid or None,
                         index_dir=cfg.symbol_index_dir,

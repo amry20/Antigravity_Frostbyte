@@ -1080,7 +1080,48 @@ def apply_edits(
     errors: list[str] = []
     index_cache: dict[Any, Any] = {}
 
-    for idx, item in enumerate(edits, start=1):
+    # Order same-file line-range edits bottom-up (descending start_line) so earlier edits
+    # that insert/delete lines never shift line numbers of later edits in the same batch.
+    indexed_edits: list[tuple[int, Any]] = list(enumerate(edits, start=1))
+    line_edit_positions_by_path: dict[Path, list[tuple[int, int, int, int]]] = {}
+    for pos, (orig_idx, item) in enumerate(indexed_edits):
+        if not isinstance(item, dict):
+            continue
+        if item.get("symbol") or item.get("create_if_missing"):
+            continue
+        rs = item.get("start_line")
+        re_ = item.get("end_line")
+        if rs is None or isinstance(rs, bool) or isinstance(re_, bool):
+            continue
+        rp = str(item.get("path") or "").strip()
+        if not rp:
+            continue
+        try:
+            si = int(rs)
+            ei = int(re_) if re_ is not None else si
+        except (TypeError, ValueError):
+            continue
+        if si >= 1 and ei >= si:
+            line_edit_positions_by_path.setdefault(_resolve_path(rp, root), []).append((pos, orig_idx, si, ei))
+
+    for p_key, entries in line_edit_positions_by_path.items():
+        if len(entries) < 2:
+            continue
+        asc = sorted(entries, key=lambda t: (t[2], t[3], t[1]))
+        for (p1, i1, s1, e1), (p2, i2, s2, e2) in zip(asc, asc[1:]):
+            if s2 <= e1:
+                errors.append(
+                    f"Edit #{i1} and Edit #{i2} ({p_key.name}): overlapping line ranges "
+                    f"({s1}-{e1} and {s2}-{e2}) on same file"
+                )
+        # Re-slot these positions in descending start_line order (bottom-up).
+        desc = sorted(entries, key=lambda t: (t[2], t[3]), reverse=True)
+        slots = sorted(e[0] for e in entries)
+        reordered = [indexed_edits[e[0]] for e in desc]
+        for slot, pair in zip(slots, reordered):
+            indexed_edits[slot] = pair
+
+    for idx, item in indexed_edits:
         if not isinstance(item, dict):
             errors.append(f"Edit #{idx}: expected object")
             continue

@@ -154,3 +154,87 @@ def test_rollback_preserves_read_tracker_signature_without_reread_turn(tmp_path:
     assert res2.get("error") is None
     assert res2.get("applied") == 1
     assert f.read_text(encoding="utf-8") == "VALUE = 3\n"
+
+
+def test_apply_edits_multi_line_ranges_same_file_bottom_up_no_line_shift(tmp_path: Path) -> None:
+    f = tmp_path / "multi.py"
+    f.write_text(
+        "def first() -> int:\n"
+        "    return 1\n"
+        "\n"
+        "def second() -> int:\n"
+        "    return 2\n",
+        encoding="utf-8",
+    )
+    tracker = ReadTracker()
+    tracker.record_raw(f, 1, 5)
+
+    # Edit #1 inserts +3 lines above Edit #2; bottom-up application must avoid line-shift corruption.
+    res = apply_edits(
+        [
+            {
+                "path": str(f),
+                "start_line": 1,
+                "end_line": 2,
+                "replacement": "def first() -> int:\n    a = 10\n    b = 20\n    c = 30\n    return a + b + c",
+            },
+            {
+                "path": str(f),
+                "start_line": 4,
+                "end_line": 5,
+                "replacement": "def second() -> int:\n    return 200",
+            },
+        ],
+        check_syntax=True,
+        require_raw_read=True,
+        read_tracker=tracker,
+    )
+    assert res.get("error") is None
+    assert res.get("applied") == 2
+    txt = f.read_text(encoding="utf-8")
+    assert "return a + b + c" in txt
+    assert "return 200" in txt
+
+    # Overlapping line ranges on the same file must fail cleanly before touching disk.
+    tracker.record_raw(f, 1, 10)
+    res_overlap = apply_edits(
+        [
+            {"path": str(f), "start_line": 1, "end_line": 3, "replacement": "# a"},
+            {"path": str(f), "start_line": 3, "end_line": 5, "replacement": "# b"},
+        ],
+        require_raw_read=True,
+        read_tracker=tracker,
+    )
+    assert res_overlap.get("applied") == 0
+    assert "overlapping line ranges" in str(res_overlap.get("error") or "")
+
+
+def test_mcp_fb_apply_edits_defaults_to_no_rollback_on_verify_fail(tmp_path: Path) -> None:
+    from frostbyte.edit_guards import default_read_tracker
+    from frostbyte.mcp_server import handle_mcp_request
+
+    f = tmp_path / "keep_on_verify_fail.py"
+    f.write_text("X = 1\n", encoding="utf-8")
+    default_read_tracker.record_raw(f, 1, 1)
+
+    cfg = Config(data_dir=tmp_path / "data")
+    resp = handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_apply_edits",
+                "arguments": {
+                    "edits": [{"path": str(f), "target": "X = 1", "replacement": "X = 2"}],
+                    "verify": "python -c \"import sys; sys.exit(1)\"",
+                },
+            },
+        },
+        cfg=cfg,
+    )
+    assert resp is not None
+    # File stays updated on disk (default rollback_on_verify_fail=False) so caller only fixes the 1 failing item.
+    assert f.read_text(encoding="utf-8") == "X = 2\n"
+    txt = str(resp.get("result", {}).get("content", [{}])[0].get("text", ""))
+    assert "rolled back on verify fail" not in txt
