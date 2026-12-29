@@ -3625,12 +3625,210 @@ def _append_auto_route_log(collab_dir: Any, entry: dict[str, Any]) -> None:
         pass
 
 
+_EXTERNAL_STATE_PROMPT_RE = re.compile(
+    r"(?i)\b(?:git|commit(?:ted)?|push(?:ed)?|pull(?:ed)?|rebase|merge|stash|branch|checkout|"
+    r"status|diff|restart(?:ed)?|reboot|install(?:ed)?|reinstall|plugin|double\s*cek|cek\s+ulang|"
+    r"working\s*tree|uncommitted)\b"
+)
+
+
+def _has_explicit_workspace_cwd(data: dict[str, Any]) -> bool:
+    for key in ("cwd", "workingDirectory", "working_directory", "workspacePath", "workspace_path"):
+        if str(data.get(key) or "").strip():
+            return True
+    for list_key in ("workspacePaths", "workspace_paths", "workspaceRoots", "workspace_roots", "workspaceUris", "workspace_uris"):
+        vals = data.get(list_key)
+        if isinstance(vals, list) and any(str(v or "").strip() for v in vals):
+            return True
+    return False
+
+
+def _find_git_root_marker(ws_cwd: Path) -> bool:
+    try:
+        cur = ws_cwd.resolve()
+    except OSError:
+        return False
+    for cand in (cur, *cur.parents):
+        try:
+            if (cand / ".git").exists():
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def _probe_live_git_state(
+    ws_cwd: Path,
+    *,
+    explicit_cwd: bool = True,
+    is_pytest: bool = False,
+    timeout_sec: float = 0.45,
+) -> dict[str, Any] | None:
+    """Fast single-call live Git snapshot (`HEAD`, branch, ahead/behind, dirty/untracked); fail-open -> None."""
+    env_flag = (os.environ.get("FROSTBYTE_HOOK_GIT_STATE") or "").strip().lower()
+    if env_flag in ("0", "false", "no", "off"):
+        return None
+    if is_pytest and not explicit_cwd and env_flag not in ("1", "true", "yes", "on"):
+        return None
+    if not ws_cwd.is_dir() or not _find_git_root_marker(ws_cwd):
+        return None
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v2", "--branch"],
+            cwd=str(ws_cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.15, float(timeout_sec)),
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+    except Exception:
+        return None
+
+    oid = ""
+    branch = ""
+    ab = ""
+    dirty = 0
+    untracked = 0
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("# branch.oid "):
+            raw_oid = line[13:].strip()
+            oid = "unborn" if raw_oid == "(initial)" else raw_oid[:7]
+        elif line.startswith("# branch.head "):
+            raw_head = line[14:].strip()
+            branch = "detached" if raw_head == "(detached)" else raw_head
+        elif line.startswith("# branch.ab "):
+            parts = line[12:].strip().split()
+            if len(parts) == 2:
+                ab = f"{parts[0]}/{parts[1]}"
+        elif line.startswith(("1 ", "2 ", "u ")):
+            dirty += 1
+        elif line.startswith("? "):
+            untracked += 1
+    if not oid and not branch:
+        return None
+    if dirty == 0 and untracked == 0:
+        tree = "clean"
+    else:
+        bits = []
+        if dirty:
+            bits.append(f"{dirty}M")
+        if untracked:
+            bits.append(f"{untracked}?")
+        tree = f"dirty({' '.join(bits)})"
+    meta_bits = [b for b in (branch, ab, tree) if b]
+    summary = f"{oid or 'unknown'} ({', '.join(meta_bits)})"
+    return {
+        "oid": oid,
+        "branch": branch,
+        "ab": ab,
+        "dirty": dirty,
+        "untracked": untracked,
+        "tree": tree,
+        "summary": summary,
+        "sig": f"{oid}|{branch}|{ab}|{dirty}|{untracked}",
+    }
+
+
+def _build_live_git_state_notice(
+    curr: dict[str, Any],
+    prev: dict[str, Any] | None,
+    *,
+    prompt: str,
+    rid: str,
+) -> str:
+    """Build strict zero-bloat live Git state notice only on external change or external-state prompt cues."""
+    curr_sig = str(curr.get("sig") or "")
+    curr_summary = str(curr.get("summary") or "")
+    if not curr_sig or not curr_summary:
+        return ""
+    prev_sig = str(prev.get("sig") or "") if isinstance(prev, dict) else ""
+    prev_summary = str(prev.get("summary") or "") if isinstance(prev, dict) else ""
+    changed = bool(prev_sig and prev_sig != curr_sig)
+    if changed:
+        return (
+            f"[FrostByte Live Git State | fb_sid={rid}] "
+            f"LIVE NOW: {curr_summary} (changed since last turn: {prev_summary or prev_sig} -> {curr_summary}). "
+            "STRICT RULE: Prior-turn git/working-tree status is STALE. NEVER claim uncommitted, committed, pushed, clean, or dirty state contradicting this live snapshot or from memory without running `git status`."
+        )
+    if _EXTERNAL_STATE_PROMPT_RE.search(prompt or ""):
+        return (
+            f"[FrostByte Live Git State | fb_sid={rid}] "
+            f"LIVE NOW: {curr_summary}. "
+            "STRICT RULE: Do NOT assert git/working-tree/commit/push/install state from earlier turns; use this live snapshot or run a fresh check."
+        )
+    return ""
+
+
+def _attach_live_git_notice(resp: dict[str, Any], notice: str) -> dict[str, Any]:
+    if not notice:
+        return resp
+    if isinstance(resp, dict):
+        steps = resp.get("injectSteps")
+        if isinstance(steps, list) and steps:
+            first = steps[0]
+            if isinstance(first, dict) and isinstance(first.get("systemMessage"), dict):
+                existing = str(first["systemMessage"].get("systemMessage") or "")
+                merged = f"{existing}\n\n{notice}" if existing else notice
+                updated_steps = list(steps)
+                updated_first = dict(first)
+                updated_first["systemMessage"] = {**first["systemMessage"], "systemMessage": merged}
+                updated_steps[0] = updated_first
+                return {**resp, "injectSteps": updated_steps}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
+
+
 def handle_pre_invocation(
     payload: dict[str, Any] | None = None,
     *,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """Build Antigravity PreInvocation injectSteps JSON for smart routing & Blackboard advisories (fail-open -> {}).
+    """Build Antigravity PreInvocation injectSteps JSON for smart routing, Blackboard advisories, and strict live Git-state checks (fail-open -> {})."""
+    meta: dict[str, Any] = {}
+    resp = _handle_pre_invocation_core(payload, config=config, _meta=meta)
+    if meta.get("new_user_turn"):
+        try:
+            ws_cwd = meta.get("ws_cwd")
+            if isinstance(ws_cwd, Path):
+                curr_git = _probe_live_git_state(
+                    ws_cwd,
+                    explicit_cwd=bool(meta.get("explicit_cwd")),
+                    is_pytest=bool(meta.get("is_pytest")),
+                )
+                if curr_git is not None:
+                    rid = str(meta.get("rid") or "default")
+                    cdir = meta.get("cdir")
+                    try:
+                        from . import collab_blackboard
+
+                        collab_blackboard.update_blackboard(rid, {"last_git_state": curr_git}, base_dir=cdir)
+                    except Exception:
+                        pass
+                    notice = _build_live_git_state_notice(
+                        curr_git,
+                        meta.get("prev_git"),
+                        prompt=str(meta.get("prompt") or ""),
+                        rid=rid,
+                    )
+                    if notice:
+                        resp = _attach_live_git_notice(resp, notice)
+        except Exception:
+            pass
+    return resp
+
+
+def _handle_pre_invocation_core(
+    payload: dict[str, Any] | None = None,
+    *,
+    config: Config | None = None,
+    _meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Core PreInvocation router & Blackboard handler (fail-open -> {}).
 
     Routes: tools (Main IDE executes; optional native-debate prespin),
     hybrid_pack (evidence pack + native gemini-3-flash Senior Reviewer
@@ -3914,9 +4112,22 @@ def handle_pre_invocation(
                                 smart_router.trigger_collab_job_async(rev_job, allow_subprocess=True)
             return {}
 
+        if _meta is not None and prompt:
+            _meta.update(
+                {
+                    "new_user_turn": True,
+                    "rid": rid,
+                    "cdir": cdir,
+                    "ws_cwd": _extract_workspace_cwd(data),
+                    "explicit_cwd": _has_explicit_workspace_cwd(data),
+                    "prompt": prompt,
+                    "prev_git": prev_board.get("last_git_state") if isinstance(prev_board, dict) else None,
+                    "is_pytest": is_pytest,
+                }
+            )
+
         if not auto_enabled or policy == "off":
             return {}
-
         # Reset per-turn diff circuit breaker on brand-new user prompts
         if rid and rid != "default":
             try:

@@ -1491,6 +1491,89 @@ class TestHookContract(unittest.TestCase):
             self.assertEqual(r3["decision"], "deny")
             self.assertIn("Unchanged since earlier read", r3["reason"])
 
+    def test_pre_invocation_live_git_state_hook_strict_on_change_and_cues(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        from frostbyte.hook import handle_pre_invocation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            data_dir = Path(tmp) / "data"
+            cfg = Config(data_dir=data_dir)
+            env_git = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "tester@example.com",
+            }
+            subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True, env=env_git)
+            sample = repo / "app.py"
+            sample.write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True, capture_output=True, env=env_git)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True, env=env_git)
+
+            def _injected_text(resp: dict) -> str:
+                steps = resp.get("injectSteps") or []
+                if not steps:
+                    return ""
+                return str((steps[0].get("systemMessage") or {}).get("systemMessage") or "")
+
+            with patch("frostbyte.smart_router.auto_route_policy", return_value=(False, "off")):
+                # Turn 1: ordinary prompt, baseline recorded -> 0 extra git tokens
+                out1 = handle_pre_invocation(
+                    {"conversationId": "git-hook-sid", "cwd": str(repo), "lastUserInput": "jelaskan arsitektur modul ini"},
+                    config=cfg,
+                )
+                self.assertEqual(out1, {})
+
+                # External commit between turns -> Turn 2 MUST inject strict stale-warning notice even on short follow-up
+                sample.write_text("x = 2\n", encoding="utf-8")
+                subprocess.run(["git", "commit", "-am", "second"], cwd=str(repo), check=True, capture_output=True, env=env_git)
+                out2 = handle_pre_invocation(
+                    {"conversationId": "git-hook-sid", "cwd": str(repo), "lastUserInput": "lanjut"},
+                    config=cfg,
+                )
+                msg2 = _injected_text(out2)
+                self.assertIn("[FrostByte Live Git State | fb_sid=git-hook-sid]", msg2)
+                self.assertIn("changed since last turn:", msg2)
+                self.assertIn("Prior-turn git/working-tree status is STALE", msg2)
+                self.assertIn("clean", msg2)
+
+                # Turn 3: no git change, ordinary prompt -> 0 extra tokens again
+                out3 = handle_pre_invocation(
+                    {"conversationId": "git-hook-sid", "cwd": str(repo), "lastUserInput": "lanjut ke tahap berikut"},
+                    config=cfg,
+                )
+                self.assertEqual(out3, {})
+
+                # Turn 4: no git change, but user says "sudah restart, double cek" -> strict live snapshot injected
+                out4 = handle_pre_invocation(
+                    {"conversationId": "git-hook-sid", "cwd": str(repo), "lastUserInput": "sudah restart, double cek"},
+                    config=cfg,
+                )
+                msg4 = _injected_text(out4)
+                self.assertIn("[FrostByte Live Git State | fb_sid=git-hook-sid]", msg4)
+                self.assertIn("LIVE NOW:", msg4)
+                self.assertIn("clean", msg4)
+
+                # Mid-turn resumed step (invocationNum=1) -> must NOT inject git notice
+                out5 = handle_pre_invocation(
+                    {"conversationId": "git-hook-sid", "cwd": str(repo), "invocationNum": 1, "lastUserInput": "sudah commit"},
+                    config=cfg,
+                )
+                self.assertEqual(out5, {})
+
+                # Kill-switch disables hook cleanly
+                with patch.dict(os.environ, {"FROSTBYTE_HOOK_GIT_STATE": "0"}):
+                    out6 = handle_pre_invocation(
+                        {"conversationId": "git-hook-sid", "cwd": str(repo), "lastUserInput": "sudah commit dan push"},
+                        config=cfg,
+                    )
+                    self.assertEqual(out6, {})
+
 
 if __name__ == "__main__":
     unittest.main()
