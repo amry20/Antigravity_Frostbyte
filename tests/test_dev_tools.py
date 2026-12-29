@@ -2725,5 +2725,57 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertNotIn("[caller] pkg/ts_alias.ts:5|", out)
             self.assertNotIn("[caller] pkg/ts_alias.ts:6|", out)
 
+    def test_analyze_impact_js_ts_var_hoisting_vs_block_scope_and_optional_call(self) -> None:
+        """`var` inside an `if` block hoists across the enclosing function; `let`/`const` does not; `calcTax?.()` is [caller]."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "ts_legacy.ts").write_text(
+                "export function keepTs() { return 1; }\n"
+                "export function calcTax(x: number = 0) { return x * 0.1; }\n",
+                encoding="utf-8",
+            )
+            (root / "pkg" / "hoist.ts").write_text(
+                "import { calcTax } from './ts_legacy';\n"
+                "export function runVarHoist(flag: boolean) {\n"
+                "  if (flag) { var calcTax = () => 99; }\n"
+                "  return calcTax();\n"
+                "}\n"
+                "export function runLetBlock(flag: boolean) {\n"
+                "  if (flag) { let calcTax = () => 99; }\n"
+                "  return calcTax(10);\n"
+                "}\n"
+                "export function runConstBlock(flag: boolean) {\n"
+                "  if (flag) { const calcTax = () => 99; }\n"
+                "  return calcTax(20);\n"
+                "}\n"
+                "export function runNestedArrowVar() {\n"
+                "  const inner = () => { var calcTax = () => 99; return calcTax(); };\n"
+                "  return calcTax?.(30);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            (root / "pkg" / "ts_legacy.ts").write_text("export function keepTs() { return 1; }\n", encoding="utf-8")
+            out = analyze_impact(root=str(root), depth=1)
+
+            self.assertIn("[import] pkg/hoist.ts:1|", out)
+            # `var` in `if` block hoists to function scope -> call after block must stay [name-ref:unverified]
+            self.assertIn("[name-ref:unverified] pkg/hoist.ts:4|", out)
+            self.assertNotIn("[caller] pkg/hoist.ts:4|", out)
+            # `let` and `const` stay block-scoped -> calls outside `if` block remain [caller]
+            self.assertIn("[caller] pkg/hoist.ts:8|", out)
+            self.assertIn("[caller] pkg/hoist.ts:12|", out)
+            # `var` inside nested arrow does NOT escape to outer function; optional chaining `calcTax?.(30)` is [caller]
+            self.assertIn("[name-ref:unverified] pkg/hoist.ts:15|", out)
+            self.assertNotIn("[caller] pkg/hoist.ts:15|", out)
+            self.assertIn("[caller] pkg/hoist.ts:16|", out)
+
+
 if __name__ == "__main__":
     unittest.main()

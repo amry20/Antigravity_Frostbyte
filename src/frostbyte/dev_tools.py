@@ -2212,6 +2212,84 @@ def _js_ts_expr_arrow_shadows(cleaned: str, block_start: int, target_pos: int, n
     return False
 
 
+def _js_ts_is_var_scope_boundary(cleaned: str, open_brace: int) -> bool:
+    """Return True iff `{` at `open_brace` opens a function/arrow/method/class scope that stops `var` hoisting."""
+    head = cleaned[:open_brace].rstrip()
+    if head.endswith("=>"):
+        return True
+    stop = max(cleaned.rfind(";", 0, open_brace), cleaned.rfind("{", 0, open_brace), cleaned.rfind("}", 0, open_brace))
+    seg = cleaned[stop + 1 : open_brace]
+    if re.search(r"\bclass\b", seg):
+        return True
+    paren = _js_ts_find_balanced_paren_before(cleaned, open_brace)
+    if paren is None:
+        return False
+    p_open, _p_close = paren
+    before_stop = max(cleaned.rfind(";", 0, p_open), cleaned.rfind("{", 0, p_open), cleaned.rfind("}", 0, p_open))
+    before_paren = cleaned[before_stop + 1 : p_open].rstrip()
+    if before_paren.endswith(">"):
+        da = 0
+        for j in range(len(before_paren) - 1, -1, -1):
+            if before_paren[j] == ">":
+                da += 1
+            elif before_paren[j] == "<":
+                da -= 1
+                if da == 0:
+                    before_paren = before_paren[:j].rstrip()
+                    break
+    m_kw = re.search(r"([A-Za-z_$]\w*)\s*$", before_paren)
+    kw = m_kw.group(1) if m_kw else ""
+    return kw not in (_JS_TS_NON_FN_HEADER_WORDS | {"for", "catch"})
+
+
+def _js_ts_hoists_var_in_scope(
+    cleaned: str,
+    block_start: int,
+    block_end: int,
+    name: str,
+    *,
+    skip_lines: set[int],
+) -> bool:
+    """Check whether any `var` declaration in `[block_start, block_end)` (including nested control blocks, excluding nested functions/classes) hoists `name`."""
+    chars = list(cleaned[block_start:block_end])
+    boundary_stack: list[bool] = []
+    boundary_depth = 0
+    for idx, ch in enumerate(chars):
+        if ch == "{":
+            is_bnd = _js_ts_is_var_scope_boundary(cleaned, block_start + idx)
+            boundary_stack.append(is_bnd)
+            if is_bnd:
+                boundary_depth += 1
+            if boundary_depth > 0:
+                chars[idx] = " "
+        elif ch == "}":
+            if boundary_depth > 0:
+                chars[idx] = " "
+            if boundary_stack:
+                if boundary_stack.pop():
+                    boundary_depth -= 1
+        elif boundary_depth > 0 and ch != "\n":
+            chars[idx] = " "
+    if skip_lines:
+        cur_ln = cleaned.count("\n", 0, block_start) + 1
+        for idx, ch in enumerate(chars):
+            if ch == "\n":
+                cur_ln += 1
+            elif cur_ln in skip_lines:
+                chars[idx] = " "
+    hoist_region = "".join(chars)
+    if not re.search(r"\bvar\b", hoist_region) or not re.search(rf"\b{re.escape(name)}\b", hoist_region):
+        return False
+    for m_var in re.finditer(r"\bvar\s+([^;)\n]+)", hoist_region):
+        decl_str = re.sub(r"\s+(?:of|in)\b.*$", "", m_var.group(1))
+        if not re.search(rf"\b{re.escape(name)}\b", decl_str):
+            continue
+        for declarator in _js_ts_split_top_level(decl_str, ","):
+            if name in _js_ts_extract_binding_names(declarator):
+                return True
+    return False
+
+
 def _js_ts_is_pos_shadowed(
     ctx: _JsTsFileContext,
     name: str,
@@ -2250,6 +2328,14 @@ def _js_ts_is_pos_shadowed(
             skip_lines=set(),
         ):
             return True
+        if _js_ts_is_var_scope_boundary(cleaned, op) and _js_ts_hoists_var_in_scope(
+            cleaned,
+            op + 1,
+            cl,
+            name,
+            skip_lines=set(),
+        ):
+            return True
 
     if _js_ts_direct_body_declares_or_rebinds(
         cleaned,
@@ -2257,6 +2343,14 @@ def _js_ts_is_pos_shadowed(
         len(cleaned),
         name,
         is_top_level=True,
+        skip_lines=origin_require_lines,
+    ):
+        return True
+    if _js_ts_hoists_var_in_scope(
+        cleaned,
+        0,
+        len(cleaned),
+        name,
         skip_lines=origin_require_lines,
     ):
         return True
@@ -2269,13 +2363,15 @@ def _js_ts_has_unshadowed_call_on_line(
     lineno: int,
     origin_require_lines: set[int],
 ) -> bool:
-    """Return True iff `lineno` contains a call to `name(...)` or `new name` that is NOT shadowed."""
+    """Return True iff `lineno` contains a call to `name(...)`, `name?.(...)`, or `new name` that is NOT shadowed."""
     if lineno < 1 or lineno > len(ctx.line_starts):
         return False
     ln_start = ctx.line_starts[lineno - 1]
     ln_end = ctx.line_starts[lineno] - 1 if lineno < len(ctx.line_starts) else len(ctx.cleaned)
     line_clean = ctx.cleaned[ln_start:ln_end]
-    call_re = re.compile(rf"(?<![.\w$]){re.escape(name)}\s*(?:<[^>()\n]+>)?\s*\(|\bnew\s+{re.escape(name)}\b")
+    call_re = re.compile(
+        rf"(?<![.\w$]){re.escape(name)}\s*(?:\?\.\s*)?(?:<[^>()\n]+>)?\s*\(|\bnew\s+{re.escape(name)}\b"
+    )
     for m in call_re.finditer(line_clean):
         before = line_clean[: m.start()].rstrip()
         if re.search(r"\b(?:function\s*\*?|class|export|async|get|set|static|public|private|protected)\s*$", before):
@@ -2292,14 +2388,16 @@ def _js_ts_has_unshadowed_ns_call_on_line(
     lineno: int,
     origin_require_lines: set[int],
 ) -> bool:
-    """Return True iff `lineno` calls `<ns>.<leaf>(...)` where `<ns>` is an unshadowed namespace alias."""
+    """Return True iff `lineno` calls `<ns>.<leaf>(...)` or `<ns>.<leaf>?.(...)` where `<ns>` is an unshadowed namespace alias."""
     if not ns_aliases or lineno < 1 or lineno > len(ctx.line_starts):
         return False
     ln_start = ctx.line_starts[lineno - 1]
     ln_end = ctx.line_starts[lineno] - 1 if lineno < len(ctx.line_starts) else len(ctx.cleaned)
     line_clean = ctx.cleaned[ln_start:ln_end]
     for ns in ns_aliases:
-        ns_re = re.compile(rf"(?<![.\w$]){re.escape(ns)}\s*\??\.\s*{re.escape(leaf)}\s*(?:<[^>()\n]+>)?\s*\(")
+        ns_re = re.compile(
+            rf"(?<![.\w$]){re.escape(ns)}\s*\??\.\s*{re.escape(leaf)}\s*(?:\?\.\s*)?(?:<[^>()\n]+>)?\s*\("
+        )
         for m in ns_re.finditer(line_clean):
             if not _js_ts_is_pos_shadowed(ctx, ns, ln_start + m.start(), origin_require_lines):
                 return True
