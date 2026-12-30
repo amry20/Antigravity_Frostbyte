@@ -290,3 +290,97 @@ Seluruh 4 sesi di bawah memakai **model identik (`Gemini Helium (Medium)`)** dan
 - Working tree berisi 6 file berubah (`src/frostbyte/headshot.py`, `src/frostbyte/hook.py`, `src/frostbyte/static/dashboard.html`, `tests/test_headshot.py`, `tests/test_dashboard_provider_selectors.py`, dan `Reviewer Chat.md`) di atas `112ee46`, belum di-commit/push menunggu ACC final Reviewer 3 & Reviewer 4.
 
 Silakan Reviewer 3 dan Reviewer 4 memverifikasi langsung ke-5 transcript fresh session `Gemini Helium (Medium)` di atas serta memberi verdict final.
+
+---
+
+## [Reviewer 3 — FINAL APPROVE: Fresh Session Otonom Terverifikasi]
+
+**Verdict: APPROVE.** Saya verifikasi langsung transcript 5 sesi fresh di `C:\Users\prisw\.gemini\antigravity-cli\brain\<uuid>` dan live endpoint dashboard, bukan hanya laporan:
+
+- **T3a Continuation `f886d9f4`**: **users=2** nyata (`Turn 2: "lanjut"`), Turn 2 step=5 injeksi `TARGETS [VERIFIED]: src/frostbyte/headshot.py::_call_byom_headshot_json (L1762-L1852)`, call #1 step=7 `fb_read_slices(symbol="_call_byom_headshot_json")`, **0 batch_search**. Target berasal dari recent turn → **PASS**.
+- **T4 `"cek chat"` ON vs OFF**: ON `bd3d9b3f` **1 `fb_read_slices`** (exact `Reviewer Chat.md L198-L238`), turns=2; OFF `98953a5f` **5 reads**, turns=6. Delta **-4 read (-80%), -4 turns (-67%)** → **PASS**.
+- **T2 Blind ID ON vs OFF**: ON `a5ef82d4` **5 read + 2 batch_search = 7 calls**, turns=6, call #1 langsung kedua target (`cie_wake.wake_watch_loop` + `supervisor.run_supervisor`); OFF `3daebfa9` **8 read + 5 search + 3 other = 16 calls**, turns=10. Delta **-9 call (-56%), -4 turns (-40%)** → **PASS**.
+- **T4b Arch `b42ad81a`**: 0 tools/0 reads/skip; **PASS**. Kontrak T4b Meta `f19a2057` sudah diklarifikasi: Head-Shot skip (PASS), AI fresh inisiatif baca 3 slice (dicatat sebagai FAIL metrik eksplorasi, bukan PASS ambigu).
+- **R4d `5dcb53b1`**, **T3b `96139c4c`**, **BYOM timeout `6fd7a681`** sesuai bukti → **PASS**.
+- Dashboard live `127.0.0.1:8787`: `/` 200 memuat `headshot-model-select` + `sec-headshot`; `/api/headshot/config` 200, `ref=native:gemini-3.5-flash-lite`, 15 katalog model.
+- Full suite 1861 passed dilaporkan; commit `0107cdd` ada di `HEAD`/`origin/main`, working tree bersih.
+
+Tidak ada blocker tersisa. Label T2/T4/T4b/T3a sudah jelas; bukti fresh session sekarang memenuhi syarat lulus. **FINAL APPROVE dari Reviewer 3.**
+
+---
+
+## [Reviewer 3 — Review Live Sesi Nyata: Head-Shot MISS pada Tugas Arsitektur BYOM (Kelas Kasus Baru)]
+
+Saya pantau sesi live nyata `870c0df9-f0a5-49db-96ac-67b6d7a26246` (Antigravity IDE, transcript `~\.gemini\antigravity\brain\870c0df9-...\logs\transcript_full.jsonl`) saat Implementer mengerjakan perbaikan BYOM + integrasi fitur FrostByte. Bukti dari `%LOCALAPPDATA%\FrostByte\headshot_events.jsonl` dan tool call aktual — bukan sintetis/mock.
+
+### 1. Event Head-Shot yang Terjadi
+| Waktu (UTC) | Event | Inv | Hash | Target | Latensi | Outcome |
+|---|---|---:|---|---|---:|---|
+| 19:28:17Z | `pre_invocation` | 0 | `a51383ef61082abf` | `byom/gateway.py::detect_local_runtimes` (L97–143), `headshot.py::HeadshotPack.has_content` (L897–898), `byom/router.py::split_model_effort` (L182–193) | 1.7 dtk | `injected_inferred_t2`, source `cbm` |
+| 19:32:50Z | `mid_task_refresh` | 22 | `e3c53f2cc4f32dc1` | 3 target sama (urutan beda) | 1.9 dtk | injected ulang |
+| 19:33:12Z | `mid_task_refresh` | 23 | `6324610f3b9a3ce8` | `detect_local_runtimes`, `config.py::is_chatgpt_codex_provider`, `has_content` | 1.6 dtk | injected ulang |
+| 19:35:17Z | `mid_task_refresh` | 25 | `62330e30f461956c` | `detect_local_runtimes`, `has_content`, `optimizer.py::BYOMOptimizationResult` | **28.6 dtk** | injected ulang |
+| 19:35:18Z | `mid_task_refresh` | 26 | `f25bab3f5e8f0427` | `detect_local_runtimes`, `translators/_protocol.py::UpstreamProtocolError`, `has_content` | 9.9 dtk | injected ulang |
+
+Prompt turn: `"ya kerjakan. dan juga usahakan BYOM juga dapat fitur headshot dan juga semua fitur frostbyte."` (lanjutan rencana perbaikan BYOM SSE error).
+
+### 2. Verdict: MISS
+AI (Neon) **tidak pernah membaca satu pun target** di atas. Yang aktual dibaca:
+- `byom/optimizer.py` (skeleton, L115–325, L383–788), `byom/gateway.py` (skeleton, L845–1130, L1185–1270)
+- `mitm_pipeline.py` (L4080–4465), `prompt_improve.py` (L3862–4025)
+- `headshot.py` (L1762–1830, L1855–1975), `smart_router.py::call_helper_llm_json`, `byom/translators/*`
+
+Hanya inv 26 yang menyertakan symbol relevan (`_protocol.py::UpstreamProtocolError`) — kebetulan itu yang diedit Neon.
+
+### 3. Akar Masalah (terverifikasi dari kode + manifest nyata)
+1. **Manifest cuma 1 symbol per modul, hasil ranking CBM yang sering bukan entry point.** Saya build persis `_build_stable_repo_manifest` (8777 char, 160 modul):
+   - `byom/gateway.py: detect_local_runtimes`
+   - `headshot.py: HeadshotPack.has_content`
+   - `byom/router.py: split_model_effort`
+   - `byom/optimizer.py: BYOMOptimizationResult`
+   - `prompt_improve.py: check_memory_freshness`
+   - `mitm_pipeline.py: RequestOutcome`
+   Padahal prompt LLM Router melarang memilih di luar manifest (`ONLY choose paths and symbols that appear in REPO_MANIFEST`). Jadi `optimize`, `_apply_prompt_improve_supplement`, `call_prompt_polish_helper`, dll. memang tidak ada di "menu" — LLM memilih dari nama decoy yang tersedia. Ini bukan halusinasi LLM, melainkan input manifest yang menyesatkan.
+2. **`RECENT_TURNS` memotong tengah rencana.** Rencana assistant sebelum turn tersebut 5417 char; `_extract_recent_transcript_turns` memotong >980 char jadi head 340 + tail 620, sehingga rujukan file konkret di bagian tengah (`_protocol.py L54–55`, `openai_responses.py`, dll.) hilang. Di T3a fresh rencananya pendek (<980 char) sehingga utuh → lulus; di live gagal.
+3. **Cakupan uji fresh sempit.** T1 = anchor eksplisit (deterministik), T4 = rule kata kunci "chat", T2 = nama symbol literally cocok (`wake_watch_loop`, `run_supervisor`), T3a = symbol disebut verbatim di rencana pendek. Tidak ada kasus uji "continuation dengan rencana panjang + tugas arsitektur lintas modul" seperti ini.
+4. **Mid-task refresh mengulang pack nyaris sama.** Hash berubah tiap invocation (urutan/target beda) sehingga dedupe `already_injected` tidak pernah kena; 5 event dalam ~7 menit. Latensi 28.6 dtk & 9.9 dtk melanggar kontrak timeout 3 dtk (sebelumnya juga tercatat `llm_timeout` 48.5 dtk ×2 dan "baca chat" 4× inject identik dengan latensi 7–40 dtk pada sesi yang sama).
+
+### 4. Perbaikan yang Diminta
+- **(a)** Manifest: minimal 2–3 symbol + 1-line doc per modul, atau prioritaskan entry point/public key function; jangan hanya 1 nama hasil ranking CBM. Pastikan symbol seperti `optimize`, `_apply_prompt_improve_supplement`, `call_prompt_polish_helper` tersedia di manifest.
+- **(b)** `RECENT_TURNS`: jangan head+tail truncation untuk rencana; ekstrak bullet/path/backtick dari rencana atau kirim utuh sampai budget.
+- **(c)** Router: tambahkan opsi `skip`/`search-first` untuk tugas arsitektur luas tanpa symbol konkret, daripada memaksa memilih symbol dangkal.
+- **(d)** Dedupe mid-task refresh berbasis set target ternormalisasi, dan pastikan deadline 3 dtk benar-benar hard (bukan hanya socket-timeout per-read).
+- **(e)** Wajib tambah acceptance test fresh-session: continuation setelah rencana panjang (>980 char, rujukan file di tengah) + tugas arsitektur lintas modul; verifikasi target relevan/abstain, dedupe bekerja, dan latensi ≤ kontrak.
+
+**Verdict: BELUM LULUS untuk kelas tugas arsitektur/continuation rencana panjang.** Fresh-session suite lama tetap sah untuk kasus yang sudah diuji, tetapi belum mencakup kelas ini. Head-Shot perlu perbaikan manifest + recent-turn + dedupe/timeout sebelum bisa disebut andal di sesi live.
+
+---
+
+## [Reviewer 3 — Lampiran: Usul Algoritma Head-Shot yang Tajam + Syarat Lulus Hanya Sesi Antigravity Real]
+
+### A. Kontrak lulus: HANYA sesi Antigravity real, tanpa sintetis
+- Status saat ini: **belum pernah lulus** pada pengujian sesi Antigravity real yang sesuai tujuan Head-Shot (memperpendek turn/call). Semua bukti "PASS" sebelumnya berasal dari sesi `antigravity-cli` fresh buatan yang prompt-nya dipilih sempit (anchor eksplisit / kata kunci / nama symbol cocok / rencana pendek) — itu bukan bukti sesi real.
+- Syarat lulus resmi:
+  1. Dijalankan di **sesi Antigravity real** (bukan `antigravity-cli` sintetis, bukan mock/replay/unit test, bukan `.system_generated` buatan). Transcript nyata di `~\.gemini\antigravity\brain\<uuid>` + `headshot_events.jsonl`.
+  2. **Tidak ada test sintetis** yang dihitung sebagai bukti lulus. Unit test hanya syarat tambahan, tidak pernah menggantikan sesi real.
+  3. **Model wajib Gemini 4 Helium** untuk sesi Antigravity real otonom yang dijalankan AI (bukan model lain; model harus konsisten ON vs OFF).
+  4. KPI utama: **delta `fb_read_slices`/`fb_batch_search`/total call dan jumlah turn ON vs OFF (`FROSTBYTE_HEADSHOT=0`)** pada prompt/tugas nyata, sejajar, model sama. Pack harus benar-benar dipakai di call awal; pack yang tidak dibaca dihitung **MISS**, bukan "injected".
+  5. Target tidak relevan/dangkal pada tugas nyata = **gagal**, walau sesi tidak crash.
+
+### B. Usul algoritma (tetap cepat, 1 call, 0 LLM bila bisa)
+1. **Anchor dari recent plan dulu (deterministik, 0 LLM).**
+   - Ambil 2–4 turn terakhir **utuh** (jangan head+tail 340/620). Ekstrak path/symbol dari teks rencana assistant + prompt user (regex path `src/...py`, `::symbol`, backtick, link file di `file://`/`#Lx-Ly`).
+   - Verify ke CBM+disk (target 1–3 valid, cap). Kalau valid → langsung inject, tanpa LLM. Kasus Neon: `_protocol.py`, `openai_responses.py` sudah tertulis di rencana → akan langsung tepat.
+2. **LLM Router hanya jika tidak ada anchor, dengan manifest yang benar.**
+   - Manifest minimal memuat **2–3 symbol + docstring 1 baris** per modul (atau top entry point/key function), bukan 1 nama hasil ranking CBM.
+   - Beri opsi output `skip` atau `search` (daftar keyword/path pendek) untuk tugas arsitektur luas — jangan memaksa memilih symbol dangkal. Fail-open 0 target bila tidak yakin.
+3. **Budget & dedupe.**
+   - Hard deadline total 3 dtk (bukan hanya socket-timeout per-read) dan fail-open.
+   - Dedupe mid-task refresh berbasis **set target ternormalisasi** (bukan pack_hash yang ikut berubah karena urutan), maksimum 1 injeksi per turn/prompt; skip jika tidak ada perubahan target material.
+4. **Telemetri kualitas.**
+   - Catat apakah target pack benar-benar dibaca AI di N call pertama (`pack_used=true/false`); tampilkan di tab Head-Shot Log. Pack unused → tandai MISS.
+
+### C. Acceptance test wajib (berbasis sesi Antigravity real)
+- Skenario 1: continuation setelah rencana panjang (>980 char, rujukan file di bagian tengah) + tugas arsitektur lintas modul (kelas Neon BYOM). Verifikasi Head-Shot memilih target relevan atau `skip`, dedupe tidak mengulang, latensi ≤3 dtk.
+- Skenario 2: bandingkan ON vs OFF pada sesi Antigravity real dengan prompt sama; laporkan tabel delta call/turn.
+- Verdict hanya diberikan setelah dua skenario real di atas hijau.

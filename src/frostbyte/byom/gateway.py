@@ -51,7 +51,7 @@ from .router import (
     parse_upstream_error_message,
     should_fallback_status,
 )
-from .translators import UpstreamProtocolError, format_sse_data
+from .translators import UpstreamProtocolError, UpstreamStreamError, format_sse_data
 from .translators.tool_args import ToolResponseContext
 from .translators.anthropic import (
     ANTHROPIC_VERSION,
@@ -928,6 +928,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 tool_ctx = ToolResponseContext.from_gemini_request(gemini_req)
+                is_helper = str(self.headers.get("X-FrostByte-Helper") or "").strip().lower() in {"1", "true", "yes"}
                 stream = action == "streamGenerateContent"
                 last_err_status = 503
                 last_err_msg = "No BYOM upstream available (circuit open or no successful target)"
@@ -938,7 +939,8 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                 fallback_chain: list[dict[str, Any]] = []
                 root_class = ""
 
-                for target in targets:
+                for target_idx, target in enumerate(targets):
+                    has_more_targets = target_idx + 1 < len(targets)
                     if min_context_window > 0 and target.model.context_window <= min_context_window:
                         fallback_chain.append(FallbackAttempt(target=target.ref, skipped_context=True).to_dict())
                         continue
@@ -952,6 +954,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                     allowed, is_probe = state.breaker.allow(target.ref)
                     if not allowed:
                         fallback_chain.append(FallbackAttempt(target=target.ref, skipped_breaker=True).to_dict())
+                        last_err_msg = f"BYOM circuit open for {target.ref} (recent upstream failures; retry shortly)"
                         continue
                     t0 = time.monotonic()
                     is_codex = _is_chatgpt_codex_provider(target.provider)
@@ -964,7 +967,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                     active_account_id = ""
                     tried_accounts: set[str] = set()
                     try:
-                        opt = state.optimizer.optimize(gemini_req, target=target)
+                        opt = state.optimizer.optimize(gemini_req, target=target, is_helper=is_helper)
                         # Share the bounded memory budget, never reasoning across sessions/providers.
                         replay_scope = opt.session_key or conversation_key(gemini_req) or request_id
                         replay_cache = state.replay_cache.scoped(
@@ -1044,6 +1047,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
 
                         resp_ctx = None
                         retry_delays = (1.2, 2.5)
+                        max_sse_retry_wait_s = 6.5
                         max_pool_hops = 8 if is_codex else 1
                         pool_hops = 0
                         attempt = 0
@@ -1053,42 +1057,200 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                     force_refresh=False,
                                     exclude_accounts=tried_accounts if tried_accounts else None,
                                 )
-                                break
                             except urllib.error.HTTPError as exc_open:
                                 if exc_open.code == 401 and is_codex and attempt == 0:
                                     resp_ctx = _open_upstream(
                                         force_refresh=True,
                                         exclude_accounts=tried_accounts if tried_accounts else None,
                                     )
-                                    break
-                                try:
-                                    probe_err = exc_open.read(512).decode("utf-8", errors="replace")
-                                except Exception:
-                                    probe_err = ""
-                                # Re-attach body for outer handler if we stop retrying
-                                exc_open._fb_err_body = probe_err  # type: ignore[attr-defined]
-                                # Multi-account ChatGPT/Codex pool failover on 429/quota without tripping circuit breaker
-                                if is_codex and int(exc_open.code) in {429, 402} and active_account_id:
-                                    auth_mgr = ChatGPTAuthManager(state.mitm_dir)
-                                    retry_after_s = 60.0
+                                else:
                                     try:
-                                        hdrs = getattr(exc_open, "headers", None)
-                                        ra = hdrs.get("Retry-After") if hdrs else None
-                                        if ra and str(ra).strip().isdigit():
-                                            retry_after_s = max(5.0, min(3600.0, float(int(str(ra).strip()))))
+                                        probe_err = exc_open.read(512).decode("utf-8", errors="replace")
                                     except Exception:
-                                        pass
+                                        probe_err = ""
+                                    # Re-attach body for outer handler if we stop retrying
+                                    exc_open._fb_err_body = probe_err  # type: ignore[attr-defined]
+                                    # Multi-account ChatGPT/Codex pool failover on 429/quota without tripping circuit breaker
+                                    if is_codex and int(exc_open.code) in {429, 402} and active_account_id:
+                                        auth_mgr = ChatGPTAuthManager(state.mitm_dir)
+                                        retry_after_s = 60.0
+                                        try:
+                                            hdrs = getattr(exc_open, "headers", None)
+                                            ra = hdrs.get("Retry-After") if hdrs else None
+                                            if ra and str(ra).strip().isdigit():
+                                                retry_after_s = max(5.0, min(3600.0, float(int(str(ra).strip()))))
+                                        except Exception:
+                                            pass
+                                        auth_mgr.mark_account_cooldown(
+                                            active_account_id,
+                                            duration_sec=retry_after_s,
+                                            reason=f"http_{int(exc_open.code)}",
+                                        )
+                                        tried_accounts.add(active_account_id)
+                                        fallback_chain.append(
+                                            FallbackAttempt(
+                                                target=target.ref,
+                                                status_code=int(exc_open.code),
+                                                error_class=classify_upstream_error(int(exc_open.code), probe_err),
+                                                account_id=active_account_id,
+                                                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                            ).to_dict()
+                                        )
+                                        if pool_hops + 1 < max_pool_hops and auth_mgr.is_account_pool_cooldown(exclude_ids=tried_accounts):
+                                            pool_hops += 1
+                                            continue
+                                    if attempt < len(retry_delays) and _is_transient_http_error(int(exc_open.code), probe_err):
+                                        # Only retry same target if no fallback or on transient-400/5xx busy spikes
+                                        if int(exc_open.code) == 400 or len(targets) == 1:
+                                            time.sleep(retry_delays[attempt])
+                                            attempt += 1
+                                            continue
+                                    raise
+
+                            try:
+                                with resp_ctx as resp:
+                                    if is_codex:
+                                        try:
+                                            ChatGPTAuthManager(state.mitm_dir).update_quota_from_headers(resp.headers)
+                                        except Exception:
+                                            pass
+                                    if stream:
+                                        final_usage = {}
+                                        streamed_chars = 0
+                                        if target.provider.dialect == "anthropic-messages":
+                                            iterator = iter_anthropic_sse_to_gemini(
+                                                resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
+                                            )
+                                        elif target.provider.dialect == "openai-responses":
+                                            iterator = iter_openai_responses_sse_to_gemini(
+                                                resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
+                                            )
+                                        else:
+                                            iterator = iter_openai_sse_to_gemini(
+                                                resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
+                                            )
+                                        for chunk, usage in iterator:
+                                            if not headers_sent:
+                                                self.send_response(200)
+                                                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                                                self.send_header("Cache-Control", "no-cache")
+                                                self.send_header("Connection", "close")
+                                                self.end_headers()
+                                                headers_sent = True
+                                            streamed_chars += _chunk_output_chars(chunk)
+                                            self.wfile.write(format_sse_data(chunk))
+                                            self.wfile.flush()
+                                            if usage:
+                                                final_usage = usage
+                                        state.breaker.record_success(target.ref)
+                                        req_tier = str(final_usage.get("service_tier") or "") if isinstance(final_usage, dict) else ""
+                                        elapsed_now = int((time.monotonic() - t0) * 1000)
+                                        fallback_chain.append(
+                                            FallbackAttempt(
+                                                target=target.ref,
+                                                status_code=200,
+                                                account_id=active_account_id,
+                                                service_tier=req_tier,
+                                                elapsed_ms=elapsed_now,
+                                            ).to_dict()
+                                        )
+                                        _append_byom_usage(
+                                            state.mitm_dir,
+                                            target=target,
+                                            usage=final_usage,
+                                            elapsed_ms=elapsed_now,
+                                            status_code=200,
+                                            opt=opt,
+                                            request_id=request_id,
+                                            attempt_id=attempt_id,
+                                            upstream_bytes=len(last_payload_bytes),
+                                            output_chars=streamed_chars,
+                                            fallback_chain=fallback_chain,
+                                            root_class=root_class,
+                                            subagent_mode=subagent_mode,
+                                            account_id=active_account_id,
+                                            service_tier=req_tier,
+                                            wire_telemetry=last_wire_telemetry,
+                                        )
+                                        return
+                                    else:
+                                        content_type = str(resp.headers.get("Content-Type", "")).lower()
+                                        if target.provider.dialect == "openai-responses" and (is_codex or "text/event-stream" in content_type):
+                                            gem_resp, final_usage = openai_responses_sse_to_gemini_unary(
+                                                resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
+                                            )
+                                        else:
+                                            try:
+                                                resp_obj = json.loads(resp.read().decode("utf-8"))
+                                            except (ValueError, UnicodeError) as exc:
+                                                raise UpstreamProtocolError("Invalid upstream JSON response") from exc
+                                            if not isinstance(resp_obj, dict):
+                                                raise UpstreamProtocolError("Upstream JSON response must be an object")
+                                            if target.provider.dialect == "openai-responses":
+                                                gem_resp, final_usage = openai_responses_to_gemini_unary(
+                                                    resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
+                                                )
+                                            elif target.provider.dialect == "anthropic-messages":
+                                                gem_resp, final_usage = anthropic_to_gemini_unary(
+                                                    resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
+                                                )
+                                            else:
+                                                gem_resp, final_usage = openai_chat_to_gemini_unary(
+                                                    resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
+                                                )
+                                        state.breaker.record_success(target.ref)
+                                        req_tier = str(final_usage.get("service_tier") or "") if isinstance(final_usage, dict) else ""
+                                        elapsed_now = int((time.monotonic() - t0) * 1000)
+                                        fallback_chain.append(
+                                            FallbackAttempt(
+                                                target=target.ref,
+                                                status_code=200,
+                                                account_id=active_account_id,
+                                                service_tier=req_tier,
+                                                elapsed_ms=elapsed_now,
+                                            ).to_dict()
+                                        )
+                                        _append_byom_usage(
+                                            state.mitm_dir,
+                                            target=target,
+                                            usage=final_usage,
+                                            elapsed_ms=elapsed_now,
+                                            status_code=200,
+                                            opt=opt,
+                                            request_id=request_id,
+                                            attempt_id=attempt_id,
+                                            upstream_bytes=len(last_payload_bytes),
+                                            output_chars=_chunk_output_chars(gem_resp),
+                                            fallback_chain=fallback_chain,
+                                            root_class=root_class,
+                                            subagent_mode=subagent_mode,
+                                            account_id=active_account_id,
+                                            service_tier=req_tier,
+                                            wire_telemetry=last_wire_telemetry,
+                                        )
+                                        self._send_json(200, gem_resp)
+                                        return
+                            except UpstreamStreamError as exc_sse:
+                                if headers_sent:
+                                    raise
+                                sse_code = int(exc_sse.status_code)
+                                sse_msg = exc_sse.upstream_message or str(exc_sse)
+                                # Multi-account ChatGPT/Codex pool failover on in-stream SSE 429/quota
+                                if is_codex and sse_code in {429, 402} and active_account_id:
+                                    auth_mgr = ChatGPTAuthManager(state.mitm_dir)
+                                    ra_s = float(exc_sse.retry_after_s) if exc_sse.retry_after_s is not None else 60.0
+                                    ra_s = max(5.0, min(3600.0, ra_s))
                                     auth_mgr.mark_account_cooldown(
                                         active_account_id,
-                                        duration_sec=retry_after_s,
-                                        reason=f"http_{int(exc_open.code)}",
+                                        duration_sec=ra_s,
+                                        reason=f"sse_{sse_code}",
                                     )
                                     tried_accounts.add(active_account_id)
                                     fallback_chain.append(
                                         FallbackAttempt(
                                             target=target.ref,
-                                            status_code=int(exc_open.code),
-                                            error_class=classify_upstream_error(int(exc_open.code), probe_err),
+                                            status_code=sse_code,
+                                            error_class=classify_upstream_error(sse_code, sse_msg),
                                             account_id=active_account_id,
                                             elapsed_ms=int((time.monotonic() - t0) * 1000),
                                         ).to_dict()
@@ -1096,136 +1258,16 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                     if pool_hops + 1 < max_pool_hops and auth_mgr.is_account_pool_cooldown(exclude_ids=tried_accounts):
                                         pool_hops += 1
                                         continue
-                                if attempt < len(retry_delays) and _is_transient_http_error(int(exc_open.code), probe_err):
-                                    # Only retry same target if no fallback or on transient-400/5xx busy spikes
-                                    if int(exc_open.code) == 400 or len(targets) == 1:
-                                        time.sleep(retry_delays[attempt])
+                                # Retry transient in-stream SSE errors (e.g. server_is_overloaded) before headers are sent
+                                if attempt < len(retry_delays) and _is_transient_http_error(sse_code, sse_msg):
+                                    if len(targets) == 1:
+                                        wait_s = retry_delays[attempt]
+                                        if exc_sse.retry_after_s is not None and exc_sse.retry_after_s > 0:
+                                            wait_s = min(max(wait_s, float(exc_sse.retry_after_s)), max_sse_retry_wait_s)
+                                        time.sleep(wait_s)
                                         attempt += 1
                                         continue
                                 raise
-
-                        with resp_ctx as resp:
-                            if is_codex:
-                                try:
-                                    ChatGPTAuthManager(state.mitm_dir).update_quota_from_headers(resp.headers)
-                                except Exception:
-                                    pass
-                            if stream:
-                                final_usage = {}
-                                streamed_chars = 0
-                                if target.provider.dialect == "anthropic-messages":
-                                    iterator = iter_anthropic_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
-                                    )
-                                elif target.provider.dialect == "openai-responses":
-                                    iterator = iter_openai_responses_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
-                                    )
-                                else:
-                                    iterator = iter_openai_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
-                                    )
-                                for chunk, usage in iterator:
-                                    if not headers_sent:
-                                        self.send_response(200)
-                                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                                        self.send_header("Cache-Control", "no-cache")
-                                        self.send_header("Connection", "close")
-                                        self.end_headers()
-                                        headers_sent = True
-                                    streamed_chars += _chunk_output_chars(chunk)
-                                    self.wfile.write(format_sse_data(chunk))
-                                    self.wfile.flush()
-                                    if usage:
-                                        final_usage = usage
-                                state.breaker.record_success(target.ref)
-                                req_tier = str(final_usage.get("service_tier") or "") if isinstance(final_usage, dict) else ""
-                                elapsed_now = int((time.monotonic() - t0) * 1000)
-                                fallback_chain.append(
-                                    FallbackAttempt(
-                                        target=target.ref,
-                                        status_code=200,
-                                        account_id=active_account_id,
-                                        service_tier=req_tier,
-                                        elapsed_ms=elapsed_now,
-                                    ).to_dict()
-                                )
-                                _append_byom_usage(
-                                    state.mitm_dir,
-                                    target=target,
-                                    usage=final_usage,
-                                    elapsed_ms=elapsed_now,
-                                    status_code=200,
-                                    opt=opt,
-                                    request_id=request_id,
-                                    attempt_id=attempt_id,
-                                    upstream_bytes=len(last_payload_bytes),
-                                    output_chars=streamed_chars,
-                                    fallback_chain=fallback_chain,
-                                    root_class=root_class,
-                                    subagent_mode=subagent_mode,
-                                    account_id=active_account_id,
-                                    service_tier=req_tier,
-                                    wire_telemetry=last_wire_telemetry,
-                                )
-                                return
-                            else:
-                                content_type = str(resp.headers.get("Content-Type", "")).lower()
-                                if target.provider.dialect == "openai-responses" and (is_codex or "text/event-stream" in content_type):
-                                    gem_resp, final_usage = openai_responses_sse_to_gemini_unary(
-                                        resp, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
-                                    )
-                                else:
-                                    try:
-                                        resp_obj = json.loads(resp.read().decode("utf-8"))
-                                    except (ValueError, UnicodeError) as exc:
-                                        raise UpstreamProtocolError("Invalid upstream JSON response") from exc
-                                    if not isinstance(resp_obj, dict):
-                                        raise UpstreamProtocolError("Upstream JSON response must be an object")
-                                    if target.provider.dialect == "openai-responses":
-                                        gem_resp, final_usage = openai_responses_to_gemini_unary(
-                                            resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
-                                        )
-                                    elif target.provider.dialect == "anthropic-messages":
-                                        gem_resp, final_usage = anthropic_to_gemini_unary(
-                                            resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
-                                        )
-                                    else:
-                                        gem_resp, final_usage = openai_chat_to_gemini_unary(
-                                            resp_obj, model_version=target.ref, replay_cache=replay_cache, tool_ctx=tool_ctx
-                                        )
-                                state.breaker.record_success(target.ref)
-                                req_tier = str(final_usage.get("service_tier") or "") if isinstance(final_usage, dict) else ""
-                                elapsed_now = int((time.monotonic() - t0) * 1000)
-                                fallback_chain.append(
-                                    FallbackAttempt(
-                                        target=target.ref,
-                                        status_code=200,
-                                        account_id=active_account_id,
-                                        service_tier=req_tier,
-                                        elapsed_ms=elapsed_now,
-                                    ).to_dict()
-                                )
-                                _append_byom_usage(
-                                    state.mitm_dir,
-                                    target=target,
-                                    usage=final_usage,
-                                    elapsed_ms=elapsed_now,
-                                    status_code=200,
-                                    opt=opt,
-                                    request_id=request_id,
-                                    attempt_id=attempt_id,
-                                    upstream_bytes=len(last_payload_bytes),
-                                    output_chars=_chunk_output_chars(gem_resp),
-                                    fallback_chain=fallback_chain,
-                                    root_class=root_class,
-                                    subagent_mode=subagent_mode,
-                                    account_id=active_account_id,
-                                    service_tier=req_tier,
-                                    wire_telemetry=last_wire_telemetry,
-                                )
-                                self._send_json(200, gem_resp)
-                                return
                     except urllib.error.HTTPError as exc:
                         raw_code = int(exc.code)
                         err_body = getattr(exc, "_fb_err_body", None)
@@ -1302,6 +1344,68 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             state.breaker.record_success(target.ref)
                         self._send_json(last_err_status, {"error": {"code": last_err_status, "message": last_err_msg}})
                         return
+                    except UpstreamStreamError as exc:
+                        raw_code = int(exc.status_code)
+                        err_body = exc.upstream_message or str(exc)
+                        err_class = classify_upstream_error(raw_code, err_body)
+                        if not root_class:
+                            root_class = err_class
+                        fallback_chain.append(
+                            FallbackAttempt(
+                                target=target.ref,
+                                status_code=raw_code,
+                                error_class=err_class,
+                                account_id=active_account_id,
+                                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                            ).to_dict()
+                        )
+                        clean_detail = parse_upstream_error_message(err_body) or str(exc)
+                        last_err_status = raw_code
+                        code_tag = f"{err_class}/{exc.error_code}" if exc.error_code else err_class
+                        last_err_msg = f"Upstream {target.ref} SSE {raw_code} [{code_tag}]: {clean_detail}"
+                        _append_byom_error(
+                            state.mitm_dir,
+                            target=target,
+                            status_code=raw_code,
+                            message=last_err_msg,
+                            elapsed_ms=int((time.monotonic() - t0) * 1000),
+                            opt=opt,
+                            request_id=request_id,
+                            attempt_id=attempt_id,
+                            upstream_bytes=len(last_payload_bytes),
+                            usage=final_usage,
+                        )
+                        if headers_sent:
+                            if not is_breaker_neutral_error(err_class):
+                                state.breaker.record_failure(target.ref)
+                            elif is_probe:
+                                state.breaker.record_success(target.ref)
+                            self._send_stream_error(last_err_status, last_err_msg)
+                            return
+                        if err_class == ERR_CONTEXT:
+                            min_context_window = max(min_context_window, target.model.context_window)
+                            if is_probe:
+                                state.breaker.record_success(target.ref)
+                            continue
+                        can_fallback = has_more_targets and should_fallback_status(
+                            last_err_status, cfg.routing.fallback_on_statuses
+                        )
+                        if can_fallback and is_payload_error(err_class):
+                            failed_payload_endpoints.add(endpoint_key)
+                            if payload_fallbacks >= 1:
+                                can_fallback = False
+                            else:
+                                payload_fallbacks += 1
+                        if can_fallback:
+                            if not is_breaker_neutral_error(err_class):
+                                state.breaker.record_failure(target.ref)
+                            elif is_probe:
+                                state.breaker.record_success(target.ref)
+                            continue
+                        if is_probe or not is_breaker_neutral_error(err_class):
+                            state.breaker.record_success(target.ref)
+                        self._send_json(last_err_status, {"error": {"code": last_err_status, "message": last_err_msg}})
+                        return
                     except (BrokenPipeError, ConnectionResetError):
                         state.breaker.record_success(target.ref)
                         return
@@ -1322,7 +1426,12 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                         return
                     except Exception as exc:
                         last_err_status = 502
-                        last_err_msg = f"Upstream {target.ref} error: {type(exc).__name__}"
+                        exc_detail = str(exc).strip()[:200] if isinstance(exc, UpstreamProtocolError) else ""
+                        last_err_msg = (
+                            f"Upstream {target.ref} error: {type(exc).__name__} ({exc_detail})"
+                            if exc_detail
+                            else f"Upstream {target.ref} error: {type(exc).__name__}"
+                        )
                         _append_byom_error(
                             state.mitm_dir,
                             target=target,

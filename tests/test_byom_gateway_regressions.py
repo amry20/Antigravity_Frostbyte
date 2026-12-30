@@ -125,7 +125,7 @@ def test_stream_failure_after_text_sends_error_not_stop(tmp_path):
     assert results == [] and statuses == [200] and calls == 1 and released == [True]
     assert b'"error"' in body and b'"finishReason":"STOP"' not in body
     record = json.loads((tmp_path / "usage.jsonl").read_text().splitlines()[-1])
-    assert record["status_code"] == 502
+    assert record["status_code"] == 503
 
 
 def test_stream_failure_before_output_returns_bad_gateway(tmp_path):
@@ -160,3 +160,163 @@ def test_upstream_request_sets_default_user_agent_and_respects_override():
     custom_target = ResolvedTarget(provider=custom_provider, model=model, skip_cache=True, reason="direct")
     _, custom_headers, _ = _build_upstream_request(custom_target, req, stream=False, cfg=BYOMConfig(providers=[custom_provider]), replay_cache=ReplayCache())
     assert custom_headers["User-Agent"] == "CustomClient/2.0"
+
+
+def test_sse_overloaded_error_retries_with_retry_after_and_recovers(tmp_path):
+    err_wire = (
+        b'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress"}}\n\n'
+        b'event: error\ndata: {"type":"error","error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"6","retry-after-ms":"6000"}}}\n\n'
+    )
+    ok_wire = (
+        b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"RECOVERED"}\n\n'
+        b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"RECOVERED"}]}],"usage":{"input_tokens":12,"output_tokens":3}}}\n\n'
+    )
+    req = {"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}
+    raw = json.dumps(req).encode()
+    p = BYOMProviderConfig(id="p", name="P", dialect="openai-responses", base_url="https://provider.invalid", models=[BYOMModelConfig(id="m")])
+    cfg = BYOMConfig(enabled=True, providers=[p])
+    opt = BYOMOptimizationResult(request=req, raw_bytes=len(raw), wire_bytes=len(raw), messages=1)
+    state = SimpleNamespace(
+        current_config=lambda: cfg,
+        breaker=CircuitBreaker(),
+        optimizer=SimpleNamespace(optimize=lambda *a, **k: opt),
+        replay_cache=ReplayCache(),
+        mitm_dir=tmp_path,
+        _limiter=SimpleNamespace(acquire=lambda: (True, ""), release=lambda: None),
+    )
+    handler = object.__new__(make_byom_handler(state))
+    handler.path = "/v1beta/models/p/m:streamGenerateContent"
+    handler.headers = {"Content-Length": str(len(raw))}
+    handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+    results, statuses, sleeps = [], [], []
+    handler._send_json = lambda status, body: results.append((status, body))
+    handler.send_response = lambda status: statuses.append(status)
+    handler.send_header = lambda *args: None
+    handler.end_headers = lambda: None
+    responses = [Response(err_wire, "text/event-stream"), Response(ok_wire, "text/event-stream")]
+    with patch("frostbyte.byom.gateway.open_provider_request", side_effect=responses) as opener, \
+         patch("frostbyte.byom.gateway.time.sleep", side_effect=lambda s: sleeps.append(s)):
+        handler.do_POST()
+    assert opener.call_count == 2
+    assert sleeps == [6.0]
+    assert statuses == [200] and results == []
+    assert b"RECOVERED" in handler.wfile.getvalue()
+
+
+def test_sse_overloaded_exhausted_returns_503_real_message_without_breaker_lockout(tmp_path):
+    err_wire = (
+        b'event: error\ndata: {"type":"error","error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"6"}}}\n\n'
+    )
+    req = {"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}
+    raw = json.dumps(req).encode()
+    p = BYOMProviderConfig(id="p", name="P", dialect="openai-responses", base_url="https://provider.invalid", models=[BYOMModelConfig(id="m")])
+    cfg = BYOMConfig(enabled=True, providers=[p])
+    opt = BYOMOptimizationResult(request=req, raw_bytes=len(raw), wire_bytes=len(raw), messages=1)
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=30.0)
+    state = SimpleNamespace(
+        current_config=lambda: cfg,
+        breaker=breaker,
+        optimizer=SimpleNamespace(optimize=lambda *a, **k: opt),
+        replay_cache=ReplayCache(),
+        mitm_dir=tmp_path,
+        _limiter=SimpleNamespace(acquire=lambda: (True, ""), release=lambda: None),
+    )
+    handler = object.__new__(make_byom_handler(state))
+    handler.path = "/v1beta/models/p/m:streamGenerateContent"
+    handler.headers = {"Content-Length": str(len(raw))}
+    handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+    results = []
+    handler._send_json = lambda status, body: results.append((status, body))
+    handler.send_response = lambda status: None
+    handler.send_header = lambda *args: None
+    handler.end_headers = lambda: None
+    responses = [Response(err_wire, "text/event-stream") for _ in range(3)]
+    with patch("frostbyte.byom.gateway.open_provider_request", side_effect=responses) as opener, \
+         patch("frostbyte.byom.gateway.time.sleep"):
+        handler.do_POST()
+    assert opener.call_count == 3
+    assert len(results) == 1
+    status, body = results[0]
+    assert status == 503
+    msg = body["error"]["message"]
+    assert "server_is_overloaded" in msg and "overloaded" in msg.lower()
+    assert "UpstreamProtocolError" not in msg
+    assert not breaker.is_open("p/m")
+    err_rec = json.loads((tmp_path / "byom_errors.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert err_rec["status_code"] == 503
+
+
+def test_sse_overloaded_triggers_configured_fallback_target(tmp_path):
+    from frostbyte.byom.config import BYOMRoutingConfig
+
+    err_wire = b'event: error\ndata: {"type":"error","error":{"message":"Our servers are currently overloaded.","type":"service_unavailable_error","code":"server_is_overloaded"}}\n\n'
+    ok_wire = (
+        b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"FALLBACK_OK"}\n\n'
+        b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"FALLBACK_OK"}]}],"usage":{"input_tokens":5,"output_tokens":2}}}\n\n'
+    )
+    req = {"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}
+    raw = json.dumps(req).encode()
+    p = BYOMProviderConfig(
+        id="p", name="P", dialect="openai-responses", base_url="https://provider.invalid",
+        models=[BYOMModelConfig(id="m1"), BYOMModelConfig(id="m2")],
+    )
+    cfg = BYOMConfig(
+        enabled=True,
+        providers=[p],
+        routing=BYOMRoutingConfig(fallback_order=["p/m2"], fallback_on_statuses=[503]),
+    )
+    opt = BYOMOptimizationResult(request=req, raw_bytes=len(raw), wire_bytes=len(raw), messages=1)
+    state = SimpleNamespace(
+        current_config=lambda: cfg,
+        breaker=CircuitBreaker(),
+        optimizer=SimpleNamespace(optimize=lambda *a, **k: opt),
+        replay_cache=ReplayCache(),
+        mitm_dir=tmp_path,
+        _limiter=SimpleNamespace(acquire=lambda: (True, ""), release=lambda: None),
+    )
+    handler = object.__new__(make_byom_handler(state))
+    handler.path = "/v1beta/models/p/m1:streamGenerateContent"
+    handler.headers = {"Content-Length": str(len(raw))}
+    handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+    statuses = []
+    handler._send_json = lambda status, body: None
+    handler.send_response = lambda status: statuses.append(status)
+    handler.send_header = lambda *args: None
+    handler.end_headers = lambda: None
+    responses = [Response(err_wire, "text/event-stream"), Response(ok_wire, "text/event-stream")]
+    with patch("frostbyte.byom.gateway.open_provider_request", side_effect=responses) as opener:
+        handler.do_POST()
+    assert opener.call_count == 2
+    assert statuses == [200]
+    assert b"FALLBACK_OK" in handler.wfile.getvalue()
+
+
+def test_helper_header_propagates_is_helper_to_optimizer(tmp_path):
+    seen_is_helper = []
+    req = {"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}
+    raw = json.dumps(req).encode()
+    p = BYOMProviderConfig(id="p", name="P", dialect="openai-responses", base_url="https://provider.invalid", models=[BYOMModelConfig(id="m")])
+    cfg = BYOMConfig(enabled=True, providers=[p])
+    opt = BYOMOptimizationResult(request=req, raw_bytes=len(raw), wire_bytes=len(raw), messages=1)
+
+    def fake_opt(r, *, target, is_helper=False):
+        seen_is_helper.append(is_helper)
+        return opt
+
+    state = SimpleNamespace(
+        current_config=lambda: cfg,
+        breaker=CircuitBreaker(),
+        optimizer=SimpleNamespace(optimize=fake_opt),
+        replay_cache=ReplayCache(),
+        mitm_dir=tmp_path,
+        _limiter=SimpleNamespace(acquire=lambda: (True, ""), release=lambda: None),
+    )
+    handler = object.__new__(make_byom_handler(state))
+    handler.path = "/v1beta/models/p/m:generateContent"
+    handler.headers = {"Content-Length": str(len(raw)), "X-FrostByte-Helper": "1"}
+    handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+    handler._send_json = lambda status, body: None
+    data = {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}]}
+    with patch("frostbyte.byom.gateway.open_provider_request", return_value=Response(json.dumps(data).encode())):
+        handler.do_POST()
+    assert seen_is_helper == [True]

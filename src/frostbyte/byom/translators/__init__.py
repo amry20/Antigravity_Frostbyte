@@ -10,7 +10,12 @@ import uuid
 from typing import Any
 
 from .. import PLACEHOLDER_THOUGHT_SIGNATURE
-from ._protocol import UpstreamProtocolError, iter_sse_events
+from ._protocol import (
+    UpstreamProtocolError,
+    UpstreamStreamError,
+    build_upstream_stream_error,
+    iter_sse_events,
+)
 
 _INT_SCHEMA_KEYS = frozenset({"minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"})
 _DROP_SCHEMA_KEYS = frozenset({"$schema", "$id", "additionalProperties"})

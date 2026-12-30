@@ -3904,21 +3904,65 @@ def call_prompt_polish_helper(
         encoded_model = urllib.parse.quote(model_str, safe="")
         url = f"http://{host}:{port}/v1beta/models/{encoded_model}:generateContent"
         payload: dict[str, Any] = dict(inner_req)
-        req_hdrs: dict[str, str] = {"Content-Type": "application/json"}
+        req_hdrs: dict[str, str] = {"Content-Type": "application/json", "X-FrostByte-Helper": "1"}
     else:
-        url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
-        if wrapper_template is not None:
-            env_allow = {"project", "userAgent", "requestType", "sessionId"}
-            payload = {k: v for k, v in wrapper_template.items() if k in env_allow}
-            payload["model"] = model_str
-            payload["request"] = inner_req
-            payload["requestId"] = f"promptpol-{uuid.uuid4()}"
+        parsed_up = urllib.parse.urlparse(upstream_url or "")
+        up_host = (parsed_up.hostname or "").strip().lower()
+        is_google_upstream = bool(
+            upstream_url
+            and (
+                up_host.endswith("googleapis.com")
+                or ":generatecontent" in (parsed_up.path or "").lower()
+                or ":streamgeneratecontent" in (parsed_up.path or "").lower()
+            )
+        )
+        if is_google_upstream:
+            url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+            if wrapper_template is not None:
+                env_allow = {"project", "userAgent", "requestType", "sessionId"}
+                payload = {k: v for k, v in wrapper_template.items() if k in env_allow}
+                payload["model"] = model_str
+                payload["request"] = inner_req
+                payload["requestId"] = f"promptpol-{uuid.uuid4()}"
+            else:
+                payload = dict(inner_req)
+            req_hdrs = {
+                k: v for k, v in (headers or {}).items() if k.lower() not in _EXCLUDED_HEADERS
+            }
+            req_hdrs["Content-Type"] = "application/json"
         else:
-            payload = dict(inner_req)
-        req_hdrs = {
-            k: v for k, v in (headers or {}).items() if k.lower() not in _EXCLUDED_HEADERS
-        }
-        req_hdrs["Content-Type"] = "application/json"
+            # BYOM gateway or non-Google MITM upstream (e.g. chatgpt.com/codex):
+            # resolve cached Google Antigravity auth from quota_auth.json instead of
+            # sending a Gemini payload to a non-Google host.
+            from .quota_tracker import load_quota_auth
+            from .smart_router import _FALLBACK_HUB_UA, _build_helper_url
+
+            if mitm_dir is None:
+                raise RuntimeError("no_polish_mitm_dir")
+            auth = load_quota_auth(Path(mitm_dir))
+            auth_hdr = str(auth.get("authorization") or "").strip()
+            auth_host = str(auth.get("host") or "").strip()
+            url = _build_helper_url(auth) if (auth_hdr and auth_host) else ""
+            if not url or not auth_hdr:
+                raise RuntimeError("no_polish_auth")
+            payload = {
+                "model": model_str,
+                "request": inner_req,
+                "requestId": f"promptpol-{uuid.uuid4()}",
+            }
+            project = str(auth.get("project") or "").strip()
+            if project:
+                payload["project"] = project
+            raw_ua = str(auth.get("user_agent") or "").strip()
+            ua = raw_ua if ("aidev_client" in raw_ua.lower() or "antigravity/hub" in raw_ua.lower()) else _FALLBACK_HUB_UA
+            req_hdrs = {
+                "Authorization": auth_hdr,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": ua,
+            }
+            if auth.get("x_goog_api_client"):
+                req_hdrs["X-Goog-Api-Client"] = str(auth["x_goog_api_client"])
 
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=req_hdrs, method="POST")

@@ -673,3 +673,166 @@ def test_post_compact_cross_process_pin_merge_and_cross_tab_isolation(tmp_path):
     assert "beta_222" in joined and "alpha_111" in joined
 
 
+def test_byom_prompt_polish_applies_pins_and_skips_helper(tmp_path, monkeypatch):
+    """BYOM optimizer gets Auto Prompt Polish (append-only, byte-stable, logged, skipped for helpers)."""
+    monkeypatch.delenv("FROSTBYTE_PROMPT_IMPROVE", raising=False)
+    configure(tmp_path, prompt_improve_mode="auto", prompt_improve_model="gemini-3.5-flash-lite")
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target("openai-responses")
+    user_txt = "<USER_REQUEST>\nkenapa promt di byom selalu gagal dengan eror aneh?\n</USER_REQUEST>"
+    req = {"systemInstruction": {"parts": [{"text": "sys"}]}, "contents": [{"role": "user", "parts": [{"text": user_txt}]}]}
+
+    fake_helper_resp = {
+        "text": json.dumps({
+            "needs_polish": True,
+            "polished": "Kenapa prompt di BYOM selalu gagal dengan error aneh?",
+            "typo_fixes": ["promt -> prompt", "eror -> error"],
+        }),
+        "prompt_tokens": 30,
+        "output_tokens": 18,
+        "latency_ms": 42,
+        "model": "gemini-3.5-flash-lite",
+    }
+
+    with patch("frostbyte.prompt_improve.call_prompt_polish_helper", return_value=fake_helper_resp) as helper_mock:
+        opt1 = optimizer.optimize(req, target=t)
+        assert opt1.prompt_polished is True
+        assert helper_mock.call_count == 1
+        out_parts = opt1.request["contents"][0]["parts"]
+        assert any("[FROSTBYTE_PROMPT_IMPROVE]" in p.get("text", "") for p in out_parts)
+        assert any("Kenapa prompt di BYOM selalu gagal dengan error aneh?" in p.get("text", "") for p in out_parts)
+
+        # Turn 2: exact pinned bytes re-applied to Turn 1 without calling helper again!
+        req2 = {
+            "systemInstruction": {"parts": [{"text": "sys"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": user_txt}]},
+                {"role": "model", "parts": [{"text": "Checked."}]},
+                {"role": "user", "parts": [{"text": "<USER_REQUEST>\nok\n</USER_REQUEST>"}]},
+            ],
+        }
+        opt2 = optimizer.optimize(req2, target=t)
+        assert opt2.request["contents"][0]["parts"] == out_parts
+        assert helper_mock.call_count == 1
+
+        # Helper requests (X-FrostByte-Helper: 1) must NEVER run Prompt Polish recursively!
+        req_helper = {"systemInstruction": {"parts": [{"text": "sys"}]}, "contents": [{"role": "user", "parts": [{"text": "promt typo eror"}]}]}
+        opt_h = optimizer.optimize(req_helper, target=t, is_helper=True)
+        assert opt_h.prompt_polished is False
+        assert helper_mock.call_count == 1
+
+    log_lines = (tmp_path / "prompt_improve_log.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(log_lines) == 1
+    assert json.loads(log_lines[0])["source"] == f"byom:{t.ref}"
+
+
+def test_byom_headshot_fallback_injects_once_and_skips_when_hook_present_or_helper(tmp_path, monkeypatch):
+    """Direct BYOM sessions get Head-Shot Target Pack fallback; Antigravity hook injection is never duplicated."""
+    from frostbyte.headshot import HeadshotPack
+
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_BYOM_HEADSHOT", "1")
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "demo.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+
+    fake_pack = HeadshotPack(
+        source="ast",
+        targets=[{"path": "demo.py", "start_line": 1, "end_line": 2, "qualname": "hello"}],
+        rendered="[FrostByte Head-Shot Target Pack | source=ast | targets=1]\nTARGETS [VERIFIED]:\n- demo.py::hello (L1-L2)",
+    )
+    sys_with_ws = f"Active Workspaces:\n- {ws}\nConversation ID: byom-hs-1\n"
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target("openai-responses")
+
+    with patch("frostbyte.headshot.build_headshot_pack", return_value=fake_pack) as hs_mock:
+        # 1. Direct BYOM request (no hook pack present) -> injects & pins Head-Shot pack
+        req1 = {
+            "systemInstruction": {"parts": [{"text": sys_with_ws}]},
+            "contents": [{"role": "user", "parts": [{"text": "<USER_REQUEST>\nInspect demo.py hello\n</USER_REQUEST>"}]}],
+        }
+        opt1 = optimizer.optimize(req1, target=t)
+        assert opt1.headshot_injected is True
+        assert hs_mock.call_count == 1
+        t1_parts = opt1.request["contents"][0]["parts"]
+        assert any("[FrostByte Head-Shot Target Pack" in p.get("text", "") for p in t1_parts)
+
+        # 2. Turn 2 with Antigravity PreInvocation hook ALREADY injecting pack -> NO duplicate call!
+        req2 = {
+            "systemInstruction": {"parts": [{"text": sys_with_ws}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "<USER_REQUEST>\nInspect demo.py hello\n</USER_REQUEST>"}]},
+                {"role": "model", "parts": [{"text": "Done."}]},
+                {"role": "user", "parts": [{"text": "<USER_REQUEST>\nNext check demo.py\n</USER_REQUEST>"}]},
+                {"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE>\n[FrostByte Head-Shot Target Pack | source=ast | targets=1]\n</SYSTEM_MESSAGE>"}]},
+            ],
+        }
+        opt2 = optimizer.optimize(req2, target=t)
+        assert opt2.request["contents"][0]["parts"] == t1_parts
+        assert hs_mock.call_count == 1
+
+        # 3. Helper call (is_helper=True) -> never recurses into Head-Shot
+        req_h = {
+            "systemInstruction": {"parts": [{"text": sys_with_ws}]},
+            "contents": [{"role": "user", "parts": [{"text": "<USER_REQUEST>\nInspect demo.py\n</USER_REQUEST>"}]}],
+        }
+        opt_h = optimizer.optimize(req_h, target=t, is_helper=True)
+        assert opt_h.headshot_injected is False
+        assert hs_mock.call_count == 1
+
+
+def test_call_prompt_polish_helper_uses_quota_auth_for_non_google_or_byom_upstream(tmp_path):
+    """Non-Google upstreams (chatgpt.com/codex) or empty BYOM url must resolve quota_auth.json instead of 400ing chatgpt.com."""
+    from frostbyte.prompt_improve import call_prompt_polish_helper
+
+    (tmp_path / "quota_auth.json").write_text(
+        json.dumps({
+            "authorization": "Bearer fake-google-tok",
+            "host": "daily-cloudcode-pa.googleapis.com",
+            "project": "demo-proj",
+            "user_agent": "antigravity/hub/1.0",
+        }),
+        encoding="utf-8",
+    )
+
+    captured_urls = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "response": {
+                    "candidates": [{"content": {"parts": [{"text": '{"needs_polish": false, "polished": "", "changes": []}'}]}}],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                }
+            }).encode("utf-8")
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            captured_urls.append(req.full_url)
+            return _FakeResp()
+
+    with patch("urllib.request.build_opener", return_value=_FakeOpener()):
+        out1 = call_prompt_polish_helper(
+            "test prompt",
+            upstream_url="https://chatgpt.com/backend-api/codex/responses",
+            mitm_dir=tmp_path,
+        )
+        out2 = call_prompt_polish_helper(
+            "test prompt",
+            upstream_url="",
+            mitm_dir=tmp_path,
+        )
+    assert len(captured_urls) == 2
+    assert all("daily-cloudcode-pa.googleapis.com" in u for u in captured_urls)
+    assert all("chatgpt.com" not in u for u in captured_urls)
+    assert out1["prompt_tokens"] == 10 and out2["output_tokens"] == 5
+
+

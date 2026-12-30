@@ -17,8 +17,10 @@ directly to incoming Gemini-wire requests before BYOM protocol translation
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -152,6 +154,10 @@ class BYOMOptimizationResult:
     system_pin_action: str = "noop"
     expired_saved_chars: int = 0
     post_compact_chars: int = 0
+    prompt_polished: bool = False
+    headshot_injected: bool = False
+    volatile_prefix_count: int = 0
+    volatile_prefix_kinds: list[str] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
     stage_errors: list[str] = field(default_factory=list)
 
@@ -193,6 +199,9 @@ class BYOMRequestOptimizer:
         self.tool_desc_cache = ToolDescCache(
             self.mitm_dir / TOOL_DESC_CACHE_FILENAME, max_entries=2048
         )
+        self._prompt_improve_cache: dict[str, str] | None = None
+        self._prompt_improve_backoff_until: dict[str, float] = {}
+        self._byom_headshot_cache: dict[str, str] | None = None
         self.rewriter = PrefixRewriter(
             FrozenPrefixStore(self.mitm_dir / "byom_frozen_prefixes.json"),
             compact_store=FrozenPrefixStore(self.mitm_dir / "byom_compact_epochs.json", max_entries=32),
@@ -265,6 +274,7 @@ class BYOMRequestOptimizer:
         gemini_req: dict[str, Any],
         *,
         target: ResolvedTarget,
+        is_helper: bool = False,
     ) -> BYOMOptimizationResult:
         """Apply configured, local FrostByte savings before provider translation."""
         t0 = time.monotonic()
@@ -709,6 +719,8 @@ class BYOMRequestOptimizer:
                     res.tail_rewritten = bool(rw_result.get("tail_rewritten"))
                     res.tail_raw_chars = int(rw_result.get("tail_raw_chars") or 0)
                     res.tail_out_chars = int(rw_result.get("tail_out_chars") or 0)
+                    res.volatile_prefix_count = int(rw_result.get("volatile_prefix_count") or 0)
+                    res.volatile_prefix_kinds = list(rw_result.get("volatile_prefix_kinds") or [])
                     if res.compacted:
                         res.stage = "compacted"
                     elif res.tail_rewritten and int(rw_result.get("boundary") or 0) == 0:
@@ -721,6 +733,33 @@ class BYOMRequestOptimizer:
                     res.stage = "byom_stripped"
             except Exception as exc:
                 res.stage_errors.append(f"prefix_rewrite:{type(exc).__name__}")
+
+            # 6. Auto Prompt Polish & idempotent Head-Shot fallback for BYOM parity (tail-only, byte-stable)
+            if not is_helper and isinstance(wrapper.get("contents"), list):
+                eff_contents = wrapper["contents"]
+                try:
+                    if self._apply_prompt_polish(
+                        eff_contents,
+                        cfg=cfg,
+                        scope=session_key or fb_sid or target.ref,
+                        target_ref=target.ref,
+                    ):
+                        res.prompt_polished = True
+                        res.mitm_rewritten = True
+                except Exception as exc:
+                    res.stage_errors.append(f"prompt_polish:{type(exc).__name__}")
+
+                try:
+                    if self._apply_byom_headshot_fallback(
+                        eff_contents,
+                        scope=session_key or fb_sid or target.ref,
+                        raw_request_cwd=raw_request_cwd,
+                        fb_sid=fb_sid,
+                    ):
+                        res.headshot_injected = True
+                        res.mitm_rewritten = True
+                except Exception as exc:
+                    res.stage_errors.append(f"headshot:{type(exc).__name__}")
 
             self.lifecycle.save()
             res.wire_bytes = len(
@@ -773,11 +812,372 @@ class BYOMRequestOptimizer:
                     "context_config_hash": res.context_config_hash,
                     "compacted": res.compacted,
                     "compact_boundary": res.compact_boundary,
+                    "prompt_polished": res.prompt_polished,
+                    "headshot_injected": res.headshot_injected,
+                    "volatile_prefix_count": res.volatile_prefix_count,
+                    "volatile_prefix_kinds": res.volatile_prefix_kinds,
                     "rewrite_ms": res.rewrite_ms,
                 }
                 self._append_ledger(res.ledger_record)
 
             return res
+
+    def _load_json_str_cache(self, filename: str) -> dict[str, str]:
+        p = self.mitm_dir / filename
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items() if isinstance(v, str)}
+        except Exception:
+            pass
+        return {}
+
+    def _save_json_str_cache(self, filename: str, cache: dict[str, str], *, max_entries: int = 256) -> None:
+        p = self.mitm_dir / filename
+        try:
+            if len(cache) > max_entries:
+                for k in list(cache.keys())[:-max_entries]:
+                    cache.pop(k, None)
+            self.mitm_dir.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _extract_plain_user_text(msg: dict[str, Any], *, skip_marker: str = "") -> str | None:
+        if str(msg.get("role") or "user").strip().lower() != "user":
+            return None
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            return None
+        if any(isinstance(p, dict) and ("functionResponse" in p or "function_response" in p) for p in parts):
+            return None
+        if skip_marker and any(
+            isinstance(p, dict) and isinstance(p.get("text"), str) and skip_marker in p["text"]
+            for p in parts
+        ):
+            return None
+        txt_parts = [p["text"] for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
+        joined = "\n".join(txt_parts).strip()
+        return joined or None
+
+    @staticmethod
+    def _extract_user_request_inner(text: str) -> str:
+        m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, flags=re.S | re.I)
+        return (m.group(1) if m else text).strip()
+
+    def _apply_prompt_polish(
+        self,
+        contents: list[Any],
+        *,
+        cfg: dict[str, Any],
+        scope: str,
+        target_ref: str,
+    ) -> bool:
+        """Append-only, byte-stable Auto Prompt Polish (parity with native MITM pipeline)."""
+        from ..prompt_improve import (
+            PROMPT_IMPROVE_MARKER,
+            PROMPT_POLISH_DEFAULT_MODEL,
+            PROMPT_POLISH_VERSION,
+            append_prompt_improve_log,
+            call_prompt_polish_helper,
+            extract_prefix_trigger,
+            polish_prompt,
+            prompt_improve_mode,
+            should_trigger_auto_polish,
+        )
+
+        if not isinstance(contents, list) or not contents:
+            return False
+
+        if self._prompt_improve_cache is None:
+            self._prompt_improve_cache = self._load_json_str_cache("prompt_improve_cache.json")
+        cache = self._prompt_improve_cache
+
+        pi_model = (
+            os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip()
+            or str(cfg.get("prompt_improve_model") or "").strip()
+            or PROMPT_POLISH_DEFAULT_MODEL
+        )
+
+        # Step 1: Re-apply previously persisted polish blocks to historical user turns (cache stability)
+        reapplied_any = False
+        for msg in contents:
+            if not isinstance(msg, dict):
+                continue
+            joined = self._extract_plain_user_text(msg, skip_marker=PROMPT_IMPROVE_MARKER)
+            if not joined:
+                continue
+            sh = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:16]
+            vck = f"{scope}::{sh}::{pi_model}::{PROMPT_POLISH_VERSION}"
+            ck = f"{scope}::{sh}"
+            cached_block = cache.get(vck) or cache.get(ck)
+            if cached_block:
+                msg["parts"].append({"text": cached_block})
+                reapplied_any = True
+
+        env_pi = os.environ.get("FROSTBYTE_PROMPT_IMPROVE", "").strip().lower()
+        if env_pi in {"off", "0", "false", "no"}:
+            mode = "off"
+        else:
+            cfg_mode = str(cfg.get("prompt_improve_mode") or "").strip().lower()
+            mode = cfg_mode if cfg_mode in {"off", "prefix", "auto"} else prompt_improve_mode()
+        if mode == "off":
+            return reapplied_any
+
+        last_model_idx = -1
+        for idx, m in enumerate(contents):
+            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() in {"model", "assistant"}:
+                last_model_idx = idx
+        tail_start = last_model_idx + 1
+
+        target_msg: dict[str, Any] | None = None
+        target_text = ""
+        fallback_msg: dict[str, Any] | None = None
+        fallback_text = ""
+        for msg in reversed(contents[tail_start:]):
+            if not isinstance(msg, dict):
+                continue
+            joined = self._extract_plain_user_text(msg, skip_marker=PROMPT_IMPROVE_MARKER)
+            if not joined:
+                continue
+            upper_joined = joined.upper()
+            if (
+                "<SYSTEM_MESSAGE>" in upper_joined
+                or "[FROSTBYTE HEAD-SHOT" in upper_joined
+                or "[FROSTBYTE MINI-TEAM" in upper_joined
+                or "[FROSTBYTE_PROMPT_IMPROVE]" in upper_joined
+            ):
+                continue
+            if "<USER_REQUEST>" in upper_joined:
+                target_msg = msg
+                target_text = joined
+                break
+            if fallback_msg is None:
+                fallback_msg = msg
+                fallback_text = joined
+        if target_msg is None:
+            target_msg = fallback_msg
+            target_text = fallback_text
+        if target_msg is None or not target_text:
+            return reapplied_any
+
+        raw_inner = self._extract_user_request_inner(target_text)
+        has_prefix, clean_prompt = extract_prefix_trigger(raw_inner)
+        if mode == "prefix" and not has_prefix:
+            return reapplied_any
+
+        should_run, _gate_reason = should_trigger_auto_polish(clean_prompt, force=has_prefix)
+        if not should_run:
+            return reapplied_any
+
+        step_hash = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+        pinned_key = f"{scope}::{step_hash}"
+        versioned_key = f"{scope}::{step_hash}::{pi_model}::{PROMPT_POLISH_VERSION}"
+        if versioned_key in cache or (pinned_key in cache and cache[pinned_key]):
+            return reapplied_any
+
+        now_mono = time.monotonic()
+        if now_mono < float(self._prompt_improve_backoff_until.get(scope, 0.0)):
+            return reapplied_any
+
+        def _invoke_polish(_p: str) -> dict[str, Any]:
+            return call_prompt_polish_helper(
+                _p,
+                upstream_url="",
+                headers=None,
+                wrapper_template=None,
+                model=pi_model,
+                timeout_sec=3.0,
+                record_usage=None,
+                mitm_dir=self.mitm_dir,
+            )
+
+        res = polish_prompt(
+            clean_prompt,
+            helper_fn=_invoke_polish,
+            model=pi_model,
+            force=has_prefix,
+        )
+        if res.helper_used:
+            append_prompt_improve_log(
+                self.mitm_dir / "prompt_improve_log.jsonl",
+                {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "kind": "prompt_polish",
+                    "polish_version": PROMPT_POLISH_VERSION,
+                    "source": f"byom:{target_ref}",
+                    "mode": mode,
+                    "force_prefix": bool(has_prefix),
+                    "status": res.status,
+                    "reason": res.reason,
+                    "needs_polish": bool(res.needs_polish),
+                    "model": pi_model,
+                    "helper_used": True,
+                    "latency_ms": int((res.metrics or {}).get("latency_ms", 0) or 0),
+                    "prompt_tokens": int((res.metrics or {}).get("prompt_tokens", 0) or 0),
+                    "output_tokens": int((res.metrics or {}).get("output_tokens", 0) or 0),
+                    "original": res.original[:280],
+                    "improved": res.polished[:400],
+                    "typo_fixes": list(res.typo_fixes or []),
+                },
+            )
+        if res.status == "fallback" and res.reason.startswith("helper_error:"):
+            self._prompt_improve_backoff_until[scope] = now_mono + 60.0
+            return reapplied_any
+        if res.status != "polished" or not res.rendered:
+            cache[versioned_key] = ""
+            self._save_json_str_cache("prompt_improve_cache.json", cache)
+            return reapplied_any
+
+        block = f"\n\n{PROMPT_IMPROVE_MARKER}\n{res.rendered}\n[/{PROMPT_IMPROVE_MARKER.strip('[]')}]"
+        cache[versioned_key] = block
+        cache[pinned_key] = block
+        self._save_json_str_cache("prompt_improve_cache.json", cache)
+        target_msg["parts"].append({"text": block})
+        return True
+
+    def _apply_byom_headshot_fallback(
+        self,
+        contents: list[Any],
+        *,
+        scope: str,
+        raw_request_cwd: str,
+        fb_sid: str,
+    ) -> bool:
+        """Idempotent Head-Shot Target Pack fallback for BYOM sessions without a PreInvocation hook.
+
+        - In Antigravity IDE/CLI, PreInvocation already injects ``[FrostByte Head-Shot Target Pack``
+          into the tail turn, so this helper detects the marker and exits in 0 ms (no duplicate).
+        - For direct BYOM clients with a workspace path, it generates & pins the Head-Shot pack
+          byte-stably so prompt caches are preserved across turns.
+        """
+        if os.environ.get("FROSTBYTE_HEADSHOT", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return False
+        if os.environ.get("FROSTBYTE_BYOM_HEADSHOT", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return False
+        if not isinstance(contents, list) or not contents:
+            return False
+
+        marker = "[FrostByte Head-Shot Target Pack"
+        if self._byom_headshot_cache is None:
+            self._byom_headshot_cache = self._load_json_str_cache("byom_headshot_cache.json")
+        cache = self._byom_headshot_cache
+
+        # Step 1: Re-apply any previously pinned BYOM Head-Shot packs for prefix-cache stability
+        reapplied_any = False
+        for msg in contents:
+            if not isinstance(msg, dict):
+                continue
+            joined = self._extract_plain_user_text(msg, skip_marker=marker)
+            if not joined:
+                continue
+            sh = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:16]
+            ck = f"{scope}::{sh}"
+            cached_pack = cache.get(ck)
+            if cached_pack:
+                msg["parts"].append({"text": cached_pack})
+                reapplied_any = True
+
+        if not raw_request_cwd:
+            return reapplied_any
+        try:
+            repo_root = Path(raw_request_cwd)
+            if not repo_root.is_dir():
+                return reapplied_any
+        except Exception:
+            return reapplied_any
+
+        last_model_idx = -1
+        for idx, m in enumerate(contents):
+            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() in {"model", "assistant"}:
+                last_model_idx = idx
+        tail_start = last_model_idx + 1
+
+        # If PreInvocation hook already injected Head-Shot in this turn, skip cleanly (0 duplicates)
+        for m in contents[tail_start:]:
+            if not isinstance(m, dict):
+                continue
+            for p in m.get("parts") or []:
+                if isinstance(p, dict) and isinstance(p.get("text"), str) and marker in p["text"]:
+                    return reapplied_any
+
+        target_msg: dict[str, Any] | None = None
+        target_text = ""
+        for msg in reversed(contents[tail_start:]):
+            if not isinstance(msg, dict):
+                continue
+            joined = self._extract_plain_user_text(msg, skip_marker=marker)
+            if not joined:
+                continue
+            upper_joined = joined.upper()
+            if "<SYSTEM_MESSAGE>" in upper_joined or "[FROSTBYTE MINI-TEAM" in upper_joined:
+                continue
+            target_msg = msg
+            target_text = joined
+            break
+        if target_msg is None or not target_text:
+            return reapplied_any
+
+        sh = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+        ck = f"{scope}::{sh}"
+        if ck in cache:
+            return reapplied_any
+
+        clean_prompt = self._extract_user_request_inner(target_text)
+        if not clean_prompt:
+            cache[ck] = ""
+            return reapplied_any
+
+        from ..headshot import append_headshot_event, build_headshot_pack
+
+        pack = build_headshot_pack(
+            clean_prompt,
+            repo_root,
+            sid=fb_sid or scope,
+            explicit_workspace=True,
+            auto_index_cbm=True,
+            mitm_dir=self.mitm_dir,
+        )
+        rendered = str(pack.rendered or "").strip() if pack.has_content else ""
+        try:
+            tele = pack.inferred_telemetry if isinstance(pack.inferred_telemetry, dict) else {}
+            append_headshot_event(
+                prompt=clean_prompt,
+                workspace=repo_root,
+                sid=fb_sid or scope,
+                event_type="byom_fallback",
+                injected=bool(rendered),
+                pack_hash=str(pack.pack_hash or ""),
+                source=str(pack.source or "none"),
+                latency_ms=float(pack.latency_ms or 0.0),
+                pack_bytes=len(rendered.encode("utf-8")) if rendered else 0,
+                targets=pack.targets,
+                candidates=pack.candidates,
+                tests=pack.tests,
+                graph_expanded=bool(pack.graph_expanded),
+                skipped_reason=str(pack.skipped_reason or ""),
+                action=str(tele.get("action") or ("read" if rendered else "skip")),
+                reason=str(tele.get("reason") or ""),
+                model=str(tele.get("model") or ""),
+                provider=str(tele.get("provider") or ""),
+                rendered=rendered,
+                data_dir=self.mitm_dir.parent,
+            )
+        except Exception:
+            pass
+        if not rendered:
+            cache[ck] = ""
+            self._save_json_str_cache("byom_headshot_cache.json", cache)
+            return reapplied_any
+
+        block = f"\n\n{rendered}"
+        cache[ck] = block
+        self._save_json_str_cache("byom_headshot_cache.json", cache)
+        target_msg["parts"].append({"text": block})
+        return True
 
     def _append_ledger(self, record: dict[str, Any]) -> None:
         try:

@@ -15,6 +15,7 @@ from .sanitize import sanitize_gemini_history
 from .tool_args import ToolResponseContext, normalize_outgoing_tool_call
 from . import (
     UpstreamProtocolError,
+    build_upstream_stream_error,
     iter_sse_events,
     extract_function_response_text,
     extract_gemini_tools,
@@ -387,8 +388,10 @@ def openai_chat_to_gemini_unary(
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Translate a unary OpenAI ``chat.completion`` JSON object into Gemini format."""
     cache = replay_cache or default_replay_cache
-    if not isinstance(resp_obj, dict) or resp_obj.get("error"):
+    if not isinstance(resp_obj, dict):
         raise UpstreamProtocolError("Invalid or failed Chat response")
+    if resp_obj.get("error"):
+        raise build_upstream_stream_error(resp_obj, default_message="Invalid or failed Chat response")
     choices = resp_obj.get("choices") or []
     if not choices or not isinstance(choices[0], dict) or not choices[0].get("finish_reason"):
         raise UpstreamProtocolError("Chat response lacks a completed choice")

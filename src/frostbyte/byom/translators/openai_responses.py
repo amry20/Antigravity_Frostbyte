@@ -15,7 +15,7 @@ from ..replay_cache import ReplayCache, default_replay_cache
 from ._request import prepare_media, tool_controls, structured_output, generation_limits
 from . import (extract_function_response_text, extract_gemini_tools, extract_system_text,
                strip_unicode_property_patterns,
-               UpstreamProtocolError, iter_sse_events, parse_json_args, make_gemini_chunk,
+               UpstreamProtocolError, build_upstream_stream_error, iter_sse_events, parse_json_args, make_gemini_chunk,
                make_gemini_function_call_part, make_gemini_thought_part)
 from .sanitize import sanitize_gemini_history
 from .tool_args import ToolResponseContext, normalize_outgoing_tool_call
@@ -418,7 +418,7 @@ def iter_openai_responses_sse_to_gemini(
             break
         etype = evt.get("type") or event_name
         if etype in {"response.failed", "error"}:
-            raise UpstreamProtocolError("Responses upstream failed")
+            raise build_upstream_stream_error(evt, event=etype, default_message="Responses upstream failed")
         if etype == "response.output_text.delta":
             text = evt.get("delta")
             if not isinstance(text, str):
@@ -471,8 +471,10 @@ def openai_responses_to_gemini_unary(
     tool_ctx: ToolResponseContext | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Convert a native JSON response, rejecting errors and nonterminal objects."""
-    if not isinstance(resp_obj, dict) or resp_obj.get("error"):
+    if not isinstance(resp_obj, dict):
         raise UpstreamProtocolError("Invalid or failed Responses response")
+    if resp_obj.get("error"):
+        raise build_upstream_stream_error(resp_obj, default_message="Invalid or failed Responses response")
     status = resp_obj.get("status")
     if status not in {"completed", "incomplete"}:
         raise UpstreamProtocolError("Responses response did not complete")

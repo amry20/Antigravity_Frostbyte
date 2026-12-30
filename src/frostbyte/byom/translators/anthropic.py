@@ -15,6 +15,7 @@ from .sanitize import sanitize_gemini_history
 from .tool_args import ToolResponseContext, normalize_outgoing_tool_call
 from . import (
     UpstreamProtocolError,
+    build_upstream_stream_error,
     iter_sse_events,
     extract_function_response_text,
     extract_gemini_tools,
@@ -489,7 +490,11 @@ def anthropic_to_gemini_unary(
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Translate a unary Anthropic ``message`` JSON object into Gemini format."""
     cache = replay_cache or default_replay_cache
-    if not isinstance(resp_obj, dict) or resp_obj.get("error") or not resp_obj.get("stop_reason") or not isinstance(resp_obj.get("content"), list):
+    if not isinstance(resp_obj, dict):
+        raise UpstreamProtocolError("Invalid or incomplete Anthropic response")
+    if resp_obj.get("error"):
+        raise build_upstream_stream_error(resp_obj, default_message="Invalid or incomplete Anthropic response")
+    if not resp_obj.get("stop_reason") or not isinstance(resp_obj.get("content"), list):
         raise UpstreamProtocolError("Invalid or incomplete Anthropic response")
     parts: list[dict[str, Any]] = []
     last_thinking = ""

@@ -1811,7 +1811,11 @@ def _call_byom_headshot_json(
     req = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-FrostByte-Helper": "1",
+        },
         method="POST",
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
