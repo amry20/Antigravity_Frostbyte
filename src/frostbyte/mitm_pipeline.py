@@ -1704,6 +1704,52 @@ class MitmPipeline:
                 allow_cwd_fallback = False
         effective_cwd: str | None = resolved_cwd if resolved_cwd else (os.getcwd() if allow_cwd_fallback else None)
 
+        # Dedupe PreInvocation Head-Shot pack: check BOTH trusted hook record AND
+        # tail <SYSTEM_MESSAGE> blocks (strictly excluding <USER_REQUEST> text so users
+        # cannot spoof the marker).
+        _has_headshot_pack = False
+        try:
+            from frostbyte.headshot import HEADSHOT_MARKER, has_recent_headshot_dedupe
+
+            if has_recent_headshot_dedupe(effective_cwd, clean_prompt):
+                _has_headshot_pack = True
+            else:
+                _sys_block_re = re.compile(r"<SYSTEM_MESSAGE>(.*?)</SYSTEM_MESSAGE>", re.IGNORECASE | re.DOTALL)
+                for _tmsg in contents[tail_start:]:
+                    if not isinstance(_tmsg, dict):
+                        continue
+                    _role_l = str(_tmsg.get("role") or "").strip().lower()
+                    for _p in (_tmsg.get("parts") or []):
+                        if not isinstance(_p, dict) or not isinstance(_p.get("text"), str):
+                            continue
+                        _ptxt = _p["text"]
+                        if HEADSHOT_MARKER not in _ptxt:
+                            continue
+                        if _role_l == "system":
+                            _has_headshot_pack = True
+                            break
+                        for _sm in _sys_block_re.finditer(_ptxt):
+                            if HEADSHOT_MARKER in _sm.group(1):
+                                _has_headshot_pack = True
+                                break
+                        if _has_headshot_pack:
+                            break
+                    if _has_headshot_pack:
+                        break
+        except Exception:
+            _has_headshot_pack = False
+
+        if _has_headshot_pack:
+            self._debug_req(
+                method,
+                host,
+                path,
+                f"PROMPT-IMPROVE mode={mode} status=skipped reason=headshot_pack_present model={pi_model} helper=False",
+            )
+            cache[cache_key] = ""
+            self._save_prompt_improve_cache(cache)
+            return reapplied_any
+
         try:
             res = improve_prompt(
                 clean_prompt,
@@ -1717,6 +1763,7 @@ class MitmPipeline:
                 fast_path_skip_helper=(mode == "auto" and not has_prefix),
                 fast_path_only=auto_fast_path_only,
                 briefing_only=(mode == "auto" and not has_prefix),
+                has_headshot_pack=_has_headshot_pack,
             )
         except Exception as _exc:
             err_info.append(type(_exc).__name__)

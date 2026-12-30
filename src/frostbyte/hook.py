@@ -3333,6 +3333,13 @@ def handle_session_start(
         workspace = _resolve_session_workspace(payload)
         if workspace is None:
             return {}
+        if _has_explicit_workspace_cwd(payload or {}):
+            try:
+                from . import cbm_index
+
+                cbm_index.ensure_workspace_indexed(workspace, explicit=True)
+            except Exception:
+                pass
         resume_block = ""
         try:
             from .context_store import ContextStore
@@ -3782,6 +3789,201 @@ def _attach_live_git_notice(resp: dict[str, Any], notice: str) -> dict[str, Any]
                 return {**resp, "injectSteps": updated_steps}
     return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
 
+def _merge_with_headshot(resp: dict[str, Any], block: str) -> dict[str, Any]:
+    """Attach a Head-Shot Target Pack block onto *resp* without ever discarding *resp*."""
+    if not block:
+        return resp
+    if isinstance(resp, dict):
+        steps = resp.get("injectSteps")
+        if isinstance(steps, list) and steps:
+            first = steps[0]
+            if isinstance(first, dict) and isinstance(first.get("systemMessage"), dict):
+                existing = str(first["systemMessage"].get("systemMessage") or "")
+                if "[FrostByte Head-Shot Target Pack" in existing:
+                    return resp
+                merged = f"{existing}\n\n{block}" if existing else block
+                updated_steps = list(steps)
+                updated_first = dict(first)
+                updated_first["systemMessage"] = {**first["systemMessage"], "systemMessage": merged}
+                updated_steps[0] = updated_first
+                return {**resp, "injectSteps": updated_steps}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": block}}]}
+
+
+def _empty_headshot_telemetry(skipped_reason: str = "") -> dict[str, Any]:
+    return {
+        "headshot_hash": "",
+        "headshot_targets": 0,
+        "headshot_candidates": 0,
+        "headshot_tests": 0,
+        "headshot_bytes": 0,
+        "headshot_ms": 0,
+        "headshot_source": "none",
+        "headshot_reused": False,
+        "headshot_graph_expanded": False,
+        "headshot_skipped_reason": skipped_reason,
+    }
+
+
+def _resolve_pre_invocation_headshot(
+    *,
+    prompt: str,
+    ws_cwd: Path,
+    rid: str,
+    cdir: Any,
+    prev_board: dict[str, Any],
+    is_followup_msg: bool,
+    primary_goal_now: str,
+    prev_primary: str,
+    user_step: str,
+    explicit_cwd: bool,
+    is_pytest: bool,
+) -> tuple[str, dict[str, Any], str]:
+    """Compute or reuse Head-Shot Target Pack (fail-open, never raises).
+
+    Returns ``(rendered_block, telemetry_fields, pack_hash)``.
+    """
+    try:
+        from . import cbm_bridge, collab_blackboard, headshot
+
+        if not headshot.headshot_enabled():
+            return "", _empty_headshot_telemetry("disabled"), ""
+        if not explicit_cwd:
+            return "", _empty_headshot_telemetry("implicit_cwd"), ""
+        if not prompt or not ws_cwd.is_dir():
+            return "", _empty_headshot_telemetry("empty_prompt_or_cwd"), ""
+
+        ws_norm = cbm_bridge._norm_path_key(ws_cwd)
+        prompt_hash = headshot.normalize_prompt_hash(prompt)
+        prev_hs = prev_board.get("last_headshot_pack") if isinstance(prev_board, dict) else None
+        prev_inj_step = str(prev_board.get("headshot_injected_step") or "") if isinstance(prev_board, dict) else ""
+        prev_inj_hash = str(prev_board.get("headshot_injected_hash") or "") if isinstance(prev_board, dict) else ""
+        prev_inj_prompt = str(prev_board.get("headshot_injected_prompt_hash") or "") if isinstance(prev_board, dict) else ""
+
+        from .tactical_briefing import (
+            discover_known_files_fast,
+            extract_explicit_code_anchors,
+            extract_explicit_line_anchors,
+        )
+
+        can_reuse_prev = (
+            is_followup_msg
+            and bool(prev_primary)
+            and primary_goal_now == prev_primary
+            and isinstance(prev_hs, dict)
+            and bool(prev_hs.get("targets"))
+            and bool(prev_hs.get("rendered"))
+            and str(prev_hs.get("workspace") or "") == ws_norm
+            and (time.time() - float(prev_hs.get("created_ts") or 0.0)) <= 1800.0
+        )
+
+        known_files: list[str] | None = None
+        if can_reuse_prev:
+            known_files = discover_known_files_fast(ws_cwd, limit=2000)
+            cur_lines = extract_explicit_line_anchors(prompt, known_files, root=ws_cwd)
+            cur_files, cur_syms = extract_explicit_code_anchors(prompt, known_files)
+            if cur_lines or cur_files or cur_syms:
+                can_reuse_prev = False
+
+        rendered = ""
+        pack_hash = ""
+        pack_obj: headshot.HeadshotPack | None = None
+
+        if can_reuse_prev and isinstance(prev_hs, dict):
+            if headshot.validate_cached_headshot_pack(prev_hs, ws_cwd):
+                rendered = str(prev_hs.get("rendered") or "")
+                pack_hash = str(prev_hs.get("pack_hash") or "")
+                telem = {
+                    "headshot_hash": pack_hash,
+                    "headshot_targets": len(prev_hs.get("targets") or []),
+                    "headshot_candidates": len(prev_hs.get("candidates") or []),
+                    "headshot_tests": len(prev_hs.get("tests") or []),
+                    "headshot_bytes": len(rendered.encode("utf-8", errors="replace")),
+                    "headshot_ms": 0,
+                    "headshot_source": str(prev_hs.get("source") or "none"),
+                    "headshot_reused": True,
+                    "headshot_graph_expanded": bool(prev_hs.get("graph_expanded")),
+                    "headshot_skipped_reason": "",
+                }
+            else:
+                pack_obj = headshot.build_headshot_pack(
+                    prompt,
+                    ws_cwd,
+                    known_files=known_files,
+                    sid=rid,
+                    explicit_workspace=explicit_cwd,
+                    auto_index_cbm=explicit_cwd,
+                    structured_anchors=prev_hs.get("anchors") if isinstance(prev_hs.get("anchors"), dict) else None,
+                    deadline_ms=300.0,
+                )
+                if not pack_obj.has_content:
+                    return "", _empty_headshot_telemetry("stale_re_resolve_empty"), ""
+                rendered = pack_obj.rendered
+                pack_hash = pack_obj.pack_hash
+                telem = {
+                    "headshot_hash": pack_hash,
+                    "headshot_targets": len(pack_obj.targets),
+                    "headshot_candidates": len(pack_obj.candidates),
+                    "headshot_tests": len(pack_obj.tests),
+                    "headshot_bytes": len(rendered.encode("utf-8", errors="replace")),
+                    "headshot_ms": pack_obj.latency_ms,
+                    "headshot_source": pack_obj.source,
+                    "headshot_reused": True,
+                    "headshot_graph_expanded": pack_obj.graph_expanded,
+                    "headshot_skipped_reason": "",
+                }
+        else:
+            pack_obj = headshot.build_headshot_pack(
+                prompt,
+                ws_cwd,
+                known_files=known_files,
+                sid=rid,
+                explicit_workspace=explicit_cwd,
+                auto_index_cbm=explicit_cwd,
+                deadline_ms=300.0,
+            )
+            if not pack_obj.has_content:
+                telem = _empty_headshot_telemetry(pack_obj.skipped_reason or "no_verified_targets")
+                telem["headshot_ms"] = pack_obj.latency_ms
+                return "", telem, ""
+            rendered = pack_obj.rendered
+            pack_hash = pack_obj.pack_hash
+            telem = {
+                "headshot_hash": pack_hash,
+                "headshot_targets": len(pack_obj.targets),
+                "headshot_candidates": len(pack_obj.candidates),
+                "headshot_tests": len(pack_obj.tests),
+                "headshot_bytes": len(rendered.encode("utf-8", errors="replace")),
+                "headshot_ms": pack_obj.latency_ms,
+                "headshot_source": pack_obj.source,
+                "headshot_reused": False,
+                "headshot_graph_expanded": pack_obj.graph_expanded,
+                "headshot_skipped_reason": "",
+            }
+
+        if (user_step and user_step == prev_inj_step and pack_hash == prev_inj_hash) or (
+            prompt_hash and prompt_hash == prev_inj_prompt and pack_hash == prev_inj_hash and not is_followup_msg
+        ):
+            telem["headshot_skipped_reason"] = "already_injected"
+            return "", telem, ""
+
+        board_hs_patch: dict[str, Any] = {
+            "headshot_injected_hash": pack_hash,
+            "headshot_injected_prompt_hash": prompt_hash,
+        }
+        if user_step:
+            board_hs_patch["headshot_injected_step"] = user_step
+        if pack_obj is not None:
+            board_hs_patch["last_headshot_pack"] = pack_obj.to_board_record(str(ws_cwd), prompt_hash)
+        try:
+            collab_blackboard.update_blackboard(rid, board_hs_patch, base_dir=cdir)
+        except Exception:
+            pass
+
+        return rendered, telem, pack_hash
+    except Exception as exc:
+        return "", _empty_headshot_telemetry(f"error:{type(exc).__name__}"), ""
+
 
 def handle_pre_invocation(
     payload: dict[str, Any] | None = None,
@@ -3791,6 +3993,21 @@ def handle_pre_invocation(
     """Build Antigravity PreInvocation injectSteps JSON for smart routing, Blackboard advisories, and strict live Git-state checks (fail-open -> {})."""
     meta: dict[str, Any] = {}
     resp = _handle_pre_invocation_core(payload, config=config, _meta=meta)
+    if meta.get("headshot_block"):
+        try:
+            resp = _merge_with_headshot(resp, str(meta["headshot_block"]))
+            hs_hash = str(meta.get("headshot_pack_hash") or "")
+            ws_cwd_hs = meta.get("ws_cwd")
+            if hs_hash and isinstance(ws_cwd_hs, Path):
+                from . import headshot as _hs_mod
+
+                _hs_mod.record_headshot_dedupe(
+                    ws_cwd_hs,
+                    str(meta.get("prompt") or ""),
+                    hs_hash,
+                )
+        except Exception:
+            pass
     if meta.get("new_user_turn"):
         try:
             ws_cwd = meta.get("ws_cwd")
@@ -3820,8 +4037,6 @@ def handle_pre_invocation(
         except Exception:
             pass
     return resp
-
-
 def _handle_pre_invocation_core(
     payload: dict[str, Any] | None = None,
     *,
@@ -3908,6 +4123,8 @@ def _handle_pre_invocation_core(
             except Exception:
                 pass
 
+        _hs_telemetry: dict[str, Any] = _empty_headshot_telemetry()
+
         def _log_route(
             route_val: str,
             reason_val: str,
@@ -3920,24 +4137,25 @@ def _handle_pre_invocation_core(
             helper_error: str = "",
             outcome: str = "",
             router_ms: int | None = None,
+            headshot_fields: dict[str, Any] | None = None,
         ) -> None:
-            _append_auto_route_log(
-                cdir,
-                {
-                    "conversation_id": rid,
-                    "invocation_num": inv_idx,
-                    "route": route_val,
-                    "reason": reason_val,
-                    "model": model_val,
-                    "injected": injected_val,
-                    "prompt_preview": prompt[:280],
-                    "router_source": router_source,
-                    "router_model": router_model,
-                    "helper_error": helper_error,
-                    "outcome": outcome,
-                    "router_ms": router_ms,
-                },
-            )
+            hs_data = headshot_fields if headshot_fields is not None else _hs_telemetry
+            entry = {
+                "conversation_id": rid,
+                "invocation_num": inv_idx,
+                "route": route_val,
+                "reason": reason_val,
+                "model": model_val,
+                "injected": injected_val,
+                "prompt_preview": prompt[:280],
+                "router_source": router_source,
+                "router_model": router_model,
+                "helper_error": helper_error,
+                "outcome": outcome,
+                "router_ms": router_ms,
+                **hs_data,
+            }
+            _append_auto_route_log(cdir, entry)
 
         parent_cid = str(data.get("parentConversationId") or data.get("parent_conversation_id") or "").strip()
         if parent_cid:
@@ -4130,6 +4348,40 @@ def _handle_pre_invocation_core(
             )
 
         if not auto_enabled or policy == "off":
+            if prompt:
+                ws_off = _extract_workspace_cwd(data)
+                explicit_off = _has_explicit_workspace_cwd(data)
+                prev_primary_off = str(prev_board.get("primary_goal") or "").strip() if isinstance(prev_board, dict) else ""
+                goal_off = " ".join(prompt.split())[:280]
+                is_fup_off = bool(prev_primary_off and len(goal_off) <= 120 and goal_off != prev_primary_off)
+                prim_off = prev_primary_off if is_fup_off else goal_off
+                hs_blk_off, hs_tel_off, hs_hash_off = _resolve_pre_invocation_headshot(
+                    prompt=prompt,
+                    ws_cwd=ws_off,
+                    rid=rid,
+                    cdir=cdir,
+                    prev_board=prev_board if isinstance(prev_board, dict) else {},
+                    is_followup_msg=is_fup_off,
+                    primary_goal_now=prim_off,
+                    prev_primary=prev_primary_off,
+                    user_step=user_step,
+                    explicit_cwd=explicit_off,
+                    is_pytest=is_pytest,
+                )
+                if hs_blk_off:
+                    if _meta is not None:
+                        _meta["headshot_block"] = hs_blk_off
+                        _meta["headshot_pack_hash"] = hs_hash_off
+                    _log_route(
+                        "tools",
+                        "auto_route_off_headshot",
+                        "local",
+                        True,
+                        inv_num,
+                        router_source="headshot",
+                        outcome="headshot_only",
+                        headshot_fields=hs_tel_off,
+                    )
             return {}
         # Reset per-turn diff circuit breaker on brand-new user prompts
         if rid and rid != "default":
@@ -4167,6 +4419,10 @@ def _handle_pre_invocation_core(
         helper_err = str(decision.get("helper_error") or "")
         router_ms = decision["router_ms"]
         reviewer_model = "gemini-3-flash"
+        goal_now = " ".join(prompt.split())[:280]
+        prev_primary = str(prev_board.get("primary_goal") or "").strip() if isinstance(prev_board, dict) else ""
+        is_followup_msg = False
+        primary_goal_now = goal_now
         try:
             goal_now = " ".join(prompt.split())[:280]
             prev_primary = str(prev_board.get("primary_goal") or "").strip()
@@ -4283,7 +4539,8 @@ def _handle_pre_invocation_core(
         if route == "skip":
             _log_route(route, reason, reviewer_model, False, inv_num,
                        router_source=router_src, router_model=router_mdl,
-                       helper_error=helper_err, router_ms=router_ms)
+                       helper_error=helper_err, router_ms=router_ms,
+                       headshot_fields=_empty_headshot_telemetry("route_skip"))
             return {}
 
         if route == "helper_direct":
@@ -4291,7 +4548,8 @@ def _handle_pre_invocation_core(
             _log_route(route, reason, router_mdl or "gemini-3.5-flash-lite",
                        bool(direct_ans), inv_num, router_source=router_src,
                        router_model=router_mdl, helper_error=helper_err,
-                       outcome="helper_direct", router_ms=router_ms)
+                       outcome="helper_direct", router_ms=router_ms,
+                       headshot_fields=_empty_headshot_telemetry("route_helper_direct"))
             if direct_ans:
                 return {
                     "injectSteps": [
@@ -4310,6 +4568,22 @@ def _handle_pre_invocation_core(
                 }
             return {}
 
+        _hs_block, _hs_telemetry, _hs_pack_hash = _resolve_pre_invocation_headshot(
+            prompt=prompt,
+            ws_cwd=ws_cwd,
+            rid=rid,
+            cdir=cdir,
+            prev_board=prev_board if isinstance(prev_board, dict) else {},
+            is_followup_msg=is_followup_msg,
+            primary_goal_now=primary_goal_now,
+            prev_primary=prev_primary,
+            user_step=user_step,
+            explicit_cwd=_has_explicit_workspace_cwd(data),
+            is_pytest=is_pytest,
+        )
+        if _hs_block and _meta is not None:
+            _meta["headshot_block"] = _hs_block
+            _meta["headshot_pack_hash"] = _hs_pack_hash
         try:
             _debate_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
         except Exception:
@@ -4426,10 +4700,14 @@ def _handle_pre_invocation_core(
             if det_res and det_res.get("output"):
                 det_lbl = str(det_res.get("label") or "local_check")
                 det_out = str(det_res.get("output") or "")
+                if _meta is not None:
+                    _meta.pop("headshot_block", None)
+                    _meta.pop("headshot_pack_hash", None)
                 _log_route("direct_runner", f"deterministic:{det_lbl}", "local", True, inv_num,
                            router_source=router_src, router_model=router_mdl,
                            helper_error=helper_err, outcome="direct_runner_answered",
-                           router_ms=router_ms)
+                           router_ms=router_ms,
+                           headshot_fields=_empty_headshot_telemetry("direct_runner"))
                 return {
                     "injectSteps": [
                         {

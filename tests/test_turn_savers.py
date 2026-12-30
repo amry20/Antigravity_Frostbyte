@@ -354,9 +354,12 @@ class TestTurnSavers(unittest.TestCase):
         self.assertIn("[FrostByte Zero-Turn Prefetch", msg)
         self.assertIn("def compute_total(items):", msg)
 
-        # Respects FROSTBYTE_ZERO_TURN_PREFETCH=0 kill-switch
+        # Respects FROSTBYTE_ZERO_TURN_PREFETCH=0 kill-switch (prefetch off, Head-Shot independent)
         with (
-            patch.dict(os.environ, {"FROSTBYTE_ZERO_TURN_PREFETCH": "0", "FROSTBYTE_AUTO_ROUTE": "smart"}),
+            patch.dict(
+                os.environ,
+                {"FROSTBYTE_ZERO_TURN_PREFETCH": "0", "FROSTBYTE_AUTO_ROUTE": "smart"},
+            ),
             patch("frostbyte.smart_router.classify_prompt_hybrid", return_value=fake_decision),
         ):
             out_off = handle_pre_invocation(
@@ -367,8 +370,33 @@ class TestTurnSavers(unittest.TestCase):
                 },
                 config=self.cfg,
             )
-        self.assertEqual(out_off, {})
+        steps_off = out_off.get("injectSteps") or []
+        if steps_off:
+            msg_off = steps_off[0]["systemMessage"]["systemMessage"]
+            self.assertNotIn("[FrostByte Zero-Turn Prefetch", msg_off)
+            self.assertIn("[FrostByte Head-Shot Target Pack", msg_off)
 
+        # Disabling both prefetch and Head-Shot yields empty {}
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "FROSTBYTE_ZERO_TURN_PREFETCH": "0",
+                    "FROSTBYTE_HEADSHOT": "0",
+                    "FROSTBYTE_AUTO_ROUTE": "smart",
+                },
+            ),
+            patch("frostbyte.smart_router.classify_prompt_hybrid", return_value=fake_decision),
+        ):
+            out_both_off = handle_pre_invocation(
+                {
+                    "conversationId": "conv-prefetch-test-both-off",
+                    "cwd": str(self.root),
+                    "userInput": "fix bug di calc.py bagian `compute_total`",
+                },
+                config=self.cfg,
+            )
+        self.assertEqual(out_both_off, {})
 
 if __name__ == "__main__":
     unittest.main()

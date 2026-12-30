@@ -3000,16 +3000,35 @@ def improve_prompt(
     fast_path_skip_helper: bool = False,
     fast_path_only: bool = False,
     briefing_only: bool = False,
+    has_headshot_pack: bool = False,
 ) -> PromptImproveResult:
     """Improve a short user prompt with fail-open safety, Tactical Pointer Briefing, and strict grounding."""
     from .tactical_briefing import (
         TacticalBriefing,
         build_tactical_briefing,
         extract_explicit_code_anchors,
+        extract_explicit_line_anchors,
         search_workspace_content,
     )
 
     raw = str(original or "").strip()
+    if has_headshot_pack:
+        return PromptImproveResult(
+            original=raw,
+            improved=raw,
+            status="skipped",
+            action="skip_headshot_present",
+            reason="headshot_pack_present",
+            evidence_mode="skipped",
+            helper_used=False,
+            slots={},
+            typo_warnings=[],
+            rejected_items=[],
+            missing_negations=[],
+            missing_numbers=[],
+            missing_paths=[],
+            metrics={"helper_called": False, "briefing_source": "headshot_dedupe"},
+        )
     cls = classify_prompt(raw)
     evidence = collect_prompt_evidence(
         cwd,
@@ -3078,10 +3097,19 @@ def improve_prompt(
     briefing = TacticalBriefing()
     _explicit_files: list[str] = []
     _explicit_syms: list[str] = []
+    _explicit_line_anchors: list[dict[str, Any]] = []
+    _verified_headshot_line_targets: list[dict[str, Any]] = []
     _feature_map = ""
     _search_hits: list[dict[str, Any]] = []
     if evidence.mode != "no_repo" and evidence.cwd and evidence.known_files:
+        _explicit_line_anchors = extract_explicit_line_anchors(
+            raw, evidence.known_files, root=Path(evidence.cwd)
+        )
         _explicit_files, _explicit_syms = extract_explicit_code_anchors(raw, evidence.known_files)
+        for _la in _explicit_line_anchors:
+            _lp = str(_la.get("path") or "")
+            if _lp and _lp not in _explicit_files:
+                _explicit_files.append(_lp)
         if not _explicit_files and not _explicit_syms:
             _feature_map, _search_hits = _collect_retrieval_bundle(raw, evidence)
         briefing = build_tactical_briefing(
@@ -3094,9 +3122,41 @@ def improve_prompt(
             max_chars=640 if use_one_line_briefing else 1000,
             one_line=use_one_line_briefing,
         )
+        if _explicit_line_anchors:
+            try:
+                from .headshot import build_headshot_pack
+
+                _hs = build_headshot_pack(
+                    raw,
+                    evidence.cwd,
+                    known_files=evidence.known_files,
+                    auto_index_cbm=False,
+                    memory_facts=evidence.memory_facts,
+                    memory_constraints=evidence.memory_constraints,
+                )
+                _verified_headshot_line_targets = [
+                    t for t in _hs.targets if t.get("explicit_line_range")
+                ]
+                if _verified_headshot_line_targets and not briefing.targets:
+                    briefing.targets = list(_hs.targets[:6])
+                    if not briefing.tests and _hs.tests:
+                        briefing.tests = list(_hs.tests[:3])
+                    if not briefing.verify_cmd and _hs.verify_cmd:
+                        briefing.verify_cmd = _hs.verify_cmd
+                    if not briefing.rendered and _hs.rendered:
+                        briefing.rendered = _hs.rendered
+                    if briefing.source == "none":
+                        briefing.source = "local_fast_path"
+            except Exception:
+                _verified_headshot_line_targets = []
     explicit_sym_low_set = {s.lower() for s in _explicit_syms}
     should_skip_helper_via_fast_path = (
         fast_path_only
+        or (
+            fast_path_skip_helper
+            and bool(_explicit_line_anchors)
+            and bool(_verified_headshot_line_targets)
+        )
         or (
             fast_path_skip_helper
             and bool(_explicit_syms)

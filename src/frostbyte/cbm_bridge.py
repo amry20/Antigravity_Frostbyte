@@ -24,9 +24,9 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-_DB_CACHE: dict[str, tuple[float, tuple[Path, str] | None]] = {}
+_DB_CACHE: dict[str, tuple[float, tuple[Path, str] | None, tuple[float, ...]]] = {}
 _DB_CACHE_TTL_S = 15.0
-
+_DB_NEG_CACHE_TTL_S = 2.0
 _SKIP_DB_NAMES = frozenset({"_config.db", "activity.db"})
 _BUILTIN_FILE_MARKERS = ("<", "builtins", "node_modules/", ".venv/", "site-packages/")
 _SNIPPET_FILE_RE = re.compile(r'^\s*file_path\s*:\s*"?([^"\r\n]+?)"?\s*$', re.MULTILINE)
@@ -73,6 +73,30 @@ def _open_ro(db_path: Path) -> sqlite3.Connection | None:
         return None
 
 
+def _cbm_dirs_mtime_sig() -> tuple[float, ...]:
+    sig: list[float] = []
+    for base in _cbm_candidate_dirs():
+        try:
+            sig.append(base.stat().st_mtime if base.is_dir() else 0.0)
+        except OSError:
+            sig.append(0.0)
+    return tuple(sig)
+
+
+def invalidate_cbm_db_cache(cwd: Path | str | None = None) -> None:
+    """Clear in-process ``find_cbm_db`` cache (all entries or matching *cwd*)."""
+    if cwd is None:
+        _DB_CACHE.clear()
+        return
+    cwd_key = _norm_path_key(cwd)
+    if not cwd_key:
+        _DB_CACHE.clear()
+        return
+    for k in list(_DB_CACHE.keys()):
+        if k.endswith("|" + cwd_key):
+            _DB_CACHE.pop(k, None)
+
+
 def find_cbm_db(cwd: Path | str | None) -> tuple[Path, str] | None:
     """Locate ``(db_path, project_name)`` whose ``root_path`` contains *cwd*."""
     if not cwd:
@@ -85,10 +109,20 @@ def find_cbm_db(cwd: Path | str | None) -> tuple[Path, str] | None:
     env_override = str(os.environ.get("FROSTBYTE_CBM_DB_DIR") or "").strip()
     cache_key = f"{env_override}|{cwd_key}"
     cached = _DB_CACHE.get(cache_key)
-    if cached is not None and (now - cached[0]) < _DB_CACHE_TTL_S:
-        res = cached[1]
-        if res is None or res[0].is_file():
-            return res
+    dir_sig: tuple[float, ...] | None = None
+    if cached is not None:
+        ts, res, cached_sig = cached
+        if res is not None:
+            if (now - ts) < _DB_CACHE_TTL_S and res[0].is_file():
+                return res
+        else:
+            if (now - ts) < _DB_NEG_CACHE_TTL_S:
+                dir_sig = _cbm_dirs_mtime_sig()
+                if dir_sig == cached_sig:
+                    return None
+
+    if dir_sig is None:
+        dir_sig = _cbm_dirs_mtime_sig()
 
     best: tuple[int, Path, str] | None = None
     for base in _cbm_candidate_dirs():
@@ -121,9 +155,8 @@ def find_cbm_db(cwd: Path | str | None) -> tuple[Path, str] | None:
                         best = (rank, dbp, str(proj_name))
 
     found = (best[1], best[2]) if best is not None else None
-    _DB_CACHE[cache_key] = (now, found)
+    _DB_CACHE[cache_key] = (now, found, dir_sig)
     return found
-
 
 def _is_test_rel(rel: str) -> bool:
     norm = rel.replace("\\", "/")
@@ -144,10 +177,13 @@ def _is_real_repo_file(root: Path, file_path: str) -> bool:
     if fp.startswith("/") or ".." in fp.split("/"):
         return False
     try:
-        return (root / fp).is_file()
-    except OSError:
+        root_resolved = root.resolve()
+        target = (root_resolved / fp).resolve()
+        if not target.is_relative_to(root_resolved):
+            return False
+        return target.is_file()
+    except (OSError, RuntimeError, ValueError):
         return False
-
 
 def _short_qualname(project: str, file_path: str, qualified_name: str, name: str) -> str:
     """Turn CBM full qualified_name into a concise module-relative qualname."""
@@ -174,6 +210,8 @@ def query_cbm_symbols(
     symbols: Sequence[str] = (),
     terms: Sequence[str] = (),
     limit: int = 12,
+    include_tests: bool = False,
+    verify_disk: bool = False,
 ) -> list[dict[str, Any]]:
     """Query indexed Function/Method/Class/Route nodes (including HTML/JS)."""
     found = find_cbm_db(cwd)
@@ -203,7 +241,7 @@ def query_cbm_symbols(
                     SELECT name, qualified_name, label, file_path, start_line, end_line
                     FROM nodes
                     WHERE project = ?
-                      AND label IN ('Function', 'Method', 'Class')
+                      AND label IN ('Function', 'Method', 'Class', 'Route')
                       AND file_path IN ({placeholders})
                     LIMIT 250
                     """,
@@ -219,7 +257,7 @@ def query_cbm_symbols(
                     SELECT name, qualified_name, label, file_path, start_line, end_line
                     FROM nodes
                     WHERE project = ?
-                      AND label IN ('Function', 'Method', 'Class')
+                      AND label IN ('Function', 'Method', 'Class', 'Route')
                       AND lower(name) IN ({placeholders})
                     LIMIT 120
                     """,
@@ -235,7 +273,7 @@ def query_cbm_symbols(
                         SELECT name, qualified_name, label, file_path, start_line, end_line
                         FROM nodes
                         WHERE project = ?
-                          AND label IN ('Function', 'Method', 'Class')
+                          AND label IN ('Function', 'Method', 'Class', 'Route')
                           AND (lower(name) LIKE ? OR lower(file_path) LIKE ?)
                         LIMIT 40
                         """,
@@ -248,9 +286,10 @@ def query_cbm_symbols(
         con.close()
 
     file_set = set(norm_files)
+    pre_ranked: list[tuple[int, str, str, str, str, int, int]] = []
     for name, qn, label, fp, s_ln, e_ln in rows:
         fp_s = str(fp or "").replace("\\", "/")
-        if not fp_s or _is_test_rel(fp_s) or not _is_real_repo_file(root, fp_s):
+        if not fp_s or (not include_tests and _is_test_rel(fp_s)):
             continue
         start_i = int(s_ln or 0)
         end_i = int(e_ln or start_i)
@@ -283,26 +322,55 @@ def query_cbm_symbols(
             sc -= 5
         if sc <= 0:
             continue
+        pre_ranked.append((sc, fp_s, short_q, str(name or ""), str(label or ""), start_i, end_i))
+
+    pre_ranked.sort(key=lambda r: (-r[0], r[6] - r[5], r[1]))
+    target_limit = max(1, int(limit))
+    file_lines_cache: dict[str, list[str] | None] = {}
+    real_file_cache: dict[str, bool] = {}
+    for sc, fp_s, short_q, name_s, label_s, start_i, end_i in pre_ranked:
+        if len(candidates) >= target_limit:
+            break
+        is_real = real_file_cache.get(fp_s)
+        if is_real is None:
+            is_real = _is_real_repo_file(root, fp_s)
+            real_file_cache[fp_s] = is_real
+        if not is_real:
+            continue
+        if verify_disk:
+            ok_disk, v_start, v_end, v_via = verify_cbm_symbol_on_disk(
+                root,
+                fp_s,
+                short_q or name_s,
+                start_i,
+                end_i,
+                _file_cache=file_lines_cache,
+            )
+            if not ok_disk:
+                continue
+            start_i, end_i = v_start, v_end
+            via_lbl = v_via
+        else:
+            via_lbl = "cbm_graph"
         candidates.append(
             (
                 sc,
                 {
                     "path": fp_s,
                     "qualname": short_q,
-                    "name": str(name or ""),
-                    "label": str(label or ""),
+                    "name": name_s,
+                    "label": label_s,
                     "start_line": start_i,
                     "end_line": end_i,
                     "score": sc,
                     "confidence": "EXTRACTED",
-                    "via": "cbm_graph",
+                    "via": via_lbl,
                 },
             )
         )
 
     candidates.sort(key=lambda pair: (-pair[0], pair[1]["end_line"] - pair[1]["start_line"], pair[1]["path"]))
-    return [item for _, item in candidates[: max(1, int(limit))]]
-
+    return [item for _, item in candidates[:target_limit]]
 
 def query_cbm_tests_for_targets(
     cwd: Path | str,
@@ -336,79 +404,82 @@ def query_cbm_tests_for_targets(
     scored: dict[str, tuple[int, dict[str, Any]]] = {}
     try:
         fp_ph = ",".join("?" for _ in target_files[:8])
+        tgt_nodes = con.execute(
+            f"""
+            SELECT id, file_path, name
+            FROM nodes
+            WHERE project = ?
+              AND file_path IN ({fp_ph})
+            LIMIT 400
+            """,
+            [project, *target_files[:8]],
+        ).fetchall()
+        tgt_node_map = {int(nid): (str(fp or ""), str(nm or "")) for nid, fp, nm in tgt_nodes}
+        if not tgt_node_map:
+            return []
+        nid_list = list(tgt_node_map.keys())[:300]
+        nid_ph = ",".join("?" for _ in nid_list)
         t_rows = con.execute(
             f"""
             SELECT n1.file_path, n1.name, n1.qualified_name, n1.start_line, n1.end_line,
-                   n2.file_path, n2.name
+                   e.target_id, e.type
             FROM edges e
             JOIN nodes n1 ON n1.id = e.source_id
-            JOIN nodes n2 ON n2.id = e.target_id
             WHERE e.project = ?
-              AND e.type = 'TESTS'
-              AND n2.file_path IN ({fp_ph})
-            LIMIT 250
+              AND e.type IN ('TESTS', 'IMPORTS')
+              AND e.target_id IN ({nid_ph})
+            LIMIT 300
             """,
-            [project, *target_files[:8]],
+            [project, *nid_list],
         ).fetchall()
 
         target_name_lows = {n.lower() for n in target_names if n}
         target_stems = {Path(fp).stem.lower() for fp in target_files}
-        for tfp, tname, tqn, ts_ln, te_ln, _sfp, sname in t_rows:
+        real_cache: dict[str, bool] = {}
+        for tfp, tname, tqn, ts_ln, te_ln, target_id, etype in t_rows:
             tfp_s = str(tfp or "").replace("\\", "/")
-            if not _is_test_rel(tfp_s) or not _is_real_repo_file(root, tfp_s):
+            if not _is_test_rel(tfp_s):
                 continue
-            sc = 18
-            if str(sname or "").lower() in target_name_lows:
-                sc += 18
-            tstem_core = Path(tfp_s).stem.lower().removeprefix("test_").removesuffix("_test")
-            if tstem_core in target_stems:
-                sc += 14
-            tname_low = str(tname or "").lower()
-            sc += sum(2 for kw in kw_lows if kw in tname_low)
-            short_q = _short_qualname(project, tfp_s, str(tqn or ""), str(tname or ""))
-            entry = {
-                "path": tfp_s,
-                "qualname": short_q if int(ts_ln or 0) > 0 else "",
-                "start_line": int(ts_ln or 0),
-                "end_line": int(te_ln or 0),
-                "confidence": "EXTRACTED",
-                "via": "cbm_tests_edge",
-            }
-            prev = scored.get(tfp_s)
-            if prev is None or sc > prev[0]:
-                scored[tfp_s] = (sc, entry)
-
-        i_rows = con.execute(
-            f"""
-            SELECT DISTINCT n1.file_path, n2.file_path, n2.name
-            FROM edges e
-            JOIN nodes n1 ON n1.id = e.source_id
-            JOIN nodes n2 ON n2.id = e.target_id
-            WHERE e.project = ?
-              AND e.type = 'IMPORTS'
-              AND n2.file_path IN ({fp_ph})
-            LIMIT 120
-            """,
-            [project, *target_files[:8]],
-        ).fetchall()
-        for tfp, _sfp, sname in i_rows:
-            tfp_s = str(tfp or "").replace("\\", "/")
-            if not _is_test_rel(tfp_s) or not _is_real_repo_file(root, tfp_s):
+            is_real = real_cache.get(tfp_s)
+            if is_real is None:
+                is_real = _is_real_repo_file(root, tfp_s)
+                real_cache[tfp_s] = is_real
+            if not is_real:
                 continue
-            sc = 12
-            if str(sname or "").lower() in target_name_lows:
-                sc += 10
-            tstem_core = Path(tfp_s).stem.lower().removeprefix("test_").removesuffix("_test")
-            if tstem_core in target_stems:
-                sc += 14
-            entry = {
-                "path": tfp_s,
-                "qualname": "",
-                "start_line": 0,
-                "end_line": 0,
-                "confidence": "EXTRACTED",
-                "via": "cbm_imports_edge",
-            }
+            _sfp, sname = tgt_node_map.get(int(target_id), ("", ""))
+            if etype == "TESTS":
+                sc = 18
+                if str(sname or "").lower() in target_name_lows:
+                    sc += 18
+                tstem_core = Path(tfp_s).stem.lower().removeprefix("test_").removesuffix("_test")
+                if tstem_core in target_stems:
+                    sc += 14
+                tname_low = str(tname or "").lower()
+                sc += sum(2 for kw in kw_lows if kw in tname_low)
+                short_q = _short_qualname(project, tfp_s, str(tqn or ""), str(tname or ""))
+                entry = {
+                    "path": tfp_s,
+                    "qualname": short_q if int(ts_ln or 0) > 0 else "",
+                    "start_line": int(ts_ln or 0),
+                    "end_line": int(te_ln or 0),
+                    "confidence": "EXTRACTED",
+                    "via": "cbm_tests_edge",
+                }
+            else:
+                sc = 12
+                if str(sname or "").lower() in target_name_lows:
+                    sc += 10
+                tstem_core = Path(tfp_s).stem.lower().removeprefix("test_").removesuffix("_test")
+                if tstem_core in target_stems:
+                    sc += 14
+                entry = {
+                    "path": tfp_s,
+                    "qualname": "",
+                    "start_line": 0,
+                    "end_line": 0,
+                    "confidence": "EXTRACTED",
+                    "via": "cbm_imports_edge",
+                }
             prev = scored.get(tfp_s)
             if prev is None or sc > prev[0]:
                 scored[tfp_s] = (sc, entry)
@@ -584,6 +655,464 @@ def build_cbm_community_map(
     return "\n".join(lines)
 
 
+_ADVISORY_IDENT_RE = re.compile(r"[^A-Za-z0-9_./:-]+")
+_ADVISORY_GENERIC_NAMES = frozenset({
+    "main", "init", "__init__", "run", "get", "set", "load", "save", "read", "write",
+    "check", "parse", "build", "make", "config", "data", "info", "status", "name",
+    "value", "item", "items", "list", "dict", "text", "body", "path", "line", "lines",
+    "model", "mode", "error", "errors", "result", "helper", "handler", "index",
+})
+
+
+def _sanitize_advisory_ident(raw: str, max_len: int = 48) -> str:
+    cleaned = _ADVISORY_IDENT_RE.sub("", str(raw or "").strip())
+    return cleaned[:max_len]
+
+
+def verify_cbm_symbol_on_disk(
+    root: Path | str,
+    rel_path: str,
+    qualname: str,
+    start_line: int,
+    end_line: int,
+    *,
+    _file_cache: dict[str, list[str] | None] | None = None,
+) -> tuple[bool, int, int, str]:
+    """Verify that a CBM symbol coordinate still matches the live file on disk.
+
+    If CBM line numbers drifted after local edits, falls back to ``symbol_reader``
+    on disk and returns the verified ``(start, end)``. Returns ``(False, 0, 0, "")``
+    if the symbol cannot be verified on disk.
+    """
+    root_p = Path(root).resolve()
+    rel = str(rel_path or "").replace("\\", "/").strip()
+    if not _is_real_repo_file(root_p, rel):
+        return False, 0, 0, ""
+
+    abs_p = (root_p / rel).resolve()
+    lines: list[str] | None
+    if _file_cache is not None and rel in _file_cache:
+        lines = _file_cache[rel]
+    else:
+        try:
+            raw = abs_p.read_bytes()
+            if len(raw) > 2_000_000:
+                lines = None
+            else:
+                lines = raw.decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = None
+        if _file_cache is not None:
+            _file_cache[rel] = lines
+
+    if not lines:
+        return False, 0, 0, ""
+
+    total = len(lines)
+    leaf = str(qualname or "").split(".")[-1].strip()
+    s_i = int(start_line or 0)
+    e_i = int(end_line or s_i)
+    if 1 <= s_i <= total and s_i <= e_i <= total:
+        if not leaf:
+            return True, s_i, e_i, "cbm_verified"
+        lo = max(0, s_i - 2)
+        hi = min(total, s_i + 3)
+        window = "\n".join(lines[lo:hi])
+        if re.search(rf"\b{re.escape(leaf)}\b", window):
+            return True, s_i, e_i, "cbm_verified"
+
+    # Line shifted on disk -> try local AST/symbol_reader exact resolution
+    if leaf:
+        try:
+            from .symbol_reader import get_or_build_index, resolve_symbol
+
+            idx = get_or_build_index(abs_p)
+            hit, _ = resolve_symbol(idx, qualname)
+            if hit is None:
+                hit, _ = resolve_symbol(idx, leaf)
+            if hit is not None and 1 <= hit.start_line <= hit.end_line <= total:
+                return True, int(hit.start_line), int(hit.end_line), "ast_reverified"
+        except Exception:
+            pass
+    return False, 0, 0, ""
+
+
+def query_cbm_known_files(cwd: Path | str, *, limit: int = 2000) -> list[str]:
+    """Return distinct indexed relative file paths from CBM SQLite (fast, no os.walk)."""
+    found = find_cbm_db(cwd)
+    if found is None:
+        return []
+    db_path, project = found
+    root = Path(cwd).resolve()
+    con = _open_ro(db_path)
+    if con is None:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        rows = con.execute(
+            """
+            SELECT DISTINCT file_path
+            FROM nodes
+            WHERE project = ?
+              AND file_path != ''
+            LIMIT ?
+            """,
+            (project, max(1, int(limit))),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+    root_str = str(root)
+    for (fp,) in rows:
+        fp_s = str(fp or "").replace("\\", "/").strip()
+        if not fp_s or fp_s in seen or fp_s.startswith("/") or ".." in fp_s.split("/"):
+            continue
+        if any(m in fp_s for m in _BUILTIN_FILE_MARKERS):
+            continue
+        if os.path.isfile(os.path.join(root_str, fp_s)):
+            seen.add(fp_s)
+            out.append(fp_s)
+    return out
+
+
+def query_cbm_graph_advisory(
+    cwd: Path | str,
+    targets: Sequence[Mapping[str, Any]],
+    *,
+    max_edges: int = 4,
+    max_neighbors: int = 8,
+    max_chars: int = 300,
+) -> dict[str, Any]:
+    """Return bounded 1-hop Graphify-style advisory (CALLS/IMPORTS/TESTS/REFERENCES_FILE).
+
+    Advisory only: callers must NOT promote neighbors into ``READ_NEXT``.
+    """
+    empty = {"edges": [], "neighbors": [], "impact_tests": 0, "rendered": ""}
+    found = find_cbm_db(cwd)
+    if found is None or not targets:
+        return empty
+    db_path, project = found
+    root = Path(cwd).resolve()
+
+    target_pairs: list[tuple[str, str]] = []
+    target_files: set[str] = set()
+    for t in targets[:4]:
+        fp = str(t.get("path") or "").replace("\\", "/").strip()
+        qn = str(t.get("qualname") or "").split(".")[-1].strip()
+        if fp:
+            target_files.add(fp)
+            if qn:
+                target_pairs.append((fp, qn))
+    if not target_files:
+        return empty
+
+    con = _open_ro(db_path)
+    if con is None:
+        return empty
+
+    edges_out: list[str] = []
+    seen_edges: set[str] = set()
+    neighbors: list[str] = []
+    seen_neighbors: set[str] = set()
+    test_files: set[str] = set()
+    used_chars = 0
+
+    real_cache: dict[str, bool] = {}
+
+    def _real(fp: str) -> bool:
+        val = real_cache.get(fp)
+        if val is None:
+            val = _is_real_repo_file(root, fp)
+            real_cache[fp] = val
+        return val
+
+    try:
+        sym_node_ids: list[int] = []
+        for tfp, tname in target_pairs:
+            n_rows = con.execute(
+                "SELECT id FROM nodes WHERE project = ? AND file_path = ? AND name = ? LIMIT 8",
+                (project, tfp, tname),
+            ).fetchall()
+            sym_node_ids.extend(int(r[0]) for r in n_rows)
+
+        if sym_node_ids:
+            id_ph = ",".join("?" for _ in sym_node_ids[:32])
+            s_ids = sym_node_ids[:32]
+            rows = con.execute(
+                f"""
+                SELECT e.type, n1.file_path, n1.name, n2.file_path, n2.name
+                FROM edges e
+                JOIN nodes n1 ON n1.id = e.source_id
+                JOIN nodes n2 ON n2.id = e.target_id
+                WHERE e.project = ?
+                  AND e.type IN ('CALLS', 'TESTS', 'IMPORTS', 'REFERENCES_FILE')
+                  AND e.source_id IN ({id_ph})
+                  AND n1.file_path != n2.file_path
+                LIMIT 36
+                """,
+                [project, *s_ids],
+            ).fetchall()
+            rows.extend(
+                con.execute(
+                    f"""
+                    SELECT e.type, n1.file_path, n1.name, n2.file_path, n2.name
+                    FROM edges e
+                    JOIN nodes n1 ON n1.id = e.source_id
+                    JOIN nodes n2 ON n2.id = e.target_id
+                    WHERE e.project = ?
+                      AND e.type IN ('CALLS', 'TESTS', 'IMPORTS', 'REFERENCES_FILE')
+                      AND e.target_id IN ({id_ph})
+                      AND n1.file_path != n2.file_path
+                    LIMIT 36
+                    """,
+                    [project, *s_ids],
+                ).fetchall()
+            )
+            for etype, fp1, nm1, fp2, nm2 in rows:
+                p1 = str(fp1 or "").replace("\\", "/").strip()
+                p2 = str(fp2 or "").replace("\\", "/").strip()
+                if not p1 or not p2:
+                    continue
+                if not _real(p1) or not _real(p2):
+                    continue
+                if etype == "TESTS" or _is_test_rel(p1) or _is_test_rel(p2):
+                    if _is_test_rel(p1):
+                        test_files.add(p1)
+                    if _is_test_rel(p2):
+                        test_files.add(p2)
+                    continue
+                s_nm1 = _sanitize_advisory_ident(str(nm1 or ""))
+                s_nm2 = _sanitize_advisory_ident(str(nm2 or ""))
+                if not s_nm1 or not s_nm2:
+                    continue
+                if s_nm1.lower() in _ADVISORY_GENERIC_NAMES and s_nm2.lower() in _ADVISORY_GENERIC_NAMES:
+                    continue
+                f1_lbl = _sanitize_advisory_ident(Path(p1).name)
+                f2_lbl = _sanitize_advisory_ident(Path(p2).name)
+                if not f1_lbl or not f2_lbl:
+                    continue
+                arrow = "->" if etype == "CALLS" else f"-[{etype.lower()}]->"
+                lbl = f"{f1_lbl}::{s_nm1} {arrow} {f2_lbl}::{s_nm2}"
+                if lbl not in seen_edges and len(edges_out) < max_edges:
+                    if used_chars + len(lbl) + 3 <= max_chars or not edges_out:
+                        seen_edges.add(lbl)
+                        edges_out.append(lbl)
+                        used_chars += len(lbl) + 3
+                other_fp = p2 if p1 in target_files else p1
+                other_nm = s_nm2 if p1 in target_files else s_nm1
+                if (
+                    other_fp not in target_files
+                    and other_nm.lower() not in _ADVISORY_GENERIC_NAMES
+                    and len(neighbors) < max_neighbors
+                ):
+                    n_lbl = f"{_sanitize_advisory_ident(Path(other_fp).name)}::{other_nm}"
+                    if n_lbl not in seen_neighbors:
+                        seen_neighbors.add(n_lbl)
+                        neighbors.append(n_lbl)
+
+        if len(edges_out) < max_edges:
+            fp_list = sorted(target_files)[:4]
+            ph = ",".join("?" for _ in fp_list)
+            f_node_ids = [
+                int(r[0])
+                for r in con.execute(
+                    f"SELECT id FROM nodes WHERE project = ? AND file_path IN ({ph}) LIMIT 160",
+                    [project, *fp_list],
+                ).fetchall()
+            ]
+            if f_node_ids:
+                fid_ph = ",".join("?" for _ in f_node_ids)
+                f_rows = con.execute(
+                    f"""
+                    SELECT DISTINCT e.type, n1.file_path, n2.file_path
+                    FROM edges e
+                    JOIN nodes n1 ON n1.id = e.source_id
+                    JOIN nodes n2 ON n2.id = e.target_id
+                    WHERE e.project = ?
+                      AND e.type IN ('IMPORTS', 'REFERENCES_FILE', 'TESTS')
+                      AND e.source_id IN ({fid_ph})
+                      AND n1.file_path != n2.file_path
+                    LIMIT 24
+                    """,
+                    [project, *f_node_ids],
+                ).fetchall()
+                f_rows.extend(
+                    con.execute(
+                        f"""
+                        SELECT DISTINCT e.type, n1.file_path, n2.file_path
+                        FROM edges e
+                        JOIN nodes n1 ON n1.id = e.source_id
+                        JOIN nodes n2 ON n2.id = e.target_id
+                        WHERE e.project = ?
+                          AND e.type IN ('IMPORTS', 'REFERENCES_FILE', 'TESTS')
+                          AND e.target_id IN ({fid_ph})
+                          AND n1.file_path != n2.file_path
+                        LIMIT 24
+                        """,
+                        [project, *f_node_ids],
+                    ).fetchall()
+                )
+                for etype, fp1, fp2 in f_rows:
+                    p1 = str(fp1 or "").replace("\\", "/").strip()
+                    p2 = str(fp2 or "").replace("\\", "/").strip()
+                    if not p1 or not p2 or not _real(p1) or not _real(p2):
+                        continue
+                    if etype == "TESTS" or _is_test_rel(p1) or _is_test_rel(p2):
+                        if _is_test_rel(p1):
+                            test_files.add(p1)
+                        if _is_test_rel(p2):
+                            test_files.add(p2)
+                        continue
+                    other_fp = p2 if p1 in target_files else p1
+                    if other_fp not in target_files and len(neighbors) < max_neighbors:
+                        n_lbl = _sanitize_advisory_ident(Path(other_fp).name)
+                        if n_lbl and n_lbl not in seen_neighbors:
+                            seen_neighbors.add(n_lbl)
+                            neighbors.append(n_lbl)
+                    if len(edges_out) < max_edges:
+                        f1_lbl = _sanitize_advisory_ident(Path(p1).name)
+                        f2_lbl = _sanitize_advisory_ident(Path(p2).name)
+                        lbl = f"{f1_lbl} -[{etype.lower()}]-> {f2_lbl}"
+                        if lbl not in seen_edges and (used_chars + len(lbl) + 3 <= max_chars or not edges_out):
+                            seen_edges.add(lbl)
+                            edges_out.append(lbl)
+                            used_chars += len(lbl) + 3
+    except sqlite3.Error:
+        return empty
+    finally:
+        con.close()
+
+    if not edges_out and not neighbors:
+        return empty
+
+    parts: list[str] = []
+    if edges_out:
+        parts.append("FLOW: " + "; ".join(edges_out))
+    if neighbors:
+        parts.append("NEIGHBORS: " + ", ".join(neighbors[:max_neighbors]))
+    if test_files:
+        parts.append(f"IMPACT_TESTS: {len(test_files)}")
+    rendered = " | ".join(parts)
+    if len(rendered) > max_chars:
+        rendered = rendered[: max(32, max_chars - 1)].rstrip() + "…"
+    return {
+        "edges": edges_out,
+        "neighbors": neighbors[:max_neighbors],
+        "impact_tests": len(test_files),
+        "rendered": rendered,
+    }
+
+
+def query_cbm_inferred_candidates(
+    cwd: Path | str,
+    terms: Sequence[str],
+    *,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """Rank vague-prompt candidates from CBM token match + graph degree (INFERRED only)."""
+    found = find_cbm_db(cwd)
+    if found is None:
+        return []
+    clean_terms = [
+        t.lower()
+        for t in terms
+        if len(t) >= 3 and t.lower() not in _ADVISORY_GENERIC_NAMES
+    ]
+    if not clean_terms:
+        return []
+    db_path, project = found
+    root = Path(cwd).resolve()
+    con = _open_ro(db_path)
+    if con is None:
+        return []
+    try:
+        rows = con.execute(
+            """
+            SELECT n.name, n.qualified_name, n.label, n.file_path, n.start_line, n.end_line,
+                   COUNT(e.id) AS deg
+            FROM nodes n
+            LEFT JOIN edges e ON (e.source_id = n.id OR e.target_id = n.id)
+                             AND e.type IN ('CALLS', 'IMPORTS', 'TESTS')
+            WHERE n.project = ?
+              AND n.label IN ('Function', 'Method', 'Class', 'Route')
+              AND n.file_path != ''
+            GROUP BY n.id
+            ORDER BY deg DESC
+            LIMIT 450
+            """,
+            (project,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    seen_files: set[str] = set()
+    file_cache: dict[str, list[str] | None] = {}
+    for name, qn, label, fp, s_ln, e_ln, deg in rows:
+        fp_s = str(fp or "").replace("\\", "/").strip()
+        nm = str(name or "").strip()
+        if not fp_s or not nm or _is_test_rel(fp_s):
+            continue
+        if nm.lower() in _ADVISORY_GENERIC_NAMES:
+            continue
+        if not _is_real_repo_file(root, fp_s):
+            continue
+        nm_low = nm.lower()
+        fp_low = fp_s.lower()
+        tok_score = 0.0
+        for t in clean_terms[:10]:
+            if t == nm_low:
+                tok_score += 12.0
+            elif t in nm_low:
+                tok_score += 6.0
+            elif t in fp_low:
+                tok_score += 3.0
+        if tok_score <= 0:
+            continue
+        hub_bonus = min(4.0, float(deg or 0) * 0.25)
+        short_q = _short_qualname(project, fp_s, str(qn or ""), nm)
+        ok_disk, v_start, v_end, _ = verify_cbm_symbol_on_disk(
+            root,
+            fp_s,
+            short_q,
+            int(s_ln or 0),
+            int(e_ln or s_ln or 0),
+            _file_cache=file_cache,
+        )
+        if not ok_disk:
+            continue
+        scored.append(
+            (
+                tok_score + hub_bonus,
+                {
+                    "path": fp_s,
+                    "qualname": short_q,
+                    "name": nm,
+                    "label": str(label or ""),
+                    "start_line": v_start,
+                    "end_line": v_end,
+                    "score": round(tok_score + hub_bonus, 2),
+                    "confidence": "INFERRED",
+                    "via": "cbm_hub_inferred",
+                },
+            )
+        )
+
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["path"], pair[1]["start_line"]))
+    out: list[dict[str, Any]] = []
+    for _, item in scored:
+        if item["path"] in seen_files:
+            continue
+        seen_files.add(item["path"])
+        out.append(item)
+        if len(out) >= max(1, int(limit)):
+            break
+    return out
 def resolve_cbm_snippet_range(
     cwd: Path | str | None,
     *,

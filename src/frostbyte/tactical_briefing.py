@@ -12,10 +12,11 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+import os
 import re
+import subprocess
 import time
 from typing import Any, Mapping, Sequence
-
 from .symbol_reader import build_index_from_bytes, get_or_build_index
 
 _CODE_EXTS = frozenset({
@@ -274,6 +275,202 @@ def extract_explicit_code_anchors(
     return matched_files, symbols
 
 
+_LINE_RANGE_ANCHOR_RE = re.compile(
+    r"(?<![A-Za-z0-9_@%/\\])"
+    r"([A-Za-z0-9_./\\-]+\.(?:py|pyi|ts|tsx|js|jsx|html|htm|go|rs|cs|java|c|cpp|h|json|toml|yaml|yml|md))"
+    r"(?:"
+    r":(\d{1,6})(?:[-–](\d{1,6}))?"
+    r"|#L(\d{1,6})(?:[-–]L?(\d{1,6}))?"
+    r"|\s*\(L(\d{1,6})(?:[-–]L?(\d{1,6}))?\)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def extract_explicit_line_anchors(
+    prompt: str,
+    known_files: Sequence[str],
+    *,
+    root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Extract verified ``file:start[-end]`` / ``file#Lstart-Lend`` anchors from full *prompt*."""
+    text = str(prompt or "")
+    if not text:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int]] = set()
+    for m in _LINE_RANGE_ANCHOR_RE.finditer(text):
+        raw_file = m.group(1)
+        s_raw = m.group(2) or m.group(4) or m.group(6)
+        e_raw = m.group(3) or m.group(5) or m.group(7)
+        if not s_raw:
+            continue
+        try:
+            start_i = int(s_raw)
+            end_i = int(e_raw) if e_raw else start_i
+        except ValueError:
+            continue
+        if start_i <= 0:
+            continue
+        if end_i < start_i:
+            start_i, end_i = end_i, start_i
+        resolved = _match_known_file(raw_file, known_files, root=root)
+        if not resolved:
+            continue
+        key = (resolved, start_i, end_i)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "path": resolved,
+                "start_line": start_i,
+                "end_line": end_i,
+                "explicit_range": bool(e_raw),
+            }
+        )
+        if len(out) >= 16:
+            break
+    return out
+
+
+_KNOWN_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv",
+    ".mypy_cache", ".pytest_cache", "dist", "build", ".next",
+})
+
+
+def discover_known_files_fast(
+    root: Path | str,
+    *,
+    limit: int = 2000,
+    timeout_s: float = 0.35,
+) -> list[str]:
+    """Fast, bounded workspace file list (CBM SQLite -> git ls-files -> shallow fallback)."""
+    root_p = Path(root).expanduser().resolve()
+    if not root_p.is_dir():
+        return []
+    try:
+        from .cbm_bridge import query_cbm_known_files
+
+        cbm_files = query_cbm_known_files(root_p, limit=limit)
+        if cbm_files:
+            return cbm_files
+    except Exception:
+        pass
+
+    if (root_p / ".git").exists():
+        try:
+            kw: dict[str, Any] = {
+                "cwd": str(root_p),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.DEVNULL,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": max(0.1, float(timeout_s)),
+                "shell": False,
+            }
+            if os.name == "nt":
+                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            proc = subprocess.run(["git", "ls-files"], **kw)
+            if proc.returncode == 0 and proc.stdout:
+                files = [
+                    ln.strip().replace("\\", "/")
+                    for ln in proc.stdout.splitlines()
+                    if ln.strip()
+                ]
+                if files:
+                    return files[:limit]
+        except Exception:
+            pass
+
+    # Bounded shallow scan (depth <= 3, capped at limit) for non-git temp workspaces
+    out: list[str] = []
+    root_depth = len(root_p.parts)
+    try:
+        for dirpath, dirnames, filenames in os.walk(root_p):
+            dp = Path(dirpath)
+            depth = len(dp.parts) - root_depth
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in _KNOWN_SKIP_DIRS and not d.startswith(".") and depth < 3
+            ]
+            for fn in sorted(filenames):
+                fp = dp / fn
+                try:
+                    rel = fp.resolve().relative_to(root_p).as_posix()
+                except (OSError, ValueError):
+                    continue
+                out.append(rel)
+                if len(out) >= limit:
+                    return out
+    except OSError:
+        pass
+    return out
+
+
+def _read_local_memory_bullets(root: Path, max_bytes: int = 16384) -> list[str]:
+    mem_p = root / "MEMORY.md"
+    if not mem_p.is_file():
+        return []
+    try:
+        raw = mem_p.read_bytes()[:max_bytes].decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    bullets: list[str] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if s.startswith(("- ", "* ")) and len(s) >= 12:
+            bullets.append(s[2:].strip())
+    return bullets
+
+
+def score_memory_invariants(
+    target_stems: set[str],
+    target_sym_names: Sequence[str],
+    keywords: Sequence[str],
+    *,
+    memory_facts: Sequence[str] = (),
+    memory_constraints: Sequence[str] = (),
+    root: Path | None = None,
+    max_invariants: int = 2,
+) -> list[str]:
+    """Select 1-2 relevant MEMORY invariants matching resolved targets/symbols."""
+    facts_pool = list(memory_facts)
+    constraints_pool = list(memory_constraints)
+    if not facts_pool and not constraints_pool and root is not None:
+        facts_pool = _read_local_memory_bullets(root)
+    if not facts_pool and not constraints_pool:
+        return []
+
+    inv_tokens = set(keywords) | target_stems | {str(s).lower() for s in target_sym_names if s}
+    inv_scored: list[tuple[int, str]] = []
+    seen_inv: set[str] = set()
+    for is_constraint, pool in ((True, constraints_pool), (False, facts_pool)):
+        for raw_line in pool:
+            clean = _trim_line(raw_line, 130)
+            if not clean:
+                continue
+            low = clean.lower()
+            if low in seen_inv:
+                continue
+            sc = 0
+            if any(st and len(st) >= 4 and st in low for st in target_stems):
+                sc += 6
+            if any(sn and len(sn) >= 5 and str(sn).lower() in low for sn in target_sym_names):
+                sc += 8
+            kw_hits = sum(1 for kw in inv_tokens if len(kw) >= 4 and kw in low)
+            if kw_hits >= 2:
+                sc += kw_hits * 2
+            if is_constraint and sc > 0:
+                sc += 2
+            if sc >= 6:
+                seen_inv.add(low)
+                inv_scored.append((sc, clean))
+    inv_scored.sort(key=lambda pair: -pair[0])
+    return [str(ln).strip() for _, ln in inv_scored[: max(0, int(max_invariants))] if str(ln or "").strip()]
 _SECTION_HEADING_RE = re.compile(
     r"^\s{0,3}(?:#{1,6}\s+(.+?)|(?:\*\*|__)(.{3,100}?)(?:\*\*|__)\s*:?)\s*$"
 )
@@ -1071,33 +1268,14 @@ def build_tactical_briefing(
     if verify_test_files:
         verify_cmd = "python -m pytest -q " + " ".join(verify_test_files[:2])
 
-    inv_tokens = set(all_keywords) | target_stems | {s.lower() for s in target_sym_names}
-    inv_scored: list[tuple[int, str]] = []
-    seen_inv: set[str] = set()
-    for is_constraint, pool in ((True, memory_constraints), (False, memory_facts)):
-        for raw_line in pool:
-            clean = _trim_line(raw_line, 130)
-            if not clean:
-                continue
-            low = clean.lower()
-            if low in seen_inv:
-                continue
-            sc = 0
-            if any(st and len(st) >= 4 and st in low for st in target_stems):
-                sc += 6
-            if any(sn and len(sn) >= 5 and sn.lower() in low for sn in target_sym_names):
-                sc += 8
-            kw_hits = sum(1 for kw in inv_tokens if len(kw) >= 4 and kw in low)
-            if kw_hits >= 2:
-                sc += kw_hits * 2
-            if is_constraint and sc > 0:
-                sc += 2
-            if sc >= 6:
-                seen_inv.add(low)
-                inv_scored.append((sc, clean))
-    inv_scored.sort(key=lambda pair: -pair[0])
-    invariants = [str(ln).strip() for _, ln in inv_scored[:max_invariants] if str(ln or "").strip()]
-
+    invariants = score_memory_invariants(
+        target_stems,
+        target_sym_names,
+        all_keywords,
+        memory_facts=memory_facts,
+        memory_constraints=memory_constraints,
+        max_invariants=max_invariants,
+    )
     if not targets and not tests:
         return TacticalBriefing(
             source="none",

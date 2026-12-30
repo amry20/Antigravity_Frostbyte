@@ -1,0 +1,606 @@
+"""Unit & integration tests for Head-Shot Target Pack v2 (hook + MITM parity + Graphify advisory)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from unittest import mock
+
+import pytest
+
+from frostbyte import cbm_bridge, collab_blackboard, headshot, hook, prompt_improve, smart_router
+from frostbyte.config import Config
+from frostbyte.mitm_pipeline import MitmPipeline
+
+
+def _create_fake_cbm_db(
+    db_dir: Path,
+    root: Path,
+    *,
+    project: str = "demo-proj",
+    nodes: list[tuple[int, str, str, str, str, int, int]] = (),
+    edges: list[tuple[int, int, str]] = (),
+) -> Path:
+    db_dir.mkdir(parents=True, exist_ok=True)
+    db_path = db_dir / f"{project}.db"
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.executescript(
+            """
+            CREATE TABLE projects (name TEXT, root_path TEXT);
+            CREATE TABLE nodes (
+                id INTEGER PRIMARY KEY,
+                project TEXT,
+                name TEXT,
+                qualified_name TEXT,
+                label TEXT,
+                file_path TEXT,
+                start_line INTEGER,
+                end_line INTEGER
+            );
+            CREATE TABLE edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project TEXT,
+                source_id INTEGER,
+                target_id INTEGER,
+                type TEXT
+            );
+            """
+        )
+        con.execute("INSERT INTO projects (name, root_path) VALUES (?, ?)", (project, str(root.resolve())))
+        for nid, name, qn, label, fp, sl, el in nodes:
+            con.execute(
+                "INSERT INTO nodes (id, project, name, qualified_name, label, file_path, start_line, end_line) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (nid, project, name, qn, label, fp, sl, el),
+            )
+        for src_id, dst_id, etype in edges:
+            con.execute(
+                "INSERT INTO edges (project, source_id, target_id, type) VALUES (?, ?, ?, ?)",
+                (project, src_id, dst_id, etype),
+            )
+        con.commit()
+    finally:
+        con.close()
+    cbm_bridge.invalidate_cbm_db_cache()
+    return db_path
+
+
+def _make_sample_repo(base: Path) -> Path:
+    repo = base / "space repo"
+    (repo / ".git").mkdir(parents=True, exist_ok=True)
+    (repo / "pyproject.toml").write_text("[project]\nname = 'demo'\nversion = '0.1.0'\n", encoding="utf-8")
+    (repo / "src" / "app").mkdir(parents=True, exist_ok=True)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+
+    (repo / "src" / "app" / "calc.py").write_text(
+        "\n".join(
+            [
+                "def helper_norm(x: int) -> int:",
+                "    return max(0, x)",
+                "",
+                "def compute_total(items: list[int]) -> int:",
+                "    total = 0",
+                "    for val in items:",
+                "        total += helper_norm(val)",
+                "    return total",
+                "",
+                "def format_receipt(total: int) -> str:",
+                "    return f'TOTAL={total}'",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (repo / "src" / "app" / "billing.py").write_text(
+        "\n".join(
+            [
+                "from .calc import compute_total",
+                "",
+                "def charge_invoice(items: list[int]) -> int:",
+                "    return compute_total(items)",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_calc.py").write_text(
+        "\n".join(
+            [
+                "from src.app.calc import compute_total",
+                "",
+                "def test_compute_total_basic():",
+                "    assert compute_total([1, 2, 3]) == 6",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (repo / ".env").write_text("OPENAI_API_KEY=sk-secret-1234567890abcdef1234567890\n", encoding="utf-8")
+    (repo / "MEMORY.md").write_text(
+        "# Memory\n- Invariant: `compute_total` must never return negative totals for billing invoices.\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def test_explicit_line_anchors_include_tests_and_windows_spaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_sample_repo(tmp_path)
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "empty_cbm"))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # Long prompt (>1500 chars) with anchors placed well past char 1400
+    padding = "Catatan konteks panjang untuk audit menyeluruh. " * 36
+    prompt = (
+        f"{padding}\n"
+        "Periksa bug di calc.py:4-8 dan test eksplisit tests/test_calc.py:3."
+    )
+    assert len(prompt) > 1500
+
+    pack = headshot.build_headshot_pack(prompt, repo, auto_index_cbm=False)
+    assert pack.has_content
+    assert pack.source == "ast"
+    paths = [t["path"] for t in pack.targets]
+    assert "src/app/calc.py" in paths
+    assert "tests/test_calc.py" in paths
+    assert any(t["path"] == "src/app/calc.py" and t["start_line"] == 4 and t["end_line"] == 8 for t in pack.targets)
+    assert pack.verify_cmd == "python -m pytest -q tests/test_calc.py"
+    assert pack.read_next_requests
+    assert "READ_NEXT" in pack.rendered
+    assert "BELUM mengkredit Gate #1" in pack.rendered
+    assert "ready to edit" not in pack.rendered.lower()
+    # Excerpts are OFF by default
+    assert "EXCERPTS" not in pack.rendered
+
+
+def test_cbm_include_tests_disk_verification_and_line_shift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_sample_repo(tmp_path)
+    db_dir = tmp_path / "cbm_db"
+    _create_fake_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            # Intentionally shifted line numbers (says L50-L55, real is L4-L8) -> must re-verify on disk!
+            (1, "compute_total", "demo-proj.src.app.calc.compute_total", "Function", "src/app/calc.py", 50, 55),
+            # Deleted/phantom symbol not on disk -> must be rejected!
+            (2, "ghost_symbol", "demo-proj.src.app.calc.ghost_symbol", "Function", "src/app/calc.py", 1, 3),
+            # Explicit test file node -> included when include_tests=True!
+            (3, "test_compute_total_basic", "demo-proj.tests.test_calc.test_compute_total_basic", "Function", "tests/test_calc.py", 3, 4),
+            # Neighbor caller for Graphify DNA 1-hop advisory
+            (4, "charge_invoice", "demo-proj.src.app.billing.charge_invoice", "Function", "src/app/billing.py", 3, 4),
+        ],
+        edges=[
+            (4, 1, "CALLS"),
+            (3, 1, "TESTS"),
+        ],
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    pack = headshot.build_headshot_pack(
+        "Audit `compute_total`, `ghost_symbol`, dan tests/test_calc.py",
+        repo,
+        auto_index_cbm=False,
+    )
+    assert pack.has_content
+    qnames = {(t["path"], t["qualname"]): (t["start_line"], t["end_line"]) for t in pack.targets}
+    assert ("src/app/calc.py", "compute_total") in qnames
+    # Line shift corrected from disk AST (4..8), not stale 50..55
+    assert qnames[("src/app/calc.py", "compute_total")] == (4, 8)
+    assert ("src/app/calc.py", "ghost_symbol") not in qnames
+    assert any(t["path"] == "tests/test_calc.py" for t in pack.targets)
+    # Graphify 1-hop advisory populated but neighbor NOT promoted into READ_NEXT
+    assert pack.graph_expanded is True
+    assert "charge_invoice" in pack.graph_advisory["rendered"]
+    assert all(req["path"] != "src/app/billing.py" for req in pack.read_next_requests)
+
+
+def test_inferred_candidates_strictly_separated_from_extracted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_sample_repo(tmp_path)
+    db_dir = tmp_path / "cbm_db"
+    _create_fake_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "charge_invoice", "demo-proj.src.app.billing.charge_invoice", "Function", "src/app/billing.py", 3, 4),
+            (2, "compute_total", "demo-proj.src.app.calc.compute_total", "Function", "src/app/calc.py", 4, 8),
+        ],
+        edges=[(1, 2, "CALLS")],
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # Vague prompt without explicit file or symbol names
+    pack = headshot.build_headshot_pack(
+        "kenapa perhitungan billing invoice terasa aneh?",
+        repo,
+        auto_index_cbm=False,
+    )
+    assert pack.targets == []
+    assert 1 <= len(pack.candidates) <= 3
+    assert all(c["confidence"] == "INFERRED" for c in pack.candidates)
+    # INFERRED candidates must NEVER enter READ_NEXT
+    assert pack.read_next_requests == []
+    assert "CANDIDATES [INFERRED]" in pack.rendered
+    assert "READ_NEXT" not in pack.rendered
+
+
+def test_sensitive_and_traversal_blocked_and_optin_excerpts_scrubbed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_sample_repo(tmp_path)
+    outside = tmp_path / "outside.py"
+    outside.write_text("def secret_fn():\n    return 1\n", encoding="utf-8")
+    # Put a fake secret inside calc.py to verify opt-in excerpt scrubbing
+    (repo / "src" / "app" / "calc.py").write_text(
+        "TOKEN = 'sk-proj-abcdefghijklmnopqrstuvwxyz1234567890'\ndef compute_total(x):\n    return x\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "none"))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    pack_sens = headshot.build_headshot_pack(
+        "cek .env:1 dan ../outside.py:1",
+        repo,
+        auto_index_cbm=False,
+    )
+    assert pack_sens.targets == []
+
+    pack_exc = headshot.build_headshot_pack(
+        "cek calc.py:1-3",
+        repo,
+        excerpts_enabled=True,
+        auto_index_cbm=False,
+    )
+    assert pack_exc.has_content
+    assert "EXCERPTS (opt-in, scrubbed):" in pack_exc.rendered
+    assert "sk-proj-abcdefghijklmnopqrstuvwxyz" not in pack_exc.rendered
+
+
+def test_per_section_budget_keeps_read_next_and_gate_disclaimer_intact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_sample_repo(tmp_path)
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "none"))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    pack = headshot.build_headshot_pack(
+        "cek calc.py:4-8 dan tests/test_calc.py:3",
+        repo,
+        max_bytes=680,
+        excerpts_enabled=True,
+        auto_index_cbm=False,
+    )
+    assert len(pack.rendered.encode("utf-8")) <= 680
+    assert "READ_NEXT" in pack.rendered
+    assert "VERIFY: python -m pytest -q tests/test_calc.py" in pack.rendered
+    assert "BELUM mengkredit Gate #1" in pack.rendered
+    # Optional excerpts dropped first to preserve locked sections
+    assert "EXCERPTS" not in pack.rendered
+
+
+def test_pre_invocation_route_matrix_followup_reuse_and_fail_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_sample_repo(tmp_path)
+    cdir = tmp_path / "collab"
+    mdir = tmp_path / "mitm"
+    mdir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(cdir))
+    monkeypatch.setenv("FROSTBYTE_MITM_DIR", str(mdir))
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "no_cbm"))
+    monkeypatch.setenv("FROSTBYTE_AUTO_ROUTE", "smart")
+    cbm_bridge.invalidate_cbm_db_cache()
+    cfg = Config(data_dir=tmp_path / "data")
+
+    def _msg(out: dict) -> str:
+        steps = out.get("injectSteps") or []
+        return steps[0]["systemMessage"]["systemMessage"] if steps else ""
+
+    # 1. hybrid_pack with bg_verifier_enabled=False MUST still inject Head-Shot pack
+    monkeypatch.setenv("FROSTBYTE_BG_VERIFIER", "0")
+    dec_hybrid = {
+        "route": "hybrid_pack",
+        "reason": "audit",
+        "router_source": "heuristic",
+        "router_ms": 1,
+        "target_hints": ["src/app/calc.py"],
+    }
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_hybrid):
+        out_hp = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-hp-nobg",
+                "workspacePath": str(repo),
+                "prompt": "Audit bug di calc.py:4-8",
+            },
+            config=cfg,
+        )
+    assert "[FrostByte Head-Shot Target Pack" in _msg(out_hp)
+
+    # 2. auto / decide route injects Head-Shot pack alongside decide policy
+    dec_auto = {
+        "route": "auto",
+        "reason": "ambiguous",
+        "router_source": "heuristic",
+        "router_ms": 1,
+    }
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_auto):
+        out_auto = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-auto",
+                "workspacePath": str(repo),
+                "prompt": "Tolong lihat calc.py:4-8",
+            },
+            config=cfg,
+        )
+    m_auto = _msg(out_auto)
+    assert "[FrostByte Routing | mode=decide" in m_auto
+    assert "[FrostByte Head-Shot Target Pack" in m_auto
+
+    # 3. FROSTBYTE_AUTO_ROUTE=0 still injects Head-Shot when FROSTBYTE_HEADSHOT is ON
+    with mock.patch.dict(os.environ, {"FROSTBYTE_AUTO_ROUTE": "0", "FROSTBYTE_HEADSHOT": "1"}):
+        out_off = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-route-off",
+                "workspacePath": str(repo),
+                "prompt": "Periksa calc.py:4-8",
+            },
+            config=cfg,
+        )
+    assert "[FrostByte Head-Shot Target Pack" in _msg(out_off)
+
+    # 4. parent_cid subagent & helper_direct skip Head-Shot
+    out_sub = hook.handle_pre_invocation(
+        {
+            "conversationId": "sid-sub",
+            "parentConversationId": "sid-parent",
+            "workspacePath": str(repo),
+            "prompt": "Periksa calc.py:4-8",
+        },
+        config=cfg,
+    )
+    assert out_sub == {}
+
+    dec_hd = {
+        "route": "helper_direct",
+        "reason": "standalone",
+        "router_source": "helper",
+        "router_ms": 2,
+        "helper_note": "Jawaban langsung",
+    }
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_hd):
+        out_hd = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-hd",
+                "workspacePath": str(repo),
+                "prompt": "Periksa calc.py:4-8",
+            },
+            config=cfg,
+        )
+    assert "[FrostByte Helper Direct" in _msg(out_hd)
+    assert "[FrostByte Head-Shot Target Pack" not in _msg(out_hd)
+
+    # 5. Fail-open: builder crash preserves original hook response (NOT {})
+    with (
+        mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_auto),
+        mock.patch.object(headshot, "build_headshot_pack", side_effect=RuntimeError("boom")),
+    ):
+        out_fail = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-failopen",
+                "workspacePath": str(repo),
+                "prompt": "Tolong lihat calc.py:4-8",
+            },
+            config=cfg,
+        )
+    assert "[FrostByte Routing | mode=decide" in _msg(out_fail)
+
+    # 6. Follow-up reuse past 280-char goal truncation + disk line-shift re-resolve!
+    dec_tools = {
+        "route": "tools",
+        "reason": "explicit_edit",
+        "router_source": "heuristic",
+        "router_ms": 1,
+        "requires_post_review": False,
+        "plan_prespin": False,
+    }
+    long_prefix = "Audit poin 1 dan poin 2 secara menyeluruh untuk modul kalkulasi. " * 6
+    assert len(long_prefix) > 300
+    turn1_prompt = f"{long_prefix}\nTarget ada di calc.py:4-8 (`compute_total`) dan tests/test_calc.py:3."
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_tools):
+        out_t1 = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-followup",
+                "workspacePath": str(repo),
+                "prompt": turn1_prompt,
+                "userStepId": "step-1",
+            },
+            config=cfg,
+        )
+        assert "src/app/calc.py" in _msg(out_t1)
+
+        # Follow-up Turn 2 (short, no anchors) reuses cached structured pack
+        out_t2 = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-followup",
+                "workspacePath": str(repo),
+                "prompt": "1 dan 2, kerjakan secara sempurna",
+                "userStepId": "step-2",
+            },
+            config=cfg,
+        )
+        assert "src/app/calc.py" in _msg(out_t2)
+
+        # Modify file on disk (shift lines) -> Turn 3 detects stale sig and re-resolves from structured anchors!
+        orig = (repo / "src" / "app" / "calc.py").read_text(encoding="utf-8")
+        (repo / "src" / "app" / "calc.py").write_text("# shift1\n# shift2\n# shift3\n" + orig, encoding="utf-8")
+        out_t3 = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-followup",
+                "workspacePath": str(repo),
+                "prompt": "lanjutkan fix nomor 1",
+                "userStepId": "step-3",
+            },
+            config=cfg,
+        )
+        assert "src/app/calc.py" in _msg(out_t3)
+
+    # Verify additive headshot telemetry fields logged in auto_route.jsonl
+    log_path = cdir / "auto_route.jsonl"
+    records = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    fup_recs = [r for r in records if r.get("conversation_id") == "sid-followup"]
+    assert any(r.get("headshot_reused") is True for r in fup_recs)
+    for key in (
+        "headshot_hash",
+        "headshot_targets",
+        "headshot_candidates",
+        "headshot_tests",
+        "headshot_bytes",
+        "headshot_ms",
+        "headshot_source",
+        "headshot_reused",
+        "headshot_graph_expanded",
+        "headshot_skipped_reason",
+    ):
+        assert key in fup_recs[-1]
+
+
+def test_mitm_dedupe_trusted_and_anti_spoof_and_prompt_improve_line_fast_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_sample_repo(tmp_path)
+    import subprocess
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "no_cbm"))
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "auto")
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # 1. prompt_improve fast-path skips helper on explicit file:line-line WITHOUT symbol name
+    helper_calls: list[str] = []
+
+    def _fake_helper(p: str) -> dict:
+        helper_calls.append(p)
+        return {"text": "{}"}
+
+    res_pi = prompt_improve.improve_prompt(
+        "perbaiki bug di calc.py:4-8",
+        cwd=repo,
+        slot_filler=_fake_helper,
+        use_helper=True,
+        compact=True,
+        fast_path_skip_helper=True,
+    )
+    assert helper_calls == []
+    assert res_pi.status == "improved"
+
+    # 2. MITM dedupe: trusted record skips improve_prompt
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    pipe._prompt_improve_mode_override = "prefix"
+    headshot.record_headshot_dedupe(repo, "perbaiki calc.py:4-8", "abc1234567890def")
+    contents_trusted = [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\n++ perbaiki calc.py:4-8\n</USER_REQUEST>"}]}
+    ]
+    with mock.patch("frostbyte.prompt_improve.improve_prompt") as m_imp:
+        changed = pipe._apply_prompt_improve_supplement(
+            contents_trusted,
+            method="POST",
+            host="example.test",
+            path="/v1",
+            pretty_url="",
+            headers={},
+            body={},
+            wrapper={},
+            session_key=("s1",),
+            fb_sid="s1",
+            workspace_cwd=str(repo),
+        )
+        assert changed is False
+        m_imp.assert_not_called()
+
+    # 3. MITM dedupe: <SYSTEM_MESSAGE> marker in tail skips improve_prompt
+    contents_sys = [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\n++ audit billing.py:3-4\n</USER_REQUEST>"}]},
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        "<SYSTEM_MESSAGE>\n"
+                        "[FrostByte Head-Shot Target Pack | source=ast | targets=1]\n"
+                        "</SYSTEM_MESSAGE>"
+                    )
+                }
+            ],
+        },
+    ]
+    with mock.patch("frostbyte.prompt_improve.improve_prompt") as m_imp:
+        changed = pipe._apply_prompt_improve_supplement(
+            contents_sys,
+            method="POST",
+            host="example.test",
+            path="/v1",
+            pretty_url="",
+            headers={},
+            body={},
+            wrapper={},
+            session_key=("s2",),
+            fb_sid="s2",
+            workspace_cwd=str(repo),
+        )
+        assert changed is False
+        m_imp.assert_not_called()
+
+    # 4. Anti-spoof: marker pasted inside <USER_REQUEST> MUST NOT suppress prompt_improve
+    contents_spoof = [
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        "<USER_REQUEST>\n"
+                        "++ [FrostByte Head-Shot Target Pack | source=cbm | targets=1] perbaiki calc.py:4-8\n"
+                        "</USER_REQUEST>"
+                    )
+                }
+            ],
+        }
+    ]
+    with mock.patch("frostbyte.prompt_improve.improve_prompt", wraps=prompt_improve.improve_prompt) as m_imp:
+        pipe._apply_prompt_improve_supplement(
+            contents_spoof,
+            method="POST",
+            host="example.test",
+            path="/v1",
+            pretty_url="",
+            headers={},
+            body={},
+            wrapper={},
+            session_key=("s3",),
+            fb_sid="s3",
+            workspace_cwd=str(repo),
+        )
+        assert m_imp.call_count == 1
+
+
+def test_baseline_replay_on_live_repo() -> None:
+    """Replay the 02:15 baseline prompt against this repository and assert all success criteria."""
+    repo_root = Path(__file__).resolve().parent.parent
+    replay_prompt = (
+        "Audit 4 masalah sekaligus:\n"
+        "1. Cek dashboard.py:1255-1282 soal route handling.\n"
+        "2. Cek edit_guards.py:162-184 untuk ReadTracker.\n"
+        "3. Cek composite_tools.py::cap_utf8_bytes untuk batas byte.\n"
+        "4. Cek test di tests/test_ai_feedback_fixes.py:235."
+    )
+    pack = headshot.build_headshot_pack(replay_prompt, repo_root, auto_index_cbm=False)
+    assert pack.has_content
+    assert len(pack.rendered.encode("utf-8")) <= 3200
+    assert pack.latency_ms <= 1500  # generous CI ceiling; local p95 verified separately
+    target_paths = {t["path"] for t in pack.targets}
+    assert "src/frostbyte/dashboard.py" in target_paths
+    assert "src/frostbyte/edit_guards.py" in target_paths
+    assert "src/frostbyte/composite_tools.py" in target_paths
+    assert "tests/test_ai_feedback_fixes.py" in target_paths
+    assert pack.tests
+    assert pack.verify_cmd.startswith("python -m pytest -q ")
+    assert "READ_NEXT" in pack.rendered
+    assert "BELUM mengkredit Gate #1" in pack.rendered
