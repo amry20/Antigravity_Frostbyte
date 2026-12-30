@@ -983,7 +983,7 @@ def test_clean_session_without_goal_or_diff_next_apa_injects_zero(
 def test_session_active_cek_chat_uses_goal_and_diff_not_chatgpt_noise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Reviewer 3 Test #3: active session + 'cek chat' -> pack from active goal/diff, NEVER ChatGPTAccount/openai_chat."""
+    """Hardening contract: active session + 'cek chat' -> 0 target skipped (no stale carry-over, no ChatGPTAccount noise)."""
     from frostbyte import collab_blackboard, hook, smart_router
     from frostbyte.config import Config
 
@@ -1021,13 +1021,14 @@ def test_session_active_cek_chat_uses_goal_and_diff_not_chatgpt_noise(
             (3, "build_headshot_pack", "src.frostbyte.headshot.build_headshot_pack", "Function", "src/frostbyte/headshot.py", 1, 3),
         ],
     )
-    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(tmp_path / "collab"))
+    ddir = tmp_path / "data"
+    cdir = tmp_path / "collab"
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(cdir))
     monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
     monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
     cbm_bridge.invalidate_cbm_db_cache()
 
-    cdir = tmp_path / "collab"
     collab_blackboard.update_blackboard(
         "sid-active-cek-chat",
         {
@@ -1061,10 +1062,17 @@ def test_session_active_cek_chat_uses_goal_and_diff_not_chatgpt_noise(
         str((s.get("systemMessage") or {}).get("systemMessage") or "")
         for s in (out.get("injectSteps") or [])
     )
-    assert headshot.HEADSHOT_MARKER in msg
-    assert "src/frostbyte/headshot.py::build_headshot_pack" in msg
+    assert headshot.HEADSHOT_MARKER not in msg
+    assert "READ_NEXT" not in msg
     assert "ChatGPTAccount" not in msg
     assert "openai_chat" not in msg
+    loaded = headshot.load_headshot_log(data_dir=ddir, collab_dir=cdir)
+    evs = [e for e in loaded["events"] if e.get("sid") == "sid-active-cek-chat"]
+    assert evs
+    assert evs[-1]["outcome"] == "skipped"
+    assert evs[-1]["targets"] == []
+    assert evs[-1]["skipped_reason"] == "conversational_or_low_signal"
+    assert evs[-1]["rendered"] == ""
 
 
 def test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when_unchanged(
@@ -2106,3 +2114,282 @@ def test_headshot_event_log_hook_emission_and_legacy_fallback(tmp_path: Path, mo
     assert ev_inj["rendered"]
     ev_skp = next(e for e in loaded["events"] if e["sid"] == "sid-hook-2")
     assert ev_skp["rendered"] == ""
+
+
+def test_session_carryover_opt_in_continuation_vs_chat_and_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hardening regressions (a), (b), (e):
+    - Chat/meta prompts in active session (even with cached prev_hs & git diff) -> 0 TARGETS [EXTRACTED] / skipped.
+    - Explicit work continuations ('Next apa?', 'lanjut', 'kerjakan', 'fix yang tadi') -> session-aware targets.
+    - New domain tasks ('fix login timeout error', 'perbaiki perhitungan billing invoice') do NOT match continuation.
+    - Event log records skipped with 0 targets.
+    """
+    from frostbyte import collab_blackboard, hook, smart_router
+    from frostbyte.config import Config
+
+    for yes_prompt in (
+        "Next apa?",
+        "lanjut",
+        "lanjutkan",
+        "lanjut ke tahap berikutnya",
+        "kerjakan",
+        "fix yang tadi",
+        "perbaiki",
+        "perbaiki semua",
+        "ya",
+        "oke",
+        "oke lanjut",
+        "gas",
+        "1 dan 2, kerjakan secara sempurna",
+        "lanjutkan fix nomor 1",
+    ):
+        assert headshot.is_session_continuation_prompt(yes_prompt) is True, f"expected continuation: {yes_prompt!r}"
+
+    for no_prompt in (
+        "cek chat",
+        "baca chat",
+        "cek chat terbaru",
+        "cek chaat terbaru",
+        "kembali ke chat reviewer",
+        "oke, biarkan begini saja. sekarang cek chaat terbaru",
+        "oh iya ding, aman berarti. sekarang kembali ke chat reviewer",
+        "yakiin headshoot sudah tepat sasaran dan efektif untuk AI ?",
+        "oke, intinya apa yang kalian kembangkan",
+        "kalau saya typo, auto correct kan ?",
+        "perbaiki perhitungan billing invoice yang aneh",
+        "fix login timeout error",
+        "/compact",
+    ):
+        assert headshot.is_session_continuation_prompt(no_prompt) is False, f"expected non-continuation: {no_prompt!r}"
+
+    repo = tmp_path / "repo_hardening_gate"
+    (repo / "src" / "frostbyte").mkdir(parents=True)
+    hs_file = repo / "src" / "frostbyte" / "headshot.py"
+    hs_file.write_text(
+        "def build_headshot_pack(prompt: str):\n    return {}\n",
+        encoding="utf-8",
+    )
+    (repo / "Reviewer Chat.md").write_text("# Reviewer Chat\n", encoding="utf-8")
+    _init_git_repo_for_headshot(repo)
+
+    # Active working tree diff in headshot.py + Reviewer Chat.md
+    hs_file.write_text(
+        "def build_headshot_pack(prompt: str):\n    # edited in active session\n    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    (repo / "Reviewer Chat.md").write_text("# Reviewer Chat\nnew reply\n", encoding="utf-8")
+
+    ddir = tmp_path / "data_gate"
+    cdir = tmp_path / "collab_gate"
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(cdir))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_TIER2", "0")
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "no_cbm_gate"))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # Seed an active session WITH a cached last_headshot_pack (tests hook can_reuse_prev guard too!)
+    seed_pack = headshot.build_headshot_pack(
+        "Audit build_headshot_pack di src/frostbyte/headshot.py",
+        repo,
+        auto_index_cbm=False,
+    )
+    assert seed_pack.targets
+    git_act = headshot.collect_workspace_git_activity(repo)
+    seed_rec = seed_pack.to_board_record(str(repo), headshot.normalize_prompt_hash("seed"))
+    seed_rec["session_diff_sig"] = git_act["diff_sig"]
+    collab_blackboard.update_blackboard(
+        "sid-hardening",
+        {
+            "primary_goal": "Audit build_headshot_pack di src/frostbyte/headshot.py",
+            "goal_summary": "Audit build_headshot_pack di src/frostbyte/headshot.py",
+            "workspace_cwd": str(repo),
+            "task_active": True,
+            "last_headshot_pack": seed_rec,
+        },
+        base_dir=cdir,
+    )
+
+    cfg = Config.from_env()
+    dec = {
+        "route": "tools",
+        "reason": "followup",
+        "router_source": "heuristic",
+        "router_ms": 1,
+        "requires_post_review": False,
+        "plan_prespin": False,
+    }
+
+    def _extract_msg(out: dict) -> str:
+        return "\n".join(
+            str((s.get("systemMessage") or {}).get("systemMessage") or "")
+            for s in (out.get("injectSteps") or [])
+        )
+
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec):
+        # (a) Chat/meta prompts in active session MUST NOT reuse or carry over stale pack
+        for idx, chat_prompt in enumerate(
+            (
+                "cek chat",
+                "baca chat",
+                "cek chaat terbaru",
+                "kembali ke chat reviewer",
+                "oke, biarkan begini saja. sekarang cek chaat terbaru",
+            ),
+            start=1,
+        ):
+            out = hook.handle_pre_invocation(
+                {
+                    "conversationId": "sid-hardening",
+                    "workspacePath": str(repo),
+                    "prompt": chat_prompt,
+                    "userStepId": f"step-chat-{idx}",
+                },
+                config=cfg,
+            )
+            msg = _extract_msg(out)
+            assert headshot.HEADSHOT_MARKER not in msg, f"unexpected injection for {chat_prompt!r}"
+            assert "READ_NEXT" not in msg
+
+        # Meta/opinion question -> MUST NOT swallow stale TARGETS [EXTRACTED]
+        out_meta = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-hardening",
+                "workspacePath": str(repo),
+                "prompt": "yakiin headshoot sudah tepat sasaran dan efektif untuk AI ?",
+                "userStepId": "step-meta-1",
+            },
+            config=cfg,
+        )
+        msg_meta = _extract_msg(out_meta)
+        assert "TARGETS [EXTRACTED]" not in msg_meta
+
+        # (b) Explicit continuation prompts MUST remain session-aware
+        for idx, cont_prompt in enumerate(("Next apa?", "lanjut", "kerjakan", "fix yang tadi"), start=1):
+            out_cont = hook.handle_pre_invocation(
+                {
+                    "conversationId": "sid-hardening",
+                    "workspacePath": str(repo),
+                    "prompt": cont_prompt,
+                    "userStepId": f"step-cont-{idx}",
+                },
+                config=cfg,
+            )
+            msg_cont = _extract_msg(out_cont)
+            assert headshot.HEADSHOT_MARKER in msg_cont, f"expected session pack for {cont_prompt!r}"
+            assert "src/frostbyte/headshot.py::build_headshot_pack" in msg_cont
+
+    # (e) Event log recorded skipped events with 0 targets
+    loaded = headshot.load_headshot_log(data_dir=ddir, collab_dir=cdir)
+    chat_events = [
+        e for e in loaded["events"]
+        if e.get("sid") == "sid-hardening" and e.get("prompt_preview", "").startswith(("cek chat", "baca chat", "cek chaat", "kembali ke chat"))
+    ]
+    assert len(chat_events) >= 4
+    for ev in chat_events:
+        assert ev["outcome"] == "skipped"
+        assert ev["targets"] == []
+        assert ev["skipped_reason"] == "conversational_or_low_signal"
+        assert ev["rendered"] == ""
+
+
+def test_nested_private_test_helper_excluded_and_impl_prioritized_in_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hardening regressions (c) and (d):
+    - Nested private helpers in test files (e.g. test_engine_flow._fake_helper) NEVER enter TARGETS [EXTRACTED].
+    - Top-level test function is preserved when test file is explicitly referenced.
+    - Session carry-over prioritizes src/ implementation files in TARGETS and routes modified tests to TESTS/VERIFY.
+    """
+    repo = tmp_path / "repo_nested_helper"
+    (repo / "src" / "app").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    impl_file = repo / "src" / "app" / "engine.py"
+    test_file = repo / "tests" / "test_engine.py"
+    extra_test = repo / "tests" / "test_extra.py"
+
+    impl_file.write_text(
+        "def compute_score(val: int) -> int:\n    return val + 1\n",
+        encoding="utf-8",
+    )
+    test_file.write_text(
+        "def test_engine_flow():\n"
+        "    def _fake_helper(x):\n"
+        "        return x + 1\n"
+        "    assert _fake_helper(1) == 2\n",
+        encoding="utf-8",
+    )
+    extra_test.write_text(
+        "def test_extra_case():\n    assert True\n",
+        encoding="utf-8",
+    )
+    _init_git_repo_for_headshot(repo)
+
+    # Modify both impl and test files (editing inside _fake_helper in test_engine.py!)
+    impl_file.write_text(
+        "def compute_score(val: int) -> int:\n    # updated impl\n    return val + 2\n",
+        encoding="utf-8",
+    )
+    test_file.write_text(
+        "def test_engine_flow():\n"
+        "    def _fake_helper(x):\n"
+        "        # edited inside nested private helper\n"
+        "        return x + 2\n"
+        "    assert _fake_helper(1) == 3\n",
+        encoding="utf-8",
+    )
+    extra_test.write_text(
+        "def test_extra_case():\n    # edited extra test\n    assert 1 == 1\n",
+        encoding="utf-8",
+    )
+
+    db_dir = tmp_path / "cbm_db_nested"
+    _create_fake_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "compute_score", "src.app.engine.compute_score", "Function", "src/app/engine.py", 1, 3),
+            (2, "test_engine_flow", "tests.test_engine.test_engine_flow", "Function", "tests/test_engine.py", 1, 5),
+            (3, "_fake_helper", "tests.test_engine.test_engine_flow._fake_helper", "Function", "tests/test_engine.py", 2, 4),
+        ],
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # (c) Explicit reference to line inside _fake_helper resolves to top-level test_engine_flow, NEVER ._fake_helper
+    pack_explicit = headshot.build_headshot_pack(
+        "Periksa tests/test_engine.py:3 dan src/app/engine.py",
+        repo,
+        auto_index_cbm=False,
+    )
+    assert pack_explicit.targets
+    assert all("._" not in str(t.get("qualname") or "") for t in pack_explicit.targets)
+    test_targets = [t for t in pack_explicit.targets if t["path"] == "tests/test_engine.py"]
+    assert test_targets
+    assert test_targets[0]["qualname"] == "test_engine_flow"
+    assert any(t["path"] == "src/app/engine.py" for t in pack_explicit.targets)
+
+    # (d) Session carry-over ('kerjakan') with active diff in impl + tests:
+    # impl file occupies TARGETS; test files go to TESTS/VERIFY and NEVER crowd TARGETS or inject ._fake_helper.
+    git_act = headshot.collect_workspace_git_activity(repo)
+    pack_sess = headshot.build_headshot_pack(
+        "kerjakan",
+        repo,
+        auto_index_cbm=False,
+        session_context={
+            "active_goal": "Update compute_score in engine.py",
+            "modified_files": git_act["modified_files"],
+            "diff_hunks": git_act["diff_hunks"],
+            "diff_sig": git_act["diff_sig"],
+            "active_symbols": ["test_engine_flow._fake_helper", "compute_score"],
+            "recent_files": ["tests/test_engine.py", "tests/test_extra.py"],
+        },
+    )
+    assert pack_sess.targets
+    assert any(t["path"] == "src/app/engine.py" and t["qualname"] == "compute_score" for t in pack_sess.targets)
+    assert all(not t["path"].startswith("tests/") for t in pack_sess.targets)
+    assert all("._" not in str(t.get("qualname") or "") for t in pack_sess.targets)
+    test_paths = [t["path"] for t in pack_sess.tests]
+    assert "tests/test_engine.py" in test_paths
+    assert "tests/test_engine.py" in pack_sess.verify_cmd

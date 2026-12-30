@@ -128,6 +128,134 @@ _CODE_TOKEN_SHAPE_RE = re.compile(
     r"\b(?:L?\d+\s*[-:]\s*L?\d+)\b)"
 )
 _SLASH_COMMAND_RE = re.compile(r"^\s*/[a-zA-Z0-9_-]+(?:\s|$)")
+_CHAT_COORDINATION_RE = re.compile(
+    r"(?:"
+    r"\b(?:cek|check|baca|lihat|buka|pantau|tulis(?:\s+di)?|balas(?:\s+di)?|jawab(?:\s+di)?|"
+    r"kirim(?:\s+ke)?|diskusi(?:\s+di)?|kembali(?:\s+ke)?|balik(?:\s+ke)?)\s+"
+    r"(?:(?:di|ke)\s+)?"
+    r"(?:reviewer\s+)?(?:ch+a+t+|caht)(?:\s+(?:reviewer|terbaru|baru))?\b"
+    r"|\b(?:ch+a+t+|caht)\s+(?:terbaru|reviewer)\b"
+    r"|\b(?:balasan|pesan|update)\s+(?:di\s+)?(?:ch+a+t+|caht)\b"
+    r")",
+    re.IGNORECASE,
+)
+_PROMPT_MENTIONS_TEST_RE = re.compile(
+    r"\b(?:tests?|pytest|unittest|unit\s*test|regression\s*test)\b",
+    re.IGNORECASE,
+)
+_SESSION_CONTINUATION_DIRECT_RE = re.compile(
+    r"^\s*(?:"
+    r"next(?:\s+apa(?:\s+lagi)?)?"
+    r"|apa\s+selanjutnya"
+    r"|selanjutnya\s+apa"
+    r"|what(?:'s|s)?\s+next"
+    r"|lanjut(?:kan)?(?:\s+.*)?"
+    r"|teruskan(?:\s+.*)?"
+    r"|continue(?:\s+.*)?"
+    r"|proceed(?:\s+.*)?"
+    r"|go\s+ahead(?:\s+.*)?"
+    r"|do\s+it(?:\s+.*)?"
+    r"|apply\s+it(?:\s+.*)?"
+    r"|gas(?:kan)?"
+    r"|silak(?:an|han)"
+    r"|cek\s+lagi(?:\s+dong|\s+dulu)?"
+    r"|audit\s+lagi(?:\s+dong|\s+dulu)?"
+    r"|coba\s+lagi(?:\s+dong|\s+dulu)?"
+    r"|ulang(?:i)?(?:\s+lagi|\s+dong|\s+dulu)?"
+    r")\s*[?!.,]*\s*$",
+    re.IGNORECASE,
+)
+_SESSION_CONTINUATION_ACK_RE = re.compile(
+    r"^\s*(?:ya|iya|yes|yep|ok|oke|okay|siap|sip|setuju|boleh|acc)(?:[\s,!.:-]+(.*))?$",
+    re.IGNORECASE,
+)
+_SESSION_CONTINUATION_ACTION_TOKENS = frozenset(
+    {
+        "kerjakan",
+        "eksekusi",
+        "terapkan",
+        "lakukan",
+        "jalankan",
+        "selesaikan",
+        "perbaiki",
+        "benahi",
+        "fix",
+        "lanjut",
+        "lanjutkan",
+        "teruskan",
+        "gas",
+        "gaskan",
+        "silakan",
+        "silahkan",
+    }
+)
+_SESSION_CONTINUATION_GENERIC_TOKENS = frozenset(
+    {
+        "ya",
+        "iya",
+        "yes",
+        "yep",
+        "ok",
+        "oke",
+        "okay",
+        "siap",
+        "sip",
+        "setuju",
+        "boleh",
+        "acc",
+        "yang",
+        "tadi",
+        "barusan",
+        "ini",
+        "itu",
+        "semua",
+        "semuanya",
+        "saja",
+        "aja",
+        "dong",
+        "deh",
+        "sekarang",
+        "langsung",
+        "dulu",
+        "lagi",
+        "secara",
+        "sempurna",
+        "rapi",
+        "bersih",
+        "cepat",
+        "penuh",
+        "full",
+        "it",
+        "this",
+        "that",
+        "all",
+        "now",
+        "please",
+        "pls",
+        "tolong",
+        "nomor",
+        "no",
+        "poin",
+        "point",
+        "tahap",
+        "fase",
+        "step",
+        "bagian",
+        "opsi",
+        "option",
+        "dan",
+        "and",
+        "ke",
+        "di",
+        "berikutnya",
+        "selanjutnya",
+        "berikut",
+        "atas",
+        "nya",
+        "sana",
+        "situ",
+    }
+)
 _DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
 _CODE_FILE_EXTS = frozenset(
     {
@@ -334,6 +462,68 @@ def _is_low_value_symbol(qualname: str) -> bool:
     return False
 
 
+def _is_nested_private_test_symbol(path: str, qualname: str) -> bool:
+    """Return True for nested private helpers inside test files (e.g. ``test_foo._fake_helper``)."""
+    if not _is_test_rel(path):
+        return False
+    q = str(qualname or "").strip()
+    if not q or "." not in q:
+        return False
+    parts = [p for p in q.split(".") if p]
+    if len(parts) < 2:
+        return False
+    return any(p.startswith("_") for p in parts[1:])
+
+
+def _is_chat_coordination_prompt(text: str) -> bool:
+    """Return True for short meta/chat-coordination prompts (e.g. 'cek chat', 'baca chat', 'kembali ke chat reviewer')."""
+    s = " ".join(str(text or "").strip().split())
+    if not s or len(s) > 140 or len(s.split()) > 20:
+        return False
+    if _CODE_INTENT_ACTION_RE.search(s) or _CODE_TOKEN_SHAPE_RE.search(s):
+        return False
+    return bool(_CHAT_COORDINATION_RE.search(s))
+
+
+def is_session_continuation_prompt(text: str) -> bool:
+    """Opt-in gate: return True ONLY for clear active-work follow-up/continuation prompts.
+
+    Explicitly excludes slash commands, chat-coordination prompts ('cek chat', 'baca chat',
+    'cek chaat terbaru', 'kembali ke chat reviewer'), meta/opinion questions, and new
+    domain-specific tasks.
+    """
+    s = " ".join(str(text or "").strip().split())
+    if not s or len(s) > 120:
+        return False
+    if _SLASH_COMMAND_RE.match(s) or _is_chat_coordination_prompt(s):
+        return False
+    words = s.split()
+    if len(words) > 12:
+        return False
+    if _SESSION_CONTINUATION_DIRECT_RE.match(s):
+        return True
+    ack_m = _SESSION_CONTINUATION_ACK_RE.match(s)
+    if ack_m:
+        tail = str(ack_m.group(1) or "").strip(" \t\r\n.,!?:;-")
+        if not tail:
+            return True
+        if _SESSION_CONTINUATION_DIRECT_RE.match(tail):
+            return True
+        s = tail
+    # Action-verb continuation (e.g. 'kerjakan', 'fix yang tadi', 'perbaiki semua',
+    # '1 dan 2, kerjakan secara sempurna') — allow ONLY when all remaining tokens are
+    # generic continuation/deictic/ordinal words (never hijack a new domain task like
+    # 'fix login timeout error' or 'perbaiki perhitungan billing invoice').
+    toks = [t.lower() for t in re.findall(r"[a-zA-Z0-9_]+", s)]
+    if not toks:
+        return False
+    has_action = any(t in _SESSION_CONTINUATION_ACTION_TOKENS for t in toks)
+    if not has_action:
+        return False
+    allowed = _SESSION_CONTINUATION_ACTION_TOKENS | _SESSION_CONTINUATION_GENERIC_TOKENS
+    return all(t.isdigit() or t in allowed for t in toks)
+
+
 def _filter_inferred_keywords(keywords: Sequence[str]) -> list[str]:
     """Drop generic EN/ID conversational tokens and pure numbers/hex hashes before inference."""
     blocked = cbm_bridge._ADVISORY_GENERIC_NAMES | cbm_bridge._INFERRED_STOPWORDS
@@ -538,16 +728,19 @@ def _format_verify_cmd(test_paths: Sequence[str]) -> str:
     return "python -m pytest -q " + " ".join(safe_args)
 
 
-def _enclosing_symbol_for_line(abs_p: Path, line_no: int) -> tuple[str, int, int, str]:
+def _enclosing_symbol_for_line(abs_p: Path, line_no: int, *, rel_path: str = "") -> tuple[str, int, int, str]:
     """Return ``(qualname, start_line, end_line, kind)`` enclosing *line_no* on disk."""
     try:
         idx = get_or_build_index(abs_p)
     except Exception:
         return "", 0, 0, ""
+    path_for_check = rel_path or abs_p.name
     best = None
     best_span = 10**9
     for sym in idx.symbols:
         if sym.start_line <= line_no <= sym.end_line:
+            if _is_nested_private_test_symbol(path_for_check, str(sym.qualname)):
+                continue
             span = sym.end_line - sym.start_line
             if span < best_span:
                 best = sym
@@ -1392,21 +1585,44 @@ def build_headshot_pack(
         if abs_p is not None and norm_rel not in verified_explicit_files:
             verified_explicit_files.append(norm_rel)
 
-    # 1B. Session-context activation for conversational/follow-up prompts in active coding sessions:
-    # Keep lexical stopwords/token-boundary guard intact (never let "chat"/"next" match noise symbols),
-    # while grounding non-code follow-ups in verified active goal + modified/touched files + diff hunks.
+    # 1B. Session-context activation (STRICT OPT-IN continuation only):
+    # Carry over verified active goal + modified/touched files + diff hunks ONLY when the
+    # prompt is an explicit work-continuation follow-up ('Next apa?', 'lanjut', 'kerjakan',
+    # 'fix yang tadi', 'ya/oke' work confirmation) or an explicit mid-task refresh.
+    # Never carry over stale targets for chat/meta prompts ('cek chat', 'baca chat',
+    # 'cek chaat terbaru', 'kembali ke chat reviewer', meta/opinion questions).
     session_diff_sig = ""
     session_diff_hunks: dict[str, list[tuple[int, int]]] = {}
     session_context_active = False
     session_goal_text = ""
-    lexical_inferred_keywords = _filter_inferred_keywords(keywords)
+    session_test_files: list[str] = []
     has_lexical_explicit = bool(verified_line_anchors or verified_explicit_files or explicit_syms)
-    has_lexical_intent = _has_code_intent(text, lexical_inferred_keywords)
-
     if isinstance(session_context, Mapping):
         session_diff_sig = str(session_context.get("diff_sig") or "").strip()
-        if not has_lexical_explicit and not has_lexical_intent:
-            ctx_goal = str(session_context.get("active_goal") or "").strip()
+
+    if not has_lexical_explicit and not structured_anchors and _is_chat_coordination_prompt(text):
+        return HeadshotPack(
+            anchors={
+                "line_ranges": [],
+                "files": [],
+                "symbols": [],
+                "keywords": [],
+                "session_context": False,
+            },
+            source="none",
+            latency_ms=_elapsed_ms(),
+            skipped_reason="conversational_or_low_signal",
+            session_diff_sig=session_diff_sig,
+        )
+
+    is_continuation = is_session_continuation_prompt(text) or bool(
+        isinstance(session_context, Mapping) and session_context.get("mid_task_refresh")
+    )
+    prompt_mentions_test = bool(_PROMPT_MENTIONS_TEST_RE.search(text))
+
+    if isinstance(session_context, Mapping):
+        if not has_lexical_explicit and is_continuation:
+            ctx_goal = str(session_context.get("active_goal") or session_context.get("goal") or "").strip()
             ctx_prev_anc = (
                 session_context.get("prev_anchors")
                 if isinstance(session_context.get("prev_anchors"), Mapping)
@@ -1434,24 +1650,46 @@ def build_headshot_pack(
                         session_diff_hunks[norm_hp] = valid_r[:6]
 
             ctx_line_anchors: list[dict[str, Any]] = []
-            ctx_files_ordered: list[str] = []
+            ctx_test_line_anchors: list[dict[str, Any]] = []
+            ctx_impl_files_ordered: list[str] = []
+            ctx_test_files_ordered: list[str] = []
             ctx_syms_ordered: list[str] = []
 
             def _push_ctx_file(raw_p: str) -> None:
                 abs_cf, norm_cf = _safe_contained_file(root, raw_p)
-                if abs_cf is not None and norm_cf not in ctx_files_ordered:
-                    ctx_files_ordered.append(norm_cf)
+                if abs_cf is None:
+                    return
+                if _is_test_rel(norm_cf):
+                    if norm_cf not in ctx_test_files_ordered:
+                        ctx_test_files_ordered.append(norm_cf)
+                else:
+                    if norm_cf not in ctx_impl_files_ordered:
+                        ctx_impl_files_ordered.append(norm_cf)
 
             def _push_ctx_sym(raw_s: str) -> None:
                 sv = str(raw_s or "").strip()
-                if sv and not _is_low_value_symbol(sv) and sv not in ctx_syms_ordered:
+                if not sv or _is_low_value_symbol(sv):
+                    return
+                parts = [p for p in sv.split(".") if p]
+                if len(parts) >= 2 and any(p.startswith("_") for p in parts[1:]) and (
+                    parts[0].startswith("test_") or parts[0].startswith("Test")
+                ):
+                    return
+                if not prompt_mentions_test and parts and parts[0].startswith("test_"):
+                    return
+                if sv not in ctx_syms_ordered:
                     ctx_syms_ordered.append(sv)
 
-            # Priority: modified code files -> goal-extracted anchors -> prev_anchors -> modified non-code -> recent code
-            mod_code = [f for f in ctx_mod_raw if _is_code_file_rel(f)]
+            # Priority: modified implementation code -> goal-extracted impl -> prev_anchors impl
+            # -> recent impl code -> modified non-code. Test files route to TESTS unless prompt
+            # explicitly mentions tests or there are no implementation files at all.
+            mod_impl_code = [f for f in ctx_mod_raw if _is_code_file_rel(f) and not _is_test_rel(f)]
+            mod_test_code = [f for f in ctx_mod_raw if _is_code_file_rel(f) and _is_test_rel(f)]
             mod_non_code = [f for f in ctx_mod_raw if not _is_code_file_rel(f)]
-            for mf in mod_code:
+            for mf in mod_impl_code:
                 _push_ctx_file(mf)
+            for mtf in mod_test_code:
+                _push_ctx_file(mtf)
 
             if ctx_goal:
                 g_lines = extract_explicit_line_anchors(ctx_goal, norm_known, root=root)
@@ -1459,7 +1697,10 @@ def build_headshot_pack(
                 for gla in g_lines:
                     abs_gl, norm_gl = _safe_contained_file(root, str(gla.get("path") or ""))
                     if abs_gl is not None:
-                        ctx_line_anchors.append({**gla, "path": norm_gl})
+                        if _is_test_rel(norm_gl) and not prompt_mentions_test:
+                            ctx_test_line_anchors.append({**gla, "path": norm_gl})
+                        else:
+                            ctx_line_anchors.append({**gla, "path": norm_gl})
                         _push_ctx_file(norm_gl)
                 for gf in g_files:
                     _push_ctx_file(gf)
@@ -1471,7 +1712,10 @@ def build_headshot_pack(
                     if isinstance(pla, Mapping):
                         abs_pl, norm_pl = _safe_contained_file(root, str(pla.get("path") or ""))
                         if abs_pl is not None:
-                            ctx_line_anchors.append({**dict(pla), "path": norm_pl})
+                            if _is_test_rel(norm_pl) and not prompt_mentions_test:
+                                ctx_test_line_anchors.append({**dict(pla), "path": norm_pl})
+                            else:
+                                ctx_line_anchors.append({**dict(pla), "path": norm_pl})
                             _push_ctx_file(norm_pl)
                 for pf in (ctx_prev_anc.get("files") or []):
                     _push_ctx_file(str(pf or ""))
@@ -1492,18 +1736,30 @@ def build_headshot_pack(
                 [t for t in ctx_goal_raw_toks if len(t) >= 3 and t not in _IDENT_STOPWORDS and t not in _GENERIC_SYM_TOKENS]
             )[:32]
             goal_has_code_intent = bool(ctx_goal and _has_code_intent(ctx_goal, ctx_goal_kws))
-            has_code_files = any(_is_code_file_rel(f) for f in ctx_files_ordered)
+            has_impl_code = any(_is_code_file_rel(f) for f in ctx_impl_files_ordered)
+            has_code_files = has_impl_code or any(_is_code_file_rel(f) for f in ctx_test_files_ordered)
             if has_code_files or goal_has_code_intent:
                 for mnf in mod_non_code[:2]:
                     _push_ctx_file(mnf)
 
-            if ctx_line_anchors or has_code_files or ctx_syms_ordered or goal_has_code_intent:
+            if prompt_mentions_test:
+                ctx_files_final = (ctx_impl_files_ordered + ctx_test_files_ordered)[:12]
+                ctx_lines_final = (ctx_line_anchors + ctx_test_line_anchors)[:16]
+            elif ctx_impl_files_ordered or ctx_line_anchors or ctx_syms_ordered:
+                ctx_files_final = ctx_impl_files_ordered[:12]
+                ctx_lines_final = ctx_line_anchors[:16]
+                session_test_files = ctx_test_files_ordered[:6]
+            else:
+                ctx_files_final = ctx_test_files_ordered[:12]
+                ctx_lines_final = ctx_test_line_anchors[:16]
+
+            if ctx_lines_final or has_code_files or ctx_syms_ordered or goal_has_code_intent:
                 session_context_active = True
                 session_goal_text = ctx_goal
-                verified_line_anchors = ctx_line_anchors[:16]
-                verified_explicit_files = ctx_files_ordered[:12]
+                verified_line_anchors = ctx_lines_final
+                verified_explicit_files = ctx_files_final
                 explicit_syms = ctx_syms_ordered[:12]
-                # CRITICAL: replace lexical prompt keywords ("chat"/"next") with goal keywords only!
+                # CRITICAL: replace lexical prompt keywords ("next"/"lanjut") with goal keywords only!
                 keywords = ctx_goal_kws
 
     anchors_struct = {
@@ -1524,6 +1780,9 @@ def build_headshot_pack(
     covered_files: set[str] = set()
     covered_syms_low: set[str] = set()
 
+    explicit_sym_low = {s.lower() for s in explicit_syms}
+    explicit_sym_leaf_low = {s.split(".")[-1].lower() for s in explicit_syms}
+
     def _add_target(entry: dict[str, Any]) -> bool:
         if len(targets) >= target_cap:
             return False
@@ -1533,6 +1792,8 @@ def build_headshot_pack(
         e_ln = int(entry.get("end_line") or 0)
         abs_p, norm_rel = _safe_contained_file(root, rel)
         if abs_p is None:
+            return False
+        if _is_nested_private_test_symbol(norm_rel, qual) and qual.lower() not in explicit_sym_low:
             return False
         # Prevent duplicate or contained overlap in same file unless explicit range
         for ex in targets:
@@ -1578,7 +1839,7 @@ def build_headshot_pack(
             # Explicit line beyond EOF -> do not emit stale/invalid coordinate
             continue
         e_ln = min(max(s_ln, e_ln), total)
-        enc_qual, enc_s, enc_e, enc_kind = _enclosing_symbol_for_line(abs_p, s_ln)
+        enc_qual, enc_s, enc_e, enc_kind = _enclosing_symbol_for_line(abs_p, s_ln, rel_path=norm_rel)
         used_ast = True
         if la.get("explicit_range"):
             final_s, final_e = s_ln, e_ln
@@ -1622,9 +1883,14 @@ def build_headshot_pack(
             for s_ln, e_ln in hranges:
                 if s_ln < 1 or s_ln > total:
                     continue
-                enc_qual, enc_s, enc_e, enc_kind = _enclosing_symbol_for_line(abs_p, s_ln)
+                enc_qual, enc_s, enc_e, enc_kind = _enclosing_symbol_for_line(abs_p, s_ln, rel_path=norm_rel)
                 used_ast = True
-                if enc_qual and not _is_low_value_symbol(enc_qual) and enc_s > 0:
+                if (
+                    enc_qual
+                    and not _is_low_value_symbol(enc_qual)
+                    and not _is_nested_private_test_symbol(norm_rel, enc_qual)
+                    and enc_s > 0
+                ):
                     stoks = set(_split_ident_tokens(enc_qual))
                     kw_boost = sum(3 for k in goal_kw_set if k in stoks)
                     kind_boost = 2 if str(enc_kind or "").lower() in {"function", "method", "async_function"} else 0
@@ -1668,8 +1934,6 @@ def build_headshot_pack(
                 )
 
     # 2B. Priority 2: CBM verified symbols (include_tests=True so explicit test files resolve!)
-    explicit_sym_low = {s.lower() for s in explicit_syms}
-    explicit_sym_leaf_low = {s.split(".")[-1].lower() for s in explicit_syms}
     inferred_keywords = _filter_inferred_keywords(keywords)
     explicit_file_cbm_counts: dict[str, int] = {}
     if (verified_explicit_files or explicit_syms) and len(targets) < target_cap and not _past_deadline():
@@ -1727,7 +1991,7 @@ def build_headshot_pack(
             # Skip files already covered by explicit line ranges / explicit symbols, and cap to 1/file
             if hp in covered_files or explicit_file_cbm_counts.get(hp, 0) >= 1:
                 continue
-            if _is_low_value_symbol(hq):
+            if _is_low_value_symbol(hq) or _is_nested_private_test_symbol(hp, hq):
                 continue
             sym_toks = set(_split_ident_tokens(hq))
             matched_kws = [kw for kw in inferred_keywords if kw in sym_toks]
@@ -1796,7 +2060,7 @@ def build_headshot_pack(
                     best_sym = None
                     best_sc = 0
                     for sym in idx.symbols:
-                        if _is_low_value_symbol(sym.qualname):
+                        if _is_low_value_symbol(sym.qualname) or _is_nested_private_test_symbol(norm_rel, sym.qualname):
                             continue
                         sym_toks = set(_split_ident_tokens(sym.qualname))
                         matched_kws = [kw for kw in inferred_keywords if kw in sym_toks]
@@ -1880,10 +2144,11 @@ def build_headshot_pack(
                         }
                     )
 
-    # Sort EXTRACTED targets deterministically by priority score (explicit line ranges always first)
+    # Sort EXTRACTED targets deterministically by priority score:
+    # explicit line ranges always first, then implementation files before test files.
     targets.sort(
         key=lambda t: (
-            0 if t.get("explicit_line_range") else 1,
+            0 if t.get("explicit_line_range") else (1 if not _is_test_rel(str(t.get("path") or "")) else 2),
             -int(t.get("score") or 0),
             str(t.get("path") or ""),
             int(t.get("start_line") or 0),
@@ -2058,10 +2323,13 @@ def build_headshot_pack(
             }
         )
 
-    # Explicit test files first
+    # Explicit test files and session-carried test files first
     for ef in verified_explicit_files:
         if _is_test_rel(ef):
             _add_test(ef)
+    for stf in session_test_files:
+        if _is_test_rel(stf):
+            _add_test(stf)
 
     if targets and len(tests) < max_tests and not _past_deadline():
         cbm_tests = cbm_bridge.query_cbm_tests_for_targets(

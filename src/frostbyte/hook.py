@@ -3967,8 +3967,9 @@ def _collect_headshot_session_context(
     if hs_same_ws and isinstance(prev_hs, dict):
         for t in (prev_hs.get("targets") or []):
             if isinstance(t, dict):
+                t_path = str(t.get("path") or "").strip()
                 qn = str(t.get("qualname") or "").strip()
-                if qn and qn not in active_symbols:
+                if qn and not headshot._is_nested_private_test_symbol(t_path, qn) and qn not in active_symbols:
                     active_symbols.append(qn)
 
     recent_files: list[str] = []
@@ -4127,6 +4128,9 @@ def _resolve_pre_invocation_headshot(
             ws_norm=ws_norm,
         )
 
+        if mid_task_refresh and isinstance(session_ctx, dict) and session_ctx:
+            session_ctx = {**session_ctx, "mid_task_refresh": True}
+
         from .tactical_briefing import (
             discover_known_files_fast,
             extract_explicit_code_anchors,
@@ -4136,6 +4140,7 @@ def _resolve_pre_invocation_headshot(
         prev_hs_diff_sig = str(prev_hs.get("session_diff_sig") or "") if isinstance(prev_hs, dict) else ""
         can_reuse_prev = (
             is_followup_msg
+            and (mid_task_refresh or headshot.is_session_continuation_prompt(prompt))
             and bool(prev_primary)
             and primary_goal_now == prev_primary
             and isinstance(prev_hs, dict)
