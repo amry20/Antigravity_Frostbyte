@@ -780,7 +780,7 @@ def capture_continuity_snapshot(
         max_chars=eff_budget,
     )
     return {
-        "workspace_cwd": str(workspace_cwd or "").strip().lower().replace("\\", "/").rstrip("/"),
+        "workspace_cwd": normalize_post_compact_workspace(workspace_cwd),
         "touched_files": touched,
         "bundle": bundle,
         "chars": len(bundle),
@@ -819,7 +819,33 @@ _JSON_THREAD_LOCKS: dict[str, threading.Lock] = {}
 
 
 def is_valid_pin_key(key: Any) -> bool:
-    return isinstance(key, str) and key.startswith(("v2:", "v3:"))
+    return isinstance(key, str) and key.startswith(("v2:", "v3:", "v4:"))
+
+
+def normalize_post_compact_workspace(cwd: str) -> str:
+    """Keep POSIX workspace case and normalize Windows path spellings."""
+    path = str(cwd or "").strip()
+    if re.match(r"^[A-Za-z]:[\\/]", path) or path.startswith(("\\\\", "//")):
+        from ntpath import normpath
+
+        return normpath(path).replace("\\", "/").casefold()
+    if path.startswith("/"):
+        from posixpath import normpath
+
+        return normpath(path)
+    return ""
+
+
+def post_compact_scope_key(cwd: str, fb_sid: str = "", truth_key: str = "") -> str:
+    """One workspace/session partition; never read ambiguous legacy records."""
+    workspace = normalize_post_compact_workspace(cwd)
+    sid = str(fb_sid or "").strip()
+    tk = str(truth_key or "").strip()
+    if not workspace or (not sid and (not tk or tk in {"default", "anon"} or "msg0:" in tk)):
+        return ""
+    scope = [workspace, "sid" if sid else "tk", sid or tk]
+    encoded = json.dumps(scope, ensure_ascii=False).encode("utf-8", errors="replace")
+    return "native_cp:scoped:" + hashlib.sha256(encoded).hexdigest()
 
 
 def build_post_compact_pin_id(
@@ -829,16 +855,12 @@ def build_post_compact_pin_id(
     fb_sid: str = "",
     truth_key: str = "",
 ) -> str:
-    """Build a session- and workspace-bound v3 pin key so identical summaries never leak across tabs."""
-    req_sid = str(fb_sid or "").strip()
-    req_tk = str(truth_key or "").strip()
-    if not cwd_norm or (not req_sid and (
-        not req_tk or req_tk in {"default", "anon"} or "msg0:" in req_tk
-    )):
+    """Ignore legacy pins, which may contain pre-partition Epoch Memory."""
+    scope = post_compact_scope_key(cwd_norm, fb_sid, truth_key)
+    if not scope:
         return ""
-    scope = f"sid:{req_sid}" if req_sid else f"tk:{req_tk}"
-    pin_seed = json.dumps(["workspace-pin-v3", cwd_norm, scope, orig_text], ensure_ascii=False)
-    return "v3:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
+    pin_seed = json.dumps([scope, orig_text], ensure_ascii=False)
+    return "v4:" + hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
 @contextlib.contextmanager
@@ -983,11 +1005,7 @@ class PostCompactContinuityStore:
 
     @staticmethod
     def _norm_cwd(cwd: str) -> str:
-        return str(cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-
-    @staticmethod
-    def _ws_key(cwd_norm: str) -> str:
-        return f"native_cp:ws:{hashlib.sha256(cwd_norm.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+        return normalize_post_compact_workspace(cwd)
 
     def _reload_pins(self) -> dict[str, str]:
         sig = _stat_sig(self._pins_path)
@@ -1059,24 +1077,9 @@ class PostCompactContinuityStore:
         except Exception:
             pass
 
-    def _split_candidate_keys(self, *, fb_sid: str, truth_key: str, cwd_norm: str) -> tuple[list[str], list[str]]:
-        exact: list[str] = []
-        if fb_sid:
-            exact.append(f"native_cp:{fb_sid}")
-        if truth_key:
-            tk = f"native_cp:{truth_key}"
-            if tk not in exact:
-                exact.append(tk)
-        ws: list[str] = []
-        if cwd_norm:
-            wk = self._ws_key(cwd_norm)
-            if wk not in exact:
-                ws.append(wk)
-        return exact, ws
-
     def _candidate_keys(self, *, fb_sid: str, truth_key: str, cwd_norm: str) -> list[str]:
-        exact, ws = self._split_candidate_keys(fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cwd_norm)
-        return exact + ws
+        key = post_compact_scope_key(cwd_norm, fb_sid, truth_key)
+        return [key] if key else []
 
     def record_main_contents(
         self,
@@ -1157,16 +1160,11 @@ class PostCompactContinuityStore:
         if not enabled or max_chars < 4000:
             return stats
         try:
-            journal_text = ""
-            try:
-                journal_text = store.build_resume_state(fb_sid or "", max_bytes=2800)
-            except Exception:
-                journal_text = ""
+            # Legacy journal entries do not prove workspace provenance.
             snap = capture_continuity_snapshot(
                 source_slice,
                 workspace_cwd=request_cwd,
                 ground_truth_text=ground_truth_block,
-                resume_journal_text=journal_text,
                 max_turns=max_turns,
                 max_chars=max_chars,
             )
@@ -1242,20 +1240,9 @@ class PostCompactContinuityStore:
             target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
             return True, 0, len(pinned)
 
-        exact_keys, ws_keys = self._split_candidate_keys(
-            fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cur_cwd
-        )
-        exact_set = set(exact_keys)
-        candidates = exact_keys + ws_keys
-        req_sid = str(fb_sid or "").strip()
+        candidates = self._candidate_keys(fb_sid=fb_sid, truth_key=truth_key, cwd_norm=cur_cwd)
 
-        def _sid_allowed(stored_sid: str, cand: str) -> bool:
-            if cand in exact_set:
-                return True
-            s = str(stored_sid or "").strip()
-            return bool(req_sid and s == req_sid)
-
-        # 1. Resolve freshest workspace-matched Epoch Memory (block cross-tab source_sid mismatch)
+        # The scope key already binds workspace to one session.
         rec: dict[str, Any] | None = None
         best_rec_ts = -1.0
         for cand in candidates:
@@ -1265,8 +1252,6 @@ class PostCompactContinuityStore:
             mem_meta = loaded.get("memory") or {}
             rec_cwd = self._norm_cwd(mem_meta.get("workspace_cwd") or "")
             if rec_cwd != cur_cwd:
-                continue
-            if not _sid_allowed(str(mem_meta.get("source_sid") or ""), cand):
                 continue
             cand_ts = float(loaded.get("updated_at") or 0.0)
             if rec is None or (cand_ts > best_rec_ts + 5.0):
@@ -1319,8 +1304,6 @@ class PostCompactContinuityStore:
                 snap_cwd = self._norm_cwd(snap.get("workspace_cwd") or "")
                 if snap_cwd != cur_cwd:
                     continue
-                if not _sid_allowed(str(snap.get("source_sid") or ""), cand):
-                    continue
                 cand_ts = float(snap.get("ts") or 0.0)
                 if not best_bundle or (cand_ts > best_ts + 5.0):
                     best_bundle = bundle
@@ -1328,8 +1311,7 @@ class PostCompactContinuityStore:
             if best_bundle:
                 continuity_block = best_bundle
             else:
-                live_candidates = exact_keys + ([] if req_sid else ws_keys)
-                for cand in live_candidates:
+                for cand in candidates:
                     entry = self._last_main_contents.get(cand)
                     if entry is None:
                         continue
@@ -1338,15 +1320,9 @@ class PostCompactContinuityStore:
                         continue
                     if self._norm_cwd(prev_cwd) != cur_cwd:
                         continue
-                    journal_text = ""
-                    try:
-                        journal_text = store.build_resume_state(fb_sid or "", max_bytes=2800)
-                    except Exception:
-                        journal_text = ""
                     snap = capture_continuity_snapshot(
                         prev_contents,
                         workspace_cwd=prev_cwd,
-                        resume_journal_text=journal_text,
                         max_turns=max_turns,
                         max_chars=max_chars,
                     )

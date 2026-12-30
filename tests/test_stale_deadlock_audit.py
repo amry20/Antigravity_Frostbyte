@@ -185,7 +185,8 @@ class StaleStateDeadlockTests(unittest.TestCase):
         self.assertNotIn("FrostByte Execution Brief", joined)
         self.assertNotIn("cast your plan-vote", joined)
         self.assertNotIn("do not edit until the gate approves", joined)
-        self.assertIn("Verifier (default architecture C)", joined)
+        self.assertIn("[FrostByte | fb_sid=s1]", joined)
+        self.assertEqual(cb.architecture_mode(), "verifier")
 
     def test_collaboration_mode_keeps_collab_gate_wording(self) -> None:
         from frostbyte import smart_router

@@ -208,12 +208,14 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 ## Development & Benchmarks
 
 ```powershell
-# Run the full test suite (1,493 tests across 107 test files)
-python -m pytest -v
+# Run the full test suite
+python -m pytest -q
 
 # Replay an Antigravity transcript to compare baseline vs V1 summarizer performance
 python tools/bench_mitm.py "<path-to-transcript.jsonl>" --mode compare
 ```
+
+Before bumping a version or tagging a release, require a green **Full pytest** result on Windows and Linux from the [Python workflow](.github/workflows/python-tests.yml) for the same revision. Configure both matrix checks as required on `main` in repository settings.
 
 ### Project Structure (Core Modules — 91 modules in `src/frostbyte/`, 107 test files in `tests/`)
 

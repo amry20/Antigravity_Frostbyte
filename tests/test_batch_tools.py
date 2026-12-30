@@ -70,8 +70,8 @@ def test_session_start_hook_inject_steps(tmp_path: Path) -> None:
     assert "fb_doc_drift" in msg
     assert "fb_impact" in msg
     assert "fb_diagnose" in msg
-    assert "frostbyte read" in msg
-    assert "frostbyte edit" in msg
+    assert "fb_read_slices(bundle=true)" in msg
+    assert "fb_apply_edits" in msg
     assert len(msg.encode("utf-8")) <= SNAPSHOT_BYTE_CAP
 
     raw = handle_hook_stdin(json.dumps({"hookEventName": "SessionStart", "cwd": str(tmp_path)}))

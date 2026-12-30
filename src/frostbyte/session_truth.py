@@ -383,9 +383,6 @@ class SessionTruthTracker:
         """Render a compact <frostbyte_verified_ground_truth> block for checkpoint calls."""
         with self._lock:
             entry = self._sessions.get(session_key)
-            if not entry and self._sessions:
-                # Fallback to most recently active session if key format shifted
-                entry = next(reversed(self._sessions.values()))
         if not isinstance(entry, dict):
             return ""
         prompts = entry.get("user_prompts") or []

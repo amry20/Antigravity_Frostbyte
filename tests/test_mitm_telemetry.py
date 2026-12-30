@@ -1560,7 +1560,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp, "FROSTBYTE_DATA_DIR": str(Path(tmp) / "frostbyte"),
+                                              "FROSTBYTE_MITM_DIR": str(Path(tmp) / "frostbyte" / "mitm")}):
                 addon = addon_mod.FrostByteMitmAddon()
                 contents: list[dict] = [{"role": "user", "parts": [{"text": "Start task"}]}]
                 for i in range(14):

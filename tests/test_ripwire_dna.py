@@ -135,7 +135,7 @@ def test_task_pack_limits_mcp_credit_and_compatibility(tmp_path, monkeypatch):
     cfg = Config(data_dir=tmp_path / '.data')
     args = dict(root=str(tmp_path), query='continuity pin', pack=True, max_bytes=4200)
     result, packed = _call(cfg, 'fb_map', **args)
-    assert not result.get('isError') and len(packed.encode()) <= 4200 and len(mcp_server._TOOLS) == 18
+    assert not result.get('isError') and len(packed.encode()) <= 4200
     assert packed == _call(cfg, 'fb_map', **args)[1]
     assert 'body=1/1 (full_symbol)' in packed and '### continuity.py:1-24' in packed
     assert '[ref] checkpoint.py:' in packed and 'test: tests/test_checkpoint.py' in packed

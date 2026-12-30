@@ -37,7 +37,7 @@ from .config import (
 from .optimizer import BYOMOptimizationResult, BYOMRequestOptimizer
 from .transport import open_provider_request
 from .replay_cache import ReplayCache, default_replay_cache
-from .sessions import conversation_key
+from .sessions import cache_ttl, conversation_key
 from .router import (
     CircuitBreaker,
     ERR_CONTEXT,
@@ -555,6 +555,7 @@ def _append_byom_usage(
             "host": f"byom:{target.provider.id}",
             "path": f"/v1beta/models/{target.ref}",
             "model": f"byom/{target.ref}",
+            "cache_ttl_sec": cache_ttl(mitm_dir, f"byom/{target.ref}"),
             "status_code": status_code,
             "elapsed_ms": elapsed_ms,
             "turn_kind": opt.turn_kind if opt is not None else "byom",

@@ -320,12 +320,10 @@ class MitmPipeline:
         self._native_cp_pins_path = d / "native_cp_pins.json"
         self._native_cp_pins_mtime: float = -1.0
         self._native_cp_pins: dict[str, str] = self._load_native_cp_pins()
-        self._last_native_cp_mem_key: tuple[str, float, str] | None = None
         # Post-compact Continuity Bundle snapshots (recent clean turns + working diffs + journal)
         self._continuity_snapshots_path = d / "continuity_snapshots.json"
         self._continuity_snapshots_mtime: float = -1.0
         self._continuity_snapshots: dict[str, dict[str, Any]] = self._load_continuity_snapshots()
-        self._last_continuity_key: tuple[str, float, str] | None = None
         self._last_main_contents: OrderedDict[str, tuple[list[Any], str, float]] = OrderedDict()
         # Optional per-model empirical TTL override table (model_cache_ttl.json).
         self._model_ttl_path = d / "model_cache_ttl.json"
@@ -626,19 +624,11 @@ class MitmPipeline:
             return
         if len(contents) == 1 and self._is_native_compaction_summary_msg(contents[0]):
             return
+        from frostbyte.post_compact_continuity import post_compact_scope_key
+
+        key = post_compact_scope_key(request_cwd, fb_sid, truth_key)
+        keys = [key] if key else []
         now = time.time()
-        cwd_norm = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-        keys: list[str] = []
-        if fb_sid:
-            keys.append(f"native_cp:{fb_sid}")
-        if truth_key:
-            tk = f"native_cp:{truth_key}"
-            if tk not in keys:
-                keys.append(tk)
-        if cwd_norm:
-            ws_k = f"native_cp:ws:{hashlib.sha256(cwd_norm.encode('utf-8', errors='replace')).hexdigest()[:12]}"
-            if ws_k not in keys:
-                keys.append(ws_k)
         for k in keys:
             self._last_main_contents[k] = (contents, request_cwd or "", now)
             self._last_main_contents.move_to_end(k)
@@ -661,20 +651,18 @@ class MitmPipeline:
         if not self.post_compact_continuity_enabled or self.post_compact_bundle_max_chars < 4000 or not contents:
             return
         try:
-            from frostbyte.post_compact_continuity import capture_continuity_snapshot
+            from frostbyte.post_compact_continuity import capture_continuity_snapshot, post_compact_scope_key
+
+            key = post_compact_scope_key(request_cwd, fb_sid, truth_key)
+            if not key:
+                return
 
             source_slice = contents[:-1] if len(contents) > 1 else contents
-            journal_text = ""
-            try:
-                store = self._get_context_store()
-                journal_text = store.build_resume_state(fb_sid or "", max_bytes=2800)
-            except Exception:
-                journal_text = ""
+            # Legacy journal entries do not prove workspace provenance.
             snap = capture_continuity_snapshot(
                 source_slice,
                 workspace_cwd=request_cwd,
                 ground_truth_text=ground_truth_block,
-                resume_journal_text=journal_text,
                 max_turns=self.post_compact_tail_turns,
                 max_chars=self.post_compact_bundle_max_chars,
             )
@@ -684,28 +672,12 @@ class MitmPipeline:
             src_sid = str(fb_sid or "").strip()
             if src_sid:
                 snap["source_sid"] = src_sid
-            cwd_norm = str(snap.get("workspace_cwd") or "")
-            keys: list[str] = []
-            if fb_sid:
-                keys.append(f"native_cp:{fb_sid}")
-            if truth_key:
-                tk = f"native_cp:{truth_key}"
-                if tk not in keys:
-                    keys.append(tk)
-            if cwd_norm:
-                ws_k = f"native_cp:ws:{hashlib.sha256(cwd_norm.encode('utf-8', errors='replace')).hexdigest()[:12]}"
-                if ws_k not in keys:
-                    keys.append(ws_k)
-            if not keys:
-                return
-            updates = {k: snap for k in keys}
-            self._last_continuity_key = (keys[0], float(snap["ts"]), cwd_norm)
-            self._save_continuity_snapshots(updates)
+            self._save_continuity_snapshots({key: snap})
             self._debug_req(
                 method,
                 host,
                 path,
-                f"NATIVE-CHECKPOINT-CONTINUITY saved key={keys[0]} chars={snap['chars']} "
+                f"NATIVE-CHECKPOINT-CONTINUITY saved key={key} chars={snap['chars']} "
                 f"tail={snap['tail_chars']} ws={snap['working_set_chars']} gt={snap['ground_truth_chars']} "
                 f"journal={snap['journal_chars']}",
             )
@@ -723,37 +695,14 @@ class MitmPipeline:
         if not self.post_compact_continuity_enabled or self.post_compact_bundle_max_chars < 4000:
             return "", ""
         try:
+            from frostbyte.post_compact_continuity import normalize_post_compact_workspace, post_compact_scope_key
+
+            cur_cwd = normalize_post_compact_workspace(request_cwd)
+            key = post_compact_scope_key(cur_cwd, fb_sid, truth_key)
+            if not key:
+                return "", ""
             self._reload_continuity_snapshots()
-            cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-            req_sid = str(fb_sid or "").strip()
-            exact_keys: list[str] = []
-            if fb_sid:
-                exact_keys.append(f"native_cp:{fb_sid}")
-            if truth_key:
-                tk = f"native_cp:{truth_key}"
-                if tk not in exact_keys:
-                    exact_keys.append(tk)
-            exact_set = set(exact_keys)
-            candidates: list[str] = list(exact_keys)
-            if cur_cwd:
-                ws_k = f"native_cp:ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
-                if ws_k not in candidates:
-                    candidates.append(ws_k)
-            fallback_key = ""
-            sid_exact_fallback = False
-            if self._last_continuity_key is not None:
-                lk, lts, lcwd = self._last_continuity_key
-                sid_exact_fallback = bool(fb_sid) and (lk == f"native_cp:{fb_sid}")
-                if lcwd and cur_cwd:
-                    cwd_ok = lcwd == cur_cwd
-                elif lcwd or cur_cwd:
-                    cwd_ok = sid_exact_fallback
-                else:
-                    cwd_ok = True
-                sid_ok = (not fb_sid) or sid_exact_fallback
-                if cwd_ok and sid_ok and (time.time() - lts) <= 600.0 and lk not in candidates:
-                    candidates.append(lk)
-                    fallback_key = lk
+            candidates = [key]
 
             best_bundle = ""
             best_cand = ""
@@ -765,14 +714,7 @@ class MitmPipeline:
                 bundle = str(snap.get("bundle") or "").strip()
                 if not bundle:
                     continue
-                snap_cwd = str(snap.get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
-                if not cur_cwd or snap_cwd != cur_cwd:
-                    continue
-                if cand not in exact_set:
-                    snap_sid = str(snap.get("source_sid") or "").strip()
-                    if req_sid and snap_sid and snap_sid != req_sid:
-                        continue
-                if cand == fallback_key and (snap_cwd or cur_cwd) and snap_cwd != cur_cwd and not sid_exact_fallback:
+                if normalize_post_compact_workspace(snap.get("workspace_cwd") or "") != cur_cwd:
                     continue
                 cand_ts = float(snap.get("ts") or 0.0)
                 if not best_cand or (cand_ts > best_ts + 5.0):
@@ -780,13 +722,9 @@ class MitmPipeline:
                     best_cand = cand
                     best_ts = cand_ts
             if best_cand:
-                if fallback_key and best_cand == fallback_key:
-                    self._last_continuity_key = None
                 return best_bundle, best_cand
 
             # Live fallback: build bundle on-the-fly from last pre-compact main-turn contents
-            if req_sid:
-                candidates = exact_keys
             for cand in candidates:
                 entry = self._last_main_contents.get(cand)
                 if entry is None:
@@ -794,24 +732,15 @@ class MitmPipeline:
                 prev_contents, prev_cwd, prev_ts = entry
                 if (time.time() - prev_ts) > 1800.0:
                     continue
-                prev_cwd_norm = str(prev_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-                if not cur_cwd or prev_cwd_norm != cur_cwd:
+                if normalize_post_compact_workspace(prev_cwd) != cur_cwd:
                     continue
                 from frostbyte.post_compact_continuity import capture_continuity_snapshot
 
-                gt_block = ""
-                if self.frostshield_ground_truth:
-                    gt_block = self.session_truth.render_anchor_block(truth_key, max_chars=3600)
-                journal_text = ""
-                try:
-                    journal_text = self._get_context_store().build_resume_state(fb_sid or "", max_bytes=2800)
-                except Exception:
-                    journal_text = ""
+                gt_block = self.session_truth.render_anchor_block(key, max_chars=3600) if self.frostshield_ground_truth else ""
                 snap = capture_continuity_snapshot(
                     prev_contents,
                     workspace_cwd=request_cwd or prev_cwd,
                     ground_truth_text=gt_block,
-                    resume_journal_text=journal_text,
                     max_turns=self.post_compact_tail_turns,
                     max_chars=self.post_compact_bundle_max_chars,
                 )
@@ -889,35 +818,20 @@ class MitmPipeline:
                 render_epoch_memory_block,
             )
 
+            from frostbyte.post_compact_continuity import normalize_post_compact_workspace, post_compact_scope_key
+
+            cwd_norm = normalize_post_compact_workspace(request_cwd)
+            key = post_compact_scope_key(cwd_norm, fb_sid, truth_key)
+            if not key:
+                return
             source_slice = contents[:-1] if len(contents) > 1 else contents
-            proposals = self._load_expansion_proposals_safe(fb_sid)
-            extracted = extract_memory_from_contents(source_slice, expansion_proposals=proposals)
+            extracted = extract_memory_from_contents(source_slice)
             if not has_meaningful_memory(extracted):
                 return
-            cwd_norm = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-            if cwd_norm:
-                extracted["workspace_cwd"] = cwd_norm
-            src_sid = str(fb_sid or "").strip()
-            if src_sid:
-                extracted["source_sid"] = src_sid
-            store = self._get_context_store()
-            keys: list[str] = []
+            extracted["workspace_cwd"] = cwd_norm
             if fb_sid:
-                keys.append(f"native_cp:{fb_sid}")
-            if truth_key:
-                tk = f"native_cp:{truth_key}"
-                if tk not in keys:
-                    keys.append(tk)
-            if not keys:
-                if cwd_norm:
-                    ws_hash = hashlib.sha256(cwd_norm.encode("utf-8", errors="replace")).hexdigest()[:12]
-                    keys.append(f"native_cp:ws:{ws_hash}")
-                else:
-                    return
-            rec: dict[str, Any] | None = None
-            for k in keys:
-                rec = store.update_epoch_memory(k, extracted)
-            self._last_native_cp_mem_key = (keys[0], time.time(), cwd_norm)
+                extracted["source_sid"] = fb_sid.strip()
+            rec = self._get_context_store().update_epoch_memory(key, extracted)
             if rec is not None:
                 preview = render_epoch_memory_block(
                     rec["memory"],
@@ -929,7 +843,7 @@ class MitmPipeline:
                     method,
                     host,
                     path,
-                    f"NATIVE-CHECKPOINT-EPOCH-MEM saved key={keys[0]} rev={rec.get('revision', 1)} chars={len(preview)}",
+                    f"NATIVE-CHECKPOINT-EPOCH-MEM saved key={key} rev={rec.get('revision', 1)} chars={len(preview)}",
                 )
         except Exception:
             pass
@@ -1021,10 +935,11 @@ class MitmPipeline:
             if has_epoch and has_bundle:
                 return False
             orig_text = target_part["text"]
-            cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-            if not cur_cwd:
-                return False
-            from frostbyte.post_compact_continuity import build_post_compact_pin_id
+            from frostbyte.post_compact_continuity import (
+                build_post_compact_pin_id, normalize_post_compact_workspace, post_compact_scope_key,
+            )
+
+            cur_cwd = normalize_post_compact_workspace(request_cwd)
 
             pin_id = build_post_compact_pin_id(
                 cwd_norm=cur_cwd,
@@ -1040,62 +955,14 @@ class MitmPipeline:
                 target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
                 return True
 
-            store = self._get_context_store()
-            req_sid = str(fb_sid or "").strip()
-            exact_keys: list[str] = []
-            if fb_sid:
-                exact_keys.append(f"native_cp:{fb_sid}")
-            if truth_key:
-                tk = f"native_cp:{truth_key}"
-                if tk not in exact_keys:
-                    exact_keys.append(tk)
-            exact_set = set(exact_keys)
-            candidates: list[str] = list(exact_keys)
-            if cur_cwd:
-                ws_k = f"native_cp:ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
-                if ws_k not in candidates:
-                    candidates.append(ws_k)
-            fallback_key = ""
-            sid_exact_fallback = False
-            if self._last_native_cp_mem_key is not None:
-                if len(self._last_native_cp_mem_key) >= 3:
-                    lk, lts, lcwd = self._last_native_cp_mem_key[0], self._last_native_cp_mem_key[1], self._last_native_cp_mem_key[2]
-                else:
-                    lk, lts, lcwd = self._last_native_cp_mem_key[0], self._last_native_cp_mem_key[1], ""
-                sid_exact_fallback = bool(fb_sid) and (lk == f"native_cp:{fb_sid}")
-                if lcwd and cur_cwd:
-                    cwd_compatible = lcwd == cur_cwd
-                elif lcwd or cur_cwd:
-                    cwd_compatible = sid_exact_fallback
-                else:
-                    cwd_compatible = True
-                sid_compatible = (not fb_sid) or sid_exact_fallback
-                if cwd_compatible and sid_compatible and (time.time() - lts) <= 300.0 and lk not in candidates:
-                    candidates.append(lk)
-                    fallback_key = lk
-
-            rec: dict[str, Any] | None = None
-            matched_key = ""
-            best_rec_ts = -1.0
-            for cand in candidates:
-                loaded = store.load_epoch_memory(cand)
-                if loaded is None or not has_meaningful_memory(loaded.get("memory")):
-                    continue
-                mem_meta = loaded.get("memory") or {}
-                rec_cwd = str(mem_meta.get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
-                if not cur_cwd or rec_cwd != cur_cwd:
-                    continue
-                if cand not in exact_set:
-                    rec_sid = str(mem_meta.get("source_sid") or "").strip()
-                    if req_sid and rec_sid and rec_sid != req_sid:
-                        continue
-                if cand == fallback_key and (rec_cwd or cur_cwd) and rec_cwd != cur_cwd and not sid_exact_fallback:
-                    continue
-                cand_ts = float(loaded.get("updated_at") or 0.0)
-                if rec is None or (cand_ts > best_rec_ts + 5.0):
-                    rec = loaded
-                    matched_key = cand
-                    best_rec_ts = cand_ts
+            key = post_compact_scope_key(cur_cwd, fb_sid, truth_key)
+            rec = self._get_context_store().load_epoch_memory(key)
+            if rec is not None:
+                memory = rec.get("memory") or {}
+                if (not has_meaningful_memory(memory) or
+                        normalize_post_compact_workspace(memory.get("workspace_cwd") or "") != cur_cwd):
+                    rec = None
+            matched_key = key if rec is not None else ""
 
             epoch_block = ""
             if rec is not None:
@@ -1143,14 +1010,12 @@ class MitmPipeline:
                     method,
                     host,
                     path,
-                    f"NATIVE-COMPACT-EPOCH-MEM skipped reason=no_snapshot_or_memory candidates={candidates[:4]}",
+                    "NATIVE-COMPACT-EPOCH-MEM skipped reason=no_snapshot_or_memory",
                 )
                 return False
             block = "\n\n".join(combined_parts)
 
             self._save_native_cp_pins({pin_id: block})
-            if fallback_key and matched_key == fallback_key:
-                self._last_native_cp_mem_key = None
             target_part["text"] = f"{orig_text.rstrip()}\n\n{block}"
             self._debug_req(
                 method,
@@ -3339,7 +3204,20 @@ class MitmPipeline:
             if session_pin_key
             else ""
         )
-        native_pc_has_identity = bool(fb_sid or session_pin_key.startswith("conv:"))
+        from frostbyte.post_compact_continuity import post_compact_scope_key
+
+        # Checkpoints have no ordinary cache key; recover only a workspace-bound alias.
+        cp_cwd = extract_request_workspace_cwd(wrapper, contents) if is_checkpoint else raw_request_cwd
+        cp_pin = (extract_session_pin_key(wrapper, contents) or "") if is_checkpoint else session_pin_key
+        declared_conv = cp_pin[5:] if cp_pin.startswith("conv:") else ""
+        alias_key = post_compact_scope_key(cp_cwd or "", "", cp_pin) if declared_conv else ""
+        native_cp_sid = fb_sid or (self._pin_to_fb_sid.get(alias_key, "") if alias_key else "") or declared_conv
+        if fb_sid and alias_key:
+            previous_sid = self._pin_to_fb_sid.pop(alias_key, None)
+            self._pin_to_fb_sid[alias_key] = fb_sid
+            if previous_sid != fb_sid:
+                self._save_pin_to_fb_sid()
+        native_pc_has_identity = bool(native_cp_sid and cp_cwd)
         if fb_sid and session_pin_key:
             prev_mapped = self._pin_to_fb_sid.get(session_pin_key)
             self._pin_to_fb_sid.pop(session_pin_key, None)
@@ -3438,32 +3316,32 @@ class MitmPipeline:
             "model_summary_indices": [],
             "preserved_last_test_idx": None,
         }
-        truth_key = session_id or (":".join(session_key) if session_key else "default")
+        scoped_truth_key = post_compact_scope_key(raw_request_cwd or "", native_cp_sid)
         if is_checkpoint:
             rewritten_applied = False
             if self.frostshield_enabled:
-                cp_request_cwd = extract_request_workspace_cwd(wrapper, contents)
-                if native_pc_has_identity:
+                checkpoint_scope = post_compact_scope_key(cp_cwd or "", native_cp_sid)
+                if checkpoint_scope:
                     self._capture_native_checkpoint_epoch_memory(
                         contents,
-                        fb_sid=fb_sid,
-                        truth_key=truth_key,
-                        request_cwd=cp_request_cwd,
+                        fb_sid=native_cp_sid,
+                        truth_key="",
+                        request_cwd=cp_cwd,
                         method=method,
                         host=host,
                         path=path,
                     )
                 gt_block = ""
-                if self.frostshield_ground_truth:
+                if self.frostshield_ground_truth and checkpoint_scope:
                     if len(contents) > 1:
-                        self.session_truth.observe_request(truth_key, contents[:-1])
-                    gt_block = self.session_truth.render_anchor_block(truth_key)
-                if native_pc_has_identity:
+                        self.session_truth.observe_request(checkpoint_scope, contents[:-1])
+                    gt_block = self.session_truth.render_anchor_block(checkpoint_scope)
+                if checkpoint_scope:
                     self._capture_native_checkpoint_continuity(
                         contents,
-                        fb_sid=fb_sid,
-                        truth_key=truth_key,
-                        request_cwd=cp_request_cwd,
+                        fb_sid=native_cp_sid,
+                        truth_key="",
+                        request_cwd=cp_cwd,
                         ground_truth_block=gt_block,
                         method=method,
                         host=host,
@@ -3661,14 +3539,14 @@ class MitmPipeline:
             )
             if session_key is not None and not is_prewarm_req:
                 self._restart_compact_checked.add(session_key)
-            if codex_meta is None and self.frostshield_enabled and self.frostshield_ground_truth and contents:
-                self.session_truth.observe_request(truth_key, contents)
+            if codex_meta is None and self.frostshield_enabled and self.frostshield_ground_truth and contents and scoped_truth_key:
+                self.session_truth.observe_request(scoped_truth_key, contents)
             _contents_origin_hash = self._contents_origin_hash(contents) if contents else ""
             if codex_meta is None and self.frostshield_enabled and contents and native_pc_has_identity:
                 if self._apply_native_compact_epoch_memory(
                     contents,
-                    fb_sid=fb_sid,
-                    truth_key=truth_key,
+                    fb_sid=native_cp_sid,
+                    truth_key="",
                     request_cwd=raw_request_cwd,
                     method=method,
                     host=host,
@@ -3678,8 +3556,8 @@ class MitmPipeline:
                     outcome.metadata["frostbyte_mitm"] = True
                 self._record_last_main_contents(
                     contents,
-                    fb_sid=fb_sid,
-                    truth_key=truth_key,
+                    fb_sid=native_cp_sid,
+                    truth_key="",
                     request_cwd=raw_request_cwd,
                 )
             expiry_res: dict[str, Any] = {
@@ -5118,6 +4996,7 @@ class MitmPipeline:
                 )
 
         cache_drop_reason = ""
+        cache_ttl_sec: float | None = None
         wire_identical_drop: bool | None = None
         auth_changed_drop = False
         headers_changed_drop = False
@@ -5488,6 +5367,7 @@ class MitmPipeline:
             "thought_signature_count": int(req_meta.get("thought_signature_count", 0)),
             "context_config_hash": req_meta["context_config_hash"],
             "cache_drop_reason": cache_drop_reason or None,
+            "cache_ttl_sec": cache_ttl_sec,
             **({
                 "wire_identical": bool(wire_identical_drop),
                 "auth_changed": bool(auth_changed_drop),

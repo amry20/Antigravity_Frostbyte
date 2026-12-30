@@ -337,7 +337,7 @@ class TestFrostShield(unittest.TestCase):
             pipe.frostshield_ground_truth = True
             pipe.frostshield_archive_tool_args = True
 
-            sys_inst = {"parts": [{"text": "You are a coding assistant.\nConversation ID: conv-replay-100"}]}
+            sys_inst = {"parts": [{"text": f"You are a coding assistant.\nConversation ID: conv-replay-100\nCommand Working Directory: {tmp}"}]}
             tools = [{"functionDeclarations": [{"name": "write_to_file"}, {"name": "read_file"}, {"name": "run_command"}]}]
             contents: list[dict] = []
             prev_out_hashes: list[str] = []

@@ -558,7 +558,9 @@ def test_native_compact_injects_even_when_summary_prose_mentions_marker_names(tm
     ws = str(tmp_path / "repo")
     Path(ws).mkdir(parents=True, exist_ok=True)
     ws_norm = ws.lower().replace("\\", "/").rstrip("/")
-    ws_key = f"native_cp:ws:{hashlib.sha256(ws_norm.encode('utf-8')).hexdigest()[:12]}"
+    from frostbyte.post_compact_continuity import post_compact_scope_key
+
+    ws_key = post_compact_scope_key(ws, "sess-1")
 
     bundle_body = (
         f"{CONTINUITY_BUNDLE_MARKER} digest=abcdef1234567890 chars=120]\n"
@@ -615,8 +617,8 @@ def test_native_compact_injects_even_when_summary_prose_mentions_marker_names(tm
     assert contents[0]["parts"][0]["text"] == out_text
 
 
-def test_resolve_continuity_bundle_prefers_fresher_workspace_snapshot_over_stale_sid(tmp_path: Path) -> None:
-    """Regression v1.6.3: fresh post-restart workspace snapshot must beat stale pre-restart fb_sid snapshot."""
+def test_resolve_continuity_bundle_uses_scoped_snapshot_not_legacy_sid(tmp_path: Path) -> None:
+    """Only workspace/session-scoped snapshots are trusted."""
     import hashlib
     from frostbyte.mitm_pipeline import MitmPipeline
 
@@ -624,7 +626,9 @@ def test_resolve_continuity_bundle_prefers_fresher_workspace_snapshot_over_stale
     ws = str(tmp_path / "repo")
     Path(ws).mkdir(parents=True, exist_ok=True)
     ws_norm = ws.lower().replace("\\", "/").rstrip("/")
-    ws_key = f"native_cp:ws:{hashlib.sha256(ws_norm.encode('utf-8')).hexdigest()[:12]}"
+    from frostbyte.post_compact_continuity import post_compact_scope_key
+
+    ws_key = post_compact_scope_key(ws, "sess-1")
 
     stale_bundle = (
         f"{CONTINUITY_BUNDLE_MARKER} digest=1111111111111111 chars=60]\n"
@@ -669,12 +673,15 @@ def test_adversarial_marker_isolation_and_frozen_prefix(tmp_path):
     repo_b = str(tmp_path / "repoB")
     repo_c = str(tmp_path / "repoC")
     bundle = build_continuity_bundle(tail_text="synthetic repo B detail")
-    pipe._continuity_snapshots["native_cp:s"] = dict(bundle=bundle, ts=time.time(), workspace_cwd=repo_b)
+    from frostbyte.post_compact_continuity import post_compact_scope_key
+
+    scope = post_compact_scope_key(repo_b, "s")
+    pipe._continuity_snapshots[scope] = dict(bundle=bundle, ts=time.time(), workspace_cwd=repo_b)
     assert pipe._resolve_continuity_bundle(fb_sid="s", truth_key="", request_cwd="") == ("", "")
     assert pipe._resolve_continuity_bundle(fb_sid="s", truth_key="", request_cwd=repo_c) == ("", "")
-    pipe._continuity_snapshots["native_cp:s"]["workspace_cwd"] = ""
+    pipe._continuity_snapshots[scope]["workspace_cwd"] = ""
     assert pipe._resolve_continuity_bundle(fb_sid="s", truth_key="", request_cwd=repo_b) == ("", "")
-    pipe._continuity_snapshots["native_cp:s"]["workspace_cwd"] = repo_b
+    pipe._continuity_snapshots[scope]["workspace_cwd"] = repo_b
     epoch = "[FROSTBYTE_EPOCH_MEMORY rev=1 digest=abcdef]\ncontext\n[/FROSTBYTE_EPOCH_MEMORY]"
     base = "<CONTEXT_SUMMARY>\nThis summary was generated at time T.\n```text\n" + bundle + "\n" + epoch + "\n```\n"
     a, b = base + "one\n</CONTEXT_SUMMARY>", base + "two\n</CONTEXT_SUMMARY>"
@@ -768,9 +775,12 @@ def test_p1_01_identical_summary_and_cwd_never_leaks_pin_across_tabs(tmp_path: P
     store = ContextStore(tmp_path / "context.db")
     pc = PostCompactContinuityStore(mitm_dir)
 
+    from frostbyte.post_compact_continuity import post_compact_scope_key
+
+    scope = post_compact_scope_key(str(ws), "tab-A")
     # Seed Tab A's memory + continuity snapshot
     store.save_epoch_memory(
-        "native_cp:tab-A",
+        scope,
         {
             "workspace_cwd": str(ws),
             "source_sid": "tab-A",
@@ -779,9 +789,9 @@ def test_p1_01_identical_summary_and_cwd_never_leaks_pin_across_tabs(tmp_path: P
     )
     pc._save_snaps(
         {
-            "native_cp:tab-A": {
+            scope: {
                 "bundle": "[FROSTBYTE_CONTINUITY_BUNDLE digest=aaaaaa chars=42]\nTAB_A_BUNDLE_PAYLOAD\n[/FROSTBYTE_CONTINUITY_BUNDLE]",
-                "workspace_cwd": str(ws).lower().replace("\\", "/"),
+                "workspace_cwd": str(ws),
                 "source_sid": "tab-A",
                 "ts": time.time(),
             }
@@ -935,5 +945,5 @@ def test_post_compact_rejects_anonymous_and_content_derived_identity(tmp_path):
             contents, store=None, fb_sid="", truth_key=weak_key, request_cwd=cwd,
         ) == (False, 0, 0)
         assert contents[0]["parts"][0]["text"] == summary
-    assert build_post_compact_pin_id(cwd_norm=cwd, orig_text=summary, fb_sid="tab-a").startswith("v3:")
+    assert build_post_compact_pin_id(cwd_norm=cwd, orig_text=summary, fb_sid="tab-a").startswith("v4:")
 

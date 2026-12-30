@@ -604,7 +604,15 @@ class ChatGPTAuthManager:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(payload)
-            os.replace(tmp_name, path)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_name, path)
+                    break
+                except PermissionError as exc:
+                    # Windows can block replacement while another reader has the file open.
+                    if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 3:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
             try:
                 os.chmod(path, 0o600)
             except OSError:

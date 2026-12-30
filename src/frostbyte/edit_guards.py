@@ -15,12 +15,17 @@ from __future__ import annotations
 
 import ast
 from collections import OrderedDict
+from contextlib import contextmanager
 import difflib
+import json
+import logging
 import os
 from pathlib import Path
 import re
+import tempfile
 import threading
-from typing import Any
+import time
+from typing import Any, Iterator
 
 from ._edit_text import PYTHON_SOURCE_SUFFIXES
 
@@ -97,97 +102,111 @@ class ReadTracker:
         self._lock = threading.Lock()
         self._max_files = max(32, int(max_files))
         self._persist_path = persist_path
-        self._persist_mtime_ns: int = 0
+        self._persist_sig: tuple[int, int, int] | None = None
         self._files: OrderedDict[str, _FileReadState] = OrderedDict()
         if persist_path is not None:
-            self._load_persisted_locked()
+            self._sync_persisted_locked()
 
-    def _load_persisted_locked(self) -> None:
-        if self._persist_path is None:
-            return
+    def _sync_persisted_locked(self, *, force: bool = False) -> bool:
+        """Replace persisted credit rather than resurrecting cleared or evicted ranges."""
+        path = self._persist_path
+        if path is None:
+            return True
         try:
-            import json
-            if not self._persist_path.is_file():
-                return
-            st_disk = self._persist_path.stat()
-            self._persist_mtime_ns = int(getattr(st_disk, "st_mtime_ns", 0) or 0)
-            data = json.loads(self._persist_path.read_text(encoding="utf-8", errors="replace"))
-            if not isinstance(data, dict):
-                return
-            entries = data.get("files")
-            if not isinstance(entries, list):
-                return
-            for item in entries[-self._max_files :]:
-                if not isinstance(item, dict):
-                    continue
-                key = str(item.get("key") or "")
-                sig_raw = item.get("sig")
-                rng_raw = item.get("raw_ranges")
-                if not key or not isinstance(sig_raw, list) or len(sig_raw) != 2 or not isinstance(rng_raw, list):
-                    continue
-                sig = (int(sig_raw[0]), int(sig_raw[1]))
-                ranges = [
-                    (int(r[0]), int(r[1]))
-                    for r in rng_raw
-                    if isinstance(r, list) and len(r) == 2 and int(r[0]) > 0 and int(r[1]) >= int(r[0])
-                ]
-                if not ranges:
-                    continue
-                existing = self._files.get(key)
-                if existing is not None and existing.sig == sig:
-                    existing.raw_ranges = _merge_ranges(existing.raw_ranges + ranges)
-                    self._files.move_to_end(key)
-                else:
-                    st = _FileReadState(sig)
-                    st.raw_ranges = _merge_ranges(ranges)
-                    self._files[key] = st
-            while len(self._files) > self._max_files:
-                self._files.popitem(last=False)
-        except Exception:
-            return
+            disk = path.stat()
+            signature = (disk.st_mtime_ns, disk.st_size, disk.st_ino)
+            if not force and signature == self._persist_sig:
+                return True
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("v") != 1 or not isinstance(data.get("files"), list):
+                raise ValueError("invalid read tracker snapshot")
+            entries = data["files"]
+        except FileNotFoundError:
+            signature, entries = None, []
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("Could not read read-tracker snapshot", exc_info=True)
+            return False
 
-    def _sync_persisted_locked(self) -> None:
-        """Reload persisted read ranges if an external process (e.g. PostToolUse hook) updated them."""
-        if self._persist_path is None:
-            return
-        try:
-            if not self._persist_path.is_file():
-                return
-            mtime_ns = int(getattr(self._persist_path.stat(), "st_mtime_ns", 0) or 0)
-            if mtime_ns != self._persist_mtime_ns:
-                self._load_persisted_locked()
-        except OSError:
-            return
+        refreshed: OrderedDict[str, _FileReadState] = OrderedDict()
+        for item in entries[-self._max_files:]:
+            if not isinstance(item, dict):
+                continue
+            key, sig, ranges = (item.get(field) for field in ("key", "sig", "raw_ranges"))
+            if not isinstance(key, str) or not key or not isinstance(sig, list) or len(sig) != 2 or not all(type(x) is int for x in sig) or not isinstance(ranges, list):
+                continue
+            valid = [(a, b) for r in ranges if isinstance(r, list) and len(r) == 2
+                     for a, b in [r] if type(a) is int and type(b) is int and 0 < a <= b]
+            if not valid:
+                continue
+            state = _FileReadState((sig[0], sig[1]))
+            state.raw_ranges = _merge_ranges(valid)
+            refreshed[key] = state
+        # Navigation markers are local diagnostics, never a source of raw credit.
+        for key, old in self._files.items():
+            state = refreshed.get(key)
+            if state is not None and state.sig == old.sig:
+                state.nav_only, state.partial_cutoff = old.nav_only, old.partial_cutoff
+            elif old.nav_only and not old.raw_ranges and state is None:
+                refreshed[key] = old
+        while len(refreshed) > self._max_files:
+            refreshed.popitem(last=False)
+        self._files = refreshed
+        self._persist_sig = signature
+        return True
 
     def _save_persisted_locked(self) -> None:
-        if self._persist_path is None:
+        path = self._persist_path
+        if path is None:
             return
+        items = [{"key": key, "sig": list(st.sig), "raw_ranges": st.raw_ranges[-32:]}
+                 for key, st in self._files.items() if st.sig is not None and st.raw_ranges][-128:]
+        tmp = None
         try:
-            import json
-            items = []
-            for key, st in list(self._files.items())[-128:]:
-                if st.sig is None or not st.raw_ranges:
-                    continue
-                items.append({
-                    "key": key,
-                    "sig": [int(st.sig[0]), int(st.sig[1])],
-                    "raw_ranges": [[int(s), int(e)] for s, e in st.raw_ranges[-32:]],
-                })
-            self._persist_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._persist_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"v": 1, "files": items}, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, self._persist_path)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             prefix=f".{path.name}.", suffix=".tmp", delete=False) as fh:
+                tmp = Path(fh.name)
+                json.dump({"v": 1, "files": items}, fh, separators=(",", ":"))
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, path)
+                    self._persist_sig = None  # Reload authoritative credit before the next check.
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 3:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+    @contextmanager
+    def _mutation_locked(self, *, clear: bool = False) -> Iterator[bool]:
+        with self._lock:
+            if self._persist_path is None:
+                yield True
+                return
+            from .post_compact_continuity import _locked_json_store
+
+            started = False
             try:
-                self._persist_mtime_ns = int(getattr(self._persist_path.stat(), "st_mtime_ns", 0) or 0)
+                with _locked_json_store(self._persist_path, timeout=0.5):
+                    if not clear and not self._sync_persisted_locked(force=True):
+                        yield False
+                        return
+                    started = True
+                    yield True
+                    self._save_persisted_locked()
             except OSError:
-                pass
-        except Exception:
-            return
+                self._files.clear()
+                self._persist_sig = None
+                logging.getLogger(__name__).warning("Could not persist read-tracker update", exc_info=True)
+                if not started:
+                    yield False
 
     def clear(self) -> None:
-        with self._lock:
-            self._files.clear()
-            self._save_persisted_locked()
+        with self._mutation_locked(clear=True) as ready:
+            if ready:
+                self._files.clear()
 
     def _get_or_create_locked(self, key: str, sig: tuple[int, int] | None) -> _FileReadState:
         st = self._files.get(key)
@@ -220,14 +239,14 @@ class ReadTracker:
             return
         key = _norm_key(path)
         sig = _file_sig(path)
-        with self._lock:
-            self._sync_persisted_locked()
+        with self._mutation_locked() as ready:
+            if not ready or sig is None or _file_sig(path) != sig:
+                return
             st = self._get_or_create_locked(key, sig)
             st.raw_ranges = _merge_ranges(st.raw_ranges + [(int(start_line), int(end_line))])
             if partial_cutoff is not None:
                 if st.partial_cutoff is None or int(partial_cutoff) > st.partial_cutoff:
                     st.partial_cutoff = int(partial_cutoff)
-            self._save_persisted_locked()
 
     def record_nav_only(self, path: Path) -> None:
         key = _norm_key(path)
@@ -240,17 +259,12 @@ class ReadTracker:
         """Record a newly created file write so follow-up edits never false-reject."""
         key = _norm_key(path)
         sig = _file_sig(path)
-        with self._lock:
-            st = self._files.get(key)
-            if st is None:
-                st = _FileReadState(sig)
-                self._files[key] = st
-            else:
-                self._files.move_to_end(key)
-                st.sig = sig
-            st.raw_ranges = _merge_ranges(st.raw_ranges + [(1, max(1, int(line_count)))])
+        with self._mutation_locked() as ready:
+            if not ready or sig is None or _file_sig(path) != sig:
+                return
+            st = self._get_or_create_locked(key, sig)
+            st.raw_ranges = [(1, max(1, int(line_count)))]
             st.partial_cutoff = None
-            self._save_persisted_locked()
     def record_edited_ranges(
         self,
         path: Path,
@@ -273,7 +287,9 @@ class ReadTracker:
         clean_ranges = [(max(1, int(s)), max(1, int(e))) for s, e in ranges if s > 0 and e >= s]
         key = _norm_key(path)
         sig = _file_sig(path)
-        with self._lock:
+        with self._mutation_locked() as ready:
+            if not ready or sig is None or _file_sig(path) != sig:
+                return
             st = self._files.get(key)
             if st is None:
                 st = _FileReadState(sig)
@@ -300,7 +316,7 @@ class ReadTracker:
             else:
                 kept = []
             st.raw_ranges = _merge_ranges(kept + clean_ranges)
-            self._save_persisted_locked()
+
     def record_verified_slices(
         self,
         slices: list[tuple[Path, int, int, tuple[int, int] | None, str]],
@@ -389,9 +405,9 @@ class ReadTracker:
         key = _norm_key(path)
         cur_sig = _file_sig(path)
         with self._lock:
-            self._sync_persisted_locked()
-            st = self._files.get(key)
-            if st is not None and cur_sig is not None and st.sig is not None and st.sig != cur_sig:
+            synced = self._sync_persisted_locked()
+            st = self._files.get(key) if synced else None
+            if st is not None and st.sig != cur_sig:
                 # File changed externally since it was read: stale state.
                 self._files.pop(key, None)
                 st = None
@@ -549,7 +565,7 @@ def load_read_tracker_state_summary(persist_path: Path | str | None = None) -> d
 
 
 def _default_read_tracker_path() -> Path | None:
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("FROSTBYTE_DATA_DIR"):
         return None
     try:
         from .config import default_data_dir

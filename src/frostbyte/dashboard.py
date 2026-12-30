@@ -1126,7 +1126,25 @@ _CACHE_RESILIENCE_BUCKETS: tuple[tuple[str, float, float], ...] = (
     ("270-300", 270.0, 300.0),
     (">300", 300.0, 1e9),
 )
-_CACHE_RESILIENCE_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_CACHE_RESILIENCE_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+
+
+def _cache_resilience_ttl(model: str, observed: Any, overrides: dict[str, Any], native_limit: float) -> float:
+    """Prefer the recorded value; estimate with current policy for old rows."""
+    from math import isfinite
+
+    def valid(value: Any) -> bool:
+        return type(value) in (int, float) and value > 0 and isfinite(value)
+
+    if valid(observed):
+        return float(observed)
+    name = model.casefold()
+    matches = sorted((k for k in overrides if k and k.casefold() in name), key=len, reverse=True)
+    ttl = next((float(overrides[k]) for k in matches if valid(overrides[k])), None)
+    if name.startswith("byom/"):
+        return ttl if ttl is not None else 1800.0
+    model_ttl = ttl if ttl is not None else (105.0 if "helium" in name else 1800.0)
+    return min(native_limit, model_ttl)
 
 
 def _bucket_for_idle_sec(gap_sec: float) -> str:
@@ -1177,16 +1195,23 @@ def build_cache_resilience_report(
         "days": eff_days,
         "compaction_ratio": eff_r,
         "total_events": 0,
+        "excluded_transitions": {"session_reset_or_native_compact": 0},
         "drops_by_day": [],
         "survival_by_model_bucket": {},
         "note": note,
     }
     if not usage_path.is_file():
         return empty
+    from .state_store import read_json_dict
+
+    ttl_cfg = read_json_dict(usage_path.parent / "model_cache_ttl.json") or {}
+    native_limit = float(load_shaping_config(usage_path.parent).get("idle_compact_ttl_sec", 270))
+    if native_limit <= 0:
+        native_limit = 300.0
     try:
         st = usage_path.stat()
         cache_key = str(usage_path)
-        sig = (st.st_mtime_ns, st.st_size, eff_days)
+        sig = (st.st_mtime_ns, st.st_size, eff_days, native_limit, json.dumps(ttl_cfg, sort_keys=True))
         cached = _CACHE_RESILIENCE_CACHE.get(cache_key)
         if cached and cached[0] == sig and abs(float(cached[1].get("compaction_ratio", -1.0)) - eff_r) < 1e-9:
             return cached[1]
@@ -1195,7 +1220,7 @@ def build_cache_resilience_report(
 
     from collections import defaultdict
 
-    by_session: dict[str, list[tuple[float, int, int, str, str, bool, int, bool, bool, str]]] = defaultdict(list)
+    by_session: dict[str, list[tuple[float, int, int, str, str, bool, int, bool, bool, str, str, str, Any]]] = defaultdict(list)
     try:
         with usage_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -1230,8 +1255,11 @@ def build_cache_resilience_report(
                 compacted = bool(ev.get("compacted"))
                 compact_new_epoch = bool(ev.get("compact_new_epoch"))
                 wire_root = str(ev.get("wire_root_msg_hash") or "").strip()
+                sys_hash = str(ev.get("sys_hash") or "").strip()
+                tools_hash = str(ev.get("tools_hash") or "").strip()
                 by_session[sid].append(
-                    (ts, pt, ct, model, reason, auth_chg, msg_cnt, compacted, compact_new_epoch, wire_root)
+                    (ts, pt, ct, model, reason, auth_chg, msg_cnt, compacted, compact_new_epoch,
+                     wire_root, sys_hash, tools_hash, ev.get("cache_ttl_sec"))
                 )
     except OSError:
         return empty
@@ -1242,17 +1270,20 @@ def build_cache_resilience_report(
     )
     total_events = 0
 
+    excluded_resets = 0
     for items in by_session.values():
         items.sort(key=lambda x: x[0])
         for idx in range(1, len(items)):
-            pts, ppt, pct, pmodel, _, _, pmsg, _, _, proot = items[idx - 1]
-            ts, pt, ct, model, reason, auth_chg, msg_cnt, compacted, compact_new_epoch, wroot = items[idx]
+            pts, ppt, pct, pmodel, _, _, pmsg, _, _, proot, psys, ptools, _ = items[idx - 1]
+            ts, pt, ct, model, reason, auth_chg, msg_cnt, compacted, compact_new_epoch, wroot, sys_hash, tools_hash, ttl = items[idx]
             gap = ts - pts
-            if gap < 0.0 or gap > 21600.0 or ppt < 50_000 or pct < 10_000 or model != pmodel:
+            if gap > 21600.0 or model != pmodel:
                 continue
-            # Native /compact resets (e.g. 188 -> 3 messages) or new compact epochs start a fresh prefix
-            # intentionally and are not cache drops on the previous warm prefix.
-            if (pmsg >= 10 and 0 < msg_cnt <= 4 and not reason) or (compact_new_epoch and not reason):
+            # A reset starts a new baseline, not a loss of the previous warm prefix.
+            if compact_new_epoch or (pmsg >= 10 and 0 < msg_cnt <= 4) or reason == "compact_new_epoch":
+                excluded_resets += 1
+                continue
+            if ppt < 50_000 or pct < 10_000:
                 continue
             total_events += 1
             ref_ct = min(pct, pt) if compacted else pct
@@ -1272,12 +1303,16 @@ def build_cache_resilience_report(
                 )
                 if reason:
                     label = reason
-                elif gap >= 180.0:
-                    label = "ttl_idle_ge_180s"
+                elif psys and sys_hash and psys != sys_hash:
+                    label = "system_changed"
+                elif ptools and tools_hash and ptools != tools_hash:
+                    label = "tools_changed"
                 elif compacted:
                     label = "compacted"
                 elif proot and wroot and proot != wroot and (pmsg == 0 or msg_cnt >= pmsg):
                     label = "msg[0]_changed"
+                elif gap >= _cache_resilience_ttl(model, ttl, ttl_cfg, native_limit):
+                    label = "ttl_idle"
                 else:
                     label = "unlabeled"
                 lbl_rec = d_entry["by_label"].setdefault(label, {"count": 0, "uncached_tokens": 0})
@@ -1328,6 +1363,7 @@ def build_cache_resilience_report(
         "days": eff_days,
         "compaction_ratio": eff_r,
         "total_events": total_events,
+        "excluded_transitions": {"session_reset_or_native_compact": excluded_resets},
         "drops_by_day": drops_by_day,
         "survival_by_model_bucket": survival,
         "note": note,

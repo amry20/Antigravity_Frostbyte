@@ -214,9 +214,7 @@ class TestAIFeedbackFixes(unittest.TestCase):
             self.assertTrue(injected_after_restart)
             self.assertEqual(alpha_after_restart[0]["parts"][0]["text"], alpha_post[0]["parts"][0]["text"])
 
-            # 5) Even if fb_sid disappears or changes after restart (e.g. legacy pin saved under
-            #    scope='default'/ws/fb_sid), text_pin_id & fallback scopes must still return the exact
-            #    same pinned Epoch Memory block so contents[0] never mutates on restart.
+            # 5) The same summary is not proof of session identity after restart.
             alpha_scope_drift = [
                 {
                     "role": "user",
@@ -232,8 +230,8 @@ class TestAIFeedbackFixes(unittest.TestCase):
                 host="example.test",
                 path="/v1/gen",
             )
-            self.assertTrue(injected_scope_drift)
-            self.assertEqual(alpha_scope_drift[0]["parts"][0]["text"], alpha_post[0]["parts"][0]["text"])
+            self.assertFalse(injected_scope_drift)
+            self.assertNotIn("[FROSTBYTE_EPOCH_MEMORY", alpha_scope_drift[0]["parts"][0]["text"])
             self.assertGreaterEqual(pipe2.rewriter.tail_store_max_entries, 4096)
 
     def test_context_store_prune_db_and_cli(self) -> None:

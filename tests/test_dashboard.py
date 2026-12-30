@@ -1576,7 +1576,7 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(day["total_uncached"], 167_000)
             self.assertEqual(day["auth_changed_companion"], 1)
             self.assertEqual(day["by_label"]["upstream_eviction"]["count"], 1)
-            self.assertEqual(day["by_label"]["ttl_idle_ge_180s"]["count"], 1)
+            self.assertEqual(day["by_label"]["ttl_idle"]["count"], 1)
 
             surv = rep["survival_by_model_bucket"]
             self.assertIn("gemini-4-helium", surv)
@@ -1639,6 +1639,37 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(by_label["msg[0]_changed"]["uncached_tokens"], 258_000)
             self.assertEqual(by_label["compacted"]["count"], 1)
             self.assertEqual(rep["drops_by_day"][0]["total_drops"], 2)
+            self.assertEqual(rep["excluded_transitions"], {"session_reset_or_native_compact": 1})
+
+    def test_cache_resilience_uses_mutations_and_recorded_ttl(self) -> None:
+        from frostbyte.dashboard import build_cache_resilience_report
+
+        cases = [
+            (200, {"wire_root_msg_hash": "new"}, "msg[0]_changed"),
+            (200, {"compacted": True}, "compacted"),
+            (200, {"sys_hash": "new"}, "system_changed"),
+            (200, {"tools_hash": "new"}, "tools_changed"),
+            (299, {"sys_hash": ""}, "unlabeled"),
+            (300, {}, "ttl_idle"),
+            (300, {"cache_drop_reason": "upstream_eviction"}, "upstream_eviction"),
+            (200, {"messages": 3, "cache_drop_reason": "upstream_eviction"}, None),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for i, (gap, changes, label) in enumerate(cases):
+                with self.subTest(label=label, gap=gap):
+                    path = Path(directory) / f"{i}.jsonl"
+                    prev = dict(ts=1000, status_code=200, model="gemini-4-neon", session_id="s",
+                                prompt_tokens=70000, cached_tokens=60000, messages=15,
+                                wire_root_msg_hash="root", sys_hash="sys", tools_hash="tools")
+                    curr = prev | dict(ts=1000 + gap, cached_tokens=0, cache_ttl_sec=300) | changes
+                    path.write_text("\n".join(map(json.dumps, (prev, curr))), encoding="utf-8")
+                    report = build_cache_resilience_report(path)
+                    if label is None:
+                        self.assertEqual(report["excluded_transitions"]["session_reset_or_native_compact"], 1)
+                        self.assertEqual(report["total_events"], 0)
+                        self.assertEqual(report["drops_by_day"], [])
+                    else:
+                        self.assertEqual(list(report["drops_by_day"][0]["by_label"]), [label])
 
     def test_zero_token_unreported_rows_do_not_corrupt_cache_metrics_or_resilience(self) -> None:
         from frostbyte.config import Config

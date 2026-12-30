@@ -1204,7 +1204,8 @@ class TestAutoCompactV2(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("frostbyte_mitm_addon_test", addon_path)
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp, "FROSTBYTE_DATA_DIR": str(Path(tmp) / "frostbyte"),
+                                                                      "FROSTBYTE_MITM_DIR": str(Path(tmp) / "frostbyte" / "mitm")}):
             spec.loader.exec_module(mod)
             addon = mod.FrostByteMitmAddon()
             addon.compact_mode = "llm_fallback"
@@ -1432,7 +1433,8 @@ class TestAutoCompactV2(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("frostbyte_mitm_addon_cp_test", addon_path)
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp, "FROSTBYTE_DATA_DIR": str(Path(tmp) / "frostbyte"),
+                                                                      "FROSTBYTE_MITM_DIR": str(Path(tmp) / "frostbyte" / "mitm")}):
             spec.loader.exec_module(mod)
             addon = mod.FrostByteMitmAddon()
             addon.auto_compact = True

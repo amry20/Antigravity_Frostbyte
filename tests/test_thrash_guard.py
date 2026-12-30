@@ -282,11 +282,11 @@ def test_real_edit_success_and_preview_do_not_poison_state(mcp_context, tmp_path
         assert "thrash-guard" not in edit(a,b) and f.read_text().strip() == b
     assert "thrash-guard" not in edit("missing","y")
     cmd = 'python -c "print(123);raise SystemExit(1)"'
-    assert "rolled back" in edit("pear","x",verify=cmd) and f.read_text().strip() == "pear"
+    assert "rolled back" in edit("pear","x",verify=cmd, rollback_on_verify_fail=True) and f.read_text().strip() == "pear"
     # A different validation failure can generate a cascade advisory before this
     # sequence. Isolate the verify/diagnose contract from that scope cooldown.
     reset_thrash_scope(mcp_context.thrash_guard_db_path, session_id="thrash-test", cwd=str(tmp_path))
-    assert "rolled back" in edit("pear","x",verify=cmd)
+    assert "rolled back" in edit("pear","x",verify=cmd, rollback_on_verify_fail=True)
     _call(mcp_context, "fb_diagnose", command=cmd)
     assert "identical failing output 3x" in _call(mcp_context, "fb_diagnose", command=cmd)[1]
 

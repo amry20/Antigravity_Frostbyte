@@ -97,3 +97,33 @@ def test_refresh_single_flight_across_instances(tmp_path):
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda m: m.get_valid_token(), [a, b]))
     assert post.call_count == 1 and [r[0] for r in results] == ["new", "new"]
+
+
+def test_account_store_retries_transient_windows_replace(tmp_path, monkeypatch):
+    import os
+
+    from frostbyte.byom import chatgpt_auth
+
+    manager = ChatGPTAuthManager(tmp_path)
+    account = ChatGPTAccount(id="dummy", access_token="initial")
+    manager.save_account(account)
+    replace = os.replace
+    attempts = 0
+
+    def busy_once(src, dst):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = PermissionError("file temporarily opened for reading")
+            error.winerror = 5
+            raise error
+        return replace(src, dst)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(chatgpt_auth.os, "replace", busy_once)
+        account.access_token = "updated"
+        manager.save_account(account)
+
+    assert attempts == 2
+    assert manager.load_account().access_token == "updated"
+    assert not list(tmp_path.glob(".byom_cgpt_*.tmp"))

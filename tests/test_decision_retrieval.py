@@ -493,8 +493,11 @@ class TestExplicitDecisionRetrieval(unittest.TestCase):
             self.assertIsNone(store1.read_lines(1, workspace=ws))
 
     def test_mcp_tool_manifest_count_and_prefix_unchanged(self) -> None:
-        """Prototype must not alter the 18 live MCP tool definitions or their schema prefix."""
-        self.assertEqual(len(_TOOLS), 18)
+        """The manifest retains existing search contracts and publishes preflight."""
+        names = {tool["name"] for tool in _TOOLS}
+        self.assertEqual(len(_TOOLS), 19)
+        self.assertEqual(len(names), len(_TOOLS))
+        self.assertIn("fb_preflight_edits", names)
         fb_search_tool = next(t for t in _TOOLS if t["name"] == "fb_search")
         scope_enum = fb_search_tool["inputSchema"]["properties"]["scope"]["enum"]
         self.assertEqual(scope_enum, ["project", "session", "events"])

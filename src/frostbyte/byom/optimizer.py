@@ -332,7 +332,10 @@ class BYOMRequestOptimizer:
             pin_key = extract_session_pin_key(wrapper, contents) or ""
             fb_sid = pin_key[5:].strip() if pin_key.startswith("conv:") else ""
             truth_key = fb_sid or session_key or "default"
-            pc_has_identity = bool(fb_sid or identity.startswith(("conv:", "sid:")))
+            from frostbyte.post_compact_continuity import post_compact_scope_key
+
+            scoped_truth_key = post_compact_scope_key(raw_request_cwd, fb_sid, truth_key)
+            pc_has_identity = bool(scoped_truth_key and (fb_sid or identity.startswith(("conv:", "sid:"))))
             pc_enabled = bool(cfg.get("post_compact_continuity_enabled", True))
             pc_max_chars = max(
                 0,
@@ -348,10 +351,10 @@ class BYOMRequestOptimizer:
                 try:
                     if bool(cfg.get("frostshield_enabled", True)):
                         gt_block = ""
-                        if bool(cfg.get("frostshield_ground_truth", True)):
+                        if pc_has_identity and bool(cfg.get("frostshield_ground_truth", True)):
                             if len(contents) > 1:
-                                self.session_truth.observe_request(truth_key, contents[:-1])
-                            gt_block = self.session_truth.render_anchor_block(truth_key)
+                                self.session_truth.observe_request(scoped_truth_key, contents[:-1])
+                            gt_block = self.session_truth.render_anchor_block(scoped_truth_key)
                         if pc_has_identity:
                             self.post_compact.capture_checkpoint(
                                 contents,
@@ -543,7 +546,7 @@ class BYOMRequestOptimizer:
             try:
                 if pc_has_identity and bool(cfg.get("frostshield_enabled", True)):
                     if bool(cfg.get("frostshield_ground_truth", True)):
-                        self.session_truth.observe_request(truth_key, contents)
+                        self.session_truth.observe_request(scoped_truth_key, contents)
                     if contents and is_native_compaction_summary_msg(contents[0]):
                         pc_injected, ep_chars, cb_chars = self.post_compact.apply_post_compact_injection(
                             contents,

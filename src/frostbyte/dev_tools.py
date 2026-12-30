@@ -844,7 +844,7 @@ def format_diagnose_output(
         return rendered, True
 
     # Condense diagnostics into ~45% of budget, reserve remainder for auto-sliced source code
-    diag_budget = max(1200, int(max_bytes * 0.45))
+    diag_budget = min(max(1200, int(max_bytes * 0.45)), max(1, max_bytes // 2))
     cond = condense(cleaned, max_bytes=diag_budget)
     locs, matched_src_lines, total_locs, order = _extract_error_locations_detailed(
         cleaned,

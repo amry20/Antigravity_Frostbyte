@@ -3991,7 +3991,8 @@ async function refreshCacheResilience(force) {
     const res = await fetch('/api/cache-resilience?days=14', { cache: 'no-store' });
     if (!res.ok) return;
     const rep = await res.json();
-    if (metaEl) metaEl.textContent = (rep.total_events || 0).toLocaleString() + ' events (≥50K)';
+    const resets = rep.excluded_transitions?.session_reset_or_native_compact || 0;
+    if (metaEl) metaEl.textContent = (rep.total_events || 0).toLocaleString() + ' events (≥50K) · ' + resets.toLocaleString() + ' reset/kompaksi';
     if (noteEl && rep.note) noteEl.textContent = rep.note;
     const days = Array.isArray(rep.drops_by_day) ? rep.drops_by_day : [];
     dayBody.innerHTML = days.length ? days.map(d => {

@@ -58,6 +58,9 @@ Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_r
 - **Windows early-403 `WinError 10053`**: `BaseHTTPRequestHandler.do_POST` mengirim TCP RST jika langsung balas 403 sebelum menguras body `Content-Length` -> selalu drain body (`<= 64 KB`) sebelum kirim respons early-403.
 - **urllib SOCKS5 + env `HTTP_PROXY`**: `urllib.request.build_opener` selalu memasang `ProxyHandler()` default dari env -> pasang `ProxyHandler({})` sebelum `_Socks5HTTPHandler` dan saat bypass `NO_PROXY`/loopback agar `HTTP_PROXY` MITM tidak membajak tunnel SOCKS5.
 
+- **Isolasi state P0**: MITM native/BYOM memakai partisi workspace+sesi dan pin v4; rekaman epoch, snapshot/pin, dan jurnal lama tanpa scope tidak diinjeksi. Workspace/identitas yang tidak diketahui gagal tertutup. ReadTracker memakai lock lintas proses; pytest mengisolasi direktori data sebelum koleksi dan per tes.
+- **Windows `os.replace`**: pembaca file JSON akun BYOM dapat menahan penggantian atomik sementara. Retry singkat untuk WinError 5/32/33 saja; kegagalan persisten tetap dilaporkan.
+
 ## Perintah Terverifikasi
 - Test suite: `python -m pytest -q`
 - Health check & hygiene: `python -m frostbyte.cli doctor`
