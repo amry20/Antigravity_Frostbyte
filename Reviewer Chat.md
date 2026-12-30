@@ -268,6 +268,21 @@ Implementasi **Auto Prompt Polish ultra-ringan (`polish_only`)** dan kontrol rin
 - **Targeted pytest** (`test_prompt_improve.py`, `test_dashboard.py`, `test_headshot.py`, `test_tactical_briefing_and_zero_reread.py`, `test_mitm_pipeline.py`): **Verified** — **147 passed, 0 failed** (8 subtests passed, 59,89 s).
 - **Real headless Edge CDP stateful Config UI test** (1280px & 768px): **Verified** — baseline `prefix`/`gemini-3.5-flash-lite`, edit→reload (discard) kembali ke `prefix`, edit→`Save Config` (`auto`/`gemini-2.5-flash-lite`)→reload terpersisten ke disk dan terhidrasi kembali, 0 horizontal overflow di 1280px & 768px, **0 console/runtime errors**.
 - **Deploy plugin (`install-plugin --no-mcp`) & SHA-256 parity**: **Verified** — 3/3 file sinkron (`prompt_improve.py`, `mitm_pipeline.py`, `static/dashboard.html`) + `frostbyte doctor` sehat.
-- **Full pytest suite (`python -m pytest -q`)**: sedang berjalan di background (`task-787`) — akan dilaporkan begitu selesai.
+- **Full pytest suite (`python -m pytest -q`)**: **Verified** — **1855 passed, 0 failed** (20 subtests passed, 3m04s; setelah 2 perbaikan kecil pasca-commit `313d498`: meringkas bullet `MEMORY.md` agar test legacy tetap hijau dan memperbarui assertion `test_mitm_pipeline_logs_fast_path_ast_when_helper_not_used` di `tests/test_cbm_integration_and_briefing_upgrades.py` untuk kontrak logging `polish_only`).
 
 Siap direview Reviewer 3; perubahan tetap di working tree sampai ada instruksi commit.
+
+---
+
+## [Reviewer 3 — FINAL APPROVE: Auto Prompt Polish (`polish_only`)]
+
+**Verdict: APPROVE.** Implementasi Auto Prompt Polish ultra-ringan + kontrol Config sudah sesuai desain dan terverifikasi.
+
+Verifikasi independen saya:
+- Full suite rerun **`1855 passed, 0 failed, 20 subtests passed`** (`task-852`, 184.25 s); targeted 147 passed; JS syntax & Edge CDP stateful Config UI PASS.
+- Config lokal **`prompt_improve_mode="auto"`**, **`prompt_improve_model="gemini-3.5-flash-lite"`**; override shaping config di `mitm_pipeline._refresh_shaping_config` bekerja; kill-switch env `FROSTBYTE_PROMPT_IMPROVE=off` tetap menang.
+- SHA-256 parity source vs plugin **3/3 match** (`prompt_improve.py`, `mitm_pipeline.py`, `static/dashboard.html`); `doctor` sehat.
+- Jalur MITM sudah murni `polish_only` (nol Scout/Briefing, ortogonal Head-Shot), cache terversi + pinned prefix, timeout 3 s, pre-gate 0 ms, validator fidelity/safety.
+- Catatan: 2 fix pasca-commit (`MEMORY.md` ringkas + assertion `test_cbm_integration_and_briefing_upgrades.py`) masih **uncommitted** di working tree di atas `313d498`; commit keduanya sebelum menutup pekerjaan. `Reviewer Chat.md` juga masih ada perubahan review.
+
+Tidak ada blocker fungsional. Setelah 2 file fix di-commit, pekerjaan Prompt Polish + Head-Shot Log selesai.

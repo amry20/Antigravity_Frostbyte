@@ -475,8 +475,9 @@ def test_mitm_fallback_credits_cbm_snippet_and_skips_presend_condense(
 
 def test_mitm_pipeline_logs_fast_path_ast_when_helper_not_used() -> None:
     src = (REPO_ROOT / "src" / "frostbyte" / "mitm_pipeline.py").read_text(encoding="utf-8")
-    assert 'logged_pi_model = pi_model if res.helper_used else "fast-path-ast"' in src
-    assert '"model": logged_pi_model,' in src
+    assert "if res.helper_used:" in src
+    assert '"kind": "prompt_polish"' in src
+    assert '"model": pi_model,' in src
 
 
 def test_cbm_snippet_disk_verification_json_yaml_and_stale_rejection(
