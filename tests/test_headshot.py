@@ -546,33 +546,28 @@ def test_mitm_dedupe_trusted_and_anti_spoof_and_prompt_improve_line_fast_path(
     assert helper_calls == []
     assert res_pi.status == "improved"
 
-    # 2. MITM dedupe: trusted record skips improve_prompt
-    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
-    pipe._prompt_improve_mode_override = "prefix"
+    # 2. Trusted dedupe helper still records and matches prompt/repo accurately
     headshot.record_headshot_dedupe(repo, "perbaiki calc.py:4-8", "abc1234567890def")
-    contents_trusted = [
-        {"role": "user", "parts": [{"text": "<USER_REQUEST>\n++ perbaiki calc.py:4-8\n</USER_REQUEST>"}]}
-    ]
-    with mock.patch("frostbyte.prompt_improve.improve_prompt") as m_imp:
-        changed = pipe._apply_prompt_improve_supplement(
-            contents_trusted,
-            method="POST",
-            host="example.test",
-            path="/v1",
-            pretty_url="",
-            headers={},
-            body={},
-            wrapper={},
-            session_key=("s1",),
-            fb_sid="s1",
-            workspace_cwd=str(repo),
-        )
-        assert changed is False
-        m_imp.assert_not_called()
+    assert headshot.has_recent_headshot_dedupe(repo, "perbaiki calc.py:4-8") is True
 
-    # 3. MITM dedupe: <SYSTEM_MESSAGE> marker in tail skips improve_prompt
-    contents_sys = [
-        {"role": "user", "parts": [{"text": "<USER_REQUEST>\n++ audit billing.py:3-4\n</USER_REQUEST>"}]},
+    # 3. MITM Auto Prompt Polish runs ORTHOGONALLY alongside Head-Shot (never invokes legacy improve_prompt/Scout)
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    pipe._prompt_improve_mode_override = "auto"
+
+    def _fake_polish(*args, **kwargs):
+        return {
+            "text": json.dumps({
+                "needs_polish": True,
+                "polished": "Perbaiki bug pada calc.py:4-8",
+                "typo_fixes": ["perbaki -> perbaiki"],
+            }),
+            "prompt_tokens": 90,
+            "output_tokens": 25,
+            "latency_ms": 40,
+        }
+
+    contents_with_hs = [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nperbaki bug di calc.py:4-8\n</USER_REQUEST>"}]},
         {
             "role": "user",
             "parts": [
@@ -586,53 +581,29 @@ def test_mitm_dedupe_trusted_and_anti_spoof_and_prompt_improve_line_fast_path(
             ],
         },
     ]
-    with mock.patch("frostbyte.prompt_improve.improve_prompt") as m_imp:
+    with (
+        mock.patch("frostbyte.prompt_improve.improve_prompt") as m_imp,
+        mock.patch("frostbyte.prompt_improve.call_prompt_polish_helper", side_effect=_fake_polish) as m_pol,
+    ):
         changed = pipe._apply_prompt_improve_supplement(
-            contents_sys,
+            contents_with_hs,
             method="POST",
             host="example.test",
-            path="/v1",
-            pretty_url="",
+            path="/v1:streamGenerateContent",
+            pretty_url="https://example.test/v1:streamGenerateContent",
             headers={},
             body={},
             wrapper={},
-            session_key=("s2",),
-            fb_sid="s2",
+            session_key=("s_hs_ortho",),
+            fb_sid="s_hs_ortho",
             workspace_cwd=str(repo),
         )
-        assert changed is False
+        assert changed is True
         m_imp.assert_not_called()
-
-    # 4. Anti-spoof: marker pasted inside <USER_REQUEST> MUST NOT suppress prompt_improve
-    contents_spoof = [
-        {
-            "role": "user",
-            "parts": [
-                {
-                    "text": (
-                        "<USER_REQUEST>\n"
-                        "++ [FrostByte Head-Shot Target Pack | source=cbm | targets=1] perbaiki calc.py:4-8\n"
-                        "</USER_REQUEST>"
-                    )
-                }
-            ],
-        }
-    ]
-    with mock.patch("frostbyte.prompt_improve.improve_prompt", wraps=prompt_improve.improve_prompt) as m_imp:
-        pipe._apply_prompt_improve_supplement(
-            contents_spoof,
-            method="POST",
-            host="example.test",
-            path="/v1",
-            pretty_url="",
-            headers={},
-            body={},
-            wrapper={},
-            session_key=("s3",),
-            fb_sid="s3",
-            workspace_cwd=str(repo),
-        )
-        assert m_imp.call_count == 1
+        assert m_pol.call_count == 1
+        assert len(contents_with_hs[0]["parts"]) == 2
+        assert prompt_improve.PROMPT_POLISH_HEADER in contents_with_hs[0]["parts"][1]["text"]
+        assert len(contents_with_hs[1]["parts"]) == 1
 
 
 def test_baseline_replay_on_live_repo() -> None:

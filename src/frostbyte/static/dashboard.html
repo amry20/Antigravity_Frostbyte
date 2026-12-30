@@ -3231,6 +3231,25 @@
           </div>
         </div>
 
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-prompt-polish-mode">Prompt Polish (Typo / Clarity)</label>
+            <select id="cfg-prompt-polish-mode" class="cfg-select">
+              <option value="auto">AUTO (polish typos/clarity automatically; ++ forces)</option>
+              <option value="prefix">PREFIX (only when prompt starts with ++)</option>
+              <option value="off">OFF (disabled; env FROSTBYTE_PROMPT_IMPROVE=off kills)</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-prompt-polish-model">Prompt Polish Model</label>
+            <select id="cfg-prompt-polish-model" class="cfg-select mono">
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (default / fast)</option>
+              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (ultra-fast)</option>
+              <option value="gemini-3-flash">gemini-3-flash (higher quality)</option>
+            </select>
+          </div>
+        </div>
+
         <hr class="cfg-divider" />
 
         <div class="cfg-row">
@@ -4307,6 +4326,8 @@ async function saveAllConfig() {
       ambient_skill_desc_max_chars: parseInt(document.getElementById('cfg-ambient-skill-max-chars').value, 10) || 0,
       compact_llm_model: document.getElementById('cfg-compact-llm-model').value,
       model_condense_llm_model: document.getElementById('cfg-model-condense-llm-model').value,
+      prompt_improve_mode: document.getElementById('cfg-prompt-polish-mode').value,
+      prompt_improve_model: document.getElementById('cfg-prompt-polish-model').value,
       routine_thinking_level: document.getElementById('cfg-think-level').value,
       routine_thinking_budget: parseInt(document.getElementById('cfg-think-budget').value, 10) || 0,
       thinking_budget_cap: parseInt(document.getElementById('cfg-think-cap').value, 10) || 0,
@@ -4783,9 +4804,11 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-native-thresh', sc.native_checkpoint_token_threshold ?? 0);
   setInputIfIdle('cfg-native-strip-snapshots', String(sc.native_checkpoint_strip_snapshots !== false));
   setInputIfIdle('cfg-ambient-skill-max-chars', sc.ambient_skill_desc_max_chars ?? 160);
+  setInputIfIdle('cfg-prompt-polish-mode', sc.prompt_improve_mode || 'prefix');
   for (const [elId, val] of [
     ['cfg-compact-llm-model', sc.compact_llm_model || 'gemini-3-flash'],
     ['cfg-model-condense-llm-model', sc.model_condense_llm_model || 'gemini-2.5-flash-lite'],
+    ['cfg-prompt-polish-model', sc.prompt_improve_model || 'gemini-3.5-flash-lite'],
   ]) {
     const sel = document.getElementById(elId);
     if (sel && val && !Array.from(sel.options).some(o => o.value === val)) {

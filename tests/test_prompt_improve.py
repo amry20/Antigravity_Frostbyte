@@ -348,7 +348,7 @@ def test_mitm_prompt_improve_uses_flash_lite_and_backoff_on_401(
             io.BytesIO(b""),
         )
 
-    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fail_401)
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fail_401)
     pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
     # Even when compact_llm_model is gemini-3-flash, prompt_improve must default to gemini-3.5-flash-lite
     pipe.compact_llm_model = "gemini-3-flash"
@@ -425,19 +425,16 @@ def test_mitm_prompt_improve_skips_trailing_system_message(
         calls["n"] += 1
         return {
             "text": json.dumps({
-                "tujuan": "Perbaiki masalah boros token",
-                "konteks": ["Auto-Compact V2 aktif di mitm_pipeline.py."],
-                "batasan": ["Jangan mengubah default tanpa bukti."],
-                "tugas": ["Inspeksi pemakaian token di usage.jsonl."],
-                "bukti_lulus": ["Suite lulus."],
-                "keraguan_typo": [],
+                "needs_polish": True,
+                "polished": "Perbaiki masalah boros token.",
+                "typo_fixes": ["maslah -> masalah"],
             }),
             "prompt_tokens": 120,
-            "output_tokens": 50,
+            "output_tokens": 30,
             "latency_ms": 140,
         }
 
-    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fake_helper)
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fake_helper)
     pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
 
     contents = [
@@ -634,19 +631,16 @@ def test_mitm_prompt_improve_prefix_opt_in_and_cache_stability(
         calls["n"] += 1
         return {
             "text": json.dumps({
-                "tujuan": "Perbaiki masalah cache",
-                "konteks": ["Cek usage.jsonl untuk cache drop."],
-                "batasan": ["Jangan mengubah default tanpa bukti."],
-                "tugas": ["Inspeksi cache hit rate di usage.jsonl."],
-                "bukti_lulus": ["Suite lulus."],
-                "keraguan_typo": [],
+                "needs_polish": True,
+                "polished": "Perbaiki masalah cache.",
+                "typo_fixes": ["perbaki -> perbaiki"],
             }),
             "prompt_tokens": 110,
-            "output_tokens": 45,
+            "output_tokens": 25,
             "latency_ms": 120,
         }
 
-    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fake_helper)
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fake_helper)
     pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
 
     # 1. Without `++ ` prefix -> zero helper calls, untouched
@@ -1268,7 +1262,7 @@ def test_mitm_auto_mode_skips_continuations_without_calling_helper_or_polluting_
         called.append("called")
         raise AssertionError("Helper should never be invoked for skipped auto-gate prompts")
 
-    monkeypatch.setattr("frostbyte.prompt_improve.call_prompt_slot_fill_helper", _boom)
+    monkeypatch.setattr("frostbyte.prompt_improve.call_prompt_polish_helper", _boom)
 
     for text in ("lanjutkan yang tadi", "oke", "sudah selesai ?"):
         contents = [{"role": "user", "parts": [{"text": text}]}]
@@ -1291,12 +1285,26 @@ def test_mitm_auto_mode_skips_continuations_without_calling_helper_or_polluting_
 
 
 def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_path: Path, monkeypatch) -> None:
+    import frostbyte.prompt_improve as pi
     from frostbyte.generation_shaper import load_shaping_config, save_shaping_config
     from frostbyte.mitm_pipeline import MitmPipeline
 
     monkeypatch.delenv("FROSTBYTE_PROMPT_IMPROVE", raising=False)
     assert load_shaping_config(tmp_path)["prompt_improve_mode"] == "prefix"
 
+    def _fake_polish(*args, **kwargs):
+        return {
+            "text": json.dumps({
+                "needs_polish": True,
+                "polished": "Perbaiki masalah cache.",
+                "typo_fixes": ["perbaki -> perbaiki"],
+            }),
+            "prompt_tokens": 90,
+            "output_tokens": 22,
+            "latency_ms": 60,
+        }
+
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fake_polish)
     pipe = MitmPipeline(mitm_dir=tmp_path)
 
     # 1. Toggle OFF via shaping_config.json -> even ++ prompt is skipped live without restart
@@ -1308,7 +1316,7 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
         method="POST",
         host="example.invalid",
         path="/v1:generateContent",
-        pretty_url="",
+        pretty_url="https://example.invalid/v1:generateContent",
         headers={},
         body={},
         wrapper=None,
@@ -1326,7 +1334,7 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
         method="POST",
         host="example.invalid",
         path="/v1:generateContent",
-        pretty_url="",
+        pretty_url="https://example.invalid/v1:generateContent",
         headers={},
         body={},
         wrapper=None,
@@ -1339,7 +1347,7 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
         method="POST",
         host="example.invalid",
         path="/v1:generateContent",
-        pretty_url="",
+        pretty_url="https://example.invalid/v1:generateContent",
         headers={},
         body={},
         wrapper=None,
@@ -1347,6 +1355,7 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
         fb_sid="sid_toggle",
     ) is True
     assert len(c_auto[0]["parts"]) == 2
+    assert pi.PROMPT_POLISH_HEADER in c_auto[0]["parts"][1]["text"]
 
     # 3. Revert to PREFIX -> plain prompt skipped, ++ prompt triggers
     saved_pfx = save_shaping_config(tmp_path, {"prompt_improve_mode": "prefix"})
@@ -1357,7 +1366,7 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
         method="POST",
         host="example.invalid",
         path="/v1:generateContent",
-        pretty_url="",
+        pretty_url="https://example.invalid/v1:generateContent",
         headers={},
         body={},
         wrapper=None,
@@ -1365,7 +1374,7 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
         fb_sid="sid_toggle",
     ) is False
 
-    # 4. Briefing + Scout UI controls are retired from dashboard.html (Head-Shot Log replaces Composer)
+    # 4. Briefing + Scout UI controls remain retired; Config tab exposes Prompt Polish controls
     html = (REPO_ROOT / "src" / "frostbyte" / "static" / "dashboard.html").read_text(encoding="utf-8")
     assert 'id="btn-pi-toggle"' not in html
     assert 'id="pi-mode-select"' not in html
@@ -1375,6 +1384,8 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
     assert "/api/prompt-improve/log" not in html
     assert 'data-tab="headshot"' in html
     assert 'id="sec-headshot"' in html
+    assert 'id="cfg-prompt-polish-mode"' in html
+    assert 'id="cfg-prompt-polish-model"' in html
 
 def test_mitm_prompt_improve_never_mutates_cached_prefix_on_tool_turn_or_mode_toggle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1390,19 +1401,16 @@ def test_mitm_prompt_improve_never_mutates_cached_prefix_on_tool_turn_or_mode_to
         calls["n"] += 1
         return {
             "text": json.dumps({
-                "tujuan": f"Perbaiki masalah cache ke-{calls['n']}",
-                "konteks": ["Auto-Compact V2 aktif di mitm_pipeline.py."],
-                "batasan": ["Jangan mengubah prefix ter-cache."],
-                "tugas": ["Inspeksi cache drop di debug.jsonl."],
-                "bukti_lulus": ["Cache >= 95%."],
-                "keraguan_typo": [],
+                "needs_polish": True,
+                "polished": f"Perbaiki bug externalize dan cache drop di mitm_pipeline.py (revisi {calls['n']}).",
+                "typo_fixes": [],
             }),
             "prompt_tokens": 100,
-            "output_tokens": 40,
+            "output_tokens": 30,
             "latency_ms": 80,
         }
 
-    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fake_helper)
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fake_helper)
     mitm_dir = tmp_path / "mitm"
     save_shaping_config(mitm_dir, {"prompt_improve_mode": "off"})
     pipe = MitmPipeline(mitm_dir=mitm_dir)
@@ -1491,19 +1499,20 @@ def test_mitm_two_sequential_improved_prompts_preserve_prefix_externalize_pin_an
         calls["n"] += 1
         return {
             "text": json.dumps({
-                "tujuan": f"Perbaikan prompt ke-{calls['n']}",
-                "konteks": ["mitm_pipeline.py menjaga prefix cache."],
-                "batasan": ["Jangan memutasi pesan lama."],
-                "tugas": ["Verifikasi msg_hashes stabil."],
-                "bukti_lulus": ["Tidak ada msg[i]_changed."],
-                "keraguan_typo": [],
+                "needs_polish": True,
+                "polished": (
+                    "Audit masalah boros token di mitm_pipeline.py sekarang."
+                    if calls["n"] == 1
+                    else "Terapkan perbaikan cache dan externalize di mitm_pipeline.py sekarang."
+                ),
+                "typo_fixes": [],
             }),
             "prompt_tokens": 110,
-            "output_tokens": 45,
+            "output_tokens": 30,
             "latency_ms": 90,
         }
 
-    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fake_helper)
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fake_helper)
     mitm_dir = tmp_path / "mitm"
     save_shaping_config(
         mitm_dir,
@@ -1884,7 +1893,7 @@ def _init_git_repo(repo: Path) -> None:
 def test_prompt_improve_uses_request_workspace_cwd_not_proxy_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """MITM prompt-improve must bind to the request's active workspace, never proxy os.getcwd()."""
+    """MITM Auto Prompt Polish must never leak proxy os.getcwd() or proxy MEMORY.md into another workspace."""
     from frostbyte.mitm_pipeline import MitmPipeline
     import frostbyte.prompt_improve as pi
 
@@ -1908,14 +1917,22 @@ def test_prompt_improve_uses_request_workspace_cwd_not_proxy_cwd(
     monkeypatch.chdir(proxy_repo)
     monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "auto")
 
-    seen_cwds: list[str | None] = []
-    real_improve = pi.improve_prompt
+    seen_helper_prompts: list[str] = []
 
-    def _spy_improve(*args, **kwargs):
-        seen_cwds.append(kwargs.get("cwd"))
-        return real_improve(*args, **kwargs)
+    def _fake_polish(prompt_text: str, **kwargs):
+        seen_helper_prompts.append(prompt_text)
+        return {
+            "text": json.dumps({
+                "needs_polish": True,
+                "polished": "Pelajari project ini dan periksa DigitizerCSW.cs.",
+                "typo_fixes": ["plajari -> pelajari"],
+            }),
+            "prompt_tokens": 95,
+            "output_tokens": 24,
+            "latency_ms": 50,
+        }
 
-    monkeypatch.setattr(pi, "improve_prompt", _spy_improve)
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fake_polish)
 
     pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
     wrapper = {
@@ -1941,7 +1958,7 @@ def test_prompt_improve_uses_request_workspace_cwd_not_proxy_cwd(
                 {
                     "text": (
                         "<USER_REQUEST>\n"
-                        "coba pelajari project ini dan periksa DigitizerCSW.cs bang\n"
+                        "coba plajari project ini dan periksa DigitizerCSW.cs bang\n"
                         "</USER_REQUEST>"
                     )
                 }
@@ -1953,7 +1970,7 @@ def test_prompt_improve_uses_request_workspace_cwd_not_proxy_cwd(
         method="POST",
         host="daily-cloudcode-pa.googleapis.com",
         path="/v1internal:streamGenerateContent",
-        pretty_url="",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
         headers={},
         body={},
         wrapper=wrapper,
@@ -1961,7 +1978,9 @@ def test_prompt_improve_uses_request_workspace_cwd_not_proxy_cwd(
         fb_sid="fb_other_ws",
     )
     assert changed is True
-    assert seen_cwds == [str(other_repo)]
+    assert len(seen_helper_prompts) == 1
+    assert "AntigravityFrostByte" not in seen_helper_prompts[0]
+    assert "pyproject.toml" not in seen_helper_prompts[0]
     injected = contents[0]["parts"][1]["text"]
     assert "AntigravityFrostByte" not in injected
     assert "pyproject.toml" not in injected
@@ -1972,8 +1991,9 @@ def test_prompt_improve_uses_request_workspace_cwd_not_proxy_cwd(
 def test_prompt_improve_blocks_cwd_fallback_on_workspace_snapshot_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When systemInstruction lacks workspace metadata but [Workspace Snapshot] mismatches proxy cwd, never leak proxy MEMORY.md."""
+    """When [Workspace Snapshot] mismatches proxy cwd, MITM polish_only sends zero proxy MEMORY.md context."""
     from frostbyte.mitm_pipeline import MitmPipeline
+    import frostbyte.prompt_improve as pi
 
     proxy_repo = tmp_path / "Super RTK"
     proxy_repo.mkdir()
@@ -1987,6 +2007,23 @@ def test_prompt_improve_blocks_cwd_fallback_on_workspace_snapshot_mismatch(
     monkeypatch.chdir(proxy_repo)
     monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "auto")
 
+    seen_prompts: list[str] = []
+
+    def _fake_polish(prompt_text: str, **kwargs):
+        seen_prompts.append(prompt_text)
+        return {
+            "text": json.dumps({
+                "needs_polish": True,
+                "polished": "Pelajari project ini dan audit struktur kodenya.",
+                "typo_fixes": ["plajari -> pelajari"],
+            }),
+            "prompt_tokens": 90,
+            "output_tokens": 22,
+            "latency_ms": 45,
+        }
+
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fake_polish)
+
     pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
     contents = [
         {
@@ -1998,7 +2035,7 @@ def test_prompt_improve_blocks_cwd_fallback_on_workspace_snapshot_mismatch(
                         "[Workspace Snapshot: NSI-AD24_NEO1_SYS]\n"
                         "</SYSTEM_MESSAGE>\n"
                         "<USER_REQUEST>\n"
-                        "coba pelajari project ini dan audit struktur kodenya bang\n"
+                        "coba plajari project ini dan audit struktur kodenya bang\n"
                         "</USER_REQUEST>"
                     )
                 }
@@ -2010,7 +2047,7 @@ def test_prompt_improve_blocks_cwd_fallback_on_workspace_snapshot_mismatch(
         method="POST",
         host="daily-cloudcode-pa.googleapis.com",
         path="/v1internal:streamGenerateContent",
-        pretty_url="",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
         headers={},
         body={},
         wrapper={},
@@ -2018,10 +2055,12 @@ def test_prompt_improve_blocks_cwd_fallback_on_workspace_snapshot_mismatch(
         fb_sid="fb_mismatch_snap",
     )
     assert changed is True
+    assert len(seen_prompts) == 1
+    assert "AntigravityFrostByte" not in seen_prompts[0]
     injected = contents[0]["parts"][1]["text"]
     assert "AntigravityFrostByte" not in injected
     assert "1158 passed" not in injected
-    assert "tidak ada repo terdeteksi" in injected.lower()
+    assert pi.PROMPT_POLISH_HEADER in injected
 
 
 def test_prompt_improve_non_frostbyte_repo_skips_frostbyte_audit_templates(
@@ -2247,6 +2286,265 @@ def test_file_creation_intent_does_not_emit_missing_path_ragu_and_skips_simple_d
     assert ok is False
     assert cls.action == "skip_already_clear"
     assert cls.reason == "simple_clear_doc_creation"
+
+
+def test_auto_polish_pregate_rules_and_secret_block() -> None:
+    from frostbyte.prompt_improve import should_trigger_auto_polish
+
+    # Short clean confirmations from whitelist skip at 0 ms
+    for clean_ack in ("ya", "oke", "ok", "lanjut", "gas", "sip", "lanjutkan yang tadi", "sudah selesai ?"):
+        ok, reason = should_trigger_auto_polish(clean_ack)
+        assert ok is False, clean_ack
+        assert reason == "clean_confirmation"
+
+    # Short prompts WITH typos must NOT be skipped
+    for short_typo in ("tulis di caht", "baca caht", "perbaki ini", "tunggu, tiadk jalan"):
+        ok, reason = should_trigger_auto_polish(short_typo)
+        assert ok is True, short_typo
+        assert reason == "auto_polish"
+
+    # Slash commands skip in auto, but force=True overrides
+    assert should_trigger_auto_polish("/compact") == (False, "slash_command")
+    assert should_trigger_auto_polish("/compact", force=True) == (True, "explicit_prefix")
+
+    # Secrets are ALWAYS blocked, even with force=True (++)
+    secret_prompt = "cek token ini Authorization: Bearer sk-1234567890abcdefghijklmnop"
+    assert should_trigger_auto_polish(secret_prompt, force=False) == (False, "secret_or_credential")
+    assert should_trigger_auto_polish(secret_prompt, force=True) == (False, "secret_or_credential")
+
+    # Long structured / code-heavy / >1200 prompts skip in auto, force=True overrides
+    long_struct = "\n".join(f"- item {i}: " + ("x" * 120) for i in range(8))
+    assert len(long_struct) > 800
+    assert should_trigger_auto_polish(long_struct)[0] is False
+    assert should_trigger_auto_polish(long_struct, force=True) == (True, "explicit_prefix")
+
+    stack_trace = "Traceback (most recent call last):\n  File \"app.py\", line 12, in main\n    raise ValueError('boom')"
+    assert should_trigger_auto_polish(stack_trace) == (False, "code_or_log_paste")
+
+
+def test_validate_polished_prompt_fidelity_and_safety_guards() -> None:
+    from frostbyte.prompt_improve import validate_polished_prompt
+
+    orig = (
+        "cek bug di src/frostbyte/mitm_pipeline.py::MitmPipeline pada `L10-L20` "
+        "dengan flag --no-mcp env FROSTBYTE_PROMPT_IMPROVE v1.9.0 lihat https://example.com/docs "
+        "karean headshoot macet"
+    )
+
+    # 1. Valid polish preserving every critical token verbatim
+    ok, pol, fixes, reason = validate_polished_prompt(
+        orig,
+        {
+            "needs_polish": True,
+            "polished": (
+                "Cek bug di src/frostbyte/mitm_pipeline.py::MitmPipeline pada `L10-L20` "
+                "dengan flag --no-mcp env FROSTBYTE_PROMPT_IMPROVE v1.9.0 lihat https://example.com/docs "
+                "karena Head-Shot macet."
+            ),
+            "typo_fixes": ["karean -> karena", "headshoot -> Head-Shot"],
+        },
+    )
+    assert ok is True
+    assert reason == "ok"
+    assert fixes == ["karean -> karena", "headshoot -> Head-Shot"]
+    assert "Head-Shot" in pol
+
+    # 2. needs_polish=False -> rejected as not_needed
+    ok, _, _, reason = validate_polished_prompt(orig, {"needs_polish": False, "polished": "ignored"})
+    assert ok is False and reason == "not_needed"
+
+    # 3. Trivial whitespace/punctuation diff -> rejected
+    ok, _, _, reason = validate_polished_prompt("tulis di chat", {"needs_polish": True, "polished": "Tulis di chat."})
+    assert ok is False and reason == "trivial_diff"
+
+    # 4. Excessive length expansion -> rejected
+    ok, _, _, reason = validate_polished_prompt("perbaki caht", {"needs_polish": True, "polished": "Perbaiki chat " + ("panjang " * 40)})
+    assert ok is False and reason == "excessive_expansion"
+
+    # 5. Inventing a new path or URL -> rejected
+    ok, _, _, reason = validate_polished_prompt(
+        "perbaki caht",
+        {"needs_polish": True, "polished": "Perbaiki chat di src/fake_file.py"},
+    )
+    assert ok is False and reason == "introduced_new_path"
+    ok, _, _, reason = validate_polished_prompt(
+        "perbaki caht",
+        {"needs_polish": True, "polished": "Perbaiki chat lihat https://evil.test/x"},
+    )
+    assert ok is False and reason == "introduced_new_url"
+
+    # 6. Dropping any preserved token (backtick / flag / env / number / qualname / URL) -> rejected
+    base_good = (
+        "Cek bug di src/frostbyte/mitm_pipeline.py::MitmPipeline pada `L10-L20` "
+        "dengan flag --no-mcp env FROSTBYTE_PROMPT_IMPROVE v1.9.0 lihat https://example.com/docs "
+        "karena Head-Shot macet."
+    )
+    for token, expected_reason in (
+        ("`L10-L20`", "dropped_backtick"),
+        ("--no-mcp", "dropped_cli_flag"),
+        ("FROSTBYTE_PROMPT_IMPROVE", "dropped_env_var"),
+        ("v1.9.0", "dropped_number"),
+        ("https://example.com/docs", "dropped_url"),
+    ):
+        broken = base_good.replace(token, "REMOVED")
+        ok, _, _, reason = validate_polished_prompt(orig, {"needs_polish": True, "polished": broken})
+        assert ok is False and reason == expected_reason, (token, reason)
+
+
+def test_call_prompt_polish_helper_payload_schema_and_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+    import frostbyte.prompt_improve as pi
+
+    captured: dict[str, object] = {}
+    usage_events: list[dict] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps({
+                "response": {
+                    "modelVersion": "gemini-3.5-flash-lite",
+                    "candidates": [{"content": {"parts": [{"text": json.dumps({"needs_polish": True, "polished": "Tulis di chat.", "typo_fixes": ["caht -> chat"]})}]}}],
+                    "usageMetadata": {"promptTokenCount": 88, "candidatesTokenCount": 19},
+                }
+            }).encode("utf-8")
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            captured["url"] = req.full_url
+            captured["timeout"] = timeout
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: _FakeOpener())
+
+    out = pi.call_prompt_polish_helper(
+        pi.build_prompt_polish_prompt("tulis di caht"),
+        upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        headers={"authorization": "Bearer secret-do-not-log"},
+        wrapper_template={"project": "p1", "requestType": "agent"},
+        record_usage=usage_events.append,
+    )
+    assert captured["timeout"] == 3.0
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["model"] == "gemini-3.5-flash-lite"
+    gen_cfg = body["request"]["generationConfig"]
+    assert gen_cfg["maxOutputTokens"] == 256
+    assert gen_cfg["responseMimeType"] == "application/json"
+    assert set(gen_cfg["responseSchema"]["properties"].keys()) == {"needs_polish", "polished", "typo_fixes"}
+    assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert out["prompt_tokens"] == 88 and out["output_tokens"] == 19
+    assert len(usage_events) == 1 and usage_events[0]["turn_kind"] == "prompt_polish"
+
+
+def test_mitm_prompt_polish_kill_switch_versioned_cache_and_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import frostbyte.prompt_improve as pi
+    from frostbyte.generation_shaper import save_shaping_config
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    mitm_dir = tmp_path / "mitm"
+    save_shaping_config(mitm_dir, {"prompt_improve_mode": "auto", "prompt_improve_model": "gemini-3.5-flash-lite"})
+
+    seen_models: list[str] = []
+
+    def _fake_polish(prompt_text: str, **kwargs):
+        mdl = str(kwargs.get("model") or "")
+        seen_models.append(mdl)
+        if "sudah rapi" in prompt_text:
+            return {"text": json.dumps({"needs_polish": False, "polished": "", "typo_fixes": []}), "prompt_tokens": 70, "output_tokens": 10, "latency_ms": 35}
+        return {
+            "text": json.dumps({
+                "needs_polish": True,
+                "polished": f"Tulis di chat sekarang ({mdl}).",
+                "typo_fixes": ["caht -> chat"],
+            }),
+            "prompt_tokens": 85,
+            "output_tokens": 20,
+            "latency_ms": 55,
+        }
+
+    monkeypatch.setattr(pi, "call_prompt_polish_helper", _fake_polish)
+
+    # 1. FROSTBYTE_PROMPT_IMPROVE=off is an unconditional kill-switch even when shaping_config has auto
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "off")
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    c_kill = [{"role": "user", "parts": [{"text": "<USER_REQUEST>\ntulis di caht\n</USER_REQUEST>"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        c_kill,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={},
+        body={},
+        wrapper={},
+        session_key=("s_pol",),
+        fb_sid="sid_pol",
+    ) is False
+    assert seen_models == []
+
+    # 2. Remove kill-switch -> auto polish runs, injects 1-line supplement, logs telemetry
+    monkeypatch.delenv("FROSTBYTE_PROMPT_IMPROVE", raising=False)
+    c1 = [{"role": "user", "parts": [{"text": "<USER_REQUEST>\ntulis di caht\n</USER_REQUEST>"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        c1,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={},
+        body={},
+        wrapper={},
+        session_key=("s_pol",),
+        fb_sid="sid_pol",
+    ) is True
+    assert seen_models == ["gemini-3.5-flash-lite"]
+    pinned_block = c1[0]["parts"][1]["text"]
+    assert pi.PROMPT_POLISH_HEADER in pinned_block
+    assert "caht -> chat" in pinned_block
+
+    # 3. Change model mid-session -> historical msg[0] re-applies exact pinned bytes (0 prefix cache bust!),
+    #    while new tail turn evaluates under the new model!
+    save_shaping_config(mitm_dir, {"prompt_improve_mode": "auto", "prompt_improve_model": "gemini-2.5-flash-lite"})
+    c2 = [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\ntulis di caht\n</USER_REQUEST>"}]},
+        {"role": "model", "parts": [{"text": "Siap."}]},
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nprompt ini sudah rapi dan jelas\n</USER_REQUEST>"}]},
+    ]
+    assert pipe._apply_prompt_improve_supplement(
+        c2,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={},
+        body={},
+        wrapper={},
+        session_key=("s_pol",),
+        fb_sid="sid_pol",
+    ) is True  # True because msg[0] was reapplied
+    assert c2[0]["parts"][1]["text"] == pinned_block
+    assert len(c2[2]["parts"]) == 1  # needs_polish=False -> 0 injection
+    assert seen_models == ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
+
+    # 4. Verify structured log recorded both helper invocations for p50/p95 & hit-rate tracking
+    log_path = mitm_dir / "prompt_improve_log.jsonl"
+    assert log_path.exists()
+    rows = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 2
+    assert rows[0]["kind"] == "prompt_polish" and rows[0]["needs_polish"] is True and rows[0]["status"] == "polished"
+    assert rows[1]["kind"] == "prompt_polish" and rows[1]["needs_polish"] is False and rows[1]["status"] == "skipped"
+
 
 
 

@@ -1524,22 +1524,26 @@ class MitmPipeline:
         fb_sid: str,
         workspace_cwd: str | None = None,
     ) -> bool:
-        """Append-only, byte-stable, restart-safe Tahap 2 opt-in prompt improvement (``++ ``).
+        """Append-only, byte-stable, restart-safe Auto Prompt Polish (``polish_only``).
 
-        - Controlled by ``FROSTBYTE_PROMPT_IMPROVE=off|prefix|auto`` (default ``prefix``).
-        - Without ``++ `` in ``prefix`` mode, does zero helper calls and modifies nothing.
-        - Persists exact supplement bytes per ``(scope, user_step_hash)`` to
-          ``prompt_improve_cache.json`` and re-applies them to ALL matching historical
-          user messages on every turn so restarts never drop prefix cache (``msg[i]_changed``).
-        - Fail-open: any helper error/timeout leaves the prompt untouched.
+        - Controlled by ``FROSTBYTE_PROMPT_IMPROVE=off|prefix|auto`` (env ``off`` is an
+          unconditional kill-switch; otherwise ``shaping_config.json`` overrides default).
+        - Runs orthogonal to Head-Shot (typo/clarity polish only; zero Scout/Briefing/repo context).
+        - ``++ `` forces polish past the 0 ms pre-gate (still blocking empty/synthetic/secrets).
+        - Caches per ``(scope, step_hash, model, polish_version)`` and pins exact injected bytes
+          per ``(scope, step_hash)`` so restarts or mid-session model changes never break prefix cache.
+        - Fail-open: any helper error/timeout (3s) leaves the prompt untouched.
         """
         from frostbyte.prompt_improve import (
             PROMPT_IMPROVE_MARKER,
-            call_prompt_slot_fill_helper,
+            PROMPT_POLISH_DEFAULT_MODEL,
+            PROMPT_POLISH_VERSION,
+            append_prompt_improve_log,
+            call_prompt_polish_helper,
             extract_prefix_trigger,
-            improve_prompt,
+            polish_prompt,
             prompt_improve_mode,
-            should_trigger_auto_improve,
+            should_trigger_auto_polish,
         )
 
         if not isinstance(contents, list) or not contents:
@@ -1550,6 +1554,14 @@ class MitmPipeline:
         if cache is None:
             cache = self._load_prompt_improve_cache()
             self._prompt_improve_cache = cache
+
+        self._refresh_shaping_config()
+        pi_model = (
+            getattr(self, "_prompt_improve_model_override", None)
+            or os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip()
+            or getattr(self, "prompt_improve_model", "")
+            or PROMPT_POLISH_DEFAULT_MODEL
+        )
 
         def _msg_user_text(msg: dict[str, Any]) -> str | None:
             if str(msg.get("role") or "user").strip().lower() != "user":
@@ -1570,7 +1582,8 @@ class MitmPipeline:
             return joined or None
 
         # Step 1: Always re-apply previously persisted supplements to ALL historical
-        # matching user messages so restarts never mutate earlier messages in the prefix.
+        # matching user messages so restarts or mid-session config changes never mutate
+        # earlier messages in the cached prefix.
         reapplied_any = False
         for msg in contents:
             if not isinstance(msg, dict):
@@ -1579,13 +1592,18 @@ class MitmPipeline:
             if not joined:
                 continue
             sh = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:16]
+            vck = f"{scope}::{sh}::{pi_model}::{PROMPT_POLISH_VERSION}"
             ck = f"{scope}::{sh}"
-            if ck in cache and cache[ck]:
-                msg["parts"].append({"text": cache[ck]})
+            cached_block = cache.get(vck) or cache.get(ck)
+            if cached_block:
+                msg["parts"].append({"text": cached_block})
                 reapplied_any = True
 
-        self._refresh_shaping_config()
-        mode = getattr(self, "_prompt_improve_mode_override", None) or prompt_improve_mode()
+        _env_pi_raw = os.environ.get("FROSTBYTE_PROMPT_IMPROVE", "").strip().lower()
+        if _env_pi_raw in {"off", "0", "false", "no"}:
+            mode = "off"
+        else:
+            mode = getattr(self, "_prompt_improve_mode_override", None) or prompt_improve_mode()
         if mode == "off":
             return reapplied_any
 
@@ -1616,6 +1634,7 @@ class MitmPipeline:
                 "<SYSTEM_MESSAGE>" in upper_joined
                 or "<CONTEXT_SUMMARY>" in upper_joined
                 or "[FROSTBYTE_EPOCH_MEMORY" in upper_joined
+                or "[FROSTBYTE_CONTINUITY_BUNDLE" in upper_joined
                 or "[FROSTBYTE_PROMPT_IMPROVE]" in upper_joined
             )
             if fallback_msg is None and not _is_synthetic_msg:
@@ -1638,18 +1657,22 @@ class MitmPipeline:
             return reapplied_any
         if not clean_prompt:
             return reapplied_any
-        auto_fast_path_only = False
-        if mode == "auto" and not has_prefix:
-            should_trigger, _auto_cls = should_trigger_auto_improve(clean_prompt)
-            if not should_trigger:
-                if _auto_cls.action == "skip_already_clear" and _auto_cls.reason == "already_clear_prompt":
-                    auto_fast_path_only = True
-                else:
-                    return reapplied_any
+
+        should_run, gate_reason = should_trigger_auto_polish(clean_prompt, force=has_prefix)
+        if not should_run:
+            if gate_reason == "secret_or_credential":
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"PROMPT-POLISH mode={mode} status=skipped reason={gate_reason} model={pi_model} helper=False",
+                )
+            return reapplied_any
 
         step_hash = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
-        cache_key = f"{scope}::{step_hash}"
-        if cache_key in cache:
+        pinned_key = f"{scope}::{step_hash}"
+        versioned_key = f"{scope}::{step_hash}::{pi_model}::{PROMPT_POLISH_VERSION}"
+        if versioned_key in cache or (pinned_key in cache and cache[pinned_key]):
             return reapplied_any
 
         pi_backoff_map: dict[str, float] = getattr(self, "_prompt_improve_backoff_until", None)
@@ -1657,18 +1680,12 @@ class MitmPipeline:
             pi_backoff_map = {}
             self._prompt_improve_backoff_until = pi_backoff_map
         _pi_now = time.monotonic()
-        pi_model = (
-            getattr(self, "_prompt_improve_model_override", None)
-            or os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip()
-            or getattr(self, "prompt_improve_model", "")
-            or "gemini-3.5-flash-lite"
-        )
-        if not auto_fast_path_only and _pi_now < float(pi_backoff_map.get(scope, 0.0)):
+        if _pi_now < float(pi_backoff_map.get(scope, 0.0)):
             self._debug_req(
                 method,
                 host,
                 path,
-                f"PROMPT-IMPROVE mode={mode} status=backoff model={pi_model} helper=False",
+                f"PROMPT-POLISH mode={mode} status=backoff model={pi_model} helper=False",
             )
             return reapplied_any
 
@@ -1676,14 +1693,15 @@ class MitmPipeline:
         err_codes: list[int] = []
         err_info: list[str] = []
 
-        def _invoke_pi(_p: str) -> dict[str, Any]:
+        def _invoke_polish(_p: str) -> dict[str, Any]:
             try:
-                return call_prompt_slot_fill_helper(
+                return call_prompt_polish_helper(
                     _p,
                     upstream_url=pretty_url,
                     headers=headers,
                     wrapper_template=outer_env,
                     model=pi_model,
+                    timeout_sec=3.0,
                     record_usage=self._record_usage,
                     mitm_dir=self._mitm_dir,
                 )
@@ -1696,163 +1714,65 @@ class MitmPipeline:
                 err_info.append(type(_exc).__name__)
                 raise
 
-        resolved_cwd = workspace_cwd or extract_request_workspace_cwd(wrapper, contents)
-        allow_cwd_fallback = True
-        if not resolved_cwd:
-            snap_name = extract_workspace_snapshot_name(contents)
-            if snap_name and snap_name.strip().lower() != Path(os.getcwd()).name.strip().lower():
-                allow_cwd_fallback = False
-        effective_cwd: str | None = resolved_cwd if resolved_cwd else (os.getcwd() if allow_cwd_fallback else None)
-
-        # Dedupe PreInvocation Head-Shot pack: check BOTH trusted hook record AND
-        # tail <SYSTEM_MESSAGE> blocks (strictly excluding <USER_REQUEST> text so users
-        # cannot spoof the marker).
-        _has_headshot_pack = False
-        try:
-            from frostbyte.headshot import HEADSHOT_MARKER, has_recent_headshot_dedupe
-
-            if has_recent_headshot_dedupe(effective_cwd, clean_prompt):
-                _has_headshot_pack = True
-            else:
-                _sys_block_re = re.compile(r"<SYSTEM_MESSAGE>(.*?)</SYSTEM_MESSAGE>", re.IGNORECASE | re.DOTALL)
-                for _tmsg in contents[tail_start:]:
-                    if not isinstance(_tmsg, dict):
-                        continue
-                    _role_l = str(_tmsg.get("role") or "").strip().lower()
-                    for _p in (_tmsg.get("parts") or []):
-                        if not isinstance(_p, dict) or not isinstance(_p.get("text"), str):
-                            continue
-                        _ptxt = _p["text"]
-                        if HEADSHOT_MARKER not in _ptxt:
-                            continue
-                        if _role_l == "system":
-                            _has_headshot_pack = True
-                            break
-                        for _sm in _sys_block_re.finditer(_ptxt):
-                            if HEADSHOT_MARKER in _sm.group(1):
-                                _has_headshot_pack = True
-                                break
-                        if _has_headshot_pack:
-                            break
-                    if _has_headshot_pack:
-                        break
-        except Exception:
-            _has_headshot_pack = False
-
-        if _has_headshot_pack:
-            self._debug_req(
-                method,
-                host,
-                path,
-                f"PROMPT-IMPROVE mode={mode} status=skipped reason=headshot_pack_present model={pi_model} helper=False",
-            )
-            cache[cache_key] = ""
-            self._save_prompt_improve_cache(cache)
-            return reapplied_any
-
-        try:
-            res = improve_prompt(
-                clean_prompt,
-                cwd=effective_cwd,
-                sid=fb_sid,
-                slot_filler=_invoke_pi if (pretty_url and not auto_fast_path_only) else None,
-                use_helper=bool(pretty_url and not auto_fast_path_only),
-                compact=(mode == "auto" and not has_prefix),
-                allow_cwd_fallback=allow_cwd_fallback,
-                allow_helper_veto=(not has_prefix),
-                fast_path_skip_helper=(mode == "auto" and not has_prefix),
-                fast_path_only=auto_fast_path_only,
-                briefing_only=(mode == "auto" and not has_prefix),
-                has_headshot_pack=_has_headshot_pack,
-            )
-        except Exception as _exc:
-            err_info.append(type(_exc).__name__)
-            res = None
-
-        if res is None or res.status in {"skipped", "flagged"}:
-            if res is not None and res.action == "skip_helper_veto":
-                _vm = res.metrics or {}
-                self._debug_req(
-                    method,
-                    host,
-                    path,
-                    f"PROMPT-IMPROVE mode={mode} status=skipped action={res.action} reason={res.reason} "
-                    f"model={pi_model} helper=True pt={_vm.get('prompt_tokens', 0)} "
-                    f"ot={_vm.get('output_tokens', 0)} ms={_vm.get('latency_ms', 0)}",
-                )
-            cache[cache_key] = ""
-            self._save_prompt_improve_cache(cache)
-            return reapplied_any
+        can_call_helper = bool(pretty_url) or pi_model.lower().startswith("byom/")
+        res = polish_prompt(
+            clean_prompt,
+            helper_fn=_invoke_polish if can_call_helper else None,
+            model=pi_model,
+            force=has_prefix,
+        )
 
         m = res.metrics or {}
         err_tag = f" err_info={','.join(err_info[:2])}" if err_info else ""
-        from frostbyte.prompt_improve import append_prompt_improve_log, summarize_rejection_meta
-
-        rej_meta = summarize_rejection_meta(res.rejected_items)
-        rej_meta_tag = (
-            " rej_meta=" + ",".join(f"{r['field']}:{r['reason']}" for r in rej_meta[:6])
-            if rej_meta
-            else ""
-        )
-        cwd_tag = f" cwd={Path(effective_cwd).name}" if effective_cwd else " cwd=none"
-        logged_pi_model = pi_model if res.helper_used else "fast-path-ast"
         self._debug_req(
             method,
             host,
             path,
-            f"PROMPT-IMPROVE mode={mode} status={res.status} model={logged_pi_model} "
-            f"helper={res.helper_used} pt={m.get('prompt_tokens', 0)} ot={m.get('output_tokens', 0)} "
-            f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{cwd_tag}{rej_meta_tag}{err_tag}",
+            f"PROMPT-POLISH mode={mode} status={res.status} reason={res.reason} "
+            f"needs_polish={res.needs_polish} model={pi_model} helper={res.helper_used} "
+            f"pt={m.get('prompt_tokens', 0)} ot={m.get('output_tokens', 0)} "
+            f"ms={m.get('latency_ms', 0)}{err_tag}",
         )
-        br = res.briefing if isinstance(res.briefing, dict) else {}
-        append_prompt_improve_log(
-            self._mitm_dir / "prompt_improve_log.jsonl",
-            {
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "mode": mode,
-                "status": res.status,
-                "action": res.action,
-                "evidence_mode": res.evidence_mode,
-                "cwd": str(effective_cwd or ""),
-                "model": logged_pi_model,
-                "helper_used": bool(res.helper_used),
-                "prompt_tokens": int(m.get("prompt_tokens") or 0),
-                "output_tokens": int(m.get("output_tokens") or 0),
-                "latency_ms": int(m.get("latency_ms") or 0),
-                "accepted": int(m.get("accepted") or 0),
-                "rejected": int(m.get("rejected") or 0),
-                "rejected_meta": rej_meta,
-                "err_info": list(err_info[:2]),
-                "briefing_source": str(br.get("source") or m.get("briefing_source") or "none"),
-                "briefing_targets": len(br.get("targets") or []),
-                "briefing_tests": len(br.get("tests") or []),
-                "briefing_ms": int(br.get("latency_ms") or m.get("briefing_ms") or 0),
-                "scout_used": list(br.get("scout_terms_used") or []),
-                "scout_dropped": list(br.get("scout_terms_dropped") or []),
-                "briefing": {
-                    "source": str(br.get("source") or "none"),
-                    "targets": list(br.get("targets") or [])[:4],
-                    "tests": list(br.get("tests") or [])[:3],
-                    "verify_cmd": str(br.get("verify_cmd") or ""),
-                    "invariants": list(br.get("invariants") or [])[:2],
-                    "scout_terms_used": list(br.get("scout_terms_used") or []),
-                    "scout_terms_dropped": list(br.get("scout_terms_dropped") or []),
+        if res.helper_used:
+            append_prompt_improve_log(
+                self._mitm_dir / "prompt_improve_log.jsonl",
+                {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "kind": "prompt_polish",
+                    "polish_version": PROMPT_POLISH_VERSION,
+                    "mode": mode,
+                    "force_prefix": bool(has_prefix),
+                    "status": res.status,
+                    "reason": res.reason,
+                    "needs_polish": bool(res.needs_polish),
+                    "model": pi_model,
+                    "helper_used": True,
+                    "prompt_tokens": int(m.get("prompt_tokens") or 0),
+                    "output_tokens": int(m.get("output_tokens") or 0),
+                    "latency_ms": int(m.get("latency_ms") or 0),
+                    "err_info": list(err_info[:2]),
+                    "original": res.original[:280],
+                    "improved": res.polished[:400],
+                    "typo_fixes": list(res.typo_fixes or []),
                 },
-                "original": res.original,
-                "improved": res.improved,
-                "typo_warnings": list(res.typo_warnings or []),
-                "stale_warnings": list(res.stale_warnings or []),
-            },
-        )
+            )
+
         if res.status == "fallback":
             _cooldown = 900.0 if any(c in (401, 403) for c in err_codes) else 300.0
             pi_backoff_map[scope] = _pi_now + _cooldown
-            cache[cache_key] = ""
+            cache[versioned_key] = ""
             self._save_prompt_improve_cache(cache)
             return reapplied_any
 
-        block = f"\n\n{PROMPT_IMPROVE_MARKER}\n{res.improved}\n[/{PROMPT_IMPROVE_MARKER.strip('[]')}]"
-        cache[cache_key] = block
+        if res.status != "polished" or not res.rendered:
+            if res.helper_used:
+                cache[versioned_key] = ""
+                self._save_prompt_improve_cache(cache)
+            return reapplied_any
+
+        block = f"\n\n{PROMPT_IMPROVE_MARKER}\n{res.rendered}\n[/{PROMPT_IMPROVE_MARKER.strip('[]')}]"
+        cache[versioned_key] = block
+        cache[pinned_key] = block
         self._save_prompt_improve_cache(cache)
         target_msg["parts"].append({"text": block})
         return True
