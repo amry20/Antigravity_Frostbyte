@@ -15,16 +15,23 @@ requiring external packages (stdlib ``sqlite3`` only):
 
 from __future__ import annotations
 
+from collections import Counter
+import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
+import struct
 import textwrap
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 _DB_CACHE: dict[str, tuple[float, tuple[Path, str] | None, tuple[float, ...]]] = {}
+_HYBRID_CAP_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
+_HYBRID_VEC_DIM = 768
+_HYBRID_UNPACK_I8 = struct.Struct("<768b").unpack
 _DB_CACHE_TTL_S = 15.0
 _DB_NEG_CACHE_TTL_S = 2.0
 _SKIP_DB_NAMES = frozenset({"_config.db", "activity.db"})
@@ -84,17 +91,20 @@ def _cbm_dirs_mtime_sig() -> tuple[float, ...]:
 
 
 def invalidate_cbm_db_cache(cwd: Path | str | None = None) -> None:
-    """Clear in-process ``find_cbm_db`` cache (all entries or matching *cwd*)."""
+    """Clear in-process ``find_cbm_db`` and hybrid capability caches."""
     if cwd is None:
         _DB_CACHE.clear()
+        _HYBRID_CAP_CACHE.clear()
         return
     cwd_key = _norm_path_key(cwd)
     if not cwd_key:
         _DB_CACHE.clear()
+        _HYBRID_CAP_CACHE.clear()
         return
     for k in list(_DB_CACHE.keys()):
         if k.endswith("|" + cwd_key):
             _DB_CACHE.pop(k, None)
+    _HYBRID_CAP_CACHE.clear()
 
 
 def find_cbm_db(cwd: Path | str | None) -> tuple[Path, str] | None:
@@ -1039,87 +1049,71 @@ _INFERRED_BOILERPLATE_NAMES = frozenset(
         "_now_iso",
     }
 )
+# Grammatical / conversational stopwords only (EN + ID).
+# Domain/code terms are weighted adaptively per repo via CBM FTS5 BM25 + token_vectors.idf.
 _INFERRED_STOPWORDS = frozenset(
     {
-        # Common EN conversational / generic words
-        "next", "chat", "talk", "discuss", "discussion", "restart", "restarted",
-        "start", "stop", "open", "close", "keep", "stay", "use", "using", "used",
-        "with", "from", "into", "onto", "about", "after", "before", "still", "already",
-        "what", "where", "which", "when", "why", "who", "how", "this", "that", "these",
-        "those", "there", "here", "then", "than", "just", "only", "also", "more", "most",
-        "some", "many", "each", "other", "same", "good", "best", "better", "new", "old",
-        "first", "last", "now", "today", "done", "ready", "please", "thanks", "thank",
-        "help", "need", "want", "check", "look", "read", "write", "edit", "make", "give",
-        "take", "send", "move", "show", "list", "find", "work", "working", "task",
-        "plan", "step", "steps", "status", "update", "review", "reviewer", "deepseek",
-        "file", "files", "code", "repo", "project", "folder", "line", "lines", "test",
-        "tests", "yes", "nah", "nope", "okay", "sure", "continue", "proceed",
-        # Common ID conversational words
-        "sudah", "susah", "belum", "belom", "udah", "tetap", "pakai", "untuk", "dengan",
-        "apa", "ini", "itu", "yang", "dari", "dan", "atau", "bisa", "tidak", "nggak",
-        "enggak", "gak", "lagi", "tolong", "coba", "lanjut", "lanjutkan", "halo", "hai",
-        "balas", "dibalas", "diskusi", "bahas", "obrol", "rencana", "cek", "lihat",
-        "baca", "tulis", "buat", "ubah", "ganti", "hapus", "tambah", "kode", "baris",
-        "mau", "bantu", "mohon", "silakan", "semua", "semuanya", "bagian", "hasil",
-        "gimana", "kenapa", "kapan", "dimana", "siapa", "sekarang", "nanti", "dulu",
-        "saja", "aja", "dong", "deh", "nih", "kan", "kok", "sih", "lah", "kah", "pun",
-        "juga", "masih", "akan", "sedang", "telah", "harus", "perlu", "ingin", "suka",
-        "tahu", "tau", "ingat", "pikir", "rasa", "kira", "bilang", "kata", "tanya",
-        "jawab", "pesan", "kirim", "terima", "muat", "ulang", "saya", "kamu", "anda",
-        "kita", "kami", "mereka", "kalian", "sini", "situ", "sana", "iya", "oke",
+        # Common EN function & conversational words
+        "the", "and", "for", "with", "from", "into", "onto", "about", "after", "before",
+        "that", "this", "these", "those", "there", "here", "then", "than", "when", "where",
+        "which", "what", "who", "whom", "whose", "why", "how", "are", "was", "were", "been",
+        "being", "have", "has", "had", "does", "did", "doing", "will", "would", "shall",
+        "should", "could", "might", "must", "can", "may", "not", "but", "yet", "nor", "all",
+        "any", "both", "each", "few", "more", "most", "other", "some", "such", "only", "own",
+        "same", "too", "very", "just", "also", "still", "already", "now", "today", "please",
+        "thanks", "thank", "yes", "nah", "nope", "okay", "sure", "hello", "hey", "hi",
+        "you", "your", "yours", "they", "them", "their", "our", "ours", "its", "his", "her",
+        "she", "him", "next", "continue", "proceed", "done", "ready", "need", "want",
+        "help", "make", "give", "take", "use", "using", "used", "keep", "stay", "look",
+        "non", "per", "chat", "talk", "discuss", "discussion", "restart", "restarted",
+        "start", "stop", "open", "close", "good", "best", "better", "new", "old",
+        "first", "last", "check", "read", "write", "edit", "send", "move", "show",
+        "list", "find", "work", "working", "task", "plan", "step", "steps", "status",
+        "update", "review", "reviewer", "deepseek", "file", "files", "code", "repo",
+        "project", "folder", "line", "lines", "test", "tests",
+        # Common ID function & conversational words
+        "yang", "dan", "atau", "dari", "untuk", "dengan", "pada", "dalam", "oleh", "jika",
+        "bila", "kalau", "karena", "agar", "supaya", "sehingga", "namun", "tetapi", "tapi",
+        "serta", "maka", "bahwa", "sebagai", "seperti", "antara", "tanpa", "melalui",
+        "terhadap", "tentang", "selama", "sejak", "sampai", "hingga", "sebelum", "sesudah",
+        "setelah", "ketika", "saat", "sementara", "meski", "walaupun", "sudah", "udah",
+        "belum", "belom", "masih", "akan", "sedang", "telah", "pernah", "harus", "wajib",
+        "perlu", "mesti", "boleh", "bisa", "dapat", "mau", "ingin", "tidak", "tak", "bukan",
+        "jangan", "nggak", "enggak", "gak", "hanya", "cuma", "saja", "aja", "juga", "pun",
+        "lagi", "pula", "sangat", "paling", "lebih", "kurang", "semua", "semuanya", "seluruh",
+        "setiap", "tiap", "banyak", "beberapa", "satu", "dua", "tiga", "pertama", "kedua",
+        "ini", "itu", "sini", "situ", "sana", "apa", "siapa", "mana", "dimana", "kapan",
+        "kenapa", "mengapa", "bagaimana", "gimana", "berapa", "saya", "aku", "kamu", "anda",
+        "kita", "kami", "mereka", "kalian", "nya", "lah", "kah", "dong", "deh", "nih", "kan",
+        "kok", "sih", "iya", "oke", "halo", "hai", "tolong", "mohon", "silakan", "coba",
+        "lanjut", "lanjutkan", "tetap", "pakai", "memakai", "sekarang", "nanti", "dulu",
+        "lalu", "kemudian", "secara", "adalah", "ialah", "yaitu", "yakni", "ada", "jadi",
+        "menjadi", "punya", "memiliki", "sama", "lain", "baru", "lama", "sendiri", "bersama",
+        "baik", "benar", "salah", "susah", "bagian", "hasil", "tahu", "tau", "ingat",
+        "pikir", "rasa", "kira", "bilang", "kata", "tanya", "jawab", "pesan", "kirim",
+        "terima", "muat", "ulang", "balas", "dibalas", "diskusi", "bahas", "obrol",
+        "rencana", "cek", "lihat", "baca", "tulis", "buat", "ubah", "ganti", "hapus",
+        "tambah", "kode", "baris", "bantu", "suka",
     }
 )
-
-
-_INFERRED_META_STOPWORDS = frozenset(
+# Small fallback-only guard used ONLY when CBM DB lacks nodes_fts (legacy lexical fallback).
+_LEGACY_LEXICAL_META_STOPWORDS = frozenset(
     {
-        "uji", "konteks", "adalah", "fitur", "merancang", "rancangan", "rancang",
-        "lakukan", "analisis", "terhadap", "aktual", "lalu", "hasilkan", "implementasi",
-        "implementasinya", "matang", "tujuan", "saat", "mengirim", "sama", "sampai",
-        "dipilih", "ditahan", "sebentar", "sebelum", "langkah", "pertama", "kedua",
-        "memberi", "awal", "jawaban", "eksplisit", "termasuk", "ada", "batas", "keras",
-        "detik", "wajib", "dilepas", "lebih", "bila", "lanjut", "diberi", "peringatan",
-        "waktu", "sejak", "boleh", "memblokir", "memaksa", "menuntut", "balasan",
-        "setelah", "memakai", "melewati", "menolak", "fase", "bertanya", "konfirmasi",
-        "ragu", "paham", "berjalan", "tanpa", "jumlah", "selama", "tertarik", "respons",
-        "lambat", "pesan", "pertanyaan", "tercatat", "terstruktur", "bergantung",
-        "saling", "menimpa", "mencakup", "skema", "tabel", "indeks", "cursor",
-        "semua", "harus", "tidak", "jangan", "oleh", "dari", "untuk", "dengan", "yang",
-        "dan", "atau", "jika", "agar", "supaya", "karena", "serta", "dalam", "pada",
-        "akan", "sudah", "belum", "masih", "bukan", "juga", "hanya", "maka", "namun",
-        "tetapi", "sangat", "paling", "secara", "dapat", "bisa", "mau", "ingin", "perlu",
-        "mesti", "tulis", "baca", "buat", "ubah", "hapus", "tambah", "ganti", "cari",
-        "tunjukkan", "sebutkan", "jelaskan", "gunakan", "berikan", "usulkan", "riset",
-        "teliti", "pahami", "pelajari", "bantu", "mohon", "silakan", "tolong",
-        "commit", "baseline", "working", "tree", "bersih", "readonly", "read_only",
-        "branch", "dirty", "clean", "existing", "current", "actual", "design", "plan",
-        "prompt", "output", "input", "should", "must", "using", "create", "answer",
-        "question", "provide", "include", "describe", "explain", "complete", "full",
-        "format", "requirement", "requirements", "constraint", "constraints", "risk",
-        "risks", "metric", "metrics", "phase", "phases", "doc", "docs", "tasks",
-        "rollout", "flag", "acceptance", "penerimaan", "terukur", "latensi", "alasan",
-        "produktif", "regresi", "berubah", "utama", "diverifikasi", "bukti", "temukan",
-        "sendiri", "beserta", "simbol", "rentang", "barisnya", "mengarang", "pun",
-        "jauh", "pendek", "alternatif", "host", "mengizinkan", "kontrak", "aturan",
-        "hak", "skip", "reject", "ukuran", "perlindungan", "injection", "scrub",
-        "secret", "larangan", "menulis", "menjawab", "kebutuhan", "perubahan", "cara",
-        "ketika", "ditindaklanjuti", "lengkap", "batasan", "bahwa", "sesi", "rencana",
-        "machine", "urutan", "siapa", "menunggu", "berapa", "lama", "mengatasi",
-        "dll", "read", "only",
+        "commit", "baseline", "working", "tree", "readonly", "read_only", "branch",
+        "dirty", "clean", "existing", "current", "actual", "design", "prompt",
+        "output", "input", "konteks", "rancangan", "merancang", "analisis", "fitur",
     }
 )
-_INFERRED_STOPWORDS = _INFERRED_STOPWORDS | _INFERRED_META_STOPWORDS
-_INFERRED_WEAK_TERMS = frozenset(
-    {
-        "gemini", "native", "web", "ide", "state", "message", "pre", "api", "open",
-        "fail", "per", "mcp", "tool", "manifest", "worker", "timeout", "provider",
-        "guard", "release", "streaming", "polling", "readiness", "lock", "thread",
-        "background", "headless", "agent", "idle", "fallback", "prefix", "hang",
-        "jenis", "retensi", "dedupe", "idempotensi", "mekanisme", "lintas", "proses",
-        "offline", "unreachable", "bertukar", "otomatis", "non", "blocking", "driven",
-        "state", "stateful", "diskusi", "rencana",
-    }
-)
+_FTS5_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_HEX_HASH_RE = re.compile(r"^[0-9a-f]{6,}$")
+_HYBRID_EDGE_WEIGHTS: dict[str, float] = {
+    "CALLS": 1.0,
+    "IMPORTS": 1.2,
+    "FILE_CHANGES_WITH": 1.0,
+    "CONFIGURES": 0.9,
+    "SEMANTICALLY_RELATED": 0.8,
+    "SIMILAR_TO": 0.5,
+}
 
 
 def _truncate_advisory_boundary(text: str, max_chars: int) -> str:
@@ -1148,32 +1142,578 @@ def _split_cbm_ident_tokens(text: str) -> list[str]:
     return _IDENT_PART_RE.findall(spaced.lower())
 
 
-def query_cbm_inferred_candidates(
-    cwd: Path | str,
+def _db_file_fingerprint(db_path: Path) -> tuple[int, int, int, int]:
+    """Return ``(mtime_ns, size, wal_mtime_ns, wal_size)`` for cache invalidation."""
+    try:
+        st = db_path.stat()
+        m1, s1 = int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return (0, 0, 0, 0)
+    wal = db_path.with_name(db_path.name + "-wal")
+    try:
+        wst = wal.stat()
+        m2, s2 = int(wst.st_mtime_ns), int(wst.st_size)
+    except OSError:
+        m2, s2 = 0, 0
+    return (m1, s1, m2, s2)
+
+
+def _mean_cache_file() -> Path | None:
+    try:
+        from . import cbm_index
+
+        return cbm_index.resolve_cbm_index_data_dir() / "cbm_hybrid_mean_cache.json"
+    except Exception:
+        return None
+
+
+def _load_disk_mean_cache(cache_key: str, fp: tuple[int, int, int, int]) -> dict[str, Any] | None:
+    cpath = _mean_cache_file()
+    if cpath is None or not cpath.is_file():
+        return None
+    try:
+        raw = json.loads(cpath.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            return None
+        entry = raw.get(cache_key)
+        if not isinstance(entry, dict):
+            return None
+        if tuple(entry.get("fp") or ()) != fp:
+            return None
+        caps = entry.get("caps")
+        if not isinstance(caps, dict):
+            return None
+        return caps
+    except Exception:
+        return None
+
+
+def _save_disk_mean_cache(cache_key: str, fp: tuple[int, int, int, int], caps: dict[str, Any]) -> None:
+    cpath = _mean_cache_file()
+    if cpath is None:
+        return
+    try:
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, Any] = {}
+        if cpath.is_file():
+            try:
+                raw = json.loads(cpath.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict):
+                    existing = raw
+            except Exception:
+                existing = {}
+        existing[cache_key] = {"fp": list(fp), "caps": caps, "ts": time.time()}
+        if len(existing) > 12:
+            keys_sorted = sorted(
+                existing.keys(),
+                key=lambda k: float((existing.get(k) or {}).get("ts") or 0.0),
+            )
+            for old_k in keys_sorted[:-12]:
+                existing.pop(old_k, None)
+        tmp = cpath.parent / f".cbm_mean.{os.getpid()}.{time.time_ns()}.tmp"
+        try:
+            tmp.write_text(json.dumps(existing, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, cpath)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _compute_mean_i8(blobs: Sequence[bytes]) -> list[float] | None:
+    """Compute corpus mean over 768-dim signed int8 BLOBs (numpy fast-path or stdlib fallback)."""
+    valid = [b for b in blobs if isinstance(b, (bytes, bytearray)) and len(b) == _HYBRID_VEC_DIM]
+    if not valid:
+        return None
+    if len(valid) > 6000:
+        step = max(1, len(valid) // 2048)
+        valid = valid[::step]
+    try:
+        import numpy as np  # optional speedup only
+
+        arr = np.frombuffer(b"".join(valid), dtype=np.int8).reshape(-1, _HYBRID_VEC_DIM)
+        return [round(float(x), 4) for x in arr.mean(axis=0).tolist()]
+    except Exception:
+        pass
+    vecs = [_HYBRID_UNPACK_I8(b) for b in valid]
+    n = float(len(vecs))
+    return [round(s / n, 4) for s in map(sum, zip(*vecs))]
+
+
+def probe_cbm_hybrid_capabilities(
+    db_path: Path,
+    project: str,
+    con: sqlite3.Connection,
+) -> dict[str, Any]:
+    """Probe CBM SQLite schema for FTS5 + 768-byte int8 vectors and cache corpus means."""
+    fp = _db_file_fingerprint(db_path)
+    cache_key = hashlib.sha256(f"{_norm_path_key(db_path)}|{project}".encode("utf-8", errors="replace")).hexdigest()[:24]
+    mem = _HYBRID_CAP_CACHE.get(cache_key)
+    if mem is not None and mem[0] == fp:
+        return mem[1]
+
+    disk_caps = _load_disk_mean_cache(cache_key, fp)
+    if disk_caps is not None:
+        _HYBRID_CAP_CACHE[cache_key] = (fp, disk_caps)
+        return disk_caps
+
+    caps: dict[str, Any] = {
+        "fts5": False,
+        "node_vectors": False,
+        "token_vectors": False,
+        "vector_bytes": 0,
+        "node_mean": None,
+        "token_mean": None,
+    }
+    try:
+        tbls = {
+            str(name): str(sql or "")
+            for name, sql in con.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        fts_sql = tbls.get("nodes_fts", "").lower()
+        if "fts5" in fts_sql and all(
+            col in fts_sql for col in ("name", "qualified_name", "label", "file_path", "body")
+        ):
+            caps["fts5"] = True
+
+        has_nv_tbl = "node_vectors" in tbls
+        has_tv_tbl = "token_vectors" in tbls
+        if has_nv_tbl and has_tv_tbl:
+            nv_sample = con.execute(
+                "SELECT vector FROM node_vectors WHERE project = ? LIMIT 1", (project,)
+            ).fetchone()
+            tv_sample = con.execute(
+                "SELECT vector, idf FROM token_vectors WHERE project = ? LIMIT 1", (project,)
+            ).fetchone()
+            if (
+                nv_sample
+                and tv_sample
+                and isinstance(nv_sample[0], (bytes, bytearray))
+                and isinstance(tv_sample[0], (bytes, bytearray))
+                and len(nv_sample[0]) == _HYBRID_VEC_DIM
+                and len(tv_sample[0]) == _HYBRID_VEC_DIM
+            ):
+                nv_blobs = [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT vector FROM node_vectors WHERE project = ?", (project,)
+                    ).fetchall()
+                ]
+                tv_blobs = [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT vector FROM token_vectors WHERE project = ?", (project,)
+                    ).fetchall()
+                ]
+                node_mean = _compute_mean_i8(nv_blobs)
+                token_mean = _compute_mean_i8(tv_blobs)
+                if node_mean is not None and token_mean is not None:
+                    caps["node_vectors"] = True
+                    caps["token_vectors"] = True
+                    caps["vector_bytes"] = _HYBRID_VEC_DIM
+                    caps["node_mean"] = node_mean
+                    caps["token_mean"] = token_mean
+    except sqlite3.Error:
+        pass
+
+    _HYBRID_CAP_CACHE[cache_key] = (fp, caps)
+    if fp != (0, 0, 0, 0):
+        _save_disk_mean_cache(cache_key, fp, caps)
+    return caps
+
+
+def _extract_inferred_token_tf(
     terms: Sequence[str],
-    *,
-    limit: int = 3,
-    min_matched_terms: int = 1,
-) -> list[dict[str, Any]]:
-    """Rank vague-prompt candidates from CBM identifier-token boundary match (INFERRED only)."""
-    found = find_cbm_db(cwd)
-    if found is None:
-        return []
+    prompt_text: str = "",
+) -> tuple[list[str], Counter[str]]:
+    """Extract sanitized lowercase tokens + TF counts, excluding grammatical stopwords and hashes."""
     blocked = _ADVISORY_GENERIC_NAMES | _INFERRED_STOPWORDS
-    clean_terms: list[str] = []
-    seen_terms: set[str] = set()
+    tf: Counter[str] = Counter()
+    order: list[str] = []
+
+    def _push_raw(raw_item: str) -> None:
+        raw_s = str(raw_item or "").strip()
+        if not raw_s:
+            return
+        parts = _split_cbm_ident_tokens(raw_s)
+        low_raw = raw_s.lower()
+        if _FTS5_SAFE_TOKEN_RE.match(low_raw) and low_raw not in parts:
+            parts = [low_raw] + parts
+        for p in parts:
+            if len(p) < 3 or p in blocked:
+                continue
+            if not _FTS5_SAFE_TOKEN_RE.match(p):
+                continue
+            if p.isdigit() or (_HEX_HASH_RE.match(p) and any(ch.isdigit() for ch in p)):
+                continue
+            if p not in tf:
+                order.append(p)
+            tf[p] += 1
+
+    if prompt_text:
+        for rt in re.findall(r"[A-Za-z0-9_]+", prompt_text):
+            _push_raw(rt)
     for raw_t in terms:
-        t = str(raw_t or "").strip().lower()
-        if len(t) < 3 or t in blocked or t in seen_terms:
-            continue
-        seen_terms.add(t)
-        clean_terms.append(t)
-    if not clean_terms:
+        _push_raw(str(raw_t or ""))
+    return order, tf
+
+
+def _query_cbm_inferred_hybrid(
+    root: Path,
+    project: str,
+    con: sqlite3.Connection,
+    caps: dict[str, Any],
+    order: list[str],
+    tf: Counter[str],
+    *,
+    limit: int,
+    min_matched_terms: int,
+    telemetry: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Tier-1 Hybrid retrieval: Weighted FTS5 BM25 + IDF-centered CBM vectors + Graph Coherence + Abstention."""
+    t_fts0 = time.perf_counter()
+    cand_toks = order[:300]
+    has_vecs = bool(caps.get("node_vectors") and caps.get("token_vectors"))
+    node_mean: list[float] | None = caps.get("node_mean") if has_vecs else None
+    tok_mean: list[float] | None = caps.get("token_mean") if has_vecs else None
+
+    tv_map: dict[str, tuple[int, tuple[int, ...]]] = {}
+    unknown_ratio = 0.0
+    if has_vecs and cand_toks:
+        try:
+            ph = ",".join("?" for _ in cand_toks)
+            tv_rows = con.execute(
+                f"SELECT token, idf, vector FROM token_vectors WHERE project = ? AND token IN ({ph})",
+                [project, *cand_toks],
+            ).fetchall()
+            for tok, idf_val, blob in tv_rows:
+                if isinstance(blob, (bytes, bytearray)) and len(blob) == _HYBRID_VEC_DIM:
+                    tv_map[str(tok)] = (int(idf_val or 0), _HYBRID_UNPACK_I8(blob))
+        except sqlite3.Error:
+            tv_map = {}
+            has_vecs = False
+        unknown_ratio = round(1.0 - (len(tv_map) / max(1, len(cand_toks))), 4)
+
+    def _tok_weight(t: str) -> float:
+        if t not in tv_map:
+            return 1.0
+        eff_idf = min(tv_map[t][0], 6000) / 1000.0
+        return (1.0 + 0.5 * math.log(max(1, tf[t]))) * max(0.2, eff_idf)
+
+    if tv_map:
+        order_idx = {t: i for i, t in enumerate(order)}
+        known_good = [t for t in tv_map if tv_map[t][0] >= 1200]
+        if not known_good:
+            known_good = list(tv_map.keys())
+        selected = sorted(known_good, key=lambda t: (-_tok_weight(t), order_idx.get(t, 9999)))[:64]
+    else:
+        selected = cand_toks[:40]
+
+    safe_fts = [f'"{t}"' for t in selected if _FTS5_SAFE_TOKEN_RE.match(t)]
+    telemetry["query_terms_count"] = len(safe_fts)
+    telemetry["unknown_token_ratio"] = unknown_ratio
+    if not safe_fts:
+        telemetry["abstained"] = True
+        telemetry["abstain_reason"] = "no_query_tokens"
+        telemetry["mode"] = "abstained"
         return []
-    db_path, project = found
-    root = Path(cwd).resolve()
-    con = _open_ro(db_path)
-    if con is None:
+
+    fts_q = " OR ".join(safe_fts)
+    # Column order in nodes_fts: (name, qualified_name, label, file_path, body)
+    # Weights strictly enforce name > qualified_name > file_path > label > body
+    try:
+        fts_rows = con.execute(
+            """
+            SELECT n.id, n.name, n.qualified_name, n.label, n.file_path, n.start_line, n.end_line,
+                   bm25(nodes_fts, 4.0, 3.0, 1.2, 2.5, 1.0) AS rank
+            FROM nodes_fts
+            JOIN nodes n ON n.id = nodes_fts.rowid
+            WHERE nodes_fts MATCH ?
+              AND n.project = ?
+              AND n.label IN ('Function', 'Method', 'Class', 'Route')
+              AND n.file_path != ''
+            ORDER BY rank ASC
+            LIMIT 120
+            """,
+            (fts_q, project),
+        ).fetchall()
+    except sqlite3.Error:
+        telemetry["fts_error"] = True
+        return []
+    telemetry["fts_ms"] = round((time.perf_counter() - t_fts0) * 1000.0, 2)
+
+    pool: list[dict[str, Any]] = []
+    for nid, nm, qn, lbl, fp, s_ln, e_ln, rank in fts_rows:
+        fp_s = str(fp or "").replace("\\", "/").strip()
+        nm_s = str(nm or "").strip()
+        if not fp_s or not nm_s or _is_test_rel(fp_s):
+            continue
+        nm_low = nm_s.lower()
+        if nm_low in _ADVISORY_GENERIC_NAMES or nm_low in _INFERRED_BOILERPLATE_NAMES:
+            continue
+        if nm_low.startswith("__") and nm_low.endswith("__"):
+            continue
+        if not _is_real_repo_file(root, fp_s):
+            continue
+        short_q = _short_qualname(project, fp_s, str(qn or ""), nm_s)
+        if short_q.count(".") >= 2:
+            continue
+        pool.append(
+            {
+                "id": int(nid),
+                "name": nm_s,
+                "qualname": short_q,
+                "label": str(lbl or ""),
+                "path": fp_s,
+                "start_line": int(s_ln or 0),
+                "end_line": int(e_ln or s_ln or 0),
+                "bm25": max(0.0, -float(rank or 0.0)),
+            }
+        )
+        if len(pool) >= 60:
+            break
+
+    telemetry["fts_hits"] = len(pool)
+    if not pool:
+        telemetry["abstained"] = True
+        telemetry["abstain_reason"] = "no_fts_matches"
+        telemetry["mode"] = "abstained"
+        return []
+
+    t_vec0 = time.perf_counter()
+    vec_scores: dict[int, float] = {}
+    if has_vecs and node_mean is not None and tok_mean is not None and tv_map:
+        q_vec = [0.0] * _HYBRID_VEC_DIM
+        w_sum = 0.0
+        for t in selected:
+            if t in tv_map:
+                _, vec = tv_map[t]
+                w = _tok_weight(t)
+                for i in range(_HYBRID_VEC_DIM):
+                    q_vec[i] += w * (vec[i] - tok_mean[i])
+                w_sum += w
+        q_norm = math.sqrt(sum(x * x for x in q_vec)) if w_sum > 0.0 else 0.0
+        if q_norm > 1e-9:
+            cids = [c["id"] for c in pool]
+            cph = ",".join("?" for _ in cids)
+            try:
+                nv_rows = con.execute(
+                    f"SELECT node_id, vector FROM node_vectors WHERE project = ? AND node_id IN ({cph})",
+                    [project, *cids],
+                ).fetchall()
+                for nid, blob in nv_rows:
+                    if isinstance(blob, (bytes, bytearray)) and len(blob) == _HYBRID_VEC_DIM:
+                        nv = _HYBRID_UNPACK_I8(blob)
+                        dot = 0.0
+                        nn = 0.0
+                        for i in range(_HYBRID_VEC_DIM):
+                            dv = nv[i] - node_mean[i]
+                            dot += q_vec[i] * dv
+                            nn += dv * dv
+                        vec_scores[int(nid)] = dot / (q_norm * math.sqrt(nn)) if nn > 1e-9 else 0.0
+            except sqlite3.Error:
+                vec_scores = {}
+    telemetry["vec_reranked"] = len(vec_scores)
+    telemetry["vec_ms"] = round((time.perf_counter() - t_vec0) * 1000.0, 2)
+
+    t_g0 = time.perf_counter()
+    cand_files = list({c["path"] for c in pool})
+    cids = [c["id"] for c in pool]
+    cid_set = set(cids)
+    file_coh: dict[str, float] = {fp: 0.0 for fp in cand_files}
+    node_coh: dict[int, float] = {cid: 0.0 for cid in cids}
+    edge_count = 0
+    if len(cand_files) >= 2:
+        fph = ",".join("?" for _ in cand_files)
+        try:
+            erows = con.execute(
+                f"""
+                SELECT n1.file_path, n2.file_path, e.source_id, e.target_id, e.type
+                FROM edges e
+                JOIN nodes n1 ON n1.id = e.source_id
+                JOIN nodes n2 ON n2.id = e.target_id
+                WHERE e.project = ?
+                  AND e.type IN ('CALLS', 'IMPORTS', 'SEMANTICALLY_RELATED', 'SIMILAR_TO', 'FILE_CHANGES_WITH', 'CONFIGURES')
+                  AND n1.file_path IN ({fph})
+                  AND n2.file_path IN ({fph})
+                  AND n1.file_path != n2.file_path
+                LIMIT 400
+                """,
+                [project, *cand_files, *cand_files],
+            ).fetchall()
+            seen_pair: set[tuple[str, str, str]] = set()
+            for fp1, fp2, s_id, t_id, et in erows:
+                p1 = str(fp1 or "").replace("\\", "/")
+                p2 = str(fp2 or "").replace("\\", "/")
+                et_s = str(et or "")
+                pair = (min(p1, p2), max(p1, p2), et_s)
+                if pair in seen_pair:
+                    continue
+                seen_pair.add(pair)
+                w = _HYBRID_EDGE_WEIGHTS.get(et_s, 0.5)
+                file_coh[p1] = file_coh.get(p1, 0.0) + w
+                file_coh[p2] = file_coh.get(p2, 0.0) + w
+                if int(s_id) in cid_set and int(t_id) in cid_set:
+                    node_coh[int(s_id)] = node_coh.get(int(s_id), 0.0) + w * 1.5
+                    node_coh[int(t_id)] = node_coh.get(int(t_id), 0.0) + w * 1.5
+                edge_count += 1
+        except sqlite3.Error:
+            pass
+    telemetry["graph_edges"] = edge_count
+    telemetry["graph_ms"] = round((time.perf_counter() - t_g0) * 1000.0, 2)
+
+    k_rrf = 30.0
+    bm25_rank = {c["id"]: idx + 1 for idx, c in enumerate(pool)}
+    pos_vec = sorted([(nid, sc) for nid, sc in vec_scores.items() if sc > 0.0], key=lambda kv: -kv[1])
+    vec_rank = {nid: idx + 1 for idx, (nid, _) in enumerate(pos_vec)}
+    neutral_vec_rank = (len(pos_vec) + 1) / 2.0 if pos_vec else 30.0
+
+    comb_g = {c["id"]: node_coh.get(c["id"], 0.0) + file_coh.get(c["path"], 0.0) for c in pool}
+    g_sorted = sorted([(cid, sc) for cid, sc in comb_g.items() if sc > 0.0], key=lambda kv: -kv[1])
+    g_rank = {nid: idx + 1 for idx, (nid, _) in enumerate(g_sorted)}
+
+    sel_set = set(selected)
+    for c in pool:
+        cid = c["id"]
+        r_bm25 = 1.2 / (k_rrf + bm25_rank[cid])
+        if cid in vec_scores:
+            r_vec = (1.0 / (k_rrf + vec_rank[cid])) if cid in vec_rank else 0.0
+        elif vec_scores:
+            r_vec = 1.0 / (k_rrf + neutral_vec_rank)
+        else:
+            r_vec = 0.0
+        r_graph = (0.65 / (k_rrf + g_rank[cid])) if cid in g_rank else 0.0
+        ns_toks = set(_split_cbm_ident_tokens(c["name"])) | set(_split_cbm_ident_tokens(Path(c["path"]).stem))
+        c["ns_hits"] = len(ns_toks & sel_set)
+        c["vcos"] = vec_scores.get(cid)
+        c["g_coh"] = comb_g.get(cid, 0.0)
+        c["rrf"] = r_bm25 + r_vec + r_graph
+
+    pool.sort(key=lambda x: (-float(x["rrf"]), -float(x["bm25"]), x["path"], x["start_line"]))
+
+    unique_files: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+    for c in pool:
+        if c["path"] in seen_files:
+            continue
+        seen_files.add(c["path"])
+        unique_files.append(c)
+
+    top1 = unique_files[0]
+    top2 = unique_files[1] if len(unique_files) >= 2 else None
+    med_rrf = float(unique_files[len(unique_files) // 2]["rrf"]) if len(unique_files) >= 3 else 0.0
+    top1_rrf = float(top1["rrf"])
+    margin_med = round((top1_rrf - med_rrf) / top1_rrf, 4) if top1_rrf > 0.0 else 0.0
+    connected_files = sum(1 for c in unique_files if float(c["g_coh"]) > 0.0)
+
+    telemetry["top_score"] = round(top1_rrf, 4)
+    telemetry["second_score"] = round(float(top2["rrf"]), 4) if top2 else 0.0
+    telemetry["margin"] = margin_med
+    telemetry["cluster_size"] = connected_files
+    telemetry["top_ns_hits"] = int(top1["ns_hits"])
+    telemetry["top_vcos"] = round(float(top1["vcos"]), 4) if top1["vcos"] is not None else None
+    telemetry["top_g_coh"] = round(float(top1["g_coh"]), 2)
+
+    req_terms = max(1, int(min_matched_terms))
+    top_ns = int(top1["ns_hits"])
+    top_g = float(top1["g_coh"])
+    top_vcos = top1["vcos"]
+
+    confident = False
+    abstain_reason = "weak_margin_and_no_anchor"
+    if top_ns >= max(1, req_terms) and (len(unique_files) <= 2 or margin_med >= 0.12 or top_g >= 2.0):
+        confident = True
+    elif top_ns >= 1 and req_terms <= 1 and (len(unique_files) <= 2 or margin_med >= 0.12 or top_g >= 2.0):
+        confident = True
+    elif (
+        len(selected) >= 2
+        and top_g >= 2.0
+        and (top_vcos is None or float(top_vcos) >= 0.15)
+        and margin_med >= 0.15
+    ):
+        confident = True
+    elif len(unique_files) <= 2 and top_ns >= 1 and (top_vcos is None or float(top_vcos) >= 0.15):
+        confident = True
+    else:
+        if top_ns == 0 and top_g <= 0.0:
+            abstain_reason = "orphan_no_name_match"
+        elif margin_med < 0.12 and len(unique_files) >= 3:
+            abstain_reason = "flat_score_margin"
+        elif top_ns < req_terms:
+            abstain_reason = "insufficient_term_match"
+
+    if not confident:
+        telemetry["abstained"] = True
+        telemetry["abstain_reason"] = abstain_reason
+        telemetry["mode"] = "abstained"
+        return []
+
+    t_disk0 = time.perf_counter()
+    file_cache: dict[str, list[str] | None] = {}
+    out: list[dict[str, Any]] = []
+    mode_tag = "hybrid_fts_vec_graph" if vec_scores else "hybrid_fts_graph"
+    for idx, item in enumerate(unique_files):
+        if len(out) >= max(1, int(limit)):
+            break
+        if idx > 0:
+            v_ok = item["vcos"] is None or float(item["vcos"]) > 0.0
+            if int(item["ns_hits"]) == 0 and float(item["g_coh"]) <= 0.0 and not v_ok:
+                continue
+            if float(item["rrf"]) < top1_rrf * 0.55 and int(item["ns_hits"]) == 0:
+                continue
+        ok_disk, v_start, v_end, _ = verify_cbm_symbol_on_disk(
+            root,
+            item["path"],
+            item["qualname"],
+            int(item["start_line"] or 0),
+            int(item["end_line"] or item["start_line"] or 0),
+            _file_cache=file_cache,
+        )
+        if not ok_disk:
+            continue
+        out.append(
+            {
+                "path": item["path"],
+                "qualname": item["qualname"],
+                "name": item["name"],
+                "label": item["label"],
+                "start_line": v_start,
+                "end_line": v_end,
+                "score": round(float(item["rrf"]) * 1000.0, 2),
+                "confidence": "INFERRED",
+                "via": f"cbm_{mode_tag}",
+            }
+        )
+    telemetry["disk_ms"] = round((time.perf_counter() - t_disk0) * 1000.0, 2)
+    telemetry["abstained"] = not bool(out)
+    telemetry["abstain_reason"] = "" if out else "disk_verify_empty"
+    telemetry["mode"] = mode_tag if out else "abstained"
+    return out
+
+
+def _query_cbm_inferred_lexical_fallback(
+    root: Path,
+    project: str,
+    con: sqlite3.Connection,
+    order: list[str],
+    *,
+    limit: int,
+    min_matched_terms: int,
+    telemetry: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Legacy fallback when CBM DB lacks ``nodes_fts`` (older schema or minimal test DB)."""
+    clean_terms = [t for t in order if t not in _LEGACY_LEXICAL_META_STOPWORDS]
+    telemetry["query_terms_count"] = len(clean_terms)
+    telemetry["mode"] = "lexical_fallback"
+    if not clean_terms:
+        telemetry["abstained"] = True
+        telemetry["abstain_reason"] = "no_query_tokens"
         return []
     try:
         rows = con.execute(
@@ -1194,11 +1734,8 @@ def query_cbm_inferred_candidates(
         ).fetchall()
     except sqlite3.Error:
         return []
-    finally:
-        con.close()
 
     scored: list[tuple[float, dict[str, Any]]] = []
-    seen_files: set[str] = set()
     file_cache: dict[str, list[str] | None] = {}
     for name, qn, label, fp, s_ln, e_ln, deg in rows:
         fp_s = str(fp or "").replace("\\", "/").strip()
@@ -1212,7 +1749,6 @@ def query_cbm_inferred_candidates(
             continue
         if not _is_real_repo_file(root, fp_s):
             continue
-
         short_q = _short_qualname(project, fp_s, str(qn or ""), nm)
         if short_q.count(".") >= 2:
             continue
@@ -1224,41 +1760,33 @@ def query_cbm_inferred_candidates(
         tok_score = 0.0
         exact_hit = False
         matched_terms: set[str] = set()
-        strong_name_or_stem_terms: set[str] = set()
+        name_or_stem_terms: set[str] = set()
         for t in clean_terms[:96]:
-            weak = t in _INFERRED_WEAK_TERMS
             if t == nm_low and len(t) >= 4:
-                tok_score += 12.0 if weak else 16.0
+                tok_score += 16.0
                 matched_terms.add(t)
-                if not weak:
-                    exact_hit = True
-                    strong_name_or_stem_terms.add(t)
+                exact_hit = True
+                name_or_stem_terms.add(t)
             elif t in nm_toks:
-                tok_score += 2.0 if weak else 8.0
+                tok_score += 8.0
                 matched_terms.add(t)
-                if not weak:
-                    strong_name_or_stem_terms.add(t)
+                name_or_stem_terms.add(t)
             if t in stem_toks:
-                tok_score += 3.0 if weak else 12.0
+                tok_score += 12.0
                 matched_terms.add(t)
-                if not weak:
-                    strong_name_or_stem_terms.add(t)
+                name_or_stem_terms.add(t)
             elif t in path_toks:
-                tok_score += 1.0 if weak else 4.0
+                tok_score += 4.0
                 matched_terms.add(t)
 
-        # Require high-precision evidence: exact name match, >=2 distinct matched tokens,
-        # or (when min_matched_terms <= 1) one specific (>=4 char, non-weak) token in symbol name / file stem.
         req_terms = max(1, int(min_matched_terms))
-        has_specific_single = req_terms <= 1 and any(
-            len(t) >= 4 for t in strong_name_or_stem_terms
-        )
+        has_specific_single = req_terms <= 1 and any(len(t) >= 4 for t in name_or_stem_terms)
         if len(matched_terms) < req_terms:
             continue
         if not (exact_hit or len(matched_terms) >= max(2, req_terms) or has_specific_single):
             continue
 
-        hub_bonus = min(3.0, float(deg or 0) * 0.2)
+        hub_bonus = min(3.0, float(deg or 0) * 0.4)
         ok_disk, v_start, v_end, _ = verify_cbm_symbol_on_disk(
             root,
             fp_s,
@@ -1290,7 +1818,7 @@ def query_cbm_inferred_candidates(
     out: list[dict[str, Any]] = []
     seen_files: set[str] = set()
     seen_stem_terms: set[str] = set()
-    clean_term_set = set(clean_terms)
+    clean_term_set = set(clean_terms[:96])
     for _, item in scored:
         if item["path"] in seen_files:
             continue
@@ -1303,7 +1831,96 @@ def query_cbm_inferred_candidates(
         out.append(item)
         if len(out) >= max(1, int(limit)):
             break
+    telemetry["abstained"] = not bool(out)
+    telemetry["abstain_reason"] = "" if out else "lexical_no_match"
     return out
+
+
+def query_cbm_inferred_candidates(
+    cwd: Path | str,
+    terms: Sequence[str],
+    *,
+    limit: int = 3,
+    min_matched_terms: int = 1,
+    prompt_text: str = "",
+    telemetry_out: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Rank vague-prompt candidates via CBM Tier-1 Hybrid (FTS5 BM25 + vectors + graph) or lexical fallback."""
+    t_total = time.perf_counter()
+    telem: dict[str, Any] = {
+        "mode": "empty",
+        "capabilities": {},
+        "query_terms_count": 0,
+        "fts_hits": 0,
+        "vec_reranked": 0,
+        "graph_edges": 0,
+        "top_score": 0.0,
+        "second_score": 0.0,
+        "margin": 0.0,
+        "unknown_token_ratio": 0.0,
+        "cluster_size": 0,
+        "abstained": False,
+        "abstain_reason": "",
+        "latency_ms": 0.0,
+    }
+    try:
+        found = find_cbm_db(cwd)
+        if found is None:
+            telem["abstain_reason"] = "no_cbm_db"
+            return []
+        order, tf = _extract_inferred_token_tf(terms, prompt_text=prompt_text)
+        if not order:
+            telem["abstained"] = True
+            telem["abstain_reason"] = "no_query_tokens"
+            telem["mode"] = "abstained"
+            return []
+
+        db_path, project = found
+        root = Path(cwd).resolve()
+        con = _open_ro(db_path)
+        if con is None:
+            telem["abstain_reason"] = "db_open_failed"
+            return []
+        try:
+            t_probe = time.perf_counter()
+            caps = probe_cbm_hybrid_capabilities(db_path, project, con)
+            telem["probe_ms"] = round((time.perf_counter() - t_probe) * 1000.0, 2)
+            telem["capabilities"] = {
+                "fts5": bool(caps.get("fts5")),
+                "node_vectors": bool(caps.get("node_vectors")),
+                "token_vectors": bool(caps.get("token_vectors")),
+                "vector_bytes": int(caps.get("vector_bytes") or 0),
+            }
+            if caps.get("fts5"):
+                out = _query_cbm_inferred_hybrid(
+                    root,
+                    project,
+                    con,
+                    caps,
+                    order,
+                    tf,
+                    limit=limit,
+                    min_matched_terms=min_matched_terms,
+                    telemetry=telem,
+                )
+                if not telem.get("fts_error"):
+                    return out
+            return _query_cbm_inferred_lexical_fallback(
+                root,
+                project,
+                con,
+                order,
+                limit=limit,
+                min_matched_terms=min_matched_terms,
+                telemetry=telem,
+            )
+        finally:
+            con.close()
+    finally:
+        telem["latency_ms"] = round((time.perf_counter() - t_total) * 1000.0, 2)
+        if telemetry_out is not None:
+            telemetry_out.clear()
+            telemetry_out.update(telem)
 
 
 def resolve_cbm_snippet_range(

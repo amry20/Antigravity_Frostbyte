@@ -1227,3 +1227,278 @@ def test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when
         for s in (out4.get("injectSteps") or [])
     )
     assert headshot.HEADSHOT_MARKER not in msg4
+
+
+def _make_biased_i8_vec(signal_dims: dict[int, int], *, base: int = -40) -> bytes:
+    """Create a 768-byte signed int8 vector with strong negative bias (mimicking real CBM anisotropy)."""
+    import struct
+
+    vals = [base] * 768
+    for idx, delta in signal_dims.items():
+        vals[idx % 768] = max(-120, min(120, base + delta))
+    return struct.pack("<768b", *vals)
+
+
+def _create_hybrid_cbm_db(
+    db_dir: Path,
+    root: Path,
+    *,
+    project: str = "hybrid-proj",
+    nodes: list[tuple[int, str, str, str, str, int, int, str]] = (),
+    edges: list[tuple[int, int, str]] = (),
+    node_vectors: dict[int, bytes] | None = None,
+    token_vectors: dict[str, tuple[int, bytes]] | None = None,
+) -> Path:
+    db_dir.mkdir(parents=True, exist_ok=True)
+    db_path = db_dir / f"{project}.db"
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.executescript(
+            """
+            CREATE TABLE projects (name TEXT, root_path TEXT);
+            CREATE TABLE nodes (
+                id INTEGER PRIMARY KEY,
+                project TEXT,
+                name TEXT,
+                qualified_name TEXT,
+                label TEXT,
+                file_path TEXT,
+                start_line INTEGER,
+                end_line INTEGER
+            );
+            CREATE VIRTUAL TABLE nodes_fts USING fts5(
+                name, qualified_name, label, file_path, body,
+                content='',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TABLE edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project TEXT,
+                source_id INTEGER,
+                target_id INTEGER,
+                type TEXT
+            );
+            CREATE TABLE node_vectors (
+                node_id INTEGER PRIMARY KEY,
+                project TEXT NOT NULL,
+                vector BLOB NOT NULL
+            );
+            CREATE TABLE token_vectors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project TEXT NOT NULL,
+                token TEXT NOT NULL,
+                vector BLOB NOT NULL,
+                idf INTEGER NOT NULL
+            );
+            """
+        )
+        con.execute("INSERT INTO projects (name, root_path) VALUES (?, ?)", (project, str(root)))
+        for nid, name, qn, label, fp, sl, el, body in nodes:
+            con.execute(
+                "INSERT INTO nodes (id, project, name, qualified_name, label, file_path, start_line, end_line) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (nid, project, name, qn, label, fp, sl, el),
+            )
+            con.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, label, file_path, body) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (nid, name, qn, label, fp, body),
+            )
+        for src_id, dst_id, etype in edges:
+            con.execute(
+                "INSERT INTO edges (project, source_id, target_id, type) VALUES (?, ?, ?, ?)",
+                (project, src_id, dst_id, etype),
+            )
+        for nid, blob in (node_vectors or {}).items():
+            con.execute(
+                "INSERT INTO node_vectors (node_id, project, vector) VALUES (?, ?, ?)",
+                (nid, project, blob),
+            )
+        for tok, (idf_val, blob) in (token_vectors or {}).items():
+            con.execute(
+                "INSERT INTO token_vectors (project, token, vector, idf) VALUES (?, ?, ?, ?)",
+                (project, tok, blob, idf_val),
+            )
+        con.commit()
+    finally:
+        con.close()
+    return db_path
+
+
+def test_tier1_hybrid_fts_centered_vectors_graph_coherence_and_note_hygiene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tier-1 hybrid uses FTS5 BM25 + mean-centered 768B vectors + graph coherence and clean NOTE text."""
+    repo = _make_sample_repo(tmp_path)
+    fb = repo / "src" / "frostbyte"
+    fb.mkdir(parents=True, exist_ok=True)
+    (fb / "hook.py").write_text(
+        "def handle_pre_invocation():\n    # pre invocation hook dispatch\n    return 1\n",
+        encoding="utf-8",
+    )
+    (fb / "cie_wake.py").write_text(
+        "def scan_and_wake():\n    # auto wake background worker\n    return 1\n",
+        encoding="utf-8",
+    )
+    (fb / "supervisor.py").write_text(
+        "class SupervisorDaemon:\n    def tick(self):\n        return 1\n",
+        encoding="utf-8",
+    )
+    (fb / "cost_governor.py").write_text(
+        "class CostGovernor:\n    def commit(self):\n        return 1\n",
+        encoding="utf-8",
+    )
+
+    # Anisotropic 768B int8 vectors: all share strong -40 bias so raw cosine > 0.90,
+    # while mean-centered cosine aligns hook/wake with query tokens and opposes commit noise.
+    v_subsys = _make_biased_i8_vec({0: 60, 1: 60, 2: 50, 3: 50})
+    v_noise = _make_biased_i8_vec({100: 60, 101: 60, 102: 50, 103: 50})
+    db_dir = tmp_path / "cbm_hybrid"
+    _create_hybrid_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "handle_pre_invocation", "hybrid-proj.src.frostbyte.hook.handle_pre_invocation", "Function", "src/frostbyte/hook.py", 1, 3, "hook pre invocation dispatch supervisor wake"),
+            (2, "scan_and_wake", "hybrid-proj.src.frostbyte.cie_wake.scan_and_wake", "Function", "src/frostbyte/cie_wake.py", 1, 3, "auto wake background worker idle supervisor"),
+            # Class node intentionally has NO row in node_vectors -> must be treated neutrally!
+            (3, "SupervisorDaemon", "hybrid-proj.src.frostbyte.supervisor.SupervisorDaemon", "Class", "src/frostbyte/supervisor.py", 1, 3, "supervisor daemon background worker wake"),
+            (4, "commit", "hybrid-proj.src.frostbyte.cost_governor.CostGovernor.commit", "Method", "src/frostbyte/cost_governor.py", 2, 3, "commit ledger budget"),
+        ],
+        edges=[
+            (1, 2, "CALLS"),
+            (3, 2, "IMPORTS"),
+            (1, 3, "FILE_CHANGES_WITH"),
+        ],
+        node_vectors={
+            1: v_subsys,
+            2: v_subsys,
+            4: v_noise,
+        },
+        token_vectors={
+            "hook": (3800, v_subsys),
+            "invocation": (4400, v_subsys),
+            "wake": (4800, v_subsys),
+            "supervisor": (5200, v_subsys),
+            "worker": (4200, v_subsys),
+            "commit": (3000, v_noise),
+        },
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    monkeypatch.setenv("FROSTBYTE_CBM_INDEX_DATA_DIR", str(tmp_path / "data_cache"))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    prompt = (
+        "Konteks baseline commit 08c4322: desain pre-invocation hook bersama supervisor "
+        "dan auto-wake background worker agar tetap responsif saat idle."
+    )
+    pack = headshot.build_headshot_pack(prompt, repo, auto_index_cbm=False)
+    assert pack.source == "cbm"
+    assert pack.targets == []
+    assert 2 <= len(pack.candidates) <= 3
+    cand_paths = {c["path"] for c in pack.candidates}
+    assert "src/frostbyte/hook.py" in cand_paths
+    assert "src/frostbyte/cie_wake.py" in cand_paths or "src/frostbyte/supervisor.py" in cand_paths
+    assert "src/frostbyte/cost_governor.py" not in cand_paths
+    assert pack.inferred_telemetry["mode"] == "hybrid_fts_vec_graph"
+    assert pack.inferred_telemetry["capabilities"]["vector_bytes"] == 768
+    assert pack.inferred_telemetry["abstained"] is False
+    # Hygiene: inferred-only pack has no READ_NEXT, no INVARIANTS, and NOTE must not refer to fb_read_slices above
+    assert pack.read_next_requests == []
+    assert "READ_NEXT" not in pack.rendered
+    assert "INVARIANTS" not in pack.rendered
+    note_lines = [ln for ln in pack.rendered.splitlines() if ln.startswith("NOTE:")]
+    assert len(note_lines) == 1
+    assert "fb_read_slices" not in note_lines[0]
+
+
+def test_tier1_hybrid_abstention_fts5_sanitization_and_malformed_vector_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Abstention gate returns 0 on weak/orphan/off-topic prompts; FTS5 operators & bad BLOBs fail-open."""
+    repo = _make_sample_repo(tmp_path)
+    db_dir = tmp_path / "cbm_abstain"
+    v_a = _make_biased_i8_vec({5: 50})
+    v_b = _make_biased_i8_vec({15: 50})
+    v_c = _make_biased_i8_vec({25: 50})
+    _create_hybrid_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "charge_invoice", "hybrid-proj.src.app.billing.charge_invoice", "Function", "src/app/billing.py", 3, 4, "invoice billing helper note generic"),
+            (2, "compute_total", "hybrid-proj.src.app.calc.compute_total", "Function", "src/app/calc.py", 4, 8, "calc total helper note generic"),
+            (3, "render_view", "hybrid-proj.src.app.billing.render_view", "Function", "src/app/billing.py", 1, 2, "view generic"),
+        ],
+        edges=[],
+        node_vectors={1: v_a, 2: v_b, 3: v_c},
+        token_vectors={
+            "billing": (5000, v_a),
+            "invoice": (5200, v_a),
+            "generic": (2000, v_b),
+        },
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    monkeypatch.setenv("FROSTBYTE_CBM_INDEX_DATA_DIR", str(tmp_path / "data_cache2"))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # 1. Off-topic prompt with FTS5 operators -> must NOT raise sqlite3.OperationalError and must abstain cleanly
+    p_ops = headshot.build_headshot_pack(
+        'kenapa error "foo:bar" NOT OR NEAR/3 cuaca* --- jakarta?',
+        repo,
+        auto_index_cbm=False,
+    )
+    assert p_ops.candidates == []
+    assert p_ops.source == "none"
+    assert p_ops.inferred_telemetry.get("abstained") is True
+    assert p_ops.skipped_reason.startswith("inferred_abstained")
+
+    # 2. Orphan body-only weak term with 0 name/stem match and 0 edges -> must abstain cleanly
+    p_orphan = headshot.build_headshot_pack(
+        "kenapa bug pada generic terjadi?",
+        repo,
+        auto_index_cbm=False,
+    )
+    assert p_orphan.candidates == []
+    assert p_orphan.inferred_telemetry.get("abstained") is True
+
+    # 3. Genuine billing/invoice vague prompt STILL succeeds (no over-abstention)
+    p_bill = headshot.build_headshot_pack(
+        "kenapa perhitungan billing invoice terasa aneh?",
+        repo,
+        auto_index_cbm=False,
+    )
+    assert len(p_bill.candidates) >= 1
+    assert p_bill.candidates[0]["path"] == "src/app/billing.py"
+
+    # 4. Corrupt/non-768 BLOB in node_vectors -> capability probe disables vectors & falls back to FTS+graph cleanly
+    db_bad = tmp_path / "cbm_bad_blob"
+    _create_hybrid_cbm_db(
+        db_bad,
+        repo,
+        nodes=[
+            (1, "charge_invoice", "hybrid-proj.src.app.billing.charge_invoice", "Function", "src/app/billing.py", 3, 4, "invoice billing"),
+        ],
+        node_vectors={1: b"\x00" * 16},
+        token_vectors={"billing": (5000, b"\x00" * 16)},
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_bad))
+    cbm_bridge.invalidate_cbm_db_cache()
+    p_bad = headshot.build_headshot_pack("kenapa billing invoice gagal?", repo, auto_index_cbm=False)
+    assert len(p_bad.candidates) == 1
+    assert p_bad.inferred_telemetry["capabilities"]["fts5"] is True
+    assert p_bad.inferred_telemetry["capabilities"]["node_vectors"] is False
+    assert p_bad.inferred_telemetry["mode"] == "hybrid_fts_graph"
+
+
+def test_filter_inferred_keywords_preserves_domain_and_alpha_hex_words() -> None:
+    """Hex hash filter drops commit hashes/numbers while keeping real words like facade/decade/scrub/secret."""
+    got = headshot._filter_inferred_keywords(
+        ["08c4322", "123456", "deadbeef", "facade", "decade", "scrub", "secret", "cursor", "hook"]
+    )
+    assert "08c4322" not in got
+    assert "123456" not in got
+    assert "facade" in got
+    assert "decade" in got
+    assert "scrub" in got
+    assert "secret" in got
+    assert "cursor" in got
+    assert "hook" in got

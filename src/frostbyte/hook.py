@@ -3892,6 +3892,10 @@ def _empty_headshot_telemetry(skipped_reason: str = "") -> dict[str, Any]:
         "headshot_reused": False,
         "headshot_graph_expanded": False,
         "headshot_skipped_reason": skipped_reason,
+        "headshot_inferred_mode": "",
+        "headshot_inferred_margin": 0.0,
+        "headshot_inferred_unknown_ratio": 0.0,
+        "headshot_inferred_abstained": False,
     }
 
 
@@ -4135,9 +4139,14 @@ def _resolve_pre_invocation_headshot(
                 session_context=session_ctx,
                 deadline_ms=300.0,
             )
+            inf_t = pack_obj.inferred_telemetry if isinstance(pack_obj.inferred_telemetry, dict) else {}
             if not pack_obj.has_content:
                 telem = _empty_headshot_telemetry(pack_obj.skipped_reason or "no_verified_targets")
                 telem["headshot_ms"] = pack_obj.latency_ms
+                telem["headshot_inferred_mode"] = str(inf_t.get("mode") or "")
+                telem["headshot_inferred_margin"] = float(inf_t.get("margin") or 0.0)
+                telem["headshot_inferred_unknown_ratio"] = float(inf_t.get("unknown_token_ratio") or 0.0)
+                telem["headshot_inferred_abstained"] = bool(inf_t.get("abstained"))
                 return "", telem, ""
             rendered = pack_obj.rendered
             pack_hash = pack_obj.pack_hash
@@ -4152,6 +4161,10 @@ def _resolve_pre_invocation_headshot(
                 "headshot_reused": False,
                 "headshot_graph_expanded": pack_obj.graph_expanded,
                 "headshot_skipped_reason": "",
+                "headshot_inferred_mode": str(inf_t.get("mode") or ""),
+                "headshot_inferred_margin": float(inf_t.get("margin") or 0.0),
+                "headshot_inferred_unknown_ratio": float(inf_t.get("unknown_token_ratio") or 0.0),
+                "headshot_inferred_abstained": bool(inf_t.get("abstained")),
             }
 
         if (

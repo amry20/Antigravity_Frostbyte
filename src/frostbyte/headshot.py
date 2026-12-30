@@ -302,7 +302,7 @@ def _is_low_value_symbol(qualname: str) -> bool:
 
 
 def _filter_inferred_keywords(keywords: Sequence[str]) -> list[str]:
-    """Drop generic EN/ID conversational tokens before vague-prompt inference."""
+    """Drop generic EN/ID conversational tokens and pure numbers/hex hashes before inference."""
     blocked = cbm_bridge._ADVISORY_GENERIC_NAMES | cbm_bridge._INFERRED_STOPWORDS
     out: list[str] = []
     seen: set[str] = set()
@@ -310,7 +310,7 @@ def _filter_inferred_keywords(keywords: Sequence[str]) -> list[str]:
         k = str(kw or "").strip().lower()
         if len(k) < 3 or k in blocked or k in seen:
             continue
-        if k.isdigit() or re.fullmatch(r"[0-9a-f]{6,}", k):
+        if k.isdigit() or (re.fullmatch(r"[0-9a-f]{6,}", k) and any(ch.isdigit() for ch in k)):
             continue
         seen.add(k)
         out.append(k)
@@ -373,6 +373,7 @@ class HeadshotPack:
     graph_expanded: bool = False
     skipped_reason: str = ""
     session_diff_sig: str = ""
+    inferred_telemetry: dict[str, Any] = field(default_factory=dict)
 
     @property
     def has_content(self) -> bool:
@@ -594,9 +595,13 @@ def _render_pack(
     tests/targets/requests cleanly until within ``max_bytes``.
     """
     sid_part = f" | fb_sid={sid}" if sid else ""
-    disclaimer = (
+    disclaimer_extracted = (
         "NOTE: Koordinat terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — panggil `fb_read_slices` di atas sebelum edit."
+    )
+    disclaimer_inferred = (
+        "NOTE: Kandidat awal terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
+        "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — baca target yang relevan sebelum edit."
     )
 
     def _utf8_len(s: str) -> int:
@@ -659,7 +664,7 @@ def _render_pack(
         if cur_verify:
             secs.append(f"VERIFY: {cur_verify}")
         secs.extend(cur_opt)
-        secs.append(disclaimer)
+        secs.append(disclaimer_extracted if cur_read_next else disclaimer_inferred)
         return "\n".join(secs)
 
     # Optional sections ordered from highest to lowest priority; trimmed BEFORE locked sections.
@@ -1393,6 +1398,7 @@ def build_headshot_pack(
     # 3. CANDIDATES [INFERRED] — ONLY when there are NO EXTRACTED targets!
     candidates: list[dict[str, Any]] = []
     has_intent = False
+    inferred_telemetry: dict[str, Any] = {}
     if not targets and max_inferred > 0 and not _past_deadline():
         if not inferred_keywords:
             return HeadshotPack(
@@ -1410,7 +1416,12 @@ def build_headshot_pack(
             inferred_keywords,
             limit=max_inferred,
             min_matched_terms=req_terms,
+            prompt_text=intent_text,
+            telemetry_out=inferred_telemetry,
         )
+        cbm_abstained = bool(inferred_telemetry.get("abstained")) and str(
+            inferred_telemetry.get("mode") or ""
+        ) in ("abstained", "hybrid_fts_vec_graph", "hybrid_fts_graph")
         if cbm_cands:
             used_cbm = True
             for c in cbm_cands:
@@ -1421,8 +1432,8 @@ def build_headshot_pack(
                 if sig is not None:
                     file_sigs[norm_rel] = sig
                 candidates.append({**c, "path": norm_rel, "confidence": "INFERRED"})
-        elif norm_known:
-            # Bounded AST fallback for vague prompt when CBM is absent (token-boundary match only)
+        elif norm_known and not cbm_abstained:
+            # Bounded AST fallback for vague prompt when CBM is absent or legacy-empty
             scored_files: list[tuple[int, str]] = []
             for rel in norm_known[:400]:
                 if _is_test_rel(rel):
@@ -1473,11 +1484,17 @@ def build_headshot_pack(
                     )
 
     if not targets and not candidates:
+        skip_reason = "conversational_or_low_signal" if not has_intent else "no_verified_targets"
+        if has_intent and inferred_telemetry.get("abstained"):
+            ab_rsn = str(inferred_telemetry.get("abstain_reason") or "").strip()
+            skip_reason = f"inferred_abstained:{ab_rsn}" if ab_rsn else "inferred_abstained"
         return HeadshotPack(
             anchors=anchors_struct,
             source="none",
             latency_ms=_elapsed_ms(),
-            skipped_reason="conversational_or_low_signal" if not has_intent else "no_verified_targets",
+            skipped_reason=skip_reason,
+            session_diff_sig=session_diff_sig,
+            inferred_telemetry=inferred_telemetry,
         )
 
     # 4. TESTS & VERIFY (strictly verified files, bounded — NEVER unbounded os.walk!)
@@ -1618,6 +1635,7 @@ def build_headshot_pack(
         graph_expanded=bool(graph_advisory.get("rendered")),
         skipped_reason="",
         session_diff_sig=session_diff_sig,
+        inferred_telemetry=inferred_telemetry,
     )
 
 
