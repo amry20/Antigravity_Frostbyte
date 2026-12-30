@@ -2535,12 +2535,45 @@ def test_headshot_3step_continuation_plan_vs_opinion_and_cek_chat_tail_and_absen
     assert "stale_old.py" not in msg_k
     assert "NOTES.md" not in msg_k
     assert "READ_NEXT" in msg_k
+    # Step 1b resolves concrete recent-plan anchors deterministically with 0 LLM calls!
+    assert not captured_prompts
+
+    # Conceptual plan (no explicit path/symbol in recent turns) -> falls through to Step 2 LLM Router
+    tr_concept = tmp_path / "transcript_concept.jsonl"
+    tr_concept.write_text(
+        "\n".join(
+            json.dumps(e)
+            for e in [
+                {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>tolong perbaiki validasi input di router</USER_REQUEST>"},
+                {"step_index": 2, "source": "MODEL", "type": "GENERIC", "content": "HUGE TOOL DUMP " * 200},
+                {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Rencana: tambahkan validasi input ketat pada jalur routing utama."},
+                {"step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>kerjakan</USER_REQUEST>"},
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec), mock.patch.object(
+        smart_router, "call_helper_llm_json", side_effect=_plan_llm
+    ):
+        out_c = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-3step-concept",
+                "workspacePath": str(repo),
+                "prompt": "kerjakan",
+                "userStepId": "4",
+                "transcriptPath": str(tr_concept),
+            },
+            config=cfg,
+        )
+    msg_c = "\n".join(str((s.get("systemMessage") or {}).get("systemMessage") or "") for s in (out_c.get("injectSteps") or []))
+    assert "src/app/router.py::route_request" in msg_c
+    assert "NOTES.md" not in msg_c
     assert captured_prompts
     p0 = captured_prompts[0]
     assert p0.index("REPO_MANIFEST:") < p0.index("ACTIVE_DIFF:") < p0.index("RECENT_TURNS:") < p0.index("USER_PROMPT:")
     assert "HUGE TOOL DUMP" not in p0
-    assert "route_request di src/app/router.py" in p0
-
+    assert "validasi input ketat pada jalur routing utama" in p0
     tr_opinion = tmp_path / "transcript_opinion.jsonl"
     tr_opinion.write_text(
         "\n".join(
@@ -2839,3 +2872,345 @@ def test_headshot_dense_tail_byte_budget_and_long_assistant_plan_tail(
     assert "wake_worker di src/app/worker.py" in turns[1]["text"]
     block, _ = headshot._build_recent_turns_block({"recent_turns": turns})
     assert "wake_worker di src/app/worker.py" in block
+
+
+def test_long_plan_middle_preservation_and_deterministic_recent_plan_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 3 & 4: long assistant plan (>980 chars, key file/line refs in middle) is preserved and
+    resolved deterministically in 0 LLM calls on continuation prompts without leaking across sids."""
+    from frostbyte import hook
+
+    repo = tmp_path / "repo_long_plan"
+    (repo / "src" / "byom" / "translators").mkdir(parents=True)
+    (repo / "src" / "byom" / "translators" / "_protocol.py").write_text(
+        "\n".join(
+            [
+                "class UpstreamProtocolError(Exception):",
+                "    pass",
+                "",
+                "class UpstreamStreamError(UpstreamProtocolError):",
+                "    def __init__(self, status_code: int, code: str) -> None:",
+                "        self.status_code = status_code",
+                "        self.code = code",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "byom" / "gateway.py").write_text(
+        "\n".join(
+            [
+                "def make_byom_handler(cfg):",
+                "    def handle_request(body):",
+                "        return {'ok': True, 'body': body}",
+                "    return handle_request",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    long_plan = (
+        "Analisis pembuka panjang: " + ("penjelasan latar belakang sistem " * 35)
+        + "\n### Langkah Perbaikan Inti\n"
+        + "- Tambah subclass error di `src/byom/translators/_protocol.py:4-7` (`UpstreamStreamError`).\n"
+        + "- Update retry & failover loop di `src/byom/gateway.py::make_byom_handler`.\n"
+        + "\nPenutup panjang: " + ("catatan verifikasi dan fallback tambahan " * 35)
+    )
+    assert len(long_plan) > 2000
+
+    # 1. compress_long_turn_text MUST keep middle file/symbol refs intact (no 340+620 middle drop)
+    compressed = headshot.compress_long_turn_text(long_plan, role="ASSISTANT", max_chars=1800)
+    assert "src/byom/translators/_protocol.py:4-7" in compressed
+    assert "src/byom/gateway.py::make_byom_handler" in compressed
+
+    # 2. _extract_recent_transcript_turns preserves the middle plan refs too
+    tr_path = tmp_path / "tr_mid_plan.jsonl"
+    tr_path.write_text(
+        "\n".join(
+            json.dumps(e)
+            for e in [
+                {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>kenapa BYOM unavailable?</USER_REQUEST>"},
+                {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": long_plan},
+                {"step_index": 3, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>ya kerjakan semuanya</USER_REQUEST>"},
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    turns = hook._extract_recent_transcript_turns(str(tr_path), current_user_step="3", current_prompt="ya kerjakan semuanya", max_turns=4)
+    assert len(turns) == 2
+    assert "src/byom/translators/_protocol.py:4-7" in turns[1]["text"]
+
+    # 3. build_headshot_pack resolves those middle targets deterministically with 0 LLM calls!
+    llm_called = False
+
+    def _fail_if_called(*_a: object, **_kw: object) -> dict[str, object]:
+        nonlocal llm_called
+        llm_called = True
+        return {"action": "skip", "targets": []}
+
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    pack = headshot.build_headshot_pack(
+        "ya kerjakan. dan pastikan semua fitur masuk.",
+        repo,
+        sid="sid-long-1",
+        explicit_workspace=True,
+        auto_index_cbm=False,
+        session_context={"sid": "sid-long-1", "recent_turns": turns},
+        tier2_caller=_fail_if_called,
+        tier2_cache_dir=tmp_path / "cache_long",
+    )
+    assert llm_called is False
+    assert pack.inferred_telemetry.get("mode") == "recent_plan_fast_path"
+    paths = [t["path"] for t in pack.targets]
+    assert "src/byom/translators/_protocol.py" in paths
+    assert "src/byom/gateway.py" in paths
+
+    # 4. Different sid MUST NOT leak targets from sid-long-1
+    pack_other = headshot.build_headshot_pack(
+        "ya kerjakan",
+        repo,
+        sid="sid-other-2",
+        explicit_workspace=True,
+        auto_index_cbm=False,
+        session_context={"sid": "sid-long-1", "recent_turns": turns},
+        enable_tier2=False,
+    )
+    assert not pack_other.targets
+
+
+def test_cbm_manifest_exposes_key_entry_points_and_docs_not_single_decoys() -> None:
+    """Reviewer 3 (a): manifest must emit 2-3 key symbols + 1-line doc per module (not 1 decoy symbol)."""
+    from frostbyte import cbm_bridge
+
+    repo_root = Path(__file__).resolve().parents[1]
+    if cbm_bridge.find_cbm_db(repo_root) is None:
+        pytest.skip("CBM DB not indexed on this machine")
+
+    m_txt, _ = headshot._build_stable_repo_manifest(repo_root, [])
+    assert m_txt
+    by_mod = {}
+    for ln in m_txt.splitlines():
+        if ln.startswith("- src/frostbyte/") and ":" in ln:
+            mod, rest = ln[2:].split(":", 1)
+            by_mod[mod.strip()] = rest.strip()
+
+    assert "src/frostbyte/byom/optimizer.py" in by_mod
+    assert "optimize" in by_mod["src/frostbyte/byom/optimizer.py"]
+    assert "total_saved_chars" not in by_mod["src/frostbyte/byom/optimizer.py"]
+
+    assert "src/frostbyte/mitm_pipeline.py" in by_mod
+    assert "_apply_prompt_improve_supplement" in by_mod["src/frostbyte/mitm_pipeline.py"]
+
+    assert "src/frostbyte/prompt_improve.py" in by_mod
+    assert "call_prompt_polish_helper" in by_mod["src/frostbyte/prompt_improve.py"]
+
+    assert "src/frostbyte/headshot.py" in by_mod
+    assert "build_headshot_pack" in by_mod["src/frostbyte/headshot.py"]
+    assert "has_content" not in by_mod["src/frostbyte/headshot.py"]
+
+    assert "src/frostbyte/byom/gateway.py" in by_mod
+    assert "detect_local_runtimes" not in by_mod["src/frostbyte/byom/gateway.py"]
+
+
+def test_router_search_first_and_hard_wall_clock_deadline(tmp_path: Path) -> None:
+    """Reviewer 3 (c)+(d) & Reviewer 4 #4: action='search' abstains cleanly without decoy targets,
+    and hard wall-clock deadline aborts hung LLM calls promptly."""
+    import time as _time
+
+    repo = tmp_path / "repo_router"
+    (repo / "src" / "app").mkdir(parents=True)
+    (repo / "src" / "app" / "core.py").write_text("def run_core():\n    return 1\n", encoding="utf-8")
+
+    # 1. action='search' returns 0 targets, logs action='search' + search_queries, and caches cleanly
+    calls = 0
+
+    def _search_caller(_p: str, **_kw: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        return {
+            "action": "search",
+            "targets": [],
+            "search_queries": ["byom optimizer", "prompt polish"],
+            "reason": "broad cross-module architecture task",
+        }
+
+    pack_s = headshot.build_headshot_pack(
+        "usahakan semua modul mendapatkan arsitektur plugin lintas subsistem",
+        repo,
+        sid="sid-search-1",
+        explicit_workspace=True,
+        auto_index_cbm=False,
+        tier2_caller=_search_caller,
+        tier2_cache_dir=tmp_path / "cache_search",
+    )
+    assert not pack_s.has_content
+    assert pack_s.inferred_telemetry.get("tier2_action") == "search"
+    assert pack_s.inferred_telemetry.get("tier2_status") == "search_first"
+    assert pack_s.inferred_telemetry.get("tier2_search_queries") == ["byom optimizer", "prompt polish"]
+    assert calls == 1
+
+    # Cache hit on same prompt preserves search_first without calling LLM again
+    pack_s2 = headshot.build_headshot_pack(
+        "usahakan semua modul mendapatkan arsitektur plugin lintas subsistem",
+        repo,
+        sid="sid-search-1",
+        explicit_workspace=True,
+        auto_index_cbm=False,
+        tier2_caller=_search_caller,
+        tier2_cache_dir=tmp_path / "cache_search",
+    )
+    assert calls == 1
+    assert pack_s2.inferred_telemetry.get("tier2_status") == "cache_hit_search"
+    assert pack_s2.inferred_telemetry.get("tier2_action") == "search"
+
+    # 2. Hard wall-clock deadline aborts a blocked/hung caller within budget (never waiting 5s!)
+    import threading as _threading
+
+    release_evt = _threading.Event()
+
+    def _hung_caller(_p: str, **_kw: object) -> dict[str, object]:
+        release_evt.wait(timeout=5.0)
+        return {"action": "read", "targets": [{"path": "src/app/core.py", "symbol": "run_core", "mode": "symbol"}]}
+
+    t0 = _time.perf_counter()
+    try:
+        pack_to = headshot.build_headshot_pack(
+            "kenapa worker arsitektur ini lambat sekali?",
+            repo,
+            sid="sid-timeout-1",
+            explicit_workspace=True,
+            auto_index_cbm=False,
+            tier2_timeout_sec=0.35,
+            tier2_caller=_hung_caller,
+            tier2_cache_dir=tmp_path / "cache_timeout",
+        )
+    finally:
+        release_evt.set()
+    elapsed = _time.perf_counter() - t0
+    assert elapsed < 1.2, f"hard deadline breached: took {elapsed:.2f}s for 0.35s timeout"
+    assert not pack_to.has_content
+    assert pack_to.inferred_telemetry.get("tier2_status") == "timeout"
+    assert pack_to.skipped_reason == "llm_timeout"
+
+def test_normalized_target_set_dedupe_and_pack_used_miss_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 3 (d)+B.4 & Reviewer 4 #4: order-invariant target-set signature dedupes reordered
+    mid-task refreshes, and pack_used/MISS telemetry joins cleanly onto Head-Shot Log events."""
+    from frostbyte import hook
+
+    # 1. Order-invariant signature
+    t_a = {"path": "src/a.py", "qualname": "func_a", "start_line": 1, "end_line": 10}
+    t_b = {"path": "src/b.py", "qualname": "func_b", "start_line": 5, "end_line": 20}
+    sig_ab = headshot.compute_target_set_signature([t_a, t_b])
+    sig_ba = headshot.compute_target_set_signature([t_b, t_a])
+    assert sig_ab and sig_ab == sig_ba
+
+    # 2. Normalized target-set dedupe blocks reordered mid_task_refresh
+    repo = tmp_path / "repo_usage"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "alpha.py").write_text("def func_a():\n    return 1\n", encoding="utf-8")
+    (repo / "src" / "beta.py").write_text("def func_b():\n    return 2\n", encoding="utf-8")
+    (repo / "src" / "other.py").write_text("def func_other():\n    return 3\n", encoding="utf-8")
+
+    ddir = tmp_path / "fb_data"
+    cdir = ddir / "collab"
+    cdir.mkdir(parents=True)
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_TIER2", "0")
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+
+    r1, _, ph1 = hook._resolve_pre_invocation_headshot(
+        prompt="Periksa func_a di src/alpha.py dan func_b di src/beta.py",
+        ws_cwd=repo,
+        rid="sid-used-1",
+        cdir=cdir,
+        prev_board={},
+        is_followup_msg=False,
+        primary_goal_now="Periksa func_a",
+        prev_primary="",
+        user_step="10",
+        explicit_cwd=True,
+        is_pytest=True,
+        invocation_num=0,
+        data_dir=ddir,
+    )
+    assert r1 and ph1
+
+    # Re-running mid_task_refresh with reversed prompt order -> deduped via target_set_sig!
+    r_dup, t_dup, _ = hook._resolve_pre_invocation_headshot(
+        prompt="Periksa func_b di src/beta.py dan func_a di src/alpha.py",
+        ws_cwd=repo,
+        rid="sid-used-1",
+        cdir=cdir,
+        prev_board={},  # even with stale prev_board, live blackboard re-read catches it!
+        is_followup_msg=True,
+        primary_goal_now="Periksa func_a",
+        prev_primary="Periksa func_a",
+        user_step="10",
+        explicit_cwd=True,
+        is_pytest=True,
+        mid_task_refresh=True,
+        invocation_num=2,
+        data_dir=ddir,
+    )
+    assert r_dup == ""
+    assert t_dup["headshot_skipped_reason"] == "already_injected"
+
+    # 3. Tool call reading src/alpha.py marks sid-used-1 pack as USED
+    res_u = headshot.observe_headshot_tool_usage(
+        sid="sid-used-1",
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "src/alpha.py", "symbol": "func_a"}]},
+        data_dir=ddir,
+    )
+    assert res_u is not None and res_u["pack_used"] is True
+
+    # 4. Second session where AI ignores pack for 4 tool calls -> marked MISS
+    r2, _, ph2 = hook._resolve_pre_invocation_headshot(
+        prompt="Periksa func_a di src/alpha.py",
+        ws_cwd=repo,
+        rid="sid-miss-2",
+        cdir=cdir,
+        prev_board={},
+        is_followup_msg=False,
+        primary_goal_now="Periksa func_a",
+        prev_primary="",
+        user_step="1",
+        explicit_cwd=True,
+        is_pytest=True,
+        invocation_num=0,
+        data_dir=ddir,
+    )
+    assert r2 and ph2
+    for idx in range(4):
+        obs = headshot.observe_headshot_tool_usage(
+            sid="sid-miss-2",
+            tool_name="fb_read_slices",
+            args={"requests": [{"path": "src/other.py", "start_line": 1, "end_line": 5}]},
+            data_dir=ddir,
+        )
+        if idx < 3:
+            assert obs is None
+        else:
+            assert obs is not None and obs["pack_used"] is False
+
+    # 5. load_headshot_log joins pack_used/MISS onto parent rows and hides raw pack_usage helpers
+    log_all = headshot.load_headshot_log(data_dir=ddir, collab_dir=cdir)
+    assert all(e.get("event_type") != "pack_usage" for e in log_all["events"])
+    assert log_all["summary"]["usage"]["used"] == 1
+    assert log_all["summary"]["usage"]["miss"] == 1
+    assert log_all["summary"]["usage"]["use_rate"] == 0.5
+
+    log_used = headshot.load_headshot_log(data_dir=ddir, collab_dir=cdir, status_filter="used")
+    assert len(log_used["events"]) == 1
+    assert log_used["events"][0]["sid"] == "sid-used-1"
+    assert log_used["events"][0]["pack_used"] is True
+
+    log_miss = headshot.load_headshot_log(data_dir=ddir, collab_dir=cdir, status_filter="miss")
+    assert len(log_miss["events"]) == 1
+    assert log_miss["events"][0]["sid"] == "sid-miss-2"
+    assert log_miss["events"][0]["pack_used"] is False

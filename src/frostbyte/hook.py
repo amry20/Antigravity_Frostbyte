@@ -2727,7 +2727,18 @@ def process_hook_payload(
     sid = _valid_session_id(payload)
     raw_step = payload.get("stepIdx")
     step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+    if sid and tool_name:
+        try:
+            from . import headshot as _hs_usage
 
+            _hs_usage.observe_headshot_tool_usage(
+                sid=sid,
+                tool_name=tool_name,
+                args=args,
+                data_dir=cfg.data_dir,
+            )
+        except Exception:
+            pass
     from .subagent_lock import check_subagent_lock_tamper, evaluate_subagent_lock
 
     subagent_decision = evaluate_subagent_lock(
@@ -3671,11 +3682,22 @@ def _extract_recent_transcript_turns(
                 continue
             turns.append({"role": "user", "text": item_txt})
         elif src == "MODEL" and rtype == "PLANNER_RESPONSE" and isinstance(rec.get("content"), str):
-            reply = " ".join(rec["content"].split()).strip()
+            raw_reply = rec["content"]
+            trunc_fields = rec.get("truncated_fields")
+            if isinstance(trunc_fields, list) and "content" in trunc_fields:
+                full_r = _resolve_full_transcript_content(
+                    p,
+                    step_index=rec.get("step_index"),
+                    created_at=str(rec.get("created_at") or ""),
+                    content_prefix=raw_reply[:200],
+                )
+                if full_r:
+                    raw_reply = full_r
+            from . import headshot as _hs_turns
+
+            reply = _hs_turns.compress_long_turn_text(raw_reply, role="ASSISTANT", max_chars=3600)
             if not reply:
                 continue
-            if len(reply) > 980:
-                reply = f"{reply[:340].rstrip()} ... {reply[-620:].lstrip()}"
             if turns and turns[-1]["role"] == "assistant" and turns[-1]["text"] == reply:
                 continue
             turns.append({"role": "assistant", "text": reply})
@@ -4251,11 +4273,57 @@ def _resolve_pre_invocation_headshot(
         ev_tests = pack_obj.tests
         ev_inf_t = inf_t
 
-        if (
-            (user_step and user_step == prev_inj_step and pack_hash == prev_inj_hash)
-            or (mid_task_refresh and pack_hash == prev_inj_hash)
-            or (prompt_hash and prompt_hash == prev_inj_prompt and pack_hash == prev_inj_hash and not is_followup_msg)
-        ):
+        target_set_sig = pack_obj.target_set_sig or headshot.compute_target_set_signature(ev_targets, ev_cands)
+        cur_target_paths = sorted(
+            {
+                str(t.get("path") or "").replace("\\", "/").lstrip("./").lower()
+                for t in list(ev_targets or []) + list(ev_cands or [])
+                if isinstance(t, dict) and str(t.get("path") or "").strip()
+            }
+        )
+
+        # Re-read latest persisted blackboard right before dedupe so concurrent/burst hook invocations
+        # cannot double-inject the same pack before the first write becomes visible.
+        live_board = prev_board if isinstance(prev_board, dict) else {}
+        try:
+            fresh_b = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+            if isinstance(fresh_b, dict) and fresh_b:
+                live_board = fresh_b
+        except Exception:
+            pass
+
+        live_inj_step = str(live_board.get("headshot_injected_step") or prev_inj_step or "")
+        live_inj_hash = str(live_board.get("headshot_injected_hash") or prev_inj_hash or "")
+        live_inj_prompt = str(live_board.get("headshot_injected_prompt_hash") or prev_inj_prompt or "")
+        prev_pack_rec = live_board.get("last_headshot_pack") if isinstance(live_board.get("last_headshot_pack"), dict) else {}
+        live_inj_tsig = str(live_board.get("headshot_injected_target_sig") or "")
+        if not live_inj_tsig:
+            live_inj_tsig = str(prev_pack_rec.get("target_set_sig") or "") or headshot.compute_target_set_signature(
+                prev_pack_rec.get("targets") or [],
+                prev_pack_rec.get("candidates") or [],
+            )
+        live_inj_paths = {
+            str(p).replace("\\", "/").lstrip("./").lower()
+            for p in (live_board.get("headshot_injected_paths") or [])
+            if str(p or "").strip()
+        }
+        prev_pack_stale = bool(prev_pack_rec) and not headshot.validate_cached_headshot_pack(prev_pack_rec, ws_cwd)
+        same_target_set = bool(
+            (target_set_sig and live_inj_tsig and target_set_sig == live_inj_tsig)
+            or (pack_hash and live_inj_hash and pack_hash == live_inj_hash)
+        )
+        same_turn = bool(user_step and live_inj_step and user_step == live_inj_step)
+        same_prompt = bool(prompt_hash and live_inj_prompt and prompt_hash == live_inj_prompt)
+        has_material_new_path = bool(cur_target_paths and any(p not in live_inj_paths for p in cur_target_paths))
+        coords_shifted_on_disk = bool(prev_pack_stale and pack_hash and pack_hash != live_inj_hash)
+
+        is_dup_injection = (
+            (same_turn and not mid_task_refresh)
+            or (same_turn and mid_task_refresh and same_target_set and not coords_shifted_on_disk)
+            or (mid_task_refresh and not coords_shifted_on_disk and (same_target_set or (live_inj_paths and not has_material_new_path)))
+            or (same_prompt and same_target_set and not is_followup_msg and not coords_shifted_on_disk)
+        )
+        if is_dup_injection:
             telem["headshot_skipped_reason"] = "already_injected"
             if mid_task_refresh and cur_diff_sig:
                 try:
@@ -4263,6 +4331,8 @@ def _resolve_pre_invocation_headshot(
                         "headshot_last_diff_sig": cur_diff_sig,
                         "last_headshot_pack": pack_obj.to_board_record(str(ws_cwd), prompt_hash),
                     }
+                    if user_step:
+                        _skip_patch["headshot_mid_refresh_step"] = user_step
                     collab_blackboard.update_blackboard(rid, _skip_patch, base_dir=cdir)
                 except Exception:
                     pass
@@ -4284,6 +4354,8 @@ def _resolve_pre_invocation_headshot(
 
         board_hs_patch: dict[str, Any] = {
             "headshot_injected_hash": pack_hash,
+            "headshot_injected_target_sig": target_set_sig,
+            "headshot_injected_paths": cur_target_paths[:10],
             "headshot_injected_prompt_hash": prompt_hash,
             "headshot_last_diff_sig": cur_diff_sig,
             # Written strictly as isolated telemetry metadata (NEVER read by resolver for carry-over)
@@ -4291,10 +4363,20 @@ def _resolve_pre_invocation_headshot(
         }
         if user_step:
             board_hs_patch["headshot_injected_step"] = user_step
+            if mid_task_refresh:
+                board_hs_patch["headshot_mid_refresh_step"] = user_step
         try:
             collab_blackboard.update_blackboard(rid, board_hs_patch, base_dir=cdir)
         except Exception:
             pass
+
+        headshot.record_headshot_pack_pending(
+            sid=rid,
+            pack_hash=pack_hash,
+            targets=list(ev_targets or []) + list(ev_cands or []),
+            workspace=ws_cwd,
+            data_dir=data_dir,
+        )
 
         _emit_hs_event(
             injected=True,
@@ -4705,7 +4787,14 @@ def _handle_pre_invocation_core(
                             prev_hs_fup,
                             ws_fup,
                         )
-                        if cur_diff_fup and cur_diff_fup != prev_diff_fup and (has_uncovered_mod or prev_hs_stale):
+                        prev_mid_step = str(board.get("headshot_mid_refresh_step") or "")
+                        mid_already_ran_for_turn = bool(user_step and prev_mid_step == str(user_step))
+                        if (
+                            not mid_already_ran_for_turn
+                            and cur_diff_fup
+                            and cur_diff_fup != prev_diff_fup
+                            and (has_uncovered_mod or prev_hs_stale)
+                        ):
                             hs_blk_f, hs_tel_f, hs_hash_f = _resolve_pre_invocation_headshot(
                                 prompt=prompt or prev_prim_fup,
                                 ws_cwd=ws_fup,

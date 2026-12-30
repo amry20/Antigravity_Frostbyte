@@ -2337,16 +2337,75 @@ def build_cbm_tier2_manifest(
                     is_entry = bool(pobj.get("is_entry_point"))
                     if "is_exported" in pobj:
                         is_pub = bool(pobj.get("is_exported"))
-                    doc = _clean_one_line_doc(pobj.get("docstring"), max_len=48)
+                    doc = _clean_one_line_doc(pobj.get("docstring"), max_len=58)
             except Exception:
                 pass
-        rank_sc = (
-            (12.0 if is_entry else 0.0)
-            + (4.0 if is_pub else 0.0)
-            + imp
-            + (2.5 if doc else 0.0)
-            + min(4.0, math.log1p(span))
+        lbl_s = str(lbl or "").strip()
+        leaf_low = short_q.rsplit(".", 1)[-1].lower()
+        owner_low = short_q.rsplit(".", 1)[0].lower() if "." in short_q else ""
+        is_data_container = any(
+            (owner_low or leaf_low).endswith(sfx)
+            for sfx in ("result", "outcome", "pack", "config", "event", "record", "stats", "summary", "metrics", "snapshot")
         )
+        is_trivial_getter = (
+            span <= 8
+            or leaf_low.startswith(("has_", "is_", "total_", "to_dict", "from_dict", "as_dict", "to_board"))
+            or (owner_low and is_data_container and span < 25)
+        )
+        is_core_orchestrator = span >= 15 and (
+            leaf_low in {"optimize", "main", "serve", "dispatch", "process", "handle", "route", "resolve"}
+            or leaf_low.startswith(
+                (
+                    "build_",
+                    "handle_",
+                    "serve_",
+                    "run_",
+                    "call_",
+                    "apply_",
+                    "resolve_",
+                    "process_",
+                    "dispatch_",
+                    "route_",
+                    "render_",
+                    "extract_",
+                    "verify_",
+                    "load_",
+                    "save_",
+                    "check_",
+                    "scan_",
+                    "open_",
+                    "pack_",
+                    "_apply_",
+                    "_handle_",
+                    "_resolve_",
+                    "_call_",
+                    "_build_",
+                )
+            )
+        )
+        if lbl_s == "Class":
+            # Prefer real service/orchestrator classes over small dataclasses/DTOs.
+            class_base = 2.0 * math.log1p(span) if span >= 40 else -5.0
+            if is_data_container and span < 80:
+                class_base -= 6.0
+            rank_sc = (
+                (6.0 if is_entry else 0.0)
+                + (2.0 if is_pub else 0.0)
+                + min(2.0, math.log1p(max(0.0, imp)))
+                + (2.0 if doc else 0.0)
+                + class_base
+            )
+        else:
+            # Functions / Methods / Routes: strongly prefer substantial entry points & orchestrators.
+            rank_sc = (
+                (8.0 if is_entry else 0.0)
+                + (3.0 if is_pub else (1.5 if span >= 60 and is_core_orchestrator else 0.0))
+                + (5.5 if is_core_orchestrator else 0.0)
+                + min(2.5, math.log1p(max(0.0, imp)))
+                + (3.0 if doc else 0.0)
+                + (3.5 * math.log1p(span))
+                - (9.0 if is_trivial_getter else 0.0)
+            )
         by_file.setdefault(fp_s, []).append((rank_sc, short_q, doc))
 
     if not by_file:
@@ -2392,23 +2451,32 @@ def build_cbm_tier2_manifest(
         rem_chars = mod_budget - cur_len
         if rem_chars <= 0:
             break
-        per_mod = rem_chars // rem_mods
+        # Reserve enough room so tail modules still fit at least path-only without collapsing
+        # the entire manifest to 1 symbol/module when total modules > 100.
+        tail_reserve = max(0, rem_mods - 1) * 34
 
         full_parts: list[str] = []
-        for idx, (_, sq, doc) in enumerate(syms):
-            if doc and idx == 0:
+        doc_attached = False
+        for _, sq, doc in syms:
+            if doc and not doc_attached:
                 full_parts.append(f"{sq} ({doc})")
+                doc_attached = True
             else:
                 full_parts.append(sq)
         full_ln = f"- {fp_s}: " + ", ".join(full_parts)
+        med_ln = f"- {fp_s}: " + ", ".join(sq for _, sq, _ in syms[:3]) if syms else f"- {fp_s}"
         compact_ln = f"- {fp_s}: {syms[0][1]}" if syms else f"- {fp_s}"
         path_ln = f"- {fp_s}"
 
         chosen: str | None = None
-        if per_mod >= 95 and cur_len + len(full_ln) + 1 <= mod_budget:
+        if cur_len + len(full_ln) + 1 + tail_reserve <= mod_budget:
             chosen = full_ln
-        elif per_mod >= 48 and cur_len + len(compact_ln) + 1 <= mod_budget:
+        elif cur_len + len(med_ln) + 1 + tail_reserve <= mod_budget:
+            chosen = med_ln
+        elif cur_len + len(compact_ln) + 1 + tail_reserve <= mod_budget:
             chosen = compact_ln
+        elif cur_len + len(full_ln) + 1 <= mod_budget and rem_mods <= 2:
+            chosen = full_ln
         elif cur_len + len(path_ln) + 1 <= mod_budget:
             chosen = path_ln
         elif cur_len + len(compact_ln) + 1 <= mod_budget:
@@ -2418,7 +2486,6 @@ def build_cbm_tier2_manifest(
             break
         lines.append(chosen)
         cur_len += len(chosen) + 1
-
     if hint_lines:
         hdr = "TOP_BM25_HINTS:"
         if cur_len + len(hdr) + 1 <= max_chars:

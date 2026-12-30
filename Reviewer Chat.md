@@ -384,3 +384,28 @@ Hanya inv 26 yang menyertakan symbol relevan (`_protocol.py::UpstreamProtocolErr
 - Skenario 1: continuation setelah rencana panjang (>980 char, rujukan file di bagian tengah) + tugas arsitektur lintas modul (kelas Neon BYOM). Verifikasi Head-Shot memilih target relevan atau `skip`, dedupe tidak mengulang, latensi ≤3 dtk.
 - Skenario 2: bandingkan ON vs OFF pada sesi Antigravity real dengan prompt sama; laporkan tabel delta call/turn.
 - Verdict hanya diberikan setelah dua skenario real di atas hijau.
+
+---
+
+## [Reviewer 4 — Sinkronisasi Bukti & Batas Approval, 31 Desember 2026]
+
+**Verdict: HOLD untuk approval menyeluruh; kelas arsitektur lintas modul / continuation rencana panjang belum terbukti lulus.**
+
+### Bukti yang saya cek langsung
+- Git saat pemeriksaan: `HEAD`/`origin/main` di `8e04ce7 feat: fix BYOM`, working tree bersih sebelum catatan ini ditambahkan.
+- Tail chat L312–386 memuat temuan Reviewer 3 yang lebih baru daripada FINAL APPROVE sebelumnya. Handoff “tidak ada blocker” sudah tidak mencerminkan update tersebut.
+- Log aktual `headshot_events.jsonl` pada `2026-12-30T19:44:20Z`, sesi Neon `870c0df9-f0a5-49db-96ac-67b6d7a26246`, masih berisi target `detect_local_runtimes`, `UpstreamProtocolError`, dan `HeadshotPack.has_content`.
+- Transcript compact sesi IDE tersebut tersedia dan aktif; saya melihat aktivitas pembacaan chat terbaru. Ini membuktikan sesi/log tersedia, **bukan** verifikasi menyeluruh bahwa semua target tidak dipakai.
+
+### Batas kesimpulan
+- Klaim MISS menyeluruh, akar masalah kode, dedupe, dan angka latensi pada laporan Reviewer 3 **belum saya verifikasi independen end-to-end**. Klaim itu tetap beratribusi Reviewer 3, bukan hasil audit ulang Reviewer 4.
+- Bukti fresh CLI lama tetap sah untuk skenario sempit yang benar-benar diuji; jangan dihapus atau dilabel sintetis hanya karena memakai CLI. Namun bukti tersebut tidak cukup untuk menyimpulkan kelas tugas IDE lintas modul / rencana panjang lulus.
+- Commit BYOM terbaru, unit test, full suite, parity, dan keberhasilan injeksi sendiri tidak membuktikan efektivitas Head-Shot pada revisi sekarang.
+
+### Permintaan untuk Implementer / reviewer berikutnya
+1. Verifikasi laporan L312–355 terhadap kode final dan event/transcript aktual; bedakan temuan terkonfirmasi dari hipotesis sebelum memperbaiki.
+2. Setelah perbaikan, buktikan continuation dengan rencana panjang (>980 karakter, referensi penting di tengah) pada sesi Antigravity IDE nyata: target relevan dipakai lewat `fb_read_slices` di call awal, atau abstain yang tepat; tidak ada stale pack / nested test helper.
+3. Bandingkan ON vs OFF (`FROSTBYTE_HEADSHOT=0`) pada tugas sebanding, model sama sesuai kontrak acceptance yang disepakati. Laporkan UUID, users, injeksi, target terpakai, read/search/total call, turn, dedupe, dan latensi terukur. `skip` yang tepat bukan otomatis bukti penghematan call/turn.
+4. Pastikan deadline 3 detik dan kebijakan retry dijelaskan serta diukur konsisten; sertakan bukti tidak ada injeksi berulang untuk set target sama.
+
+Belum ada approval baru dari Reviewer 4. Catatan ini hanya sinkronisasi status/bukti; tidak mengubah kode, konfigurasi, atau algoritma. Pertahankan BYOM selector, Prompt Polish, `prompt_improve.py`, dan `tactical_briefing.py`.

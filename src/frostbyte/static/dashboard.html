@@ -2769,6 +2769,8 @@
         <div id="headshot-filter-bar" class="hs-filter-pills" role="group" aria-label="Filter status Head-Shot">
           <button type="button" class="hs-pill-btn active" data-hs-filter="all" onclick="setHeadshotFilter('all', this)">All</button>
           <button type="button" class="hs-pill-btn" data-hs-filter="injected" onclick="setHeadshotFilter('injected', this)">Injected</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="used" onclick="setHeadshotFilter('used', this)">Used</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="miss" onclick="setHeadshotFilter('miss', this)">Miss</button>
           <button type="button" class="hs-pill-btn" data-hs-filter="extracted" onclick="setHeadshotFilter('extracted', this)">Extracted</button>
           <button type="button" class="hs-pill-btn" data-hs-filter="inferred_t1" onclick="setHeadshotFilter('inferred_t1', this)">Tier-1</button>
           <button type="button" class="hs-pill-btn" data-hs-filter="tier2" onclick="setHeadshotFilter('tier2', this)">Tier-2</button>
@@ -3811,9 +3813,12 @@ function _renderHeadshotKpis(summary) {
   const pct = Math.round(Number(s.hit_rate || 0) * 1000) / 10;
   if (elHit) elHit.textContent = `${pct}%`;
   if (elHitSub) {
-    elHitSub.textContent = `ext ${fmtNum(outcomes.injected_extracted || 0)} · T1 ${fmtNum(outcomes.injected_inferred_t1 || 0)} · T2 ${fmtNum(outcomes.injected_inferred_t2 || 0)} · reuse ${fmtNum(outcomes.reused || 0)}`;
+    const u = (s.usage && typeof s.usage === 'object') ? s.usage : {};
+    const uPart = (Number(u.used || 0) + Number(u.miss || 0)) > 0
+      ? ` · used ${fmtNum(u.used || 0)} · miss ${fmtNum(u.miss || 0)}`
+      : '';
+    elHitSub.textContent = `ext ${fmtNum(outcomes.injected_extracted || 0)} · T1 ${fmtNum(outcomes.injected_inferred_t1 || 0)} · T2 ${fmtNum(outcomes.injected_inferred_t2 || 0)} · reuse ${fmtNum(outcomes.reused || 0)}${uPart}`;
   }
-
   const elLat = document.getElementById('hs-kpi-latency');
   const elLatSub = document.getElementById('hs-kpi-latency-sub');
   if (elLat) elLat.textContent = `${Math.round(Number(lat.p50 || 0))} / ${Math.round(Number(lat.p95 || 0))} ms`;
@@ -3862,6 +3867,11 @@ function _renderHeadshotLogList() {
     if (ev.source && ev.source !== 'none') {
       badges.appendChild(_hsMakeEl('span', 'hs-chip', ev.source));
     }
+    if (ev.pack_used === true) {
+      badges.appendChild(_hsMakeEl('span', 'hs-chip ok', 'USED'));
+    } else if (ev.pack_used === false) {
+      badges.appendChild(_hsMakeEl('span', 'hs-chip err', 'MISS'));
+    }
     if (ev.tier2 && ev.tier2.attempted && ev.tier2.status) {
       const t2Cls = (ev.tier2.status === 'ok' || ev.tier2.status === 'cache_hit') ? 'purple' : 'warn';
       badges.appendChild(_hsMakeEl('span', `hs-chip ${t2Cls}`, `T2:${ev.tier2.status}`));
@@ -3869,7 +3879,6 @@ function _renderHeadshotLogList() {
     if (ev.legacy) {
       badges.appendChild(_hsMakeEl('span', 'hs-chip', 'legacy'));
     }
-    top.appendChild(badges);
     btn.appendChild(top);
 
     const promptText = String(ev.prompt_preview || '').trim() || '(tanpa preview prompt)';
@@ -3906,6 +3915,8 @@ function selectHeadshotLog(idx) {
   const head = _hsMakeEl('div', 'hs-detail-head');
   const badges = _hsMakeEl('div', 'hs-badges');
   badges.appendChild(_hsMakeEl('span', `hs-chip ${_hsOutcomeTone(ev.outcome)}`, _hsOutcomeLabel(ev.outcome)));
+  if (ev.pack_used === true) badges.appendChild(_hsMakeEl('span', 'hs-chip ok', 'USED'));
+  else if (ev.pack_used === false) badges.appendChild(_hsMakeEl('span', 'hs-chip err', 'MISS'));
   if (ev.source) badges.appendChild(_hsMakeEl('span', 'hs-chip', `src:${ev.source}`));
   if (ev.reused) badges.appendChild(_hsMakeEl('span', 'hs-chip ok', 'reused'));
   if (ev.event_type) badges.appendChild(_hsMakeEl('span', 'hs-chip', ev.event_type));
@@ -3926,11 +3937,12 @@ function selectHeadshotLog(idx) {
   if (ev.workspace) addKv('workspace', ev.workspace_path || ev.workspace);
   if (ev.sid) addKv('sid', String(ev.sid).slice(0, 18));
   if (ev.pack_hash) addKv('hash', ev.pack_hash);
+  if (ev.pack_used === true) addKv('usage', `USED (${(ev.pack_used_targets || []).join(', ') || 'matched'})`);
+  else if (ev.pack_used === false) addKv('usage', `MISS (${Number(ev.pack_calls_checked || 0)} calls checked)`);
   addKv('latency', `${Number(ev.latency_ms || 0)}ms`);
   addKv('bytes', `${fmtNum(ev.pack_bytes || 0)}B`);
   addKv('graph', ev.graph_expanded ? 'yes' : 'no');
   detEl.appendChild(kv);
-
   const pSec = _hsMakeEl('div', 'hs-section');
   pSec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Prompt Preview (Sanitized)'));
   pSec.appendChild(_hsMakeEl('pre', 'hs-pre', String(ev.prompt_preview || '(kosong)')));
