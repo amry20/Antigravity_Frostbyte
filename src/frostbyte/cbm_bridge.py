@@ -1167,6 +1167,55 @@ def _mean_cache_file() -> Path | None:
         return None
 
 
+def _validate_hybrid_mean_vec(vec: Any) -> list[float] | None:
+    if not isinstance(vec, list) or len(vec) != _HYBRID_VEC_DIM:
+        return None
+    out: list[float] = []
+    for x in vec:
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            return None
+        fx = float(x)
+        if not math.isfinite(fx):
+            return None
+        out.append(fx)
+    return out
+
+
+def _validate_hybrid_caps(caps: Any) -> dict[str, Any] | None:
+    if not isinstance(caps, dict):
+        return None
+    fts5 = caps.get("fts5")
+    has_nv = caps.get("node_vectors")
+    has_tv = caps.get("token_vectors")
+    if not (isinstance(fts5, bool) and isinstance(has_nv, bool) and isinstance(has_tv, bool)):
+        return None
+    vbytes_raw = caps.get("vector_bytes", 0)
+    if isinstance(vbytes_raw, bool) or not isinstance(vbytes_raw, int) or vbytes_raw < 0:
+        return None
+    node_mean: list[float] | None = None
+    tok_mean: list[float] | None = None
+    if has_nv:
+        node_mean = _validate_hybrid_mean_vec(caps.get("node_mean"))
+        if node_mean is None:
+            return None
+    elif caps.get("node_mean") is not None:
+        return None
+    if has_tv:
+        tok_mean = _validate_hybrid_mean_vec(caps.get("token_mean"))
+        if tok_mean is None:
+            return None
+    elif caps.get("token_mean") is not None:
+        return None
+    return {
+        "fts5": fts5,
+        "node_vectors": has_nv,
+        "token_vectors": has_tv,
+        "vector_bytes": vbytes_raw,
+        "node_mean": node_mean,
+        "token_mean": tok_mean,
+    }
+
+
 def _load_disk_mean_cache(cache_key: str, fp: tuple[int, int, int, int]) -> dict[str, Any] | None:
     cpath = _mean_cache_file()
     if cpath is None or not cpath.is_file():
@@ -1180,14 +1229,9 @@ def _load_disk_mean_cache(cache_key: str, fp: tuple[int, int, int, int]) -> dict
             return None
         if tuple(entry.get("fp") or ()) != fp:
             return None
-        caps = entry.get("caps")
-        if not isinstance(caps, dict):
-            return None
-        return caps
+        return _validate_hybrid_caps(entry.get("caps"))
     except Exception:
         return None
-
-
 def _save_disk_mean_cache(cache_key: str, fp: tuple[int, int, int, int], caps: dict[str, Any]) -> None:
     cpath = _mean_cache_file()
     if cpath is None:
@@ -1427,6 +1471,8 @@ def _query_cbm_inferred_hybrid(
     fts_q = " OR ".join(safe_fts)
     # Column order in nodes_fts: (name, qualified_name, label, file_path, body)
     # Weights strictly enforce name > qualified_name > file_path > label > body
+    # Exclude obvious test paths in SQL + use generous LIMIT 360 so test-heavy
+    # repos cannot starve the 60-item non-test candidate pool.
     try:
         fts_rows = con.execute(
             """
@@ -1438,8 +1484,12 @@ def _query_cbm_inferred_hybrid(
               AND n.project = ?
               AND n.label IN ('Function', 'Method', 'Class', 'Route')
               AND n.file_path != ''
+              AND lower(n.file_path) NOT LIKE 'tests/%'
+              AND lower(n.file_path) NOT LIKE '%/tests/%'
+              AND lower(n.file_path) NOT LIKE 'test_%'
+              AND lower(n.file_path) NOT LIKE '%/test_%'
             ORDER BY rank ASC
-            LIMIT 120
+            LIMIT 360
             """,
             (fts_q, project),
         ).fetchall()
@@ -1481,6 +1531,8 @@ def _query_cbm_inferred_hybrid(
 
     telemetry["fts_hits"] = len(pool)
     if not pool:
+        if not has_vecs:
+            telemetry["unknown_token_ratio"] = 1.0
         telemetry["abstained"] = True
         telemetry["abstain_reason"] = "no_fts_matches"
         telemetry["mode"] = "abstained"
@@ -1488,21 +1540,28 @@ def _query_cbm_inferred_hybrid(
 
     t_vec0 = time.perf_counter()
     vec_scores: dict[int, float] = {}
-    if has_vecs and node_mean is not None and tok_mean is not None and tv_map:
-        q_vec = [0.0] * _HYBRID_VEC_DIM
-        w_sum = 0.0
-        for t in selected:
-            if t in tv_map:
-                _, vec = tv_map[t]
-                w = _tok_weight(t)
-                for i in range(_HYBRID_VEC_DIM):
-                    q_vec[i] += w * (vec[i] - tok_mean[i])
-                w_sum += w
-        q_norm = math.sqrt(sum(x * x for x in q_vec)) if w_sum > 0.0 else 0.0
-        if q_norm > 1e-9:
-            cids = [c["id"] for c in pool]
-            cph = ",".join("?" for _ in cids)
-            try:
+    if (
+        has_vecs
+        and isinstance(node_mean, list)
+        and isinstance(tok_mean, list)
+        and len(node_mean) == _HYBRID_VEC_DIM
+        and len(tok_mean) == _HYBRID_VEC_DIM
+        and tv_map
+    ):
+        try:
+            q_vec = [0.0] * _HYBRID_VEC_DIM
+            w_sum = 0.0
+            for t in selected:
+                if t in tv_map:
+                    _, vec = tv_map[t]
+                    w = _tok_weight(t)
+                    for i in range(_HYBRID_VEC_DIM):
+                        q_vec[i] += w * (vec[i] - tok_mean[i])
+                    w_sum += w
+            q_norm = math.sqrt(sum(x * x for x in q_vec)) if w_sum > 0.0 else 0.0
+            if q_norm > 1e-9:
+                cids = [c["id"] for c in pool]
+                cph = ",".join("?" for _ in cids)
                 nv_rows = con.execute(
                     f"SELECT node_id, vector FROM node_vectors WHERE project = ? AND node_id IN ({cph})",
                     [project, *cids],
@@ -1517,8 +1576,8 @@ def _query_cbm_inferred_hybrid(
                             dot += q_vec[i] * dv
                             nn += dv * dv
                         vec_scores[int(nid)] = dot / (q_norm * math.sqrt(nn)) if nn > 1e-9 else 0.0
-            except sqlite3.Error:
-                vec_scores = {}
+        except (sqlite3.Error, ValueError, TypeError, IndexError):
+            vec_scores = {}
     telemetry["vec_reranked"] = len(vec_scores)
     telemetry["vec_ms"] = round((time.perf_counter() - t_vec0) * 1000.0, 2)
 
@@ -1574,7 +1633,7 @@ def _query_cbm_inferred_hybrid(
     vec_rank = {nid: idx + 1 for idx, (nid, _) in enumerate(pos_vec)}
     neutral_vec_rank = (len(pos_vec) + 1) / 2.0 if pos_vec else 30.0
 
-    comb_g = {c["id"]: node_coh.get(c["id"], 0.0) + file_coh.get(c["path"], 0.0) for c in pool}
+    comb_g = {c["id"]: node_coh.get(c["id"], 0.0) * 1.5 + file_coh.get(c["path"], 0.0) * 0.7 for c in pool}
     g_sorted = sorted([(cid, sc) for cid, sc in comb_g.items() if sc > 0.0], key=lambda kv: -kv[1])
     g_rank = {nid: idx + 1 for idx, (nid, _) in enumerate(g_sorted)}
 
@@ -1589,11 +1648,16 @@ def _query_cbm_inferred_hybrid(
         else:
             r_vec = 0.0
         r_graph = (0.65 / (k_rrf + g_rank[cid])) if cid in g_rank else 0.0
-        ns_toks = set(_split_cbm_ident_tokens(c["name"])) | set(_split_cbm_ident_tokens(Path(c["path"]).stem))
+        name_toks = set(_split_cbm_ident_tokens(c["name"]))
+        ns_toks = name_toks | set(_split_cbm_ident_tokens(Path(c["path"]).stem))
         c["ns_hits"] = len(ns_toks & sel_set)
         c["vcos"] = vec_scores.get(cid)
         c["g_coh"] = comb_g.get(cid, 0.0)
-        c["rrf"] = r_bm25 + r_vec + r_graph
+        rrf_val = r_bm25 + r_vec + r_graph
+        span_lines = max(0, int(c["end_line"] or 0) - int(c["start_line"] or 0) + 1)
+        if c["name"].startswith("_") and 0 < span_lines <= 10:
+            rrf_val *= 0.85
+        c["rrf"] = rrf_val
 
     pool.sort(key=lambda x: (-float(x["rrf"]), -float(x["bm25"]), x["path"], x["start_line"]))
 
@@ -1619,6 +1683,15 @@ def _query_cbm_inferred_hybrid(
     telemetry["top_ns_hits"] = int(top1["ns_hits"])
     telemetry["top_vcos"] = round(float(top1["vcos"]), 4) if top1["vcos"] is not None else None
     telemetry["top_g_coh"] = round(float(top1["g_coh"]), 2)
+    telemetry["tier1_hints"] = [
+        {
+            "path": c["path"],
+            "qualname": c["qualname"],
+            "start_line": int(c["start_line"] or 0),
+            "end_line": int(c["end_line"] or 0),
+        }
+        for c in unique_files[:8]
+    ]
 
     req_terms = max(1, int(min_matched_terms))
     top_ns = int(top1["ns_hits"])
@@ -1627,9 +1700,7 @@ def _query_cbm_inferred_hybrid(
 
     confident = False
     abstain_reason = "weak_margin_and_no_anchor"
-    if top_ns >= max(1, req_terms) and (len(unique_files) <= 2 or margin_med >= 0.12 or top_g >= 2.0):
-        confident = True
-    elif top_ns >= 1 and req_terms <= 1 and (len(unique_files) <= 2 or margin_med >= 0.12 or top_g >= 2.0):
+    if top_ns >= req_terms and (len(unique_files) <= 2 or margin_med >= 0.12 or top_g >= 2.0):
         confident = True
     elif (
         len(selected) >= 2
@@ -1653,7 +1724,6 @@ def _query_cbm_inferred_hybrid(
         telemetry["abstain_reason"] = abstain_reason
         telemetry["mode"] = "abstained"
         return []
-
     t_disk0 = time.perf_counter()
     file_cache: dict[str, list[str] | None] = {}
     out: list[dict[str, Any]] = []
@@ -2146,4 +2216,284 @@ def parse_cbm_snippet_output(
             resolved = resolve_cbm_snippet_range(cwd, qualified_name=qn, project_hint=proj)
             if resolved is not None and verify_cbm_snippet_matches_disk(text, resolved[0], resolved[1], resolved[2]):
                 return resolved
+    return None
+
+
+def _clean_one_line_doc(raw_doc: Any, max_len: int = 72) -> str:
+    txt = str(raw_doc or "").strip()
+    if not txt:
+        return ""
+    for quote in ('"""', "'''", '"', "'"):
+        if txt.startswith(quote):
+            txt = txt[len(quote):]
+        if txt.endswith(quote):
+            txt = txt[:-len(quote)]
+    first = ""
+    for ln in txt.splitlines():
+        s = " ".join(ln.split()).strip()
+        if s:
+            first = s
+            break
+    if len(first) > max_len:
+        first = first[: max_len - 1].rstrip() + "…"
+    return first
+
+
+def build_cbm_tier2_manifest(
+    cwd: Path | str,
+    *,
+    max_modules: int = 56,
+    max_symbols_per_module: int = 2,
+    top_hints: Sequence[Mapping[str, Any]] | None = None,
+    max_chars: int = 4600,
+) -> tuple[str, str]:
+    """Build a compact, deterministic repo module manifest from CBM (read-only) for Tier-2 Flash Lite.
+
+    Returns ``(manifest_text, manifest_hash)``. Fail-open -> ``("", "")``.
+    """
+    found = find_cbm_db(cwd)
+    if found is None:
+        return "", ""
+    db_path, project = found
+    root = Path(cwd).resolve()
+    con = _open_ro(db_path)
+    if con is None:
+        return "", ""
+    try:
+        cols = {str(r[1]).lower() for r in con.execute("PRAGMA table_info(nodes)").fetchall()}
+        has_props = "properties" in cols
+        if has_props:
+            rows = con.execute(
+                """
+                SELECT file_path, name, qualified_name, label, start_line, end_line, properties
+                FROM nodes
+                WHERE project = ?
+                  AND label IN ('Function', 'Method', 'Class', 'Route')
+                  AND file_path != ''
+                  AND lower(file_path) NOT LIKE 'tests/%'
+                  AND lower(file_path) NOT LIKE '%/tests/%'
+                  AND lower(file_path) NOT LIKE 'test_%'
+                  AND lower(file_path) NOT LIKE '%/test_%'
+                LIMIT 6000
+                """,
+                (project,),
+            ).fetchall()
+        else:
+            rows = [
+                (*r, None)
+                for r in con.execute(
+                    """
+                    SELECT file_path, name, qualified_name, label, start_line, end_line
+                    FROM nodes
+                    WHERE project = ?
+                      AND label IN ('Function', 'Method', 'Class', 'Route')
+                      AND file_path != ''
+                    LIMIT 6000
+                    """,
+                    (project,),
+                ).fetchall()
+            ]
+    except sqlite3.Error:
+        return "", ""
+    finally:
+        con.close()
+
+    by_file: dict[str, list[tuple[float, str, str]]] = {}
+    real_cache: dict[str, bool] = {}
+    for fp, nm, qn, lbl, s_ln, e_ln, props_raw in rows:
+        fp_s = str(fp or "").replace("\\", "/").strip()
+        nm_s = str(nm or "").strip()
+        if not fp_s or not nm_s or _is_test_rel(fp_s):
+            continue
+        nm_low = nm_s.lower()
+        if nm_low in _ADVISORY_GENERIC_NAMES or nm_low in _INFERRED_BOILERPLATE_NAMES:
+            continue
+        if nm_low.startswith("__") and nm_low.endswith("__"):
+            continue
+        ok_real = real_cache.get(fp_s)
+        if ok_real is None:
+            ok_real = _is_real_repo_file(root, fp_s)
+            real_cache[fp_s] = ok_real
+        if not ok_real:
+            continue
+        short_q = _short_qualname(project, fp_s, str(qn or ""), nm_s)
+        if short_q.count(".") >= 2:
+            continue
+
+        imp = 0.0
+        doc = ""
+        is_entry = False
+        is_pub = not nm_s.startswith("_")
+        span = max(1, int(e_ln or s_ln or 1) - int(s_ln or 1) + 1)
+        if props_raw:
+            try:
+                pobj = json.loads(props_raw) if isinstance(props_raw, str) else props_raw
+                if isinstance(pobj, dict):
+                    imp = float(pobj.get("importance") or 0.0)
+                    is_entry = bool(pobj.get("is_entry_point"))
+                    if "is_exported" in pobj:
+                        is_pub = bool(pobj.get("is_exported"))
+                    doc = _clean_one_line_doc(pobj.get("docstring"), max_len=48)
+            except Exception:
+                pass
+        rank_sc = (
+            (12.0 if is_entry else 0.0)
+            + (4.0 if is_pub else 0.0)
+            + imp
+            + (2.5 if doc else 0.0)
+            + min(4.0, math.log1p(span))
+        )
+        by_file.setdefault(fp_s, []).append((rank_sc, short_q, doc))
+
+    if not by_file:
+        return "", ""
+
+    hint_paths: list[str] = []
+    hint_lines: list[str] = []
+    for h in (top_hints or ()):
+        hp = str(h.get("path") or "").replace("\\", "/").strip()
+        hq = str(h.get("qualname") or "").strip()
+        if hp and hp not in hint_paths:
+            hint_paths.append(hp)
+        if hp:
+            hint_lines.append(f"- {hp}::{hq}" if hq else f"- {hp}")
+
+    file_entries: list[tuple[int, float, str, list[tuple[float, str, str]]]] = []
+    hint_set = set(hint_paths)
+    for fp_s, syms in by_file.items():
+        syms.sort(key=lambda item: (-item[0], item[1]))
+        dedup_syms: list[tuple[float, str, str]] = []
+        seen_q: set[str] = set()
+        for item in syms:
+            if item[1] in seen_q:
+                continue
+            seen_q.add(item[1])
+            dedup_syms.append(item)
+            if len(dedup_syms) >= max(1, int(max_symbols_per_module)):
+                break
+        # Rank files by combined top-symbol centrality + module richness (breaks alphabetical ties)
+        file_sc = sum(item[0] for item in dedup_syms) + 2.0 * math.log1p(len(syms))
+        file_entries.append((1 if fp_s in hint_set else 0, file_sc, fp_s, dedup_syms))
+
+    file_entries.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    lines: list[str] = ["MODULES:"]
+    cur_len = len(lines[0]) + 1
+    for _, _, fp_s, syms in file_entries[: max(1, int(max_modules))]:
+        parts: list[str] = []
+        for idx, (_, sq, doc) in enumerate(syms):
+            if doc and idx == 0:
+                parts.append(f"{sq} ({doc})")
+            else:
+                parts.append(sq)
+        ln = f"- {fp_s}: " + ", ".join(parts)
+        if cur_len + len(ln) + 1 > max_chars - (320 if hint_lines else 0):
+            break
+        lines.append(ln)
+        cur_len += len(ln) + 1
+
+    if hint_lines:
+        lines.append("TOP_BM25_HINTS:")
+        for hl in hint_lines[:6]:
+            if cur_len + len(hl) + 1 > max_chars:
+                break
+            lines.append(hl)
+            cur_len += len(hl) + 1
+
+    manifest_text = "\n".join(lines)
+    manifest_hash = hashlib.sha256(manifest_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return manifest_text, manifest_hash
+
+
+def resolve_cbm_symbol_target(
+    cwd: Path | str,
+    rel_path: str,
+    qualname: str = "",
+) -> dict[str, Any] | None:
+    """Resolve and disk-verify a specific ``rel_path`` (+ optional ``qualname``) via CBM (read-only).
+
+    Rejects hallucinated paths or nonexistent symbols (returns ``None``).
+    """
+    norm_rel = str(rel_path or "").replace("\\", "/").lstrip("./").strip()
+    if not norm_rel:
+        return None
+    found = find_cbm_db(cwd)
+    if found is None:
+        return None
+    db_path, project = found
+    root = Path(cwd).resolve()
+    if not _is_real_repo_file(root, norm_rel):
+        return None
+    con = _open_ro(db_path)
+    if con is None:
+        return None
+    try:
+        rows = con.execute(
+            """
+            SELECT name, qualified_name, start_line, end_line
+            FROM nodes
+            WHERE project = ?
+              AND file_path = ?
+              AND label IN ('Function', 'Method', 'Class', 'Route')
+            LIMIT 400
+            """,
+            (project, norm_rel),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+
+    if not rows:
+        return None
+
+    q_req = str(qualname or "").strip()
+    q_low = q_req.lower()
+    matched: list[tuple[int, str, int, int]] = []
+    for nm, qn, s_ln, e_ln in rows:
+        nm_s = str(nm or "").strip()
+        if not nm_s:
+            continue
+        short_q = _short_qualname(project, norm_rel, str(qn or ""), nm_s)
+        s_i = int(s_ln or 0)
+        e_i = int(e_ln or s_i or 0)
+        if q_req:
+            if short_q == q_req:
+                prio = 0
+            elif nm_s == q_req:
+                prio = 1
+            elif short_q.endswith("." + q_req):
+                prio = 2
+            elif short_q.lower() == q_low or nm_s.lower() == q_low:
+                prio = 3
+            else:
+                continue
+        else:
+            if nm_s.startswith("__") and nm_s.endswith("__"):
+                continue
+            prio = 0 if not nm_s.startswith("_") else 1
+        matched.append((prio, short_q, s_i, e_i))
+
+    if not matched:
+        return None
+
+    matched.sort(key=lambda item: (item[0], item[2], item[1]))
+    file_cache: dict[str, list[str] | None] = {}
+    for _, short_q, s_i, e_i in matched[:5]:
+        ok_disk, v_start, v_end, _ = verify_cbm_symbol_on_disk(
+            root,
+            norm_rel,
+            short_q,
+            s_i,
+            e_i,
+            _file_cache=file_cache,
+        )
+        if ok_disk:
+            return {
+                "path": norm_rel,
+                "qualname": short_q,
+                "start_line": int(v_start),
+                "end_line": int(v_end),
+                "confidence": "INFERRED",
+                "via": "cbm_tier2_verified",
+            }
     return None

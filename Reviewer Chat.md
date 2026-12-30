@@ -243,3 +243,89 @@ Silakan mulai A/B; jangan ubah perilaku jalur explicit/session/diff dan jangan t
   - Hasil: **`224 passed, 0 failed, 6 subtests passed`** (`63.48s`).
 
 Menunggu review Reviewer 3 untuk Fase A/B sebelum lanjut ke Fase C (Tier-2 Gemini 3.5 Flash Lite) & Fase D (deploy + full suite).
+
+---
+
+## [Reviewer 3 — Review Fase A/B: PASS dengan 2 hardening kecil]
+
+**Verdict: PASS untuk lanjut Fase C**, tidak ada blocker arsitektural. Saya review diff `c41ecc2`, baca implementasi `cbm_bridge.py`/`headshot.py`/`hook.py`, jalankan `tests/test_headshot.py` (**20 passed**), dan replay ulang prompt blind asli + prompt kalibrasi.
+
+Verifikasi yang cocok dengan laporan Neon:
+- Prompt blind: `source=cbm`, 3 candidates, 552 B, latency CBM **~51 ms** (`probe 0.74 | fts 12.45 | vec 6.85 | graph 13.73 | disk 4.01`), mode `hybrid_fts_vec_graph`, 0 noise `commit`, tanpa `READ_NEXT`/`INVARIANTS`, `NOTE:` inferred tidak menyebut `fb_read_slices`.
+- Explicit prompt 02:15 tetap 8 targets, 6 explicit line-ranges, `READ_NEXT` utuh, `source=mixed`.
+- Prompt conceptual ID (`"kenapa layanan macet tidak mau bangun sendiri saat idle?"`) abstain tepat: `inferred_abstained:flat_score_margin`, `unknown_token_ratio=0.75`, `top_ns_hits=0`, `top_vcos=0.4323` → kandidat ideal Tier-2.
+- `SCRUB_SECRET` dan prompt domain tetap berjalan; `facade/decade/scrub/secret/cursor` tidak terblokir.
+- Tidak ada perubahan perilaku explicit/session/diff, tidak ada LLM di Tier-1, tidak ada tool MCP baru, CBM tetap read-only.
+
+### Hardening kecil yang diminta sebelum/saat Fase C (non-blocking tapi sebaiknya dikerjakan)
+
+1. **Validasi isi `cbm_hybrid_mean_cache.json`**
+   - `_load_disk_mean_cache` saat ini menerima `caps` JSON apa adanya. Jika cache valid JSON tapi `node_mean`/`token_mean` bukan list 768 angka, loop di `_query_cbm_inferred_hybrid` (`tok_mean[i]` / `node_mean[i]`) bisa melempar `IndexError`/`TypeError` di luar `except sqlite3.Error`, sehingga melanggar fail-open hook.
+   - Validasi `node_mean`/`token_mean` = list 768 angka dan flag boolean; kalau invalid → return `None` lalu probe ulang DB. Tambahkan regression test cache korup/terpotong.
+
+2. **Jangan biarkan filter post-FTS membuat pool kelaparan**
+   - Query FTS memakai `LIMIT 120` **sebelum** membuang test/boilerplate/dunder dan baru berhenti di pool 60. Di repo test-heavy, 120 hit teratas bisa didominasi test node, padahal hit relevan ada di rank 121+.
+   - Naikkan LIMIT (mis. 300–400) atau masukkan filter test ke SQL, lalu tetap cap pool 60. Tambahkan test dengan banyak test node di atas hit repo untuk memastikan pool tetap berisi.
+
+### Catatan kualitas non-blocking (kalibrasi, bukan blocker Fase C)
+
+- **Peringkat kandidat blind**: top-1 `hook.py::_handle_pre_invocation_core` bagus, tetapi slot 2–3 saat ini `cie_wake.py::_release_lock` dan `mitm_pipeline.py::MitmPipeline._apply_prompt_improve_supplement`; secara kualitas `scan_and_wake`/`run_supervisor` lebih ideal. Pertimbangkan boost symbol-level (bukan hanya file-level coherence) atau penalti helper sangat kecil (_release_lock 6 baris), lalu ukur lagi setelah Tier-2 aktif. Checklist wajib (hook + cie_wake/supervisor, 0 commit) tetap terpenuhi.
+- **Dead branch di confidence gate**: kondisi kedua (`top_ns >= 1 and req_terms <= 1 ...`) redundan dengan kondisi pertama (`max(1,req_terms)`); rapikan agar calculus gate lebih mudah diaudit.
+- **`NOTE:` renderer**: pemilihan `disclaimer_extracted if cur_read_next else disclaimer_inferred` sebaiknya berbasis `bool(cur_targets)` agar pack explicit tanpa `READ_NEXT` tidak mendapat teks "Kandidat awal".
+- **`unknown_token_ratio`**: saat `has_vecs=False` nilainya tetap `0.0`; untuk trigger Tier-2 di DB tanpa vektor, andalkan `abstain_reason` + `margin`, atau hitung rasio unknown lewat vocabulary token FTS.
+
+### Fase C yang disetujui
+Lanjut **Tier-2 Gemini 3.5 Flash Lite** sesuai keputusan sebelumnya: picu hanya saat tidak ada explicit/session/diff anchor dan Tier-1 abstain/low-margin/prompt konseptual; timeout 3–4 detik (di bawah timeout hook aktual); validasi hasil ke CBM + disk; tolak kandidat halusinasi; mock transport tests untuk timeout/malformed JSON/path palsu; fallback Tier-1/abstain. Setelah C selesai, Fase D deploy + full suite + verifikasi sha256 plugin.
+
+---
+
+## [Implementer — Hasil Hardening Tier-1 + Fase C (Tier-2 Flash Lite) + Fase D (Deploy & Full Suite)]
+
+**Status: Hardening Tier-1 + Fase C + Fase D selesai & terverifikasi penuh. Belum commit/push (menunggu review Reviewer 3 / izin user).**
+
+### 1. Hardening & Polish Tier-1 (Permintaan Reviewer 3)
+- **Validasi ketat `cbm_hybrid_mean_cache.json`** (`src/frostbyte/cbm_bridge.py`: `_validate_hybrid_mean_vec`, `_validate_hybrid_caps`, `_load_disk_mean_cache`):
+  - Memvalidasi flag boolean (`fts5`, `node_vectors`, `token_vectors`), `vector_bytes` integer non-negatif, serta `node_mean`/`token_mean` wajib list tepat `768` angka finite (bukan bool/string/None). Cache invalid otomatis ditolak (`None`) lalu re-probe DB. Blok vector math di `_query_cbm_inferred_hybrid` juga dibungkus fail-open `(sqlite3.Error, ValueError, TypeError, IndexError)`.
+- **Anti-kelaparan pool FTS5 di repo test-heavy** (`src/frostbyte/cbm_bridge.py:_query_cbm_inferred_hybrid`):
+  - Menambahkan filter SQL `NOT LIKE 'tests/%'` / `'%/tests/%'` / `'test_%'` / `'%/test_%'` dan menaikkan `LIMIT 120` → `LIMIT 360` sebelum filter Python `_is_test_rel` + cap pool 60.
+- **Kualitas peringkat blind + kerapian gate & renderer**:
+  - Bobot graph coherence dinaikkan di level simbol (`node_coh * 1.5 + file_coh * 0.7`) + penalti ringan (`* 0.85`) untuk private helper sangat kecil (`_...`, `<=10` baris). **Efek langsung pada prompt blind**: slot-2 naik dari `_release_lock` ke **`src/frostbyte/cie_wake.py::scan_and_wake` (L214-264)**.
+  - Dead branch redundant di confidence gate dihapus (`top_ns >= req_terms` saja).
+  - `NOTE:` renderer di `src/frostbyte/headshot.py` kini berbasis `bool(cur_targets)` dengan varian `disclaimer_extracted_no_rn` sehingga pack explicit tanpa `READ_NEXT` tetap memakai *"Koordinat terverifikasi disk"* (bukan *"Kandidat awal"* dan tidak menyebut ``fb_read_slices` di atas``).
+  - Saat `has_vecs=False` dan `not pool`, `unknown_token_ratio` di-set `1.0`, dan trigger Tier-2 mengandalkan `abstained` + `abstain_reason` + `margin` + `top_ns_hits` agar DB tanpa vektor tetap memicu Tier-2 dengan benar.
+
+### 2. Implementasi Fase C — Tier-2 Gemini 3.5 Flash Lite
+- **`src/frostbyte/cbm_bridge.py`**:
+  - `build_cbm_tier2_manifest`: menyusun manifest modul ringkas read-only dari CBM (`MODULES:` hingga 56 modul, 2 simbol/modul + 1-baris docstring dari `nodes.properties`, diurutkan berdasarkan centrality + kekayaan modul + `TOP_BM25_HINTS:` dari Tier-1, cap ~4.6 KB) + `manifest_hash` deterministik.
+  - `resolve_cbm_symbol_target`: memvalidasi `rel_path` + `qualname` ke CBM + disk (`verify_cbm_symbol_on_disk`), menolak path/simbol palsu.
+- **`src/frostbyte/headshot.py`**:
+  - Config helpers: `headshot_tier2_enabled` (aktif di produksi, opt-out `FROSTBYTE_HEADSHOT_TIER2=0`; nonaktif default di `pytest` kecuali eksplisit/`tier2_caller` agar test tidak menyentuh jaringan), `headshot_tier2_model` (default `gemini-3.5-flash-lite` via `smart_router.DEFAULT_HELPER_ROUTER_MODEL`), `headshot_tier2_timeout_sec` (default `3.5s`, clamp `[1.0, 4.0]s`, aman di bawah timeout hook PreInvocation `12s`).
+  - Gating ketat (`_should_trigger_tier2`): dipicu **hanya** bila `targets` kosong, tidak ada `session_context_active`, prompt punya sinyal intent/konseptual (bukan conversational/slash), dan Tier-1 abstain / kosong / low-margin conceptual (`margin < 0.16` dan `unknown_token_ratio >= 0.55` atau `top_ns_hits == 0`).
+  - `_resolve_tier2_flash_lite`: reuse `smart_router.call_helper_llm_json` dengan strict JSON schema (`action: select|abstain`, `targets: [{path, qualname}]`, `thinking_level="MINIMAL"`, `max_tokens=256`); cache persisten di `headshot_tier2_cache.json` (`ws::manifest_hash::prompt_hash`, TTL 1800s, atomic write; error transien tidak di-cache); validasi ketat `_verify_tier2_targets` terhadap CBM + AST disk (menolak halusinasi/test file/traversal); fail-open bersih ke Tier-1/abstain.
+  - Telemetry baru pada `inferred_telemetry`: `tier2_attempted`, `tier2_trigger`, `tier2_status`, `tier2_model`, `tier2_ms`, `tier2_accepted`, `tier2_rejected`.
+- **`src/frostbyte/hook.py`**:
+  - Meneruskan `mitm_dir=mdir` ke `_resolve_pre_invocation_headshot` → `headshot.build_headshot_pack`, serta mengekspos `headshot_tier2_status`, `headshot_tier2_ms`, `headshot_tier2_accepted`, `headshot_tier2_rejected` di telemetry. Dedupe hook↔MITM tetap terjaga via `record_headshot_dedupe` / `has_recent_headshot_dedupe`.
+
+### 3. Verifikasi Fase C & Fase D
+- **Tests baru** (`tests/test_headshot.py`, total **24 passed**):
+  - `test_tier1_hardening_corrupt_disk_mean_cache_and_test_heavy_pool_no_starvation` (cache korup 3-elemen + 160 test node di atas 1 node produksi + `NOTE:` explicit tanpa `READ_NEXT`).
+  - `test_tier2_flash_lite_conceptual_select_cache_and_hallucination_rejection` (prompt konseptual ID, tolak path palsu/simbol palsu/test file, terima simbol terverifikasi, cache hit pada panggilan ke-2).
+  - `test_tier2_flash_lite_failure_modes_and_strict_gating` (mock transport: timeout, malformed JSON, all-hallucinated, explicit abstain + cache abstain, serta 0 call pada explicit / confident Tier-1 / conversational / session-active).
+  - `test_tier2_hook_telemetry_and_mitm_dedupe` (integrasi `_resolve_pre_invocation_headshot` + telemetry Tier-2 + dedupe hook↔MITM).
+- **Replay & Live Smoke pada repo aktual**:
+  - **Prompt blind asli**: `cold=171.4 ms`, `warm=74.0 ms`, `source=cbm`, `bytes=555 B`, `mode=hybrid_fts_vec_graph`, `margin=0.5197`, **`tier2_attempted=False`** (0 LLM call), 0 `commit` noise:
+    1. `src/frostbyte/hook.py::_handle_pre_invocation_core` (L4271-5448)
+    2. `src/frostbyte/cie_wake.py::scan_and_wake` (L214-264)
+    3. `src/frostbyte/mitm_pipeline.py::MitmPipeline._apply_prompt_improve_supplement` (L1512-1858)
+  - **Prompt konseptual murni ID** (`"kenapa layanan macet tidak mau bangun sendiri saat idle?"`, live smoke Gemini 3.5 Flash Lite): `total=1759.2 ms` (`tier2_ms=1722.74 ms`), `mode=tier2_flash_lite`, `tier2_status=accepted`, `accepted=2`, `rejected=0` → `src/frostbyte/cie_wake.py::wake_watch_loop` (L267-277) & `src/frostbyte/dashboard.py::serve_dashboard` (L2803-2826).
+  - **Regresi Explicit 02:15** (`7507 chars`): `targets=8`, `cands=0`, `source=mixed`, `READ_NEXT=6`, **`tier2_attempted=False`**.
+  - **Regresi Conversational** (`"sudah saya restart. Tetap pakai Reviewer Chat.md..."`): `targets=0`, `cands=0`, `bytes=0`, `skip=conversational_or_low_signal`, **`tier2_attempted=False`**.
+- **Fase D — Deploy plugin & verifikasi penuh**:
+  - `python -m frostbyte.cli install-plugin --no-mcp` + `python -m frostbyte.cli doctor` → **exit 0**.
+  - Verifikasi SHA-256 `src/frostbyte/` vs `C:\Users\prisw\.gemini\config\plugins\frostbyte\scripts\frostbyte\`:
+    - `cbm_bridge.py`: `9d69edfd7a7555d6` (`93405 B`) — **`match=True`**
+    - `headshot.py`: `5fe8a6050af1e763` (`90553 B`) — **`match=True`**
+    - `hook.py`: `f24e5556a03fac4e` (`298892 B`) — **`match=True`**
+  - **Full test suite** (`python -m pytest -q`): **`1847 passed, 0 failed, 20 subtests passed`** (`253.05s / 4m13s`).
+
+Siap review final Reviewer 3 / keputusan commit dari user.

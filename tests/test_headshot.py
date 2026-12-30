@@ -1502,3 +1502,386 @@ def test_filter_inferred_keywords_preserves_domain_and_alpha_hex_words() -> None
     assert "secret" in got
     assert "cursor" in got
     assert "hook" in got
+
+
+def test_tier1_hardening_corrupt_disk_mean_cache_and_test_heavy_pool_no_starvation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hardening: invalid disk mean cache is rejected & re-probed; 160+ test hits cannot starve pool."""
+    repo = _make_sample_repo(tmp_path)
+    db_dir = tmp_path / "cbm_hardening"
+    data_dir = tmp_path / "data_hardening"
+
+    v_bill = _make_biased_i8_vec({11: 50, 12: 45})
+    v_other = _make_biased_i8_vec({40: 50, 41: 45})
+    nodes: list[tuple[int, str, str, str, str, int, int, str]] = []
+    nvecs: dict[int, bytes] = {}
+    # Create 160 high-BM25 test nodes that would easily exceed old LIMIT 120
+    for i in range(1, 161):
+        nodes.append(
+            (
+                i,
+                f"test_billing_invoice_case_{i}",
+                f"hybrid-proj.tests.test_calc.test_billing_invoice_case_{i}",
+                "Function",
+                f"tests/test_billing_{i}.py",
+                1,
+                5,
+                "billing invoice billing invoice billing invoice",
+            )
+        )
+        nvecs[i] = v_other if (i % 2 == 0) else v_bill
+    # Single real production node ranked below the 160 test nodes if SQL didn't filter tests
+    nodes.append(
+        (
+            200,
+            "charge_invoice",
+            "hybrid-proj.src.app.billing.charge_invoice",
+            "Function",
+            "src/app/billing.py",
+            3,
+            4,
+            "billing invoice",
+        )
+    )
+    nvecs[200] = v_bill
+
+    db_path = _create_hybrid_cbm_db(
+        db_dir,
+        repo,
+        nodes=nodes,
+        edges=[],
+        node_vectors=nvecs,
+        token_vectors={
+            "billing": (5000, v_bill),
+            "invoice": (5200, v_bill),
+            "other": (3000, v_other),
+        },
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    monkeypatch.setenv("FROSTBYTE_CBM_INDEX_DATA_DIR", str(data_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # Corrupt disk mean cache with matching fingerprint (truncated node_mean of len 3 instead of 768)
+    fp = cbm_bridge._db_file_fingerprint(db_path)
+    import hashlib
+
+    ckey = hashlib.sha256(
+        f"{cbm_bridge._norm_path_key(db_path)}|hybrid-proj".encode("utf-8")
+    ).hexdigest()[:24]
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = data_dir / "cbm_hybrid_mean_cache.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                ckey: {
+                    "fp": list(fp),
+                    "caps": {
+                        "fts5": True,
+                        "node_vectors": True,
+                        "token_vectors": True,
+                        "vector_bytes": 768,
+                        "node_mean": [1.0, 2.0, 3.0],
+                        "token_mean": ["bad", None],
+                    },
+                    "ts": time.time(),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Must NOT raise IndexError/TypeError; must reject invalid cache, re-probe DB, and find real node
+    pack = headshot.build_headshot_pack(
+        "kenapa perhitungan billing invoice gagal?",
+        repo,
+        auto_index_cbm=False,
+    )
+    assert len(pack.candidates) == 1
+    assert pack.candidates[0]["path"] == "src/app/billing.py"
+    assert pack.candidates[0]["qualname"] == "charge_invoice"
+    assert pack.inferred_telemetry.get("mode") == "hybrid_fts_vec_graph"
+
+    # Also verify NOTE renderer for extracted pack without READ_NEXT does NOT say "Kandidat awal"
+    rendered_no_rn, _ = headshot._render_pack(
+        sid="s1",
+        source="cbm",
+        targets=[{"path": "src/app/billing.py", "qualname": "charge_invoice", "start_line": 3, "end_line": 4}],
+        candidates=[],
+        tests=[],
+        verify_cmd="",
+        read_next_requests=[],
+        graph_advisory={},
+        invariants=[],
+        excerpts=[],
+        max_bytes=2000,
+    )
+    assert "Koordinat terverifikasi disk" in rendered_no_rn
+    assert "Kandidat awal" not in rendered_no_rn
+    assert "fb_read_slices` di atas" not in rendered_no_rn
+
+
+def test_tier2_flash_lite_conceptual_select_cache_and_hallucination_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tier-2 Flash Lite resolves pure Indonesian conceptual prompt, rejects hallucinations, and caches."""
+    repo = _make_sample_repo(tmp_path)
+    db_dir = tmp_path / "cbm_t2"
+    cache_dir = tmp_path / "t2_cache"
+    v_a = _make_biased_i8_vec({4: 50})
+    _create_hybrid_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "charge_invoice", "hybrid-proj.src.app.billing.charge_invoice", "Function", "src/app/billing.py", 3, 4, "invoice billing"),
+            (2, "compute_total", "hybrid-proj.src.app.calc.compute_total", "Function", "src/app/calc.py", 4, 8, "calc total"),
+        ],
+        edges=[(1, 2, "CALLS")],
+        node_vectors={1: v_a, 2: v_a},
+        token_vectors={"billing": (5000, v_a), "invoice": (5000, v_a)},
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    monkeypatch.setenv("FROSTBYTE_CBM_INDEX_DATA_DIR", str(cache_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    calls: list[dict[str, object]] = []
+
+    def _mock_caller(prompt_text: str, **kwargs: object) -> dict[str, object]:
+        calls.append({"prompt": prompt_text, "kwargs": dict(kwargs)})
+        return {
+            "action": "select",
+            "targets": [
+                {"path": "src/app/ghost_hallucinated.py", "qualname": "do_magic"},
+                {"path": "src/app/calc.py", "qualname": "nonexistent_symbol_xyz"},
+                {"path": "tests/test_calc.py", "qualname": "test_compute_total_basic"},
+                {"path": "src/app/billing.py", "qualname": "charge_invoice"},
+            ],
+            "reason": "Tagihan maps to billing charge_invoice",
+        }
+
+    prompt = "kenapa layanan tagihan macet tidak mau hitung otomatis?"
+    pack1 = headshot.build_headshot_pack(
+        prompt,
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=_mock_caller,
+        tier2_cache_dir=cache_dir,
+    )
+    assert len(calls) == 1
+    assert "MODULES:" in str(calls[0]["prompt"])
+    assert "src/app/billing.py" in str(calls[0]["prompt"])
+    assert pack1.targets == []
+    assert len(pack1.candidates) == 1
+    assert pack1.candidates[0]["path"] == "src/app/billing.py"
+    assert pack1.candidates[0]["qualname"] == "charge_invoice"
+    assert pack1.candidates[0]["confidence"] == "INFERRED"
+    assert pack1.read_next_requests == []
+    assert "READ_NEXT" not in pack1.rendered
+    assert "INVARIANTS" not in pack1.rendered
+    assert "CANDIDATES [INFERRED]" in pack1.rendered
+    assert pack1.inferred_telemetry.get("mode") == "tier2_flash_lite"
+    assert pack1.inferred_telemetry.get("tier2_status") == "accepted"
+    assert pack1.inferred_telemetry.get("tier2_accepted") == 1
+    assert pack1.inferred_telemetry.get("tier2_rejected") == 3
+    assert pack1.inferred_telemetry.get("abstained") is False
+
+    # Second call with same prompt -> served from Tier-2 disk cache (0 additional LLM calls)
+    pack2 = headshot.build_headshot_pack(
+        prompt,
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=_mock_caller,
+        tier2_cache_dir=cache_dir,
+    )
+    assert len(calls) == 1
+    assert len(pack2.candidates) == 1
+    assert pack2.candidates[0]["path"] == "src/app/billing.py"
+    assert pack2.inferred_telemetry.get("tier2_status") == "cache_hit"
+
+
+def test_tier2_flash_lite_failure_modes_and_strict_gating(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tier-2 fails open on timeout/malformed/all-hallucinated/abstain, and NEVER triggers on explicit/session/conversational/confident Tier-1."""
+    repo = _make_sample_repo(tmp_path)
+    db_dir = tmp_path / "cbm_t2_fail"
+    cache_dir = tmp_path / "t2_fail_cache"
+    v_a = _make_biased_i8_vec({7: 50})
+    _create_hybrid_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "charge_invoice", "hybrid-proj.src.app.billing.charge_invoice", "Function", "src/app/billing.py", 3, 4, "invoice billing"),
+            (2, "compute_total", "hybrid-proj.src.app.calc.compute_total", "Function", "src/app/calc.py", 4, 8, "calc total"),
+        ],
+        edges=[(1, 2, "CALLS")],
+        node_vectors={1: v_a, 2: v_a},
+        token_vectors={"billing": (5000, v_a), "invoice": (5000, v_a)},
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    monkeypatch.setenv("FROSTBYTE_CBM_INDEX_DATA_DIR", str(cache_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    conceptual_p = "kenapa sistem macet tidak mau bangun sendiri saat diam?"
+
+    # 1. Timeout -> fail-open abstain, NOT cached
+    def _timeout_caller(_p: str, **kw: object) -> None:
+        err_out = kw.get("error_out")
+        if isinstance(err_out, dict):
+            err_out["error"] = "timeout"
+        return None
+
+    p_to = headshot.build_headshot_pack(
+        conceptual_p, repo, auto_index_cbm=False, tier2_caller=_timeout_caller, tier2_cache_dir=cache_dir
+    )
+    assert p_to.candidates == []
+    assert p_to.inferred_telemetry.get("tier2_status") == "timeout"
+    assert p_to.inferred_telemetry.get("abstained") is True
+
+    # 2. Malformed JSON / wrong schema -> fail-open abstain
+    def _bad_schema_caller(_p: str, **_kw: object) -> dict[str, object]:
+        return {"unexpected_key": "garbage"}
+
+    p_mal = headshot.build_headshot_pack(
+        conceptual_p, repo, auto_index_cbm=False, tier2_caller=_bad_schema_caller, tier2_cache_dir=cache_dir
+    )
+    assert p_mal.candidates == []
+    assert p_mal.inferred_telemetry.get("tier2_status") == "malformed_json"
+
+    # 3. All hallucinated targets -> fail-open abstain, rejected count tracked
+    def _halluc_caller(_p: str, **_kw: object) -> dict[str, object]:
+        return {
+            "action": "select",
+            "targets": [
+                {"path": "src/app/does_not_exist.py", "qualname": "foo"},
+                {"path": "src/app/billing.py", "qualname": "fake_fn"},
+            ],
+        }
+
+    p_hal = headshot.build_headshot_pack(
+        conceptual_p, repo, auto_index_cbm=False, tier2_caller=_halluc_caller, tier2_cache_dir=cache_dir
+    )
+    assert p_hal.candidates == []
+    assert p_hal.inferred_telemetry.get("tier2_status") == "all_rejected"
+    assert p_hal.inferred_telemetry.get("tier2_rejected") == 2
+
+    # 4. Explicit LLM abstain -> cached on 2nd call
+    abstain_calls = 0
+
+    def _abstain_caller(_p: str, **_kw: object) -> dict[str, object]:
+        nonlocal abstain_calls
+        abstain_calls += 1
+        return {"action": "abstain", "targets": [], "reason": "no matching module"}
+
+    p_ab1 = headshot.build_headshot_pack(
+        conceptual_p, repo, auto_index_cbm=False, tier2_caller=_abstain_caller, tier2_cache_dir=cache_dir
+    )
+    assert p_ab1.candidates == []
+    assert p_ab1.inferred_telemetry.get("tier2_status") == "abstained"
+    assert abstain_calls == 1
+
+    p_ab2 = headshot.build_headshot_pack(
+        conceptual_p, repo, auto_index_cbm=False, tier2_caller=_abstain_caller, tier2_cache_dir=cache_dir
+    )
+    assert p_ab2.candidates == []
+    assert p_ab2.inferred_telemetry.get("tier2_status") == "cache_hit_abstain"
+    assert abstain_calls == 1
+
+    # 5. Strict gating: Tier-2 MUST NOT be invoked for explicit, confident Tier-1, conversational, or session prompts
+    forbidden_calls = 0
+
+    def _must_not_call(_p: str, **_kw: object) -> dict[str, object]:
+        nonlocal forbidden_calls
+        forbidden_calls += 1
+        return {"action": "abstain", "targets": []}
+
+    # 5a. Explicit file/symbol
+    p_exp = headshot.build_headshot_pack(
+        "perbaiki src/app/billing.py charge_invoice", repo, auto_index_cbm=False, tier2_caller=_must_not_call
+    )
+    assert len(p_exp.targets) >= 1
+    # 5b. Confident Tier-1 inferred
+    p_t1 = headshot.build_headshot_pack(
+        "kenapa perhitungan billing invoice terasa aneh?", repo, auto_index_cbm=False, tier2_caller=_must_not_call
+    )
+    assert len(p_t1.candidates) >= 1
+    # 5c. Conversational low-signal
+    p_conv = headshot.build_headshot_pack(
+        "sudah saya restart. Tetap pakai Reviewer Chat.md untuk diskusi dengan deepseek. Next apa ?",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=_must_not_call,
+    )
+    assert p_conv.targets == [] and p_conv.candidates == []
+    # 5d. Session-active prompt
+    p_sess = headshot.build_headshot_pack(
+        "lanjut cek lagi dong",
+        repo,
+        auto_index_cbm=False,
+        session_context={"active": True, "modified_files": ["src/app/billing.py"], "goal": "fix billing"},
+        tier2_caller=_must_not_call,
+    )
+    assert len(p_sess.targets) >= 1
+    assert forbidden_calls == 0
+
+
+def test_tier2_hook_telemetry_and_mitm_dedupe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When PreInvocation resolves via Tier-2 Flash Lite, hook records dedupe and exposes Tier-2 telemetry."""
+    repo = _make_sample_repo(tmp_path)
+    db_dir = tmp_path / "cbm_t2_hook"
+    data_dir = tmp_path / "data_t2_hook"
+    v_a = _make_biased_i8_vec({9: 50})
+    _create_hybrid_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "charge_invoice", "hybrid-proj.src.app.billing.charge_invoice", "Function", "src/app/billing.py", 3, 4, "invoice billing"),
+        ],
+        edges=[],
+        node_vectors={1: v_a},
+        token_vectors={"billing": (5000, v_a)},
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    monkeypatch.setenv("FROSTBYTE_CBM_INDEX_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_TIER2", "1")
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    prompt = "kenapa tagihan bulanan macet tidak mau hitung otomatis?"
+    with mock.patch.object(
+        smart_router,
+        "call_helper_llm_json",
+        return_value={
+            "action": "select",
+            "targets": [{"path": "src/app/billing.py", "qualname": "charge_invoice"}],
+            "reason": "billing",
+        },
+    ):
+        blk, telem, phash = hook._resolve_pre_invocation_headshot(
+            prompt=prompt,
+            ws_cwd=repo,
+            rid="sid-t2-test",
+            cdir=tmp_path / "collab",
+            prev_board={},
+            is_followup_msg=False,
+            primary_goal_now=prompt,
+            prev_primary="",
+            user_step="u1",
+            explicit_cwd=True,
+            is_pytest=True,
+            mitm_dir=tmp_path / "mitm",
+        )
+    assert blk and "src/app/billing.py::charge_invoice" in blk
+    assert phash
+    assert telem["headshot_inferred_mode"] == "tier2_flash_lite"
+    assert telem["headshot_tier2_status"] == "accepted"
+    assert telem["headshot_tier2_accepted"] == 1
+    assert telem["headshot_tier2_rejected"] == 0
+
+    headshot.record_headshot_dedupe(repo, prompt, phash, data_dir=data_dir)
+    assert headshot.has_recent_headshot_dedupe(repo, prompt, data_dir=data_dir) is True

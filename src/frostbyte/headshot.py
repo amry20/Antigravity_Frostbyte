@@ -25,7 +25,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from . import cbm_bridge, cbm_index, smart_router
 from .collab_blackboard import file_flock
@@ -49,6 +49,37 @@ _SAFE_TEST_PATH_RE = re.compile(r"^[A-Za-z0-9_./ -]+\.(?:py|pyi)$")
 _MAX_EXCERPT_BYTES = 1024
 _DEFAULT_DEADLINE_MS = 300.0
 _DEDUPE_TTL_S = 180.0
+_TIER2_CACHE_TTL_S = 1800.0
+_TIER2_CACHE_MAX_ENTRIES = 256
+_TIER2_DEFAULT_TIMEOUT_S = 3.5
+
+_TIER2_CONCEPTUAL_RE = re.compile(
+    r"(?:\b(?:kenapa|mengapa|bagaimana\s+(?:alur|cara\s+kerja)|di\s*mana\s+(?:kode|bagian|modul|file|fungsi|logika)|"
+    r"why\s+(?:does|do|is|are|did|isn't|doesn't|won't)|how\s+(?:does|do)|where\s+(?:is|are)|"
+    r"stuck|hanging|not\s+working|doesn't\s+work|won't\s+(?:start|wake|run|trigger|save))\b|"
+    r"\b(?:tidak|nggak|ga|gak|tak)\s+(?:jalan|berjalan|bangun|muncul|bekerja|aktif|tersimpan|update|respon|merespon|keluar|masuk)\b)",
+    re.IGNORECASE,
+)
+
+_TIER2_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "action": {"type": "STRING", "enum": ["select", "abstain"]},
+        "targets": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "path": {"type": "STRING"},
+                    "qualname": {"type": "STRING"},
+                },
+                "required": ["path"],
+            },
+        },
+        "reason": {"type": "STRING"},
+    },
+    "required": ["action", "targets"],
+}
 
 _LOW_VALUE_SYMBOL_LEAVES = frozenset(
     {
@@ -354,6 +385,40 @@ def headshot_excerpts_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def headshot_tier2_enabled(*, explicit: bool | None = None, has_custom_caller: bool = False) -> bool:
+    """Return True when Tier-2 Flash Lite fallback is permitted.
+
+    Enabled by default in production (opt-out via ``FROSTBYTE_HEADSHOT_TIER2=0``).
+    Under ``pytest``, disabled unless explicitly opted in via ``explicit=True``,
+    a custom ``tier2_caller``, or ``FROSTBYTE_HEADSHOT_TIER2=1``.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    if has_custom_caller:
+        return True
+    raw = os.environ.get("FROSTBYTE_HEADSHOT_TIER2")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in {"0", "false", "no", "off"}
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    return True
+
+
+def headshot_tier2_model() -> str:
+    return (
+        str(os.environ.get("FROSTBYTE_HEADSHOT_TIER2_MODEL") or "").strip()
+        or smart_router.DEFAULT_HELPER_ROUTER_MODEL
+    )
+
+
+def headshot_tier2_timeout_sec() -> float:
+    raw = str(os.environ.get("FROSTBYTE_HEADSHOT_TIER2_TIMEOUT_SEC") or "").strip()
+    try:
+        val = float(raw) if raw else _TIER2_DEFAULT_TIMEOUT_S
+    except ValueError:
+        val = _TIER2_DEFAULT_TIMEOUT_S
+    return max(1.0, min(4.0, val))
+
 @dataclass
 class HeadshotPack:
     targets: list[dict[str, Any]] = field(default_factory=list)
@@ -599,6 +664,10 @@ def _render_pack(
         "NOTE: Koordinat terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — panggil `fb_read_slices` di atas sebelum edit."
     )
+    disclaimer_extracted_no_rn = (
+        "NOTE: Koordinat terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
+        "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — baca target yang relevan sebelum edit."
+    )
     disclaimer_inferred = (
         "NOTE: Kandidat awal terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — baca target yang relevan sebelum edit."
@@ -664,7 +733,10 @@ def _render_pack(
         if cur_verify:
             secs.append(f"VERIFY: {cur_verify}")
         secs.extend(cur_opt)
-        secs.append(disclaimer_extracted if cur_read_next else disclaimer_inferred)
+        if cur_targets:
+            secs.append(disclaimer_extracted if cur_read_next else disclaimer_extracted_no_rn)
+        else:
+            secs.append(disclaimer_inferred)
         return "\n".join(secs)
 
     # Optional sections ordered from highest to lowest priority; trimmed BEFORE locked sections.
@@ -801,6 +873,402 @@ def validate_cached_headshot_pack(
     return True
 
 
+def _tier2_cache_paths(data_dir: Path | str | None = None) -> tuple[Path, Path]:
+    ddir = cbm_index.resolve_cbm_index_data_dir(data_dir)
+    return ddir / "headshot_tier2_cache.json", ddir / ".headshot_tier2_cache.lock"
+
+
+def _load_tier2_cache(cache_key: str, *, data_dir: Path | str | None = None) -> dict[str, Any] | None:
+    cpath, _ = _tier2_cache_paths(data_dir)
+    if not cpath.is_file():
+        return None
+    try:
+        raw = json.loads(cpath.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            return None
+        entry = raw.get(cache_key)
+        if not isinstance(entry, dict):
+            return None
+        ts = float(entry.get("ts") or 0.0)
+        if ts <= 0.0 or (time.time() - ts) > _TIER2_CACHE_TTL_S:
+            return None
+        action = str(entry.get("action") or "").strip().lower()
+        if action not in ("select", "abstain"):
+            return None
+        tlist = entry.get("targets")
+        if not isinstance(tlist, list):
+            return None
+        return entry
+    except Exception:
+        return None
+
+
+def _save_tier2_cache(
+    cache_key: str,
+    entry: dict[str, Any],
+    *,
+    data_dir: Path | str | None = None,
+) -> None:
+    try:
+        cpath, lock_path = _tier2_cache_paths(data_dir)
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        with file_flock(lock_path, timeout_sec=0.8):
+            entries: dict[str, Any] = {}
+            if cpath.is_file():
+                try:
+                    raw = json.loads(cpath.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw, dict):
+                        entries = raw
+                except Exception:
+                    entries = {}
+            entries = {
+                k: v
+                for k, v in entries.items()
+                if isinstance(v, dict) and (now - float(v.get("ts") or 0.0)) <= _TIER2_CACHE_TTL_S
+            }
+            entries[cache_key] = {**entry, "ts": now}
+            if len(entries) > _TIER2_CACHE_MAX_ENTRIES:
+                keys_sorted = sorted(
+                    entries.keys(),
+                    key=lambda k: float((entries.get(k) or {}).get("ts") or 0.0),
+                )
+                for old_k in keys_sorted[:-_TIER2_CACHE_MAX_ENTRIES]:
+                    entries.pop(old_k, None)
+            tmp = cpath.parent / f".headshot_tier2.{os.getpid()}.{time.time_ns()}.tmp"
+            try:
+                tmp.write_text(json.dumps(entries, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                os.replace(tmp, cpath)
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def _build_fallback_tier2_manifest(
+    root: Path,
+    norm_known: Sequence[str],
+    *,
+    max_modules: int = 30,
+    max_chars: int = 3600,
+) -> tuple[str, str]:
+    lines: list[str] = ["MODULES:"]
+    cur_len = len(lines[0]) + 1
+    count = 0
+    for rel in norm_known[:400]:
+        if count >= max_modules:
+            break
+        if _is_test_rel(rel):
+            continue
+        abs_p, norm_rel = _safe_contained_file(root, rel)
+        if abs_p is None:
+            continue
+        syms: list[str] = []
+        try:
+            idx = get_or_build_index(abs_p)
+            for s in idx.symbols:
+                if _is_low_value_symbol(s.qualname):
+                    continue
+                if s.qualname not in syms:
+                    syms.append(s.qualname)
+                if len(syms) >= 3:
+                    break
+        except Exception:
+            pass
+        ln = f"- {norm_rel}: " + ", ".join(syms) if syms else f"- {norm_rel}"
+        if cur_len + len(ln) + 1 > max_chars:
+            break
+        lines.append(ln)
+        cur_len += len(ln) + 1
+        count += 1
+    if len(lines) <= 1:
+        return "", ""
+    m_txt = "\n".join(lines)
+    m_hash = hashlib.sha256(m_txt.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return m_txt, m_hash
+
+
+def _verify_tier2_targets(
+    root: Path,
+    raw_targets: Sequence[Any],
+    *,
+    max_items: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Validate Tier-2 LLM target suggestions strictly against CBM and disk AST (0 hallucinations)."""
+    verified: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    rejected = 0
+    cap = max(1, min(3, int(max_items)))
+
+    for item in raw_targets[:6]:
+        if len(verified) >= cap:
+            break
+        rel_raw = ""
+        qual_raw = ""
+        if isinstance(item, Mapping):
+            rel_raw = str(item.get("path") or "").strip()
+            qual_raw = str(item.get("qualname") or "").strip()
+        elif isinstance(item, str):
+            s = item.strip()
+            if "::" in s:
+                rel_raw, qual_raw = s.split("::", 1)
+                rel_raw = rel_raw.strip()
+                qual_raw = qual_raw.strip()
+            else:
+                rel_raw = s
+        else:
+            rejected += 1
+            continue
+
+        if "::" in rel_raw and not qual_raw:
+            rel_raw, qual_raw = rel_raw.split("::", 1)
+            rel_raw = rel_raw.strip()
+            qual_raw = qual_raw.strip()
+
+        if not rel_raw:
+            rejected += 1
+            continue
+        abs_p, norm_rel = _safe_contained_file(root, rel_raw)
+        if abs_p is None or _is_test_rel(norm_rel):
+            rejected += 1
+            continue
+
+        resolved = cbm_bridge.resolve_cbm_symbol_target(root, norm_rel, qual_raw)
+        if resolved is None:
+            try:
+                idx = get_or_build_index(abs_p)
+            except Exception:
+                idx = None
+            if idx is not None and idx.symbols:
+                picked = None
+                if qual_raw:
+                    q_low = qual_raw.lower()
+                    for sym in idx.symbols:
+                        sq = sym.qualname
+                        if sq == qual_raw or sq.endswith("." + qual_raw) or sq.lower() == q_low:
+                            picked = sym
+                            break
+                else:
+                    for sym in idx.symbols:
+                        if not _is_low_value_symbol(sym.qualname):
+                            picked = sym
+                            break
+                if picked is not None:
+                    resolved = {
+                        "path": norm_rel,
+                        "qualname": picked.qualname,
+                        "start_line": int(picked.start_line),
+                        "end_line": int(picked.end_line),
+                        "confidence": "INFERRED",
+                        "via": "ast_tier2_verified",
+                    }
+
+        if resolved is None:
+            rejected += 1
+            continue
+
+        key = (str(resolved["path"]), str(resolved.get("qualname") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        verified.append(resolved)
+
+    return verified, rejected
+
+
+def _should_trigger_tier2(
+    *,
+    intent_text: str,
+    has_intent: bool,
+    session_context_active: bool,
+    cbm_abstained: bool,
+    candidates: Sequence[Mapping[str, Any]],
+    inferred_telemetry: Mapping[str, Any],
+) -> str:
+    """Decide whether to invoke Tier-2 Flash Lite fallback (returns trigger reason or '')."""
+    if session_context_active:
+        return ""
+    stripped = str(intent_text or "").strip()
+    if len(stripped) < 16 or len(stripped.split()) < 3:
+        return ""
+    conceptual_hit = bool(_TIER2_CONCEPTUAL_RE.search(stripped))
+    if not has_intent and not conceptual_hit:
+        return ""
+
+    if cbm_abstained:
+        ab_rsn = str(inferred_telemetry.get("abstain_reason") or "").strip()
+        if ab_rsn == "no_query_tokens" and not conceptual_hit:
+            return ""
+        return f"tier1_abstained:{ab_rsn}" if ab_rsn else "tier1_abstained"
+
+    if not candidates:
+        return "tier1_empty"
+
+    margin = float(inferred_telemetry.get("margin") or 0.0)
+    unk = float(inferred_telemetry.get("unknown_token_ratio") or 0.0)
+    top_ns = int(inferred_telemetry.get("top_ns_hits") or 0)
+    if margin < 0.16 and (unk >= 0.55 or top_ns == 0):
+        return "tier1_low_margin_conceptual"
+    return ""
+
+
+def _resolve_tier2_flash_lite(
+    root: Path,
+    prompt_text: str,
+    *,
+    norm_known: Sequence[str],
+    max_inferred: int,
+    inferred_telemetry: dict[str, Any],
+    trigger_reason: str,
+    mitm_dir: Path | str | None,
+    timeout_sec: float | None = None,
+    model: str | None = None,
+    tier2_caller: Callable[..., dict[str, Any] | None] | None = None,
+    cache_data_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Run Tier-2 Gemini 3.5 Flash Lite semantic target selector (strict JSON, verified, fail-open)."""
+    t0 = time.perf_counter()
+    eff_model = str(model or headshot_tier2_model()).strip() or smart_router.DEFAULT_HELPER_ROUTER_MODEL
+    eff_timeout = (
+        max(0.2, min(4.0, float(timeout_sec)))
+        if timeout_sec is not None
+        else headshot_tier2_timeout_sec()
+    )
+
+    inferred_telemetry["tier2_attempted"] = True
+    inferred_telemetry["tier2_trigger"] = trigger_reason
+    inferred_telemetry["tier2_model"] = eff_model
+    inferred_telemetry["tier2_accepted"] = 0
+    inferred_telemetry["tier2_rejected"] = 0
+
+    def _finish(status: str, out: list[dict[str, Any]], rejected: int = 0) -> list[dict[str, Any]]:
+        inferred_telemetry["tier2_status"] = status
+        inferred_telemetry["tier2_accepted"] = len(out)
+        inferred_telemetry["tier2_rejected"] = int(rejected)
+        inferred_telemetry["tier2_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return out
+
+    top_hints = inferred_telemetry.get("tier1_hints")
+    hints_list = top_hints if isinstance(top_hints, list) else None
+    manifest_txt, manifest_hash = cbm_bridge.build_cbm_tier2_manifest(
+        root,
+        max_modules=56,
+        max_symbols_per_module=2,
+        top_hints=hints_list,
+    )
+    if not manifest_txt:
+        manifest_txt, manifest_hash = _build_fallback_tier2_manifest(root, norm_known)
+    if not manifest_txt:
+        return _finish("no_manifest", [])
+
+    ws_norm = cbm_bridge._norm_path_key(root)
+    p_hash = normalize_prompt_hash(prompt_text)
+    cache_key = f"{ws_norm}::{manifest_hash}::{p_hash}"
+
+    cached = _load_tier2_cache(cache_key, data_dir=cache_data_dir)
+    if cached is not None:
+        if cached.get("action") == "abstain":
+            return _finish("cache_hit_abstain", [])
+        verified_c, rej_c = _verify_tier2_targets(root, cached.get("targets") or [], max_items=max_inferred)
+        if verified_c:
+            return _finish("cache_hit", verified_c, rejected=rej_c)
+
+    resolved_mitm_dir: Path | None = None
+    if mitm_dir is not None:
+        resolved_mitm_dir = Path(mitm_dir)
+    else:
+        env_m = str(os.environ.get("FROSTBYTE_MITM_DIR") or "").strip()
+        if env_m:
+            resolved_mitm_dir = Path(env_m).expanduser().resolve()
+        else:
+            try:
+                from .config import Config
+
+                resolved_mitm_dir = Config.from_env().data_dir / "mitm"
+            except Exception:
+                resolved_mitm_dir = None
+
+    cap = max(1, min(3, int(max_inferred)))
+    clipped_prompt = " ".join(str(prompt_text or "").split())[:1000]
+    llm_prompt = (
+        "You are a fast code-target locator for a software repository.\n"
+        f"Given the USER PROMPT (may be Indonesian, English, or conceptual) and the REPO MANIFEST below, "
+        f"select up to {cap} most relevant existing file path + symbol qualname targets from the manifest.\n"
+        "STRICT RULES:\n"
+        "- ONLY choose paths and symbol qualnames that appear in the manifest. NEVER invent or guess paths/symbols.\n"
+        "- If the prompt is conversational, off-topic, too vague, or does not clearly map to any module in the manifest, "
+        'return {"action":"abstain","targets":[],"reason":"..."}.\n'
+        "- Respond with strict JSON matching the schema.\n\n"
+        f"USER PROMPT:\n{clipped_prompt}\n\n"
+        f"REPO MANIFEST:\n{manifest_txt}\n"
+    )
+
+    caller_fn = tier2_caller if tier2_caller is not None else smart_router.call_helper_llm_json
+    err_box: dict[str, str] = {}
+    try:
+        raw_resp = caller_fn(
+            llm_prompt,
+            mitm_dir=resolved_mitm_dir,
+            timeout_sec=eff_timeout,
+            helper_model=eff_model,
+            max_tokens=256,
+            response_schema=_TIER2_RESPONSE_SCHEMA,
+            error_out=err_box,
+            thinking_level="MINIMAL",
+        )
+    except TimeoutError:
+        return _finish("timeout", [])
+    except Exception as exc:
+        if "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower():
+            return _finish("timeout", [])
+        return _finish("error", [])
+
+    if raw_resp is None:
+        err_code = str(err_box.get("error") or "").strip().lower()
+        if "timeout" in err_code or "timed out" in err_code:
+            return _finish("timeout", [])
+        if err_code in ("no_auth", "no_mitm_dir", "no_url"):
+            return _finish("no_auth", [])
+        if "json" in err_code or "parse" in err_code:
+            return _finish("malformed_json", [])
+        return _finish("error", [])
+
+    if not isinstance(raw_resp, Mapping):
+        return _finish("malformed_json", [])
+
+    action = str(raw_resp.get("action") or "").strip().lower()
+    raw_targets = raw_resp.get("targets")
+    if action not in ("select", "abstain") or not isinstance(raw_targets, list):
+        return _finish("malformed_json", [])
+
+    if action == "abstain" or not raw_targets:
+        _save_tier2_cache(
+            cache_key,
+            {"action": "abstain", "targets": [], "model": eff_model},
+            data_dir=cache_data_dir,
+        )
+        return _finish("abstained", [])
+
+    verified, rejected = _verify_tier2_targets(root, raw_targets, max_items=cap)
+    if not verified:
+        return _finish("all_rejected", [], rejected=rejected)
+
+    _save_tier2_cache(
+        cache_key,
+        {
+            "action": "select",
+            "targets": [{"path": v["path"], "qualname": v.get("qualname") or ""} for v in verified],
+            "model": eff_model,
+        },
+        data_dir=cache_data_dir,
+    )
+    return _finish("accepted", verified, rejected=rejected)
+
+
 def build_headshot_pack(
     prompt: str,
     cwd: Path | str,
@@ -819,8 +1287,14 @@ def build_headshot_pack(
     memory_facts: Sequence[str] = (),
     memory_constraints: Sequence[str] = (),
     deadline_ms: float = _DEFAULT_DEADLINE_MS,
+    mitm_dir: Path | str | None = None,
+    enable_tier2: bool | None = None,
+    tier2_timeout_sec: float | None = None,
+    tier2_model: str | None = None,
+    tier2_caller: Callable[..., dict[str, Any] | None] | None = None,
+    tier2_cache_dir: Path | str | None = None,
 ) -> HeadshotPack:
-    """Build a deterministic, disk-verified Head-Shot Target Pack (0 LLM tokens)."""
+    """Build a disk-verified Head-Shot Target Pack (Tier-1 local deterministic + optional Tier-2 Flash Lite)."""
     t0 = time.perf_counter()
     budget_bytes = headshot_max_bytes() if max_bytes is None else max(400, int(max_bytes))
     target_cap = headshot_max_targets() if max_targets is None else max(1, int(max_targets))
@@ -1482,6 +1956,50 @@ def build_headshot_pack(
                             "via": "ast_token_inferred",
                         }
                     )
+
+        # Tier-2 Gemini 3.5 Flash Lite semantic fallback (ONLY when no explicit/session/diff targets
+        # AND Tier-1 abstained or had low-margin conceptual uncertainty).
+        if headshot_tier2_enabled(explicit=enable_tier2, has_custom_caller=tier2_caller is not None):
+            t2_trigger = _should_trigger_tier2(
+                intent_text=intent_text,
+                has_intent=has_intent,
+                session_context_active=session_context_active,
+                cbm_abstained=cbm_abstained,
+                candidates=candidates,
+                inferred_telemetry=inferred_telemetry,
+            )
+            if t2_trigger:
+                t2_cands = _resolve_tier2_flash_lite(
+                    root,
+                    intent_text,
+                    norm_known=norm_known,
+                    max_inferred=max_inferred,
+                    inferred_telemetry=inferred_telemetry,
+                    trigger_reason=t2_trigger,
+                    mitm_dir=mitm_dir,
+                    timeout_sec=tier2_timeout_sec,
+                    model=tier2_model,
+                    tier2_caller=tier2_caller,
+                    cache_data_dir=tier2_cache_dir,
+                )
+                if t2_cands:
+                    candidates = []
+                    for tc in t2_cands:
+                        abs_p, norm_rel = _safe_contained_file(root, str(tc.get("path") or ""))
+                        if abs_p is None:
+                            continue
+                        sig = _file_sig(abs_p)
+                        if sig is not None:
+                            file_sigs[norm_rel] = sig
+                        if str(tc.get("via") or "").startswith("cbm"):
+                            used_cbm = True
+                        else:
+                            used_ast = True
+                        candidates.append({**tc, "path": norm_rel, "confidence": "INFERRED"})
+                    if candidates:
+                        inferred_telemetry["mode"] = "tier2_flash_lite"
+                        inferred_telemetry["abstained"] = False
+                        inferred_telemetry["abstain_reason"] = ""
 
     if not targets and not candidates:
         skip_reason = "conversational_or_low_signal" if not has_intent else "no_verified_targets"

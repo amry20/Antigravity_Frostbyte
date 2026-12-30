@@ -3896,6 +3896,10 @@ def _empty_headshot_telemetry(skipped_reason: str = "") -> dict[str, Any]:
         "headshot_inferred_margin": 0.0,
         "headshot_inferred_unknown_ratio": 0.0,
         "headshot_inferred_abstained": False,
+        "headshot_tier2_status": "",
+        "headshot_tier2_ms": 0.0,
+        "headshot_tier2_accepted": 0,
+        "headshot_tier2_rejected": 0,
     }
 
 
@@ -4021,6 +4025,7 @@ def _resolve_pre_invocation_headshot(
     explicit_cwd: bool,
     is_pytest: bool,
     mid_task_refresh: bool = False,
+    mitm_dir: Path | None = None,
 ) -> tuple[str, dict[str, Any], str]:
     """Compute or reuse Head-Shot Target Pack (fail-open, never raises).
 
@@ -4138,6 +4143,7 @@ def _resolve_pre_invocation_headshot(
                 auto_index_cbm=explicit_cwd,
                 session_context=session_ctx,
                 deadline_ms=300.0,
+                mitm_dir=mitm_dir,
             )
             inf_t = pack_obj.inferred_telemetry if isinstance(pack_obj.inferred_telemetry, dict) else {}
             if not pack_obj.has_content:
@@ -4147,6 +4153,10 @@ def _resolve_pre_invocation_headshot(
                 telem["headshot_inferred_margin"] = float(inf_t.get("margin") or 0.0)
                 telem["headshot_inferred_unknown_ratio"] = float(inf_t.get("unknown_token_ratio") or 0.0)
                 telem["headshot_inferred_abstained"] = bool(inf_t.get("abstained"))
+                telem["headshot_tier2_status"] = str(inf_t.get("tier2_status") or "")
+                telem["headshot_tier2_ms"] = float(inf_t.get("tier2_ms") or 0.0)
+                telem["headshot_tier2_accepted"] = int(inf_t.get("tier2_accepted") or 0)
+                telem["headshot_tier2_rejected"] = int(inf_t.get("tier2_rejected") or 0)
                 return "", telem, ""
             rendered = pack_obj.rendered
             pack_hash = pack_obj.pack_hash
@@ -4165,6 +4175,10 @@ def _resolve_pre_invocation_headshot(
                 "headshot_inferred_margin": float(inf_t.get("margin") or 0.0),
                 "headshot_inferred_unknown_ratio": float(inf_t.get("unknown_token_ratio") or 0.0),
                 "headshot_inferred_abstained": bool(inf_t.get("abstained")),
+                "headshot_tier2_status": str(inf_t.get("tier2_status") or ""),
+                "headshot_tier2_ms": float(inf_t.get("tier2_ms") or 0.0),
+                "headshot_tier2_accepted": int(inf_t.get("tier2_accepted") or 0),
+                "headshot_tier2_rejected": int(inf_t.get("tier2_rejected") or 0),
             }
 
         if (
@@ -4606,6 +4620,7 @@ def _handle_pre_invocation_core(
                                 explicit_cwd=True,
                                 is_pytest=is_pytest,
                                 mid_task_refresh=True,
+                                mitm_dir=mdir,
                             )
                             if hs_blk_f and _meta is not None:
                                 _meta["headshot_block"] = hs_blk_f
@@ -4650,6 +4665,7 @@ def _handle_pre_invocation_core(
                     user_step=user_step,
                     explicit_cwd=explicit_off,
                     is_pytest=is_pytest,
+                    mitm_dir=mdir,
                 )
                 if hs_blk_off:
                     if _meta is not None:
@@ -4863,6 +4879,7 @@ def _handle_pre_invocation_core(
             user_step=user_step,
             explicit_cwd=_has_explicit_workspace_cwd(data),
             is_pytest=is_pytest,
+            mitm_dir=mdir,
         )
         if _hs_block and _meta is not None:
             _meta["headshot_block"] = _hs_block
