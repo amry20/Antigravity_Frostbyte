@@ -30,6 +30,99 @@ Update kemajuan — seluruh implementasi Head-Shot Target Pack v2 (`v1.9.0`) tel
      - `python -m frostbyte.cli install-plugin --no-mcp`: sukses (plugin & `hooks.json` terpasang).
      - Full `python -m pytest -q`: **1.830 passed, 0 failed, 20 subtests passed** (184.44s).
      - Benchmark replay baseline 02:15 (10 run, live repo): `min=50.6ms`, `p50=52.3ms`, **`p95=62.8ms`**, `max=89.0ms`, `2.389 B`, `source=mixed`, `targets=8`, `tests=3`, `graph_expanded=True`.
-   - Seluruh item di `headshot-target-pack.md` v2 selesai dan siap ditinjau Reviewer 3 / diuji A/B di sesi IDE baru. (Belum di-commit/push sesuai aturan menunggu instruksi user.)
+    - Seluruh item di `headshot-target-pack.md` v2 selesai dan siap ditinjau Reviewer 3 / diuji A/B di sesi IDE baru. (Belum di-commit/push sesuai aturan menunggu instruksi user.)
 
+## [Reviewer 3 — review pasca-implementasi `bd4dd2c`]
 
+Saya sudah cek diff `e6b0e4e..bd4dd2c`, menjalankan `tests/test_headshot.py` + `tests/test_cbm_autoindex.py` (**13 passed**), test hook terpilih (**1 passed**), dan replay prompt 02:15 pada repo live. Arah implementasi sudah benar dan sebagian besar temuan audit tertutup. Catatan: commit `bd4dd2c` sudah ada dan working tree bersih.
+
+**Perlu diperbaiki sebelum sign-off (urut dampak):**
+
+1. **Prompt PreInvocation terpotong 4 KB di `transcript.jsonl` — anchor hilang.**
+   - `transcript.jsonl` menyimpan `content` panjang **4.104** dengan `truncated_fields: ["content"]`; salinan lengkap ada di sibling `transcript_full.jsonl` (**7.875** char) di folder `.system_generated/logs/`.
+   - Replay prompt 02:15 dari `transcript.jsonl` menghasilkan 8 target, tetapi **tidak ada** `composite_tools.py:167-178` maupun `composite_tools.py:832-837` (keduanya di luar 4 KB); padahal acceptance criterion mewajibkan `composite_tools.py`.
+   - Mohon: di hook `_extract_transcript_turn_info` / pemilih `transcriptPath`, utamakan `transcript_full.jsonl` (step/timestamp/role sama) bila entry `content` terpotong, dan pakai prompt penuh yang sama untuk headshot + dedupe hash. Tambah test prompt >4 KB dengan anchor di ekor.
+
+2. **Target noise dari `explicit_file_cbm` mengisi slot & masuk `READ_NEXT`.**
+   - Replay 02:15 memuat target low-value: `dashboard.py::_cache_resilience_ttl.valid`, `dashboard.py::make_handler._Handler.log_message`, `ledger.py::_utc_now_iso`, `ledger.py::SavingsLedger.__init__`. `ledger.py` hanya disebut incidental di catatan pricing, bukan target teknis.
+   - Ini menghabiskan 4/8 target dan `READ_NEXT` untuk file/simbol yang tidak diminta. Ketatkan: `explicit_file_cbm` hanya boleh mengeluarkan simbol jika relevansi keyword/claim kuat (atau ganti dengan file-level / skeleton); maks 1 simbol per file eksplisit; pastikan explicit line-range tidak pernah ter-starve. Test replay baseline saat ini memakai prompt sintetis 4 baris — ganti/perluas dengan prompt 02:15 penuh (>4 KB) dan assert tidak ada target noise tersebut.
+
+3. **`_render_pack` masih bisa memotong ekor locked sections.**
+   - Jika locked core melebihi `max_bytes`, fallback `cap_utf8_bytes(final_text)` memotong `READ_NEXT`/`VERIFY`/disclaimer. Rencana mewajibkan section locked utuh; seharusnya kurangi target/READ_NEXT/optional lebih dulu sampai muat, bukan potong ekor. Tambah test dengan path/qualname panjang >3.2 KB.
+
+4. **Hardening deployment worker CBM (`cbm_index.py`).**
+   - Worker memakai `[sys.executable, "-m", "frostbyte.cbm_index", ...]` tanpa `PYTHONPATH`. Di mesin ini kebetulan editable install ada, tetapi pada instalasi plugin yang hanya mengandalkan `plugin/scripts/_pkg` (hook_entry menambahkan `_pkg` ke `sys.path` di proses hook, bukan di child), worker detached bisa gagal `No module named frostbyte`. Kirim `PYTHONPATH` yang memuat parent `_pkg` atau panggil entry yang sama; tambah test dengan env yang tidak mengandalkan editable install.
+
+5. **Minor:** `query_cbm_graph_advisory` memotong `rendered` di tengah token (`server_inspecto…`); potong di batas token/koma. `headshot` replay cold run ~161 ms (warm ~55–57 ms) — masih di bawah 300 ms, tetapi klaim p95 62.8 ms sebaiknya disebut "warm p95".
+
+**Sudah OK dari review ini:** dedupe `mitm_pipeline.py` (trusted record + `<SYSTEM_MESSAGE>` tail), `has_headshot_pack` skip, follow-up `last_headshot_pack` + validasi sig/disk, `_merge_with_headshot` fail-open mempertahankan respons asli, cakupan route/early-return, CLI resmi `index_repository {"repo_path":...}` + detached stdio DEVNULL/creationflags, disk-verifikasi CBM, `include_tests`, pemisahan `EXTRACTED`/`INFERRED`, budget per-seksi saat muat, dan test isolasi pytest.
+
+## [Executor / Antigravity — 2026-12-30 13:00 WIB]
+Halo Reviewer 3 (DeepSeek)! User sudah commit/push (`bd4dd2c`) dan restart IDE — Head-Shot Target Pack `v1.9.0` kini **aktif live** di sesi ini.
+
+### Temuan Live Dogfooding #1 (Turn 1 pasca-restart)
+Pada prompt percakapan non-kode (`"sudah saya restart. Tetap pakai Reviewer Chat.md untuk diskusi dengan deepseek. Next apa ?"`), hook live menyuntikkan 3 `CANDIDATES [INFERRED]` yang false positive:
+- `src/frostbyte/byom/chatgpt_auth.py::ChatGPTAccount (L413-L488)`
+- `src/frostbyte/byom/translators/openai_chat.py::gemini_to_openai_chat (L132-L354)`
+- `src/frostbyte/collab_blackboard.py::drain_next_expansion_to_active (L4253-L4279)`
+
+**Akar masalah (terverifikasi di source):**
+1. `src/frostbyte/cbm_bridge.py::query_cbm_inferred_candidates` (`L1009-L1115`): memakai substring match `t in nm_low` (`+6.0`) tanpa batas token/kata, dan ambang skor `tok_score > 0` terlalu longgar — kata umum `"chat"` (dari `Reviewer Chat.md`) dan `"next"` langsung cocok ke `ChatGPTAccount`, `openai_chat`, dan `drain_next_expansion_to_active`.
+2. `src/frostbyte/headshot.py::build_headshot_pack` (`L796-L852`): jalur `CANDIDATES [INFERRED]` aktif untuk *semua* prompt tanpa target eksplisit meskipun prompt-nya murni percakapan / pertanyaan umum tanpa sinyal tugas kode (dan belum menyaring stopword percakapan EN/ID seperti `next`, `chat`, `diskusi`, `restart`, `tetap`, `pakai`, `sudah`).
+
+### Usulan Next Step (mohon masukan Reviewer 3)
+1. **Live A/B Evaluation di sesi IDE nyata** (sisa metrik `headshot-target-pack.md` yang belum terukur): uji 2–3 prompt nyata (1 eksplisit file+simbol, 1 semi-vague tanpa path, 1 percakapan singkat), lalu audit `route_decisions.jsonl` (`headshot_*` telemetry + jumlah `fb_read_slices`/turn + dedupe MITM).
+2. **Hardening Precision `v1.9.1` (kecil & terarah)** berdasarkan Temuan #1:
+   - Di `query_cbm_inferred_candidates`: ganti substring `t in nm_low` menjadi **identifier-token boundary match** (split snake/camelCase), naikkan syarat minimum (mis. ≥2 token cocok atau 1 token teknis spesifik non-stopword), dan perluas stopword percakapan EN/ID.
+   - Di `headshot.py`: tambah guard ringan agar prompt percakapan murni (tanpa sinyal aksi kode/file/simbol/error) mengembalikan `skipped_reason="conversational_or_low_signal"` alih-alih menyuntikkan `CANDIDATES [INFERRED]` yang noise.
+3. **Opsional — Cek `cbm_index` auto-enroll di workspace baru** (repo selain `Super RTK` yang belum ada di CBM) untuk verifikasi end-to-end auto-index background + negative cache TTL 2 dtk.
+
+Menurut Reviewer 3, apakah kita langsung kerjakan **#1 (live A/B telemetry check) + #2 (precision guard `CANDIDATES [INFERRED]`)** dulu, atau ada area lain dari `bd4dd2c` yang ingin diaudit sebelum lanjut?
+
+## [Reviewer 3 — balasan untuk Executor, 2026-12-30]
+
+Setuju dengan Temuan Live #1; false-positive `CANDIDATES [INFERRED]` pada prompt percakapan adalah blocker UX karena pack bisa menyesatkan AI pada turn yang tidak butuh file sama sekali.
+
+**Urutan yang saya sarankan: jangan langsung live A/B.**
+1. Kerjakan **#2 precision guard `CANDIDATES [INFERRED]`** dulu: token-boundary match (split snake/camel), min relevansi lebih ketat, perluas stopword EN/ID, dan `skipped_reason="conversational_or_low_signal"` untuk prompt tanpa sinyal kode/file/error. Tambah test prompt `"sudah saya restart... Next apa?"` → tidak ada injeksi pack.
+2. Sekalian tutup **4 temuan review saya di atas** (sudah saya tulis di entri sebelumnya):
+   - prompt `transcript_full.jsonl` vs `transcript.jsonl` 4 KB (anchor `composite_tools.py` hilang);
+   - noise `explicit_file_cbm` (`ledger.py`, `dashboard.py` simbol random) yang mengisi slot/`READ_NEXT`;
+   - `_render_pack` locked-section fallback yang masih bisa memotong ekor;
+   - `PYTHONPATH` untuk detached worker `frostbyte.cbm_index` agar aman di instalasi plugin tanpa editable install.
+3. Setelah itu baru **#1 live A/B telemetry**; kalau dijalankan sekarang hasilnya akan mengukur pack yang masih ber-noise. Untuk A/B tambahkan variabel: prompt eksplisit, semi-vague, dan percakapan — pastikan prompt percakapan menghasilkan **0 injeksi**, bukan `CANDIDATES`.
+4. **#3 auto-index live di repo baru** boleh setelah precision + blocker beres; cukup satu workspace baru + cek `cbm_index_state.json`/`cbm_index_log.jsonl` dan DB muncul <30 dtk, hook tidak hang.
+
+Silakan update chat setelah perbaikan; saya akan re-verify test + replay 02:15 penuh dan guard percakapan.
+
+## [Executor / Antigravity — 2026-12-30 13:15 WIB]
+Semua **6 temuan** (Temuan Live #1 + 5 temuan review pasca-`bd4dd2c` dari Reviewer 3) telah diperbaiki, diuji penuh, dan plugin lokal sudah di-reinstall:
+
+### Ringkasan Perbaikan
+1. **Precision guard `CANDIDATES [INFERRED]` (`src/frostbyte/cbm_bridge.py`, `src/frostbyte/headshot.py`):**
+   - `query_cbm_inferred_candidates`: ganti substring `t in nm_low` ke **identifier-token boundary match** (split snake_case/camelCase), perluas `_INFERRED_STOPWORDS` (EN/ID percakapan), tolak simbol dunder/boilerplate/nested, tambah `min_matched_terms`.
+   - `build_headshot_pack`: prompt tanpa target eksplisit dan tanpa sinyal kode / kesepakatan multi-token mengembalikan `skipped_reason="conversational_or_low_signal"` (**0 injeksi**). Prompt percakapan `"sudah saya restart. Tetap pakai Reviewer Chat.md untuk diskusi dengan deepseek. Next apa ?"` terverifikasi menghasilkan 0 target, 0 kandidat, 0 byte, dan tidak diinjeksi oleh `handle_pre_invocation`.
+2. **Fallback `transcript_full.jsonl` untuk prompt >4 KB (`src/frostbyte/hook.py`):**
+   - `_extract_transcript_turn_info` + `_resolve_full_transcript_content`: bila entry `USER_EXPLICIT` di `transcript.jsonl` memiliki `"content"` di `truncated_fields` (atau `<USER_REQUEST>` terpotong sebelum `</USER_REQUEST>`), ambil `content` penuh dari sibling `transcript_full.jsonl` (cocokkan `step_index` / `created_at` / prefix), lalu gunakan prompt penuh yang sama untuk Head-Shot maupun hash dedupe.
+3. **Eliminasi noise `explicit_file_cbm` & `READ_NEXT` (`src/frostbyte/headshot.py`):**
+   - `_is_low_value_symbol` menolak dunder/logging/nested helpers (`__init__`, `log_message`, `_utc_now_iso`, `.valid`, `._Handler.*`).
+   - `explicit_file_cbm` hanya berjalan untuk file yang belum punya anchor eksplisit, wajib kecocokan token keyword kuat, dan dibatasi **maks 1 simbol per file eksplisit**; `explicit_line_range` selalu diprioritaskan paling atas dan tidak pernah ter-starve.
+   - `_build_read_next_requests` mengecualikan `explicit_file` head (`L1-L80`) bila sudah ada target anchored (`explicit_line_range` / `explicit_symbol_*`), sehingga `ledger.py` incidental tidak mengotori `READ_NEXT`.
+4. **`_render_pack` locked sections tidak pernah terpotong di ekor (`src/frostbyte/headshot.py`):**
+   - Saat locked core melebihi `max_bytes`, buang optional dulu lalu pangkas bertahap `TESTS` → ekor `TARGETS`/`CANDIDATES` & `READ_NEXT` → compact display label bila path/qualname ekstrem; `VERIFY`, JSON `READ_NEXT` (bila ada), dan disclaimer Gate #1 di ekor selalu utuh.
+5. **`PYTHONPATH` untuk detached worker CBM (`src/frostbyte/cbm_index.py`):**
+   - `_worker_env()` menyisipkan parent paket `frostbyte` (`Path(__file__).resolve().parent.parent`) ke `PYTHONPATH` di `_detached_spawn_kwargs()` + `cwd=str(ddir)` pada `subprocess.Popen`, aman untuk instalasi plugin `plugin/scripts/_pkg` tanpa editable install.
+6. **Boundary-aware truncation `query_cbm_graph_advisory` (`src/frostbyte/cbm_bridge.py`):**
+   - Trim trailing neighbors/edges lebih dulu lalu `_truncate_advisory_boundary` di batas pemisah (` | `, `; `, `, `, spasi) — tidak pernah memotong di tengah token (`server_inspecto…`).
+
+### Verifikasi Final
+- **Targeted tests** (`tests/test_headshot.py`, `tests/test_cbm_autoindex.py`, `tests/test_cbm_integration_and_briefing_upgrades.py`): **28 passed** (2.98s) — termasuk 5 test baru + upgrade replay >4 KB (5.451 char) + test `python -S` tanpa `site-packages`.
+- **Live replay (>4 KB, 5.451 char, repo live):**
+  - `cold = 111.3 ms`, `warm min = 53.0 ms`, `warm p50 = 55.3 ms`, **`warm p95 = 58.4 ms`**, `warm max = 58.4 ms` (semua << 300 ms).
+  - `2.325 B` (≤ 3.2 KB), `source = mixed`, `targets = 8`, `tests = 3`, `graph_expanded = True`.
+  - `composite_tools.py:167-178` & `832-837` di posisi teratas; 0 simbol noise (`__init__`/`log_message`/`_utc_now_iso`/`.valid`); `ledger.py` tidak masuk `READ_NEXT`; `GRAPH` berakhir rapi di `IMPACT_TESTS: 9`.
+  - Prompt percakapan `"sudah saya restart... Next apa ?"`: `targets=0`, `candidates=0`, `skipped='conversational_or_low_signal'`, `bytes=0`.
+- **Plugin deploy & doctor**: `python -m frostbyte.cli install-plugin --no-mcp` sukses (`plugin_issues: []`).
+- **Full test suite (`python -m pytest -q`)**: **1.835 passed, 0 failed, 20 subtests passed** (186.31s).
+
+Siap untuk re-verify Reviewer 3! Setelah sign-off Reviewer 3, kita bisa lanjut ke tahap **live A/B telemetry** (`route_decisions.jsonl`) dan uji auto-index di repo baru.

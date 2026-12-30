@@ -3466,6 +3466,69 @@ def classify_prompt_intent(prompt: str) -> tuple[str, str]:
     return "auto", "ambiguous"
 
 
+def _extract_user_request_text(content: str) -> str:
+    """Extract prompt body from ``USER_EXPLICIT`` content (XML-wrapped or plain)."""
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+    if m:
+        return m.group(1).strip()
+    if "<USER_REQUEST>" in content:
+        idx = content.find("<USER_REQUEST>") + len("<USER_REQUEST>")
+        tail = content[idx:]
+        sys_idx = tail.find("<SYSTEM_MESSAGE>")
+        if sys_idx >= 0:
+            tail = tail[:sys_idx]
+        return tail.strip()
+    if "<SYSTEM_MESSAGE>" not in content:
+        return content.strip()
+    return ""
+
+
+def _resolve_full_transcript_content(
+    compact_path: Path,
+    *,
+    step_index: Any,
+    created_at: str,
+    content_prefix: str,
+) -> str | None:
+    """Look up the untruncated ``USER_EXPLICIT`` content from sibling ``transcript_full.jsonl``."""
+    if compact_path.name == "transcript_full.jsonl":
+        return None
+    full_path = compact_path.with_name("transcript_full.jsonl")
+    if not full_path.is_file():
+        return None
+    try:
+        fsize = full_path.stat().st_size
+        # Scan up to 1 MB from EOF first (covers the latest turn in <5ms); expand to 4 MB if needed.
+        windows = [1048576] if fsize <= 1048576 else [1048576, min(fsize, 4194304)]
+        for win in windows:
+            if fsize > win:
+                with full_path.open("rb") as fh:
+                    fh.seek(-win, os.SEEK_END)
+                    raw_text = fh.read().decode("utf-8", errors="replace")
+                lines = raw_text.splitlines()[1:]
+            else:
+                lines = full_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for ln in reversed(lines[-400:]):
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if str(rec.get("source") or "").strip().upper() != "USER_EXPLICIT":
+                    continue
+                full_content = rec.get("content")
+                if not isinstance(full_content, str):
+                    continue
+                if step_index is not None and rec.get("step_index") == step_index:
+                    return full_content
+                if created_at and str(rec.get("created_at") or "") == created_at:
+                    return full_content
+                if content_prefix and full_content.startswith(content_prefix):
+                    return full_content
+    except OSError:
+        return None
+    return None
+
+
 def _extract_transcript_turn_info(transcript_path_raw: Any) -> tuple[str, str, str, bool]:
     """Return ``(user_step_str, prompt_text, latest_source, has_post_user_activity)`` from transcript tail."""
     raw_path = str(transcript_path_raw or "").strip()
@@ -3495,17 +3558,24 @@ def _extract_transcript_turn_info(transcript_path_raw: Any) -> tuple[str, str, s
                 latest_source = src
             if src == "USER_EXPLICIT" and isinstance(rec.get("content"), str):
                 content = rec["content"]
-                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
-                if m:
-                    extracted = m.group(1).strip()
-                    if extracted:
-                        step_val = str(rec.get("step_index") or "").strip()
-                        return step_val, extracted, latest_source, has_post_user_activity
-                elif "<SYSTEM_MESSAGE>" not in content:
-                    extracted = content.strip()
-                    if extracted:
-                        step_val = str(rec.get("step_index") or "").strip()
-                        return step_val, extracted, latest_source, has_post_user_activity
+                trunc_fields = rec.get("truncated_fields")
+                is_truncated = (
+                    (isinstance(trunc_fields, list) and "content" in trunc_fields)
+                    or ("<USER_REQUEST>" in content and "</USER_REQUEST>" not in content)
+                )
+                if is_truncated:
+                    full_content = _resolve_full_transcript_content(
+                        p,
+                        step_index=rec.get("step_index"),
+                        created_at=str(rec.get("created_at") or ""),
+                        content_prefix=content[:200],
+                    )
+                    if full_content:
+                        content = full_content
+                extracted = _extract_user_request_text(content)
+                if extracted:
+                    step_val = str(rec.get("step_index") or "").strip()
+                    return step_val, extracted, latest_source, has_post_user_activity
             is_session_start_sys = src in ("SYSTEM", "SYSTEM_SDK") and (
                 "injected by a SessionStart hook:" in str(rec.get("content") or "")
             )

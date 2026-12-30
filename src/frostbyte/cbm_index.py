@@ -330,6 +330,22 @@ def _append_index_log(log_path: Path, record: dict[str, Any]) -> None:
         pass
 
 
+def _worker_env() -> dict[str, str]:
+    """Return child environment with ``PYTHONPATH`` containing the ``frostbyte`` package parent.
+
+    Ensures detached workers succeed in packaged plugin installs (``plugin/scripts/_pkg``)
+    where ``frostbyte`` is not editable-installed in global ``site-packages``.
+    """
+    env = dict(os.environ)
+    pkg_parent = str(Path(__file__).resolve().parent.parent)
+    existing = str(env.get("PYTHONPATH") or "").strip()
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if pkg_parent not in parts:
+        parts.insert(0, pkg_parent)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
 def _detached_spawn_kwargs() -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
@@ -337,6 +353,7 @@ def _detached_spawn_kwargs() -> dict[str, Any]:
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
         "shell": False,
+        "env": _worker_env(),
     }
     if os.name == "nt":
         flags = (
@@ -348,7 +365,6 @@ def _detached_spawn_kwargs() -> dict[str, Any]:
     else:
         kwargs["start_new_session"] = True
     return kwargs
-
 
 def _update_workspace_state(
     data_dir: Path,
@@ -563,7 +579,7 @@ def ensure_workspace_indexed(
             str(int(max(5.0, float(timeout_s)))),
         ]
         try:
-            proc = subprocess.Popen(worker_argv, **_detached_spawn_kwargs())
+            proc = subprocess.Popen(worker_argv, cwd=str(ddir), **_detached_spawn_kwargs())
         except Exception as exc:
             err_s = f"spawn_failed:{type(exc).__name__}"
             _update_workspace_state(

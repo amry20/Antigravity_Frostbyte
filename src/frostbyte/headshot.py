@@ -49,7 +49,97 @@ _MAX_EXCERPT_BYTES = 1024
 _DEFAULT_DEADLINE_MS = 300.0
 _DEDUPE_TTL_S = 180.0
 
+_LOW_VALUE_SYMBOL_LEAVES = frozenset(
+    {
+        "__init__",
+        "__repr__",
+        "__str__",
+        "__eq__",
+        "__hash__",
+        "__enter__",
+        "__exit__",
+        "__len__",
+        "__iter__",
+        "log_message",
+        "valid",
+        "inner",
+        "wrapper",
+        "_inner",
+        "_wrap",
+        "_utc_now_iso",
+        "_now_iso",
+        "now_iso",
+    }
+)
+_CODE_INTENT_ACTION_RE = re.compile(
+    r"\b(?:"
+    r"fix|bug|bugs|error|errors|traceback|exception|crash|fail|failing|failed|broken|"
+    r"refactor|implement|audit|debug|optimize|patch|regression|timeout|hang|hanging|"
+    r"lock|deadlock|leak|race|hook|hooks|mcp|sqlite|pytest|benchmark|profile|cache|"
+    r"token|tokens|budget|route|router|dedupe|dedup|parse|parser|schema|endpoint|api|"
+    r"auth|login|oauth|migrate|migration|index|indexing|query|render|renderer|truncate|"
+    r"truncation|worker|subprocess|spawn|pythonpath|manifest|config|cli|server|proxy|"
+    r"mitm|pipeline|ledger|dashboard|blackboard|briefing|headshot|compactor|summarizer|"
+    r"perbaiki|perbaikan|benahi|implementasi|optimasi|uji|gagal|macet|bocor|lambat|potong|"
+    r"terpotong|simbol|fungsi|kelas|method|module|modul|script|skrip|endpoint|query"
+    r")\b",
+    re.IGNORECASE,
+)
+_CODE_TOKEN_SHAPE_RE = re.compile(
+    r"(?:`[^`\n]{2,}`|"
+    r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b|"
+    r"\b[a-z]+[A-Z][A-Za-z0-9]+\b|"
+    r"\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+\b|"
+    r"\b[\w.-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|c|h|cc|cpp|hpp|java|kt|sql|json|toml|ya?ml|sh|ps1)\b|"
+    r"\b(?:L?\d+\s*[-:]\s*L?\d+)\b)"
+)
 
+
+def _is_low_value_symbol(qualname: str) -> bool:
+    """Return True for boilerplate/dunder/nested local helpers that should not fill implicit slots."""
+    q = str(qualname or "").strip()
+    if not q:
+        return True
+    parts = [p for p in q.split(".") if p]
+    if not parts:
+        return True
+    leaf = parts[-1]
+    leaf_low = leaf.lower()
+    if leaf_low in _LOW_VALUE_SYMBOL_LEAVES:
+        return True
+    if leaf_low.startswith("__") and leaf_low.endswith("__"):
+        return True
+    # Nested local functions/classes inside functions (e.g. make_handler._Handler.log_message, _cache.valid)
+    if len(parts) >= 3:
+        return True
+    if len(parts) == 2 and (parts[0].startswith("_") or leaf_low in {"valid", "helper", "handler", "cb", "fn"}):
+        return True
+    return False
+
+
+def _filter_inferred_keywords(keywords: Sequence[str]) -> list[str]:
+    """Drop generic EN/ID conversational tokens before vague-prompt inference."""
+    blocked = cbm_bridge._ADVISORY_GENERIC_NAMES | cbm_bridge._INFERRED_STOPWORDS
+    out: list[str] = []
+    seen: set[str] = set()
+    for kw in keywords:
+        k = str(kw or "").strip().lower()
+        if len(k) < 3 or k in blocked or k in seen:
+            continue
+        seen.add(k)
+        out.append(k)
+    return out
+
+
+def _has_code_intent(text: str, inferred_keywords: Sequence[str]) -> bool:
+    """Return True if a targetless prompt shows concrete code/engineering intent."""
+    if not inferred_keywords:
+        return False
+    if _CODE_TOKEN_SHAPE_RE.search(text):
+        return True
+    if _CODE_INTENT_ACTION_RE.search(text):
+        return True
+    return False
 def headshot_enabled() -> bool:
     """Return True unless explicitly disabled via ``FROSTBYTE_HEADSHOT=0``."""
     raw = str(os.environ.get("FROSTBYTE_HEADSHOT") or "1").strip().lower()
@@ -214,8 +304,20 @@ def _enclosing_symbol_for_line(abs_p: Path, line_no: int) -> tuple[str, int, int
 def _build_read_next_requests(targets: Sequence[Mapping[str, Any]], limit: int = 6) -> list[dict[str, Any]]:
     reqs: list[dict[str, Any]] = []
     seen: set[tuple[str, str, int, int]] = set()
+    has_anchored = any(
+        str(t.get("reason") or "")
+        in (
+            "explicit_line_range",
+            "explicit_symbol_cbm",
+            "explicit_symbol_ast",
+            "explicit_symbol_scan_ast",
+        )
+        for t in targets
+    )
     for t in targets:
         if str(t.get("confidence") or "") != "EXTRACTED":
+            continue
+        if has_anchored and str(t.get("reason") or "") == "explicit_file":
             continue
         path = str(t.get("path") or "")
         qual = str(t.get("qualname") or "")
@@ -241,7 +343,6 @@ def _build_read_next_requests(targets: Sequence[Mapping[str, Any]], limit: int =
         if len(reqs) >= limit:
             break
     return reqs
-
 
 def _build_optin_excerpts(
     root: Path,
@@ -298,61 +399,80 @@ def _render_pack(
     excerpts: list[str],
     max_bytes: int,
 ) -> tuple[str, bool]:
-    """Render with per-section budgets so locked core sections remain intact."""
+    """Render with per-section budgets so locked core sections remain intact.
+
+    Never slices through the tail (``VERIFY`` / Gate #1 disclaimer) or mid-JSON
+    in ``READ_NEXT``; instead sheds optional sections first, then trims trailing
+    tests/targets/requests cleanly until within ``max_bytes``.
+    """
     sid_part = f" | fb_sid={sid}" if sid else ""
-    count_lbl = f"targets={len(targets)}" if targets else f"candidates={len(candidates)}"
-    header = f"{HEADSHOT_MARKER}{sid_part} | source={source} | {count_lbl}]"
-
-    locked_sections: list[str] = [header]
-
-    if targets:
-        t_lines = ["TARGETS [EXTRACTED]:"]
-        for t in targets:
-            qual = str(t.get("qualname") or "")
-            s_ln = int(t.get("start_line") or 0)
-            e_ln = int(t.get("end_line") or 0)
-            loc = f"(L{s_ln}-L{e_ln})" if s_ln > 0 else ""
-            if qual:
-                t_lines.append(f"- {t['path']}::{qual} {loc} [EXTRACTED]".strip())
-            else:
-                t_lines.append(f"- {t['path']} {loc} [EXTRACTED]".strip())
-        locked_sections.append("\n".join(t_lines))
-    elif candidates:
-        c_lines = ["CANDIDATES [INFERRED] (petunjuk awal, belum pasti):"]
-        for c in candidates:
-            qual = str(c.get("qualname") or "")
-            s_ln = int(c.get("start_line") or 0)
-            e_ln = int(c.get("end_line") or 0)
-            loc = f"(L{s_ln}-L{e_ln})" if s_ln > 0 else ""
-            if qual:
-                c_lines.append(f"- {c['path']}::{qual} {loc} [INFERRED]".strip())
-            else:
-                c_lines.append(f"- {c['path']} {loc} [INFERRED]".strip())
-        locked_sections.append("\n".join(c_lines))
-
-    if read_next_requests:
-        req_json = json.dumps(read_next_requests, ensure_ascii=False, separators=(",", ":"))
-        locked_sections.append(
-            f"READ_NEXT (prioritized first batch): fb_read_slices(requests={req_json})"
-        )
-
-    if tests:
-        ts_items = [
-            f"{t['path']}::{t['qualname']} (L{t['start_line']}-L{t['end_line']})"
-            if t.get("qualname") and int(t.get("start_line") or 0) > 0
-            else str(t["path"])
-            for t in tests
-        ]
-        locked_sections.append("TESTS: " + "; ".join(ts_items))
-
-    if verify_cmd:
-        locked_sections.append(f"VERIFY: {verify_cmd}")
-
     disclaimer = (
         "NOTE: Koordinat terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — panggil `fb_read_slices` di atas sebelum edit."
     )
-    locked_sections.append(disclaimer)
+
+    def _utf8_len(s: str) -> int:
+        return len(s.encode("utf-8", errors="replace"))
+
+    def _fmt_item_line(item: Mapping[str, Any], tag: str, max_label_chars: int | None = None) -> str:
+        path = str(item.get("path") or "")
+        qual = str(item.get("qualname") or "")
+        s_ln = int(item.get("start_line") or 0)
+        e_ln = int(item.get("end_line") or 0)
+        loc = f"(L{s_ln}-L{e_ln})" if s_ln > 0 else ""
+        label = f"{path}::{qual}" if qual else path
+        if max_label_chars is not None and len(label) > max_label_chars:
+            keep = max(16, max_label_chars - 1)
+            head_k = max(8, keep // 2)
+            tail_k = max(8, keep - head_k)
+            label = label[:head_k] + "…" + label[-tail_k:]
+        return f"- {label} {loc} [{tag}]".strip()
+
+    def _compose(
+        cur_targets: list[dict[str, Any]],
+        cur_candidates: list[dict[str, Any]],
+        cur_read_next: list[dict[str, Any]],
+        cur_tests: list[dict[str, Any]],
+        cur_verify: str,
+        cur_opt: list[str],
+        *,
+        max_label_chars: int | None = None,
+    ) -> str:
+        count_lbl = (
+            f"targets={len(cur_targets)}"
+            if cur_targets
+            else f"candidates={len(cur_candidates)}"
+        )
+        header = f"{HEADSHOT_MARKER}{sid_part} | source={source} | {count_lbl}]"
+        secs: list[str] = [header]
+        if cur_targets:
+            t_lines = ["TARGETS [EXTRACTED]:"]
+            for t in cur_targets:
+                t_lines.append(_fmt_item_line(t, "EXTRACTED", max_label_chars=max_label_chars))
+            secs.append("\n".join(t_lines))
+        elif cur_candidates:
+            c_lines = ["CANDIDATES [INFERRED] (petunjuk awal, belum pasti):"]
+            for c in cur_candidates:
+                c_lines.append(_fmt_item_line(c, "INFERRED", max_label_chars=max_label_chars))
+            secs.append("\n".join(c_lines))
+        if cur_read_next:
+            req_json = json.dumps(cur_read_next, ensure_ascii=False, separators=(",", ":"))
+            secs.append(
+                f"READ_NEXT (prioritized first batch): fb_read_slices(requests={req_json})"
+            )
+        if cur_tests:
+            ts_items = [
+                f"{t['path']}::{t['qualname']} (L{t['start_line']}-L{t['end_line']})"
+                if t.get("qualname") and int(t.get("start_line") or 0) > 0
+                else str(t["path"])
+                for t in cur_tests
+            ]
+            secs.append("TESTS: " + "; ".join(ts_items))
+        if cur_verify:
+            secs.append(f"VERIFY: {cur_verify}")
+        secs.extend(cur_opt)
+        secs.append(disclaimer)
+        return "\n".join(secs)
 
     # Optional sections ordered from highest to lowest priority; trimmed BEFORE locked sections.
     optional_sections: list[str] = []
@@ -364,33 +484,89 @@ def _render_pack(
     if excerpts:
         optional_sections.append("EXCERPTS (opt-in, scrubbed):\n" + "\n".join(excerpts))
 
-    def _utf8_len(s: str) -> int:
-        return len(s.encode("utf-8", errors="replace"))
-
-    # Compose locked body (inserting optional sections right before disclaimer)
-    core_before_note = locked_sections[:-1]
-    note_sec = locked_sections[-1]
-    base_str = "\n".join([*core_before_note, note_sec])
+    cur_targets = list(targets)
+    cur_candidates = list(candidates)
+    cur_read_next = list(read_next_requests)
+    cur_tests = list(tests)
+    cur_verify = str(verify_cmd or "")
     truncated = False
 
+    base_str = _compose(cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, [])
     chosen_opt: list[str] = []
-    cur_bytes = _utf8_len(base_str)
-    for sec in optional_sections:
-        sec_b = _utf8_len(sec) + 1
-        if cur_bytes + sec_b <= max_bytes:
-            chosen_opt.append(sec)
-            cur_bytes += sec_b
-        else:
-            truncated = True
+    if _utf8_len(base_str) <= max_bytes:
+        for sec in optional_sections:
+            cand_opt = [*chosen_opt, sec]
+            cand_str = _compose(
+                cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, cand_opt
+            )
+            if _utf8_len(cand_str) <= max_bytes:
+                chosen_opt = cand_opt
+            else:
+                truncated = True
+        final_text = _compose(
+            cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, chosen_opt
+        )
+        return final_text, truncated
 
-    final_text = "\n".join([*core_before_note, *chosen_opt, note_sec])
+    # Locked core exceeded max_bytes: shed optional sections (already empty) and shrink cleanly
+    # while keeping VERIFY, valid JSON READ_NEXT, and the Gate #1 disclaimer completely intact.
+    truncated = True
+    final_text = base_str
+
+    # 1. Trim TESTS entries from tail (keep VERIFY command intact if possible)
+    while _utf8_len(final_text) > max_bytes and cur_tests:
+        cur_tests.pop()
+        final_text = _compose(cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, [])
+
+    # 2. Trim trailing TARGETS / CANDIDATES and paired READ_NEXT entries down to 1
+    while _utf8_len(final_text) > max_bytes and len(cur_targets) > 1:
+        cur_targets.pop()
+        if len(cur_read_next) > len(cur_targets):
+            cur_read_next = cur_read_next[: len(cur_targets)]
+        final_text = _compose(cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, [])
+
+    while _utf8_len(final_text) > max_bytes and len(cur_candidates) > 1:
+        cur_candidates.pop()
+        final_text = _compose(cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, [])
+
+    # 3. Trim remaining READ_NEXT entries down to 1, then 0 if still over budget
+    while _utf8_len(final_text) > max_bytes and cur_read_next:
+        cur_read_next.pop()
+        final_text = _compose(cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, [])
+
+    # 4. If a single ultra-long target path/qualname still exceeds max_bytes, compact its display label
     if _utf8_len(final_text) > max_bytes:
-        # Shrink target list if needed while keeping READ_NEXT / VERIFY / disclaimer intact
-        truncated = True
+        for cap_lbl in (160, 96, 48):
+            final_text = _compose(
+                cur_targets,
+                cur_candidates,
+                cur_read_next,
+                cur_tests,
+                cur_verify,
+                [],
+                max_label_chars=cap_lbl,
+            )
+            if _utf8_len(final_text) <= max_bytes:
+                break
+
+    # 5. Last resort if VERIFY itself is huge on an extreme tiny max_bytes: drop VERIFY before disclaimer
+    if _utf8_len(final_text) > max_bytes and cur_verify:
+        cur_verify = ""
+        final_text = _compose(
+            cur_targets,
+            cur_candidates,
+            cur_read_next,
+            cur_tests,
+            cur_verify,
+            [],
+            max_label_chars=48,
+        )
+
+    if _utf8_len(final_text) > max_bytes:
+        # Only reachable for pathological tiny max_bytes (< ~300 B)
         final_text = cap_utf8_bytes(final_text, max_bytes=max_bytes)
 
     return final_text, truncated
-
 
 def _compute_pack_hash(
     targets: Sequence[Mapping[str, Any]],
@@ -617,30 +793,39 @@ def build_headshot_pack(
     # 2B. Priority 2: CBM verified symbols (include_tests=True so explicit test files resolve!)
     explicit_sym_low = {s.lower() for s in explicit_syms}
     explicit_sym_leaf_low = {s.split(".")[-1].lower() for s in explicit_syms}
+    inferred_keywords = _filter_inferred_keywords(keywords)
+    explicit_file_cbm_counts: dict[str, int] = {}
     if (verified_explicit_files or explicit_syms) and len(targets) < target_cap and not _past_deadline():
         cbm_hits = cbm_bridge.query_cbm_symbols(
             root,
             files=verified_explicit_files[:12],
             symbols=explicit_syms[:12],
-            terms=keywords[:6] if verified_explicit_files else (),
-            limit=max(12, target_cap * 2),
+            terms=inferred_keywords[:8] if verified_explicit_files else (),
+            limit=max(16, target_cap * 3),
             include_tests=True,
             verify_disk=True,
         )
         if cbm_hits:
             used_cbm = True
         explicit_file_set = set(verified_explicit_files)
+        # Process explicitly named symbols first so they can never be crowded out by file-only hits
+        exact_cbm_hits: list[dict[str, Any]] = []
+        file_cbm_hits: list[dict[str, Any]] = []
         for hit in cbm_hits:
-            if len(targets) >= target_cap:
-                break
             hp = str(hit.get("path") or "")
             hq = str(hit.get("qualname") or "")
             hleaf = hq.split(".")[-1].lower() if hq else str(hit.get("name") or "").lower()
             is_exact_sym = hq.lower() in explicit_sym_low or hleaf in explicit_sym_leaf_low
-            is_in_explicit_file = hp in explicit_file_set
-            # Only admit concrete evidence: exact named symbol OR symbol inside explicitly named file
-            if not is_exact_sym and not is_in_explicit_file:
-                continue
+            if is_exact_sym:
+                exact_cbm_hits.append(hit)
+            elif hp in explicit_file_set:
+                file_cbm_hits.append(hit)
+
+        for hit in exact_cbm_hits:
+            if len(targets) >= target_cap:
+                break
+            hp = str(hit.get("path") or "")
+            hq = str(hit.get("qualname") or "")
             if hit.get("via") == "ast_reverified":
                 used_ast = True
             _add_target(
@@ -650,12 +835,44 @@ def build_headshot_pack(
                     "start_line": int(hit.get("start_line") or 0),
                     "end_line": int(hit.get("end_line") or 0),
                     "kind": str(hit.get("label") or "symbol").lower(),
-                    "score": int(hit.get("score") or 20) + (40 if is_exact_sym else 15),
+                    "score": int(hit.get("score") or 20) + 50,
                     "confidence": "EXTRACTED",
-                    "reason": "explicit_symbol_cbm" if is_exact_sym else "explicit_file_cbm",
+                    "reason": "explicit_symbol_cbm",
                     "explicit_line_range": False,
                 }
             )
+
+        for hit in file_cbm_hits:
+            if len(targets) >= target_cap:
+                break
+            hp = str(hit.get("path") or "")
+            hq = str(hit.get("qualname") or "")
+            # Skip files already covered by explicit line ranges / explicit symbols, and cap to 1/file
+            if hp in covered_files or explicit_file_cbm_counts.get(hp, 0) >= 1:
+                continue
+            if _is_low_value_symbol(hq):
+                continue
+            sym_toks = set(_split_ident_tokens(hq))
+            matched_kws = [kw for kw in inferred_keywords if kw in sym_toks]
+            has_strong_kw = len(matched_kws) >= 2 or any(len(kw) >= 5 for kw in matched_kws)
+            if not has_strong_kw:
+                continue
+            if hit.get("via") == "ast_reverified":
+                used_ast = True
+            if _add_target(
+                {
+                    "path": hp,
+                    "qualname": hq,
+                    "start_line": int(hit.get("start_line") or 0),
+                    "end_line": int(hit.get("end_line") or 0),
+                    "kind": str(hit.get("label") or "symbol").lower(),
+                    "score": 45 + len(matched_kws) * 6,
+                    "confidence": "EXTRACTED",
+                    "reason": "explicit_file_cbm",
+                    "explicit_line_range": False,
+                }
+            ):
+                explicit_file_cbm_counts[hp] = explicit_file_cbm_counts.get(hp, 0) + 1
 
     # 2C. Priority 3: AST / symbol_reader fallback for uncovered explicit files or explicit symbols
     if len(targets) < target_cap and not _past_deadline():
@@ -690,20 +907,25 @@ def build_headshot_pack(
                                 "start_line": int(sym.start_line),
                                 "end_line": min(int(sym.end_line), total),
                                 "kind": str(sym.kind),
-                                "score": 70,
+                                "score": 75,
                                 "confidence": "EXTRACTED",
                                 "reason": "explicit_symbol_ast",
                                 "explicit_line_range": False,
                             }
                         ):
                             matched_in_file = True
-                # If file was explicitly named and still has no target at all, pick best keyword symbol or bounded head
+                # If file was explicitly named and still has no target at all, pick best strongly-matched symbol
                 if norm_rel not in covered_files and not matched_in_file:
                     best_sym = None
                     best_sc = 0
                     for sym in idx.symbols:
+                        if _is_low_value_symbol(sym.qualname):
+                            continue
                         sym_toks = set(_split_ident_tokens(sym.qualname))
-                        sc = sum(4 for kw in keywords if kw in sym_toks)
+                        matched_kws = [kw for kw in inferred_keywords if kw in sym_toks]
+                        if not (len(matched_kws) >= 2 or any(len(kw) >= 5 for kw in matched_kws)):
+                            continue
+                        sc = sum(6 if len(kw) >= 5 else 4 for kw in matched_kws)
                         if sc > best_sc:
                             best_sc = sc
                             best_sym = sym
@@ -730,7 +952,7 @@ def build_headshot_pack(
                         "start_line": 1,
                         "end_line": min(total, 80),
                         "kind": "file",
-                        "score": 30,
+                        "score": 25,
                         "confidence": "EXTRACTED",
                         "reason": "explicit_file",
                         "explicit_line_range": False,
@@ -774,18 +996,18 @@ def build_headshot_pack(
                             "start_line": int(hit.start_line),
                             "end_line": min(int(hit.end_line), len(lines)),
                             "kind": str(hit.kind),
-                            "score": 65,
+                            "score": 70,
                             "confidence": "EXTRACTED",
                             "reason": "explicit_symbol_scan_ast",
                             "explicit_line_range": False,
                         }
                     )
 
-    # Sort EXTRACTED targets deterministically by priority score
+    # Sort EXTRACTED targets deterministically by priority score (explicit line ranges always first)
     targets.sort(
         key=lambda t: (
-            -int(t.get("score") or 0),
             0 if t.get("explicit_line_range") else 1,
+            -int(t.get("score") or 0),
             str(t.get("path") or ""),
             int(t.get("start_line") or 0),
         )
@@ -794,8 +1016,23 @@ def build_headshot_pack(
 
     # 3. CANDIDATES [INFERRED] — ONLY when there are NO EXTRACTED targets!
     candidates: list[dict[str, Any]] = []
-    if not targets and keywords and max_inferred > 0 and not _past_deadline():
-        cbm_cands = cbm_bridge.query_cbm_inferred_candidates(root, keywords, limit=max_inferred)
+    has_intent = False
+    if not targets and max_inferred > 0 and not _past_deadline():
+        if not inferred_keywords:
+            return HeadshotPack(
+                anchors=anchors_struct,
+                source="none",
+                latency_ms=_elapsed_ms(),
+                skipped_reason="conversational_or_low_signal",
+            )
+        has_intent = _has_code_intent(text, inferred_keywords)
+        req_terms = 1 if has_intent else 2
+        cbm_cands = cbm_bridge.query_cbm_inferred_candidates(
+            root,
+            inferred_keywords,
+            limit=max_inferred,
+            min_matched_terms=req_terms,
+        )
         if cbm_cands:
             used_cbm = True
             for c in cbm_cands:
@@ -807,15 +1044,20 @@ def build_headshot_pack(
                     file_sigs[norm_rel] = sig
                 candidates.append({**c, "path": norm_rel, "confidence": "INFERRED"})
         elif norm_known:
-            # Bounded AST fallback for vague prompt when CBM is absent
+            # Bounded AST fallback for vague prompt when CBM is absent (token-boundary match only)
             scored_files: list[tuple[int, str]] = []
             for rel in norm_known[:400]:
                 if _is_test_rel(rel):
                     continue
                 stem_toks = set(_split_ident_tokens(Path(rel).stem))
-                sc = sum(6 for kw in keywords if kw in stem_toks)
-                if sc > 0:
-                    scored_files.append((sc, rel))
+                matched = [kw for kw in inferred_keywords if kw in stem_toks]
+                if not (
+                    len(matched) >= max(2, req_terms)
+                    or (req_terms <= 1 and any(len(kw) >= 5 for kw in matched))
+                ):
+                    continue
+                sc = sum(6 for _ in matched)
+                scored_files.append((sc, rel))
             scored_files.sort(key=lambda pair: (-pair[0], len(pair[1]), pair[1]))
             for sc, rel in scored_files[: max_inferred]:
                 abs_p, norm_rel = _safe_contained_file(root, rel)
@@ -828,12 +1070,14 @@ def build_headshot_pack(
                 best_s = None
                 best_s_sc = -1
                 for sym in idx.symbols:
+                    if _is_low_value_symbol(sym.qualname):
+                        continue
                     stoks = set(_split_ident_tokens(sym.qualname))
-                    ssc = sum(4 for kw in keywords if kw in stoks)
+                    ssc = sum(4 for kw in inferred_keywords if kw in stoks)
                     if ssc > best_s_sc:
                         best_s_sc = ssc
                         best_s = sym
-                if best_s is not None:
+                if best_s is not None and (best_s_sc > 0 or sc >= 6):
                     used_ast = True
                     sig = _file_sig(abs_p)
                     if sig is not None:
@@ -844,7 +1088,7 @@ def build_headshot_pack(
                             "qualname": best_s.qualname,
                             "start_line": int(best_s.start_line),
                             "end_line": int(best_s.end_line),
-                            "score": sc + best_s_sc,
+                            "score": sc + max(0, best_s_sc),
                             "confidence": "INFERRED",
                             "via": "ast_token_inferred",
                         }
@@ -855,7 +1099,7 @@ def build_headshot_pack(
             anchors=anchors_struct,
             source="none",
             latency_ms=_elapsed_ms(),
-            skipped_reason="no_verified_targets",
+            skipped_reason="conversational_or_low_signal" if not has_intent else "no_verified_targets",
         )
 
     # 4. TESTS & VERIFY (strictly verified files, bounded — NEVER unbounded os.walk!)

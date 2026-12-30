@@ -582,25 +582,228 @@ def test_mitm_dedupe_trusted_and_anti_spoof_and_prompt_improve_line_fast_path(
 
 
 def test_baseline_replay_on_live_repo() -> None:
-    """Replay the 02:15 baseline prompt against this repository and assert all success criteria."""
+    """Replay a >4 KB 02:15-style baseline prompt against this repo and assert precision + speed."""
     repo_root = Path(__file__).resolve().parent.parent
+    padding = (
+        "Catatan analisis panjang terkait throughput, latensi, dan pricing catatan di ledger.py "
+        "hanya sebagai referensi biaya token historis tanpa perubahan implementasi. "
+    ) * 32
+    assert len(padding) > 4200
     replay_prompt = (
-        "Audit 4 masalah sekaligus:\n"
+        "Audit 5 masalah sekaligus:\n"
         "1. Cek dashboard.py:1255-1282 soal route handling.\n"
         "2. Cek edit_guards.py:162-184 untuk ReadTracker.\n"
-        "3. Cek composite_tools.py::cap_utf8_bytes untuk batas byte.\n"
+        f"\n{padding}\n"
+        "3. Cek composite_tools.py:167-178 dan composite_tools.py:832-837 untuk cap_utf8_bytes.\n"
         "4. Cek test di tests/test_ai_feedback_fixes.py:235."
     )
+    assert len(replay_prompt) > 4400
     pack = headshot.build_headshot_pack(replay_prompt, repo_root, auto_index_cbm=False)
     assert pack.has_content
     assert len(pack.rendered.encode("utf-8")) <= 3200
-    assert pack.latency_ms <= 1500  # generous CI ceiling; local p95 verified separately
+    assert pack.latency_ms <= 1500
     target_paths = {t["path"] for t in pack.targets}
     assert "src/frostbyte/dashboard.py" in target_paths
     assert "src/frostbyte/edit_guards.py" in target_paths
     assert "src/frostbyte/composite_tools.py" in target_paths
     assert "tests/test_ai_feedback_fixes.py" in target_paths
+    # Both tail line-range anchors past 4 KB must be present and never starved
+    comp_ranges = [
+        (t["start_line"], t["end_line"])
+        for t in pack.targets
+        if t["path"] == "src/frostbyte/composite_tools.py"
+    ]
+    assert (167, 178) in comp_ranges
+    assert (832, 837) in comp_ranges
+    # Low-value noise symbols must NOT enter targets or READ_NEXT
+    bad_quals = ("__init__", "log_message", "_utc_now_iso", ".valid")
+    for t in pack.targets:
+        q = str(t.get("qualname") or "")
+        assert not any(b in q for b in bad_quals), f"noise target leaked: {t}"
+    rn_paths = {str(r.get("path") or "") for r in pack.read_next_requests}
+    assert "src/frostbyte/ledger.py" not in rn_paths
     assert pack.tests
     assert pack.verify_cmd.startswith("python -m pytest -q ")
     assert "READ_NEXT" in pack.rendered
     assert "BELUM mengkredit Gate #1" in pack.rendered
+
+
+def test_conversational_prompt_skips_inferred_injection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    conv_prompt = "sudah saya restart. Tetap pakai Reviewer Chat.md untuk diskusi dengan deepseek. Next apa ?"
+    pack = headshot.build_headshot_pack(conv_prompt, repo_root, auto_index_cbm=False)
+    assert pack.targets == []
+    assert pack.candidates == []
+    assert pack.rendered == ""
+    assert pack.skipped_reason == "conversational_or_low_signal"
+
+    # Also verify hook PreInvocation injects 0 Head-Shot packs on conversational prompt
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    cfg = Config.from_env()
+    dec_tools = {
+        "route": "tools",
+        "reason": "explicit_edit",
+        "router_source": "heuristic",
+        "router_ms": 1,
+        "requires_post_review": False,
+        "plan_prespin": False,
+    }
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_tools):
+        out = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-conv-skip",
+                "workspacePath": str(repo_root),
+                "prompt": conv_prompt,
+            },
+            config=cfg,
+        )
+    steps = out.get("injectSteps") or []
+    joined = "\n".join(str((s.get("systemMessage") or {}).get("systemMessage") or "") for s in steps)
+    assert "[FrostByte Head-Shot Target Pack" not in joined
+
+
+def test_transcript_full_jsonl_fallback_recovers_tail_anchors_past_4kb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    logs_dir = tmp_path / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+
+    filler = ("Ringkasan konteks panjang untuk audit komponen inti FrostByte. ") * 80
+    assert len(filler) > 4200
+    full_prompt = (
+        f"Audit tail anchors:\n{filler}\n"
+        "Target akhir: composite_tools.py:167-178 dan composite_tools.py:832-837."
+    )
+    full_content = f"<USER_REQUEST>\n{full_prompt}\n</USER_REQUEST>"
+    trunc_content = full_content[:4096]
+    assert "composite_tools.py:167-178" not in trunc_content
+
+    compact_rec = {
+        "step_index": 7,
+        "source": "USER_EXPLICIT",
+        "created_at": "2026-12-30T13:00:00Z",
+        "content": trunc_content,
+        "truncated_fields": ["content"],
+    }
+    full_rec = {
+        "step_index": 7,
+        "source": "USER_EXPLICIT",
+        "created_at": "2026-12-30T13:00:00Z",
+        "content": full_content,
+    }
+    compact_path = logs_dir / "transcript.jsonl"
+    full_path = logs_dir / "transcript_full.jsonl"
+    compact_path.write_text(json.dumps(compact_rec) + "\n", encoding="utf-8")
+    full_path.write_text(json.dumps(full_rec) + "\n", encoding="utf-8")
+
+    step_val, extracted, latest_src, has_post = hook._extract_transcript_turn_info(str(compact_path))
+    assert step_val == "7"
+    assert latest_src == "USER_EXPLICIT"
+    assert has_post is False
+    assert "composite_tools.py:167-178" in extracted
+    assert "composite_tools.py:832-837" in extracted
+    assert extracted == full_prompt
+
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    cfg = Config.from_env()
+    dec_tools = {
+        "route": "tools",
+        "reason": "explicit_edit",
+        "router_source": "heuristic",
+        "router_ms": 1,
+        "requires_post_review": False,
+        "plan_prespin": False,
+    }
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_tools):
+        out = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-full-tr",
+                "workspacePath": str(repo_root),
+                "transcriptPath": str(compact_path),
+            },
+            config=cfg,
+        )
+    steps = out.get("injectSteps") or []
+    msg = "\n".join(str((s.get("systemMessage") or {}).get("systemMessage") or "") for s in steps)
+    assert "composite_tools.py" in msg
+    assert "L167-L178" in msg
+    assert "L832-L837" in msg
+    # Dedupe record must hash the SAME full prompt (not the 4 KB truncated snippet)
+    assert headshot.has_recent_headshot_dedupe(repo_root, full_prompt) is True
+
+
+def test_render_pack_overflow_preserves_locked_sections_and_valid_json() -> None:
+    long_targets = [
+        {
+            "path": f"src/very_deep_package_namespace_{i}/sub_module_alpha_beta_gamma/component_impl_{i}.py",
+            "qualname": f"VeryLongComponentOrchestratorClass_{i}.execute_deterministic_pipeline_step_{i}",
+            "start_line": 10 + i * 20,
+            "end_line": 25 + i * 20,
+            "confidence": "EXTRACTED",
+            "explicit_line_range": True,
+        }
+        for i in range(10)
+    ]
+    read_next = [
+        {"path": t["path"], "start_line": t["start_line"], "end_line": t["end_line"]}
+        for t in long_targets[:6]
+    ]
+    tests = [
+        {"path": f"tests/test_very_deep_component_impl_{i}.py", "qualname": "", "start_line": 0, "end_line": 0}
+        for i in range(3)
+    ]
+    verify_cmd = "python -m pytest -q tests/test_very_deep_component_impl_0.py"
+    rendered, truncated = headshot._render_pack(
+        sid="sid-overflow",
+        source="mixed",
+        targets=long_targets,
+        candidates=[],
+        tests=tests,
+        verify_cmd=verify_cmd,
+        read_next_requests=read_next,
+        graph_advisory={"rendered": "FLOW: a -> b | NEIGHBORS: c, d"},
+        invariants=["Invariant A " * 12],
+        excerpts=["--- excerpt ---\n" + ("x" * 400)],
+        max_bytes=1200,
+    )
+    assert truncated is True
+    assert len(rendered.encode("utf-8")) <= 1200
+    assert rendered.rstrip().endswith(
+        "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — panggil `fb_read_slices` di atas sebelum edit."
+    )
+    assert f"VERIFY: {verify_cmd}" in rendered
+    for ln in rendered.splitlines():
+        if ln.startswith("READ_NEXT"):
+            prefix = "fb_read_slices(requests="
+            idx = ln.find(prefix)
+            assert idx > 0 and ln.endswith(")")
+            payload = ln[idx + len(prefix) : -1]
+            parsed = json.loads(payload)
+            assert isinstance(parsed, list) and len(parsed) >= 1
+
+
+def test_graph_advisory_truncates_on_token_boundary() -> None:
+    sample = (
+        "FLOW: dashboard.py -[imports]-> server_inspector.py | "
+        "NEIGHBORS: server_inspector.py, composite_tools.py, edit_guards.py, ledger.py"
+    )
+    cut = cbm_bridge._truncate_advisory_boundary(sample, 78)
+    assert len(cut) <= 78
+    assert cut.endswith("…")
+    # Must NOT chop mid-token like "server_inspecto…"
+    assert "server_inspecto…" not in cut
+    assert "composite_tool…" not in cut
+    assert cut.endswith("server_inspector.py…") or cut.endswith("NEIGHBORS…") or cut.endswith("dashboard.py…") or "…" in cut
+    stem_before_ellipsis = cut[:-1].rsplit(" ", 1)[-1].rstrip(",;|:")
+    assert stem_before_ellipsis in {
+        "dashboard.py",
+        "server_inspector.py",
+        "composite_tools.py",
+        "edit_guards.py",
+        "ledger.py",
+        "NEIGHBORS",
+        "FLOW",
+    }

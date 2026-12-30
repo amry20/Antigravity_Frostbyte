@@ -988,22 +988,113 @@ def query_cbm_graph_advisory(
     if not edges_out and not neighbors:
         return empty
 
-    parts: list[str] = []
-    if edges_out:
-        parts.append("FLOW: " + "; ".join(edges_out))
-    if neighbors:
-        parts.append("NEIGHBORS: " + ", ".join(neighbors[:max_neighbors]))
-    if test_files:
-        parts.append(f"IMPACT_TESTS: {len(test_files)}")
-    rendered = " | ".join(parts)
+    def _join_advisory(e_list: list[str], n_list: list[str]) -> str:
+        segs: list[str] = []
+        if e_list:
+            segs.append("FLOW: " + "; ".join(e_list))
+        if n_list:
+            segs.append("NEIGHBORS: " + ", ".join(n_list))
+        if test_files:
+            segs.append(f"IMPACT_TESTS: {len(test_files)}")
+        return " | ".join(segs)
+
+    kept_edges = list(edges_out)
+    kept_neighbors = list(neighbors[:max_neighbors])
+    rendered = _join_advisory(kept_edges, kept_neighbors)
+    while len(rendered) > max_chars and len(kept_neighbors) > 1:
+        kept_neighbors.pop()
+        rendered = _join_advisory(kept_edges, kept_neighbors)
+    while len(rendered) > max_chars and len(kept_edges) > 1:
+        kept_edges.pop()
+        rendered = _join_advisory(kept_edges, kept_neighbors)
+    if len(rendered) > max_chars and kept_neighbors:
+        kept_neighbors = []
+        rendered = _join_advisory(kept_edges, kept_neighbors)
     if len(rendered) > max_chars:
-        rendered = rendered[: max(32, max_chars - 1)].rstrip() + "…"
+        rendered = _truncate_advisory_boundary(rendered, max_chars)
     return {
-        "edges": edges_out,
-        "neighbors": neighbors[:max_neighbors],
+        "edges": kept_edges,
+        "neighbors": kept_neighbors,
         "impact_tests": len(test_files),
         "rendered": rendered,
     }
+
+
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+_IDENT_PART_RE = re.compile(r"[a-z0-9]+")
+_INFERRED_BOILERPLATE_NAMES = frozenset(
+    {
+        "__init__",
+        "__repr__",
+        "__str__",
+        "__eq__",
+        "__hash__",
+        "__enter__",
+        "__exit__",
+        "log_message",
+        "valid",
+        "inner",
+        "wrapper",
+        "_utc_now_iso",
+        "_now_iso",
+    }
+)
+_INFERRED_STOPWORDS = frozenset(
+    {
+        # Common EN conversational / generic words
+        "next", "chat", "talk", "discuss", "discussion", "restart", "restarted",
+        "start", "stop", "open", "close", "keep", "stay", "use", "using", "used",
+        "with", "from", "into", "onto", "about", "after", "before", "still", "already",
+        "what", "where", "which", "when", "why", "who", "how", "this", "that", "these",
+        "those", "there", "here", "then", "than", "just", "only", "also", "more", "most",
+        "some", "many", "each", "other", "same", "good", "best", "better", "new", "old",
+        "first", "last", "now", "today", "done", "ready", "please", "thanks", "thank",
+        "help", "need", "want", "check", "look", "read", "write", "edit", "make", "give",
+        "take", "send", "move", "show", "list", "find", "work", "working", "task",
+        "plan", "step", "steps", "status", "update", "review", "reviewer", "deepseek",
+        "file", "files", "code", "repo", "project", "folder", "line", "lines", "test",
+        "tests", "yes", "nah", "nope", "okay", "sure", "continue", "proceed",
+        # Common ID conversational words
+        "sudah", "susah", "belum", "belom", "udah", "tetap", "pakai", "untuk", "dengan",
+        "apa", "ini", "itu", "yang", "dari", "dan", "atau", "bisa", "tidak", "nggak",
+        "enggak", "gak", "lagi", "tolong", "coba", "lanjut", "lanjutkan", "halo", "hai",
+        "balas", "dibalas", "diskusi", "bahas", "obrol", "rencana", "cek", "lihat",
+        "baca", "tulis", "buat", "ubah", "ganti", "hapus", "tambah", "kode", "baris",
+        "mau", "bantu", "mohon", "silakan", "semua", "semuanya", "bagian", "hasil",
+        "gimana", "kenapa", "kapan", "dimana", "siapa", "sekarang", "nanti", "dulu",
+        "saja", "aja", "dong", "deh", "nih", "kan", "kok", "sih", "lah", "kah", "pun",
+        "juga", "masih", "akan", "sedang", "telah", "harus", "perlu", "ingin", "suka",
+        "tahu", "tau", "ingat", "pikir", "rasa", "kira", "bilang", "kata", "tanya",
+        "jawab", "pesan", "kirim", "terima", "muat", "ulang", "saya", "kamu", "anda",
+        "kita", "kami", "mereka", "kalian", "sini", "situ", "sana", "iya", "oke",
+    }
+)
+
+
+def _truncate_advisory_boundary(text: str, max_chars: int) -> str:
+    """Truncate *text* to <= *max_chars* on a token/separator boundary (never mid-token)."""
+    if len(text) <= max_chars:
+        return text
+    limit = max(16, int(max_chars) - 1)
+    head = text[:limit]
+    best = -1
+    for sep in (" | ", "; ", ", ", " "):
+        idx = head.rfind(sep)
+        if idx >= 16 and idx > best:
+            best = idx
+    if best >= 16:
+        cut = head[:best].rstrip(" ,;|:-")
+        if cut:
+            return cut + "…"
+    return head.rstrip(" ,;|:-") + "…"
+
+
+def _split_cbm_ident_tokens(text: str) -> list[str]:
+    """Split camelCase / snake_case / path text into lowercase identifier tokens."""
+    if not text:
+        return []
+    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1\3 \2\4", str(text))
+    return _IDENT_PART_RE.findall(spaced.lower())
 
 
 def query_cbm_inferred_candidates(
@@ -1011,16 +1102,21 @@ def query_cbm_inferred_candidates(
     terms: Sequence[str],
     *,
     limit: int = 3,
+    min_matched_terms: int = 1,
 ) -> list[dict[str, Any]]:
-    """Rank vague-prompt candidates from CBM token match + graph degree (INFERRED only)."""
+    """Rank vague-prompt candidates from CBM identifier-token boundary match (INFERRED only)."""
     found = find_cbm_db(cwd)
     if found is None:
         return []
-    clean_terms = [
-        t.lower()
-        for t in terms
-        if len(t) >= 3 and t.lower() not in _ADVISORY_GENERIC_NAMES
-    ]
+    blocked = _ADVISORY_GENERIC_NAMES | _INFERRED_STOPWORDS
+    clean_terms: list[str] = []
+    seen_terms: set[str] = set()
+    for raw_t in terms:
+        t = str(raw_t or "").strip().lower()
+        if len(t) < 3 or t in blocked or t in seen_terms:
+            continue
+        seen_terms.add(t)
+        clean_terms.append(t)
     if not clean_terms:
         return []
     db_path, project = found
@@ -1058,24 +1154,54 @@ def query_cbm_inferred_candidates(
         nm = str(name or "").strip()
         if not fp_s or not nm or _is_test_rel(fp_s):
             continue
-        if nm.lower() in _ADVISORY_GENERIC_NAMES:
+        nm_low = nm.lower()
+        if nm_low in _ADVISORY_GENERIC_NAMES or nm_low in _INFERRED_BOILERPLATE_NAMES:
+            continue
+        if nm_low.startswith("__") and nm_low.endswith("__"):
             continue
         if not _is_real_repo_file(root, fp_s):
             continue
-        nm_low = nm.lower()
-        fp_low = fp_s.lower()
-        tok_score = 0.0
-        for t in clean_terms[:10]:
-            if t == nm_low:
-                tok_score += 12.0
-            elif t in nm_low:
-                tok_score += 6.0
-            elif t in fp_low:
-                tok_score += 3.0
-        if tok_score <= 0:
-            continue
-        hub_bonus = min(4.0, float(deg or 0) * 0.25)
+
         short_q = _short_qualname(project, fp_s, str(qn or ""), nm)
+        if short_q.count(".") >= 2:
+            continue
+
+        nm_toks = set(_split_cbm_ident_tokens(nm))
+        stem_toks = set(_split_cbm_ident_tokens(Path(fp_s).stem))
+        path_toks = set(_split_cbm_ident_tokens(fp_s))
+
+        tok_score = 0.0
+        exact_hit = False
+        matched_terms: set[str] = set()
+        strong_name_or_stem_terms: set[str] = set()
+        for t in clean_terms[:10]:
+            if t == nm_low and len(t) >= 4:
+                tok_score += 14.0
+                exact_hit = True
+                matched_terms.add(t)
+                strong_name_or_stem_terms.add(t)
+            elif t in nm_toks:
+                tok_score += 7.0
+                matched_terms.add(t)
+                strong_name_or_stem_terms.add(t)
+            elif t in stem_toks:
+                tok_score += 4.0
+                matched_terms.add(t)
+                strong_name_or_stem_terms.add(t)
+            elif t in path_toks:
+                tok_score += 2.0
+                matched_terms.add(t)
+
+        # Require high-precision evidence: exact name match, >=2 distinct matched tokens,
+        # or (when min_matched_terms <= 1) a specific (>=5 char) token in symbol name / file stem.
+        req_terms = max(1, int(min_matched_terms))
+        has_specific_single = req_terms <= 1 and any(
+            len(t) >= 5 for t in strong_name_or_stem_terms
+        )
+        if not (exact_hit or len(matched_terms) >= max(2, req_terms) or has_specific_single):
+            continue
+
+        hub_bonus = min(3.0, float(deg or 0) * 0.2)
         ok_disk, v_start, v_end, _ = verify_cbm_symbol_on_disk(
             root,
             fp_s,

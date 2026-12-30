@@ -249,3 +249,52 @@ def test_implicit_cwd_does_not_trigger_and_kill_switch_and_concurrency_and_stale
     r_cool = cbm_index.ensure_workspace_indexed(ws, explicit=True, data_dir=data_dir)
     assert r_cool["status"] == "cooldown"
     assert r_cool["reason"] == "recent_failure"
+
+
+def test_detached_worker_passes_pythonpath_without_editable_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    ws = _make_workspace(tmp_path, "pypath_ws")
+    db_dir = tmp_path / "empty_dbs"
+    data_dir = tmp_path / "fb_data"
+    cli_script = _make_fake_cli_script(tmp_path, db_dir)
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("FROSTBYTE_CBM_AUTO_INDEX", "1")
+    monkeypatch.setenv(
+        "FROSTBYTE_CBM_INDEX_CMD",
+        json.dumps([sys.executable, str(cli_script), "{json_args}"]),
+    )
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    expected_pkg_parent = str(Path(cbm_index.__file__).resolve().parent.parent)
+    fake_proc = mock.MagicMock(pid=54321)
+    with mock.patch("subprocess.Popen", return_value=fake_proc) as m_popen:
+        res = cbm_index.ensure_workspace_indexed(ws, explicit=True, data_dir=data_dir)
+        assert res["status"] == "spawned"
+        assert m_popen.call_count == 1
+        kwargs = m_popen.call_args.kwargs
+        assert kwargs.get("cwd") == str(data_dir.resolve())
+        env = kwargs.get("env") or {}
+        py_parts = str(env.get("PYTHONPATH") or "").split(os.pathsep)
+        assert expected_pkg_parent in py_parts
+
+    # Real subprocess with -S (no site-packages / no editable install) imports frostbyte.cbm_index via worker env
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            "import os, sys; sys.path[:0] = os.environ['PYTHONPATH'].split(os.pathsep); "
+            "import frostbyte.cbm_index as m; print(m.__name__)",
+        ],
+        env=cbm_index._worker_env(),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "frostbyte.cbm_index" in proc.stdout
