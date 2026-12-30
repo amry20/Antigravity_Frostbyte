@@ -1974,6 +1974,32 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     },
                 )
                 return
+            if path == "/api/headshot/log":
+                from urllib.parse import parse_qs
+                from .headshot import load_headshot_log
+
+                limit = 100
+                status_filter = "all"
+                query = ""
+                if "?" in self.path:
+                    qs = parse_qs(self.path.split("?", 1)[1])
+                    raw_lim = (qs.get("limit") or [""])[0].strip()
+                    if raw_lim:
+                        try:
+                            limit = int(raw_lim)
+                        except ValueError:
+                            limit = 100
+                    status_filter = (qs.get("filter") or ["all"])[0].strip() or "all"
+                    query = (qs.get("q") or [""])[0].strip()
+                payload = load_headshot_log(
+                    data_dir=config.data_dir,
+                    collab_dir=Path(config.data_dir).expanduser().resolve() / "collab",
+                    limit=limit,
+                    status_filter=status_filter,
+                    query=query,
+                )
+                self._send_json(HTTPStatus.OK, payload)
+                return
             if path == "/api/epoch-memory":
                 from urllib.parse import parse_qs
                 from .context_store import ContextStore

@@ -573,10 +573,12 @@ class TestDashboard(unittest.TestCase):
             "cfg-model-condense-mode",
         ):
             self.assertNotIn(f'id="{removed_id}"', html)
-        # Regression: Composer log must populate _composerLogItems from API response and preserve pi-body wrapper
-        self.assertIn("_composerLogItems = Array.isArray(data.items) ? data.items : [];", html)
-        self.assertIn('<div class="pi-body">\n        <label class="cfg-label" for="composer-input">', html)
-
+        # Regression: Head-Shot Log tab replaced Composer and retired Briefing + Scout controls
+        self.assertIn("_headshotLogItems = Array.isArray(data.events) ? data.events : [];", html)
+        self.assertIn('data-tab="headshot"', html)
+        self.assertIn('id="sec-headshot"', html)
+        for retired_id in ("sec-composer", "btn-pi-toggle", "pi-mode-select", "pi-model-select"):
+            self.assertNotIn(f'id="{retired_id}"', html)
     def test_cache_drop_ignores_compaction_epoch_and_shrunk_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -1891,6 +1893,191 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("stage === 'byom_stripped' || strippedSaved > 0", html)
         self.assertIn("prompt stripped", html)
 
+    def test_headshot_log_api_filters_summary_redaction_and_ui_escaping(self) -> None:
+        from http.server import ThreadingHTTPServer
+        import threading
+        import urllib.request
+        from frostbyte.headshot import append_headshot_event
 
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp)
+            collab_dir = tmp / "collab"
+            collab_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Native events: extracted, reused (same hash -> deduped in hit rate), tier2, abstained, skipped
+            append_headshot_event(
+                prompt="Fix billing.py Authorization: Bearer topsecret999 and https://x.test?api_key=leak888 <script>alert(1)</script>",
+                workspace=tmp / "MyRepo",
+                sid="sid-1",
+                invocation_num=1,
+                injected=True,
+                reused=False,
+                pack_hash="h_ext_1",
+                source="cbm",
+                latency_ms=42.0,
+                pack_bytes=920,
+                targets=[{"path": "src/billing.py", "qualname": "charge_invoice", "start_line": 10, "end_line": 25, "confidence": "EXTRACTED"}],
+                tests=["tests/test_billing.py"],
+                rendered="[FrostByte Head-Shot Target Pack]\nTARGETS: src/billing.py\nAuthorization: Bearer topsecret999",
+                ts="2026-12-30T10:00:00Z",
+                data_dir=tmp,
+            )
+            append_headshot_event(
+                prompt="follow up on billing",
+                workspace=tmp / "MyRepo",
+                sid="sid-1",
+                invocation_num=2,
+                injected=True,
+                reused=True,
+                pack_hash="h_ext_1",
+                source="cbm",
+                latency_ms=0.0,
+                pack_bytes=920,
+                targets=[{"path": "src/billing.py", "qualname": "charge_invoice", "start_line": 10, "end_line": 25}],
+                rendered="[FrostByte Head-Shot Target Pack]\nTARGETS: src/billing.py",
+                ts="2026-12-30T10:00:20Z",
+                data_dir=tmp,
+            )
+            append_headshot_event(
+                prompt="kenapa layanan macet tidak mau bangun sendiri?",
+                workspace=tmp / "OtherRepo",
+                sid="sid-2",
+                invocation_num=1,
+                injected=True,
+                reused=False,
+                pack_hash="h_t2_1",
+                source="tier2_flash_lite",
+                latency_ms=1920.0,
+                pack_bytes=640,
+                candidates=[{"path": "src/cie_wake.py", "qualname": "wake_watch_loop", "start_line": 267, "end_line": 277}],
+                inferred_mode="tier2_flash_lite",
+                tier2={"attempted": True, "trigger": "zero_hits", "status": "ok", "model": "gemini-3.5-flash-lite", "ms": 1850.0, "accepted": 1, "rejected": 0},
+                rendered="[FrostByte Head-Shot Target Pack]\nCANDIDATES: src/cie_wake.py::wake_watch_loop",
+                ts="2026-12-30T10:01:00Z",
+                data_dir=tmp,
+            )
+            append_headshot_event(
+                prompt="topik acak tanpa simbol",
+                workspace=tmp / "MyRepo",
+                sid="sid-3",
+                injected=False,
+                source="none",
+                latency_ms=35.0,
+                abstained=True,
+                abstain_reason="low_margin_abstain",
+                skipped_reason="inferred_abstained",
+                tier2={"attempted": True, "status": "timeout", "ms": 3000.0},
+                rendered="MUST_NOT_BE_STORED_FOR_ABSTAINED",
+                ts="2026-12-30T10:02:00Z",
+                data_dir=tmp,
+            )
+            append_headshot_event(
+                prompt="ok lanjut",
+                workspace=tmp / "MyRepo",
+                sid="sid-4",
+                injected=False,
+                source="none",
+                latency_ms=5.0,
+                skipped_reason="conversational_or_low_signal",
+                rendered="MUST_NOT_BE_STORED_FOR_SKIPPED",
+                ts="2026-12-30T10:03:00Z",
+                data_dir=tmp,
+            )
+
+            # 2. Legacy auto_route.jsonl: 1 duplicate of h_ext_1 + 1 unique legacy event
+            legacy_rows = [
+                {
+                    "ts": "2026-12-30T10:00:01Z",
+                    "conversation_id": "sid-1",
+                    "invocation_num": 1,
+                    "prompt_preview": "Fix billing.py",
+                    "headshot_hash": "h_ext_1",
+                    "headshot_targets": 1,
+                    "headshot_bytes": 920,
+                    "headshot_ms": 42,
+                    "headshot_source": "cbm",
+                    "headshot_reused": False,
+                    "headshot_skipped_reason": "",
+                },
+                {
+                    "ts": "2026-12-30T09:00:00Z",
+                    "conversation_id": "sid-legacy",
+                    "invocation_num": 1,
+                    "prompt_preview": "legacy hook check",
+                    "headshot_hash": "h_legacy_99",
+                    "headshot_targets": 2,
+                    "headshot_bytes": 512,
+                    "headshot_ms": 28,
+                    "headshot_source": "cbm",
+                    "headshot_reused": False,
+                    "headshot_skipped_reason": "",
+                },
+            ]
+            (collab_dir / "auto_route.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in legacy_rows) + "\n", encoding="utf-8"
+            )
+
+            handler_cls = make_handler(cfg, mitm_dir=tmp / "mitm", mitm_port=59999)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Full fetch + server cap on limit
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/headshot/log?limit=9999", timeout=10) as resp:
+                    raw_text = resp.read().decode("utf-8")
+                    data = json.loads(raw_text)
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["limit"], 500)
+                # Secrets scrubbed everywhere
+                self.assertNotIn("topsecret999", raw_text)
+                self.assertNotIn("leak888", raw_text)
+                self.assertNotIn("MUST_NOT_BE_STORED_FOR_ABSTAINED", raw_text)
+                self.assertNotIn("MUST_NOT_BE_STORED_FOR_SKIPPED", raw_text)
+
+                s = data["summary"]
+                # 5 native + 1 unique legacy (duplicate suppressed) = 6 events
+                self.assertEqual(s["total_events"], 6)
+                self.assertEqual(s["legacy_count"], 1)
+                # Reused h_ext_1 deduped -> 5 unique runs (3 injected: ext, t2, legacy; 1 abstained; 1 skipped)
+                self.assertEqual(s["total_runs"], 5)
+                self.assertEqual(s["injected_runs"], 3)
+                self.assertAlmostEqual(s["hit_rate"], 0.6, places=4)
+                self.assertEqual(s["outcomes"]["reused"], 1)
+                self.assertEqual(s["outcomes"]["injected_inferred_t2"], 1)
+                self.assertEqual(s["outcomes"]["abstained"], 1)
+                self.assertEqual(s["outcomes"]["skipped"], 1)
+                self.assertEqual(s["tier2"]["calls"], 2)
+                self.assertEqual(s["tier2"]["timeout"], 1)
+                self.assertEqual(s["distinct_workspaces"], 2)
+                self.assertGreater(s["latency_ms"]["p95"], 0)
+                self.assertGreaterEqual(len(s["top_reasons"]), 2)
+
+                # Filter: tier2
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/headshot/log?filter=tier2", timeout=10) as resp:
+                    t2_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(t2_data["events"]), 2)
+
+                # Filter + search q
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/headshot/log?filter=extracted&q=charge_invoice", timeout=10) as resp:
+                    q_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(q_data["events"]), 1)
+                self.assertEqual(q_data["events"][0]["pack_hash"], "h_ext_1")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        # UI escaping & localStorage migration check
+        html = (Path(__file__).resolve().parents[1] / "src/frostbyte/static/dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("if (tab === 'composer') tab = 'headshot';", html)
+        self.assertIn("if (saved === 'composer')", html)
+        # Ensure Head-Shot list & detail renderers never use innerHTML
+        hs_start = html.index("function _renderHeadshotLogList()")
+        hs_end = html.index("async function refreshQuotaNow()")
+        hs_js = html[hs_start:hs_end]
+        self.assertNotIn("innerHTML", hs_js)
+        self.assertIn("textContent", hs_js)
+        self.assertIn("replaceChildren", hs_js)
 if __name__ == "__main__":
     unittest.main()

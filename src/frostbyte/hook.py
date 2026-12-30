@@ -4026,21 +4026,91 @@ def _resolve_pre_invocation_headshot(
     is_pytest: bool,
     mid_task_refresh: bool = False,
     mitm_dir: Path | None = None,
+    invocation_num: int | None = None,
+    data_dir: Path | str | None = None,
 ) -> tuple[str, dict[str, Any], str]:
     """Compute or reuse Head-Shot Target Pack (fail-open, never raises).
 
     Returns ``(rendered_block, telemetry_fields, pack_hash)``.
     """
+    _ev_type = "mid_task_refresh" if mid_task_refresh else "pre_invocation"
+
+    def _emit_hs_event(
+        *,
+        injected: bool,
+        reused: bool = False,
+        pack_hash_val: str = "",
+        source_val: str = "none",
+        latency_val: float = 0.0,
+        pack_bytes_val: int = 0,
+        targets_val: Any = None,
+        candidates_val: Any = None,
+        tests_val: Any = None,
+        graph_expanded_val: bool = False,
+        inf_t_val: dict[str, Any] | None = None,
+        skipped_reason_val: str = "",
+        rendered_val: str = "",
+        note_val: str = "",
+    ) -> None:
+        if not prompt:
+            return
+        if is_pytest and data_dir is None and not os.environ.get("FROSTBYTE_DATA_DIR"):
+            return
+        try:
+            from . import headshot as _hs_log
+
+            it = inf_t_val if isinstance(inf_t_val, dict) else {}
+            _hs_log.append_headshot_event(
+                prompt=prompt,
+                workspace=ws_cwd,
+                sid=rid,
+                invocation_num=invocation_num,
+                event_type=_ev_type,
+                injected=injected,
+                reused=reused,
+                pack_hash=pack_hash_val,
+                source=source_val,
+                latency_ms=latency_val,
+                pack_bytes=pack_bytes_val,
+                targets=targets_val,
+                candidates=candidates_val,
+                tests=tests_val,
+                graph_expanded=graph_expanded_val,
+                inferred_mode=str(it.get("mode") or ""),
+                margin=it.get("margin") if it.get("mode") else None,
+                unknown_ratio=it.get("unknown_token_ratio") if it.get("mode") else None,
+                abstained=bool(it.get("abstained")),
+                abstain_reason=str(it.get("abstain_reason") or ""),
+                skipped_reason=skipped_reason_val,
+                note=note_val,
+                tier2={
+                    "attempted": bool(it.get("tier2_attempted") or it.get("tier2_status")),
+                    "trigger": str(it.get("tier2_trigger") or ""),
+                    "status": str(it.get("tier2_status") or ""),
+                    "model": str(it.get("tier2_model") or ""),
+                    "ms": float(it.get("tier2_ms") or 0.0),
+                    "accepted": int(it.get("tier2_accepted") or 0),
+                    "rejected": int(it.get("tier2_rejected") or 0),
+                    "cache_hit": str(it.get("tier2_status") or "").lower() == "cache_hit",
+                },
+                rendered=rendered_val,
+                data_dir=data_dir,
+            )
+        except Exception:
+            pass
+
     try:
         from . import cbm_bridge, collab_blackboard, headshot
 
         if not headshot.headshot_enabled():
+            _emit_hs_event(injected=False, skipped_reason_val="disabled")
             return "", _empty_headshot_telemetry("disabled"), ""
         if not explicit_cwd:
+            _emit_hs_event(injected=False, skipped_reason_val="implicit_cwd")
             return "", _empty_headshot_telemetry("implicit_cwd"), ""
         if not prompt or not ws_cwd.is_dir():
+            _emit_hs_event(injected=False, skipped_reason_val="empty_prompt_or_cwd")
             return "", _empty_headshot_telemetry("empty_prompt_or_cwd"), ""
-
         ws_norm = cbm_bridge._norm_path_key(ws_cwd)
         prompt_hash = headshot.normalize_prompt_hash(prompt)
         prev_hs = prev_board.get("last_headshot_pack") if isinstance(prev_board, dict) else None
@@ -4118,6 +4188,13 @@ def _resolve_pre_invocation_headshot(
                     deadline_ms=300.0,
                 )
                 if not pack_obj.has_content:
+                    _emit_hs_event(
+                        injected=False,
+                        latency_val=pack_obj.latency_ms,
+                        source_val=pack_obj.source,
+                        inf_t_val=pack_obj.inferred_telemetry if isinstance(pack_obj.inferred_telemetry, dict) else None,
+                        skipped_reason_val="stale_re_resolve_empty",
+                    )
                     return "", _empty_headshot_telemetry("stale_re_resolve_empty"), ""
                 rendered = pack_obj.rendered
                 pack_hash = pack_obj.pack_hash
@@ -4147,7 +4224,8 @@ def _resolve_pre_invocation_headshot(
             )
             inf_t = pack_obj.inferred_telemetry if isinstance(pack_obj.inferred_telemetry, dict) else {}
             if not pack_obj.has_content:
-                telem = _empty_headshot_telemetry(pack_obj.skipped_reason or "no_verified_targets")
+                skip_rsn = pack_obj.skipped_reason or "no_verified_targets"
+                telem = _empty_headshot_telemetry(skip_rsn)
                 telem["headshot_ms"] = pack_obj.latency_ms
                 telem["headshot_inferred_mode"] = str(inf_t.get("mode") or "")
                 telem["headshot_inferred_margin"] = float(inf_t.get("margin") or 0.0)
@@ -4157,6 +4235,13 @@ def _resolve_pre_invocation_headshot(
                 telem["headshot_tier2_ms"] = float(inf_t.get("tier2_ms") or 0.0)
                 telem["headshot_tier2_accepted"] = int(inf_t.get("tier2_accepted") or 0)
                 telem["headshot_tier2_rejected"] = int(inf_t.get("tier2_rejected") or 0)
+                _emit_hs_event(
+                    injected=False,
+                    source_val=pack_obj.source,
+                    latency_val=pack_obj.latency_ms,
+                    inf_t_val=inf_t,
+                    skipped_reason_val=skip_rsn,
+                )
                 return "", telem, ""
             rendered = pack_obj.rendered
             pack_hash = pack_obj.pack_hash
@@ -4181,6 +4266,11 @@ def _resolve_pre_invocation_headshot(
                 "headshot_tier2_rejected": int(inf_t.get("tier2_rejected") or 0),
             }
 
+        ev_targets = pack_obj.targets if pack_obj is not None else (prev_hs.get("targets") if isinstance(prev_hs, dict) else [])
+        ev_cands = pack_obj.candidates if pack_obj is not None else (prev_hs.get("candidates") if isinstance(prev_hs, dict) else [])
+        ev_tests = pack_obj.tests if pack_obj is not None else (prev_hs.get("tests") if isinstance(prev_hs, dict) else [])
+        ev_inf_t = pack_obj.inferred_telemetry if (pack_obj is not None and isinstance(pack_obj.inferred_telemetry, dict)) else {}
+
         if (
             (user_step and user_step == prev_inj_step and pack_hash == prev_inj_hash)
             or (mid_task_refresh and pack_hash == prev_inj_hash)
@@ -4195,6 +4285,20 @@ def _resolve_pre_invocation_headshot(
                     collab_blackboard.update_blackboard(rid, _skip_patch, base_dir=cdir)
                 except Exception:
                     pass
+            _emit_hs_event(
+                injected=False,
+                reused=bool(telem.get("headshot_reused")),
+                pack_hash_val=pack_hash,
+                source_val=str(telem.get("headshot_source") or "none"),
+                latency_val=float(telem.get("headshot_ms") or 0.0),
+                pack_bytes_val=int(telem.get("headshot_bytes") or 0),
+                targets_val=ev_targets,
+                candidates_val=ev_cands,
+                tests_val=ev_tests,
+                graph_expanded_val=bool(telem.get("headshot_graph_expanded")),
+                inf_t_val=ev_inf_t,
+                skipped_reason_val="already_injected",
+            )
             return "", telem, ""
 
         board_hs_patch: dict[str, Any] = {
@@ -4211,10 +4315,24 @@ def _resolve_pre_invocation_headshot(
         except Exception:
             pass
 
+        _emit_hs_event(
+            injected=True,
+            reused=bool(telem.get("headshot_reused")),
+            pack_hash_val=pack_hash,
+            source_val=str(telem.get("headshot_source") or "none"),
+            latency_val=float(telem.get("headshot_ms") or 0.0),
+            pack_bytes_val=int(telem.get("headshot_bytes") or 0),
+            targets_val=ev_targets,
+            candidates_val=ev_cands,
+            tests_val=ev_tests,
+            graph_expanded_val=bool(telem.get("headshot_graph_expanded")),
+            inf_t_val=ev_inf_t,
+            rendered_val=rendered,
+        )
         return rendered, telem, pack_hash
     except Exception as exc:
+        _emit_hs_event(injected=False, skipped_reason_val=f"error:{type(exc).__name__}")
         return "", _empty_headshot_telemetry(f"error:{type(exc).__name__}"), ""
-
 
 def handle_pre_invocation(
     payload: dict[str, Any] | None = None,
@@ -4621,6 +4739,7 @@ def _handle_pre_invocation_core(
                                 is_pytest=is_pytest,
                                 mid_task_refresh=True,
                                 mitm_dir=mdir,
+                                invocation_num=inv_num,
                             )
                             if hs_blk_f and _meta is not None:
                                 _meta["headshot_block"] = hs_blk_f
@@ -4666,6 +4785,7 @@ def _handle_pre_invocation_core(
                     explicit_cwd=explicit_off,
                     is_pytest=is_pytest,
                     mitm_dir=mdir,
+                    invocation_num=inv_num,
                 )
                 if hs_blk_off:
                     if _meta is not None:
@@ -4880,6 +5000,7 @@ def _handle_pre_invocation_core(
             explicit_cwd=_has_explicit_workspace_cwd(data),
             is_pytest=is_pytest,
             mitm_dir=mdir,
+            invocation_num=inv_num,
         )
         if _hs_block and _meta is not None:
             _meta["headshot_block"] = _hs_block

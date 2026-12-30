@@ -265,16 +265,16 @@ def test_dashboard_prompt_improve_endpoint_and_composer_tab(tmp_path: Path) -> N
         assert data["status"] == "improved"
         assert data["missing_negations"] == []
 
-        # Composer tab & history/log viewer must exist in dashboard HTML
+        # Head-Shot Log tab replaced Composer in dashboard HTML (while backend /api/prompt-improve remains dormant)
         html = (REPO_ROOT / "src" / "frostbyte" / "static" / "dashboard.html").read_text(encoding="utf-8")
-        assert 'data-tab="composer"' in html
-        assert 'id="sec-composer"' in html
-        assert "runPromptImprove" in html
-        assert 'id="composer-log-list"' in html
-        assert 'id="composer-log-detail"' in html
-        assert "loadPromptImproveLog" in html
-        assert "selectPromptImproveLog" in html
-
+        assert 'data-tab="headshot"' in html
+        assert 'id="sec-headshot"' in html
+        assert 'id="headshot-log-list"' in html
+        assert 'id="headshot-log-detail"' in html
+        assert "loadHeadshotLog" in html
+        assert "selectHeadshotLog" in html
+        assert 'data-tab="composer"' not in html
+        assert 'id="sec-composer"' not in html
         # GET /api/prompt-improve/log must return the entry just created
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/prompt-improve/log?limit=10", timeout=10) as resp:
             log_data = json.loads(resp.read().decode("utf-8"))
@@ -1365,13 +1365,16 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
         fb_sid="sid_toggle",
     ) is False
 
-    # 4. Composer HTML includes the toggle UI & JS handlers
+    # 4. Briefing + Scout UI controls are retired from dashboard.html (Head-Shot Log replaces Composer)
     html = (REPO_ROOT / "src" / "frostbyte" / "static" / "dashboard.html").read_text(encoding="utf-8")
-    assert 'id="btn-pi-toggle"' in html
-    assert 'id="pi-mode-select"' in html
-    assert "function togglePromptImproveEnabled()" in html
-    assert "function setPromptImproveMode(" in html
-
+    assert 'id="btn-pi-toggle"' not in html
+    assert 'id="pi-mode-select"' not in html
+    assert 'id="pi-model-select"' not in html
+    assert "function togglePromptImproveEnabled()" not in html
+    assert "function setPromptImproveMode(" not in html
+    assert "/api/prompt-improve/log" not in html
+    assert 'data-tab="headshot"' in html
+    assert 'id="sec-headshot"' in html
 
 def test_mitm_prompt_improve_never_mutates_cached_prefix_on_tool_turn_or_mode_toggle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -2282,3 +2282,929 @@ def has_recent_headshot_dedupe(
     except Exception:
         return False
     return False
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Head-Shot Event Log & KPI Inspector (read-only UI telemetry)
+# ---------------------------------------------------------------------------
+
+_EVENTS_MAX_COUNT = 500
+_EVENTS_MAX_BYTES = 2 * 1024 * 1024  # 2 MB
+_EVENT_PROMPT_PREVIEW_MAX = 280
+_EVENT_RENDERED_MAX_BYTES = 3276  # 3.2 KB
+_EVENTS_LOCK_TIMEOUT_S = 1.0
+
+_EXTRA_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+)
+_EXTRA_AUTH_HEADER_RE = re.compile(
+    r"(Authorization\s*:\s*(?:Basic|Token|ApiKey|Digest|AWS4-HMAC-SHA256)\s+)[^\s,;\"']+",
+    re.IGNORECASE,
+)
+_EXTRA_QUERY_TOKEN_RE = re.compile(
+    r"([?&](?:api_?key|access_?token|auth_?token|token|auth|key|secret|password|passwd|sig|signature)=)[^&\s\"'<>#]+",
+    re.IGNORECASE,
+)
+_EXTRA_BARE_KEY_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
+)
+
+_CANONICAL_OUTCOMES: tuple[str, ...] = (
+    "injected_extracted",
+    "injected_inferred_t1",
+    "injected_inferred_t2",
+    "reused",
+    "abstained",
+    "skipped",
+    "error",
+)
+
+
+def resolve_headshot_events_paths(data_dir: Path | str | None = None) -> tuple[Path, Path]:
+    ddir = cbm_index.resolve_cbm_index_data_dir(data_dir)
+    return ddir / "headshot_events.jsonl", ddir / ".headshot_events.lock"
+
+
+def sanitize_headshot_log_text(
+    text: str,
+    *,
+    max_chars: int = 0,
+    max_bytes: int = 0,
+) -> tuple[str, bool]:
+    """Scrub secrets/JWT/Authorization/query tokens and enforce char/byte caps."""
+    raw = str(text or "")
+    if not raw:
+        return "", False
+    cleaned, _ = smart_router.scrub_secrets(raw)
+    cleaned = _EXTRA_JWT_RE.sub("[REDACTED:jwt]", cleaned)
+    cleaned = _EXTRA_AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _EXTRA_QUERY_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _EXTRA_BARE_KEY_RE.sub("[REDACTED:api_key]", cleaned)
+    truncated = False
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip()
+        truncated = True
+    if max_bytes > 0:
+        encoded = cleaned.encode("utf-8", errors="replace")
+        if len(encoded) > max_bytes:
+            cleaned = encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+            truncated = True
+    return cleaned, truncated
+
+
+def sanitize_headshot_workspace(workspace: Path | str | None) -> tuple[str, str]:
+    """Return ``(repo_basename, sanitized_display_path)`` avoiding user home disclosure."""
+    raw = str(workspace or "").strip()
+    if not raw:
+        return "", ""
+    norm = raw.replace("\\", "/").rstrip("/")
+    name = norm.rsplit("/", 1)[-1] if "/" in norm else norm
+    display = norm
+    try:
+        home_norm = str(Path.home()).replace("\\", "/").rstrip("/")
+        if home_norm and norm.lower().startswith(home_norm.lower() + "/"):
+            display = "~" + norm[len(home_norm):]
+        elif home_norm and norm.lower() == home_norm.lower():
+            display = "~"
+    except Exception:
+        pass
+    # Fallback redaction of /Users/<name>/ or C:/Users/<name>/ if different from current home
+    display = re.sub(r"(?i)^([a-z]:)?/(?:Users|home)/[^/]+/", "~/", display)
+    return name, display
+
+
+def _compact_coord_entries(items: Any, *, limit: int) -> list[dict[str, Any]]:
+    """Keep strictly safe coordinate metadata — never raw code excerpts or tool output."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(items, (list, tuple)):
+        return out
+    for it in items:
+        if not isinstance(it, Mapping):
+            continue
+        path = str(it.get("path") or "").replace("\\", "/").strip()
+        if not path:
+            continue
+        entry: dict[str, Any] = {"path": path}
+        qual = str(it.get("qualname") or "").strip()
+        if qual:
+            entry["qualname"] = qual[:160]
+        try:
+            sl = int(it.get("start_line") or 0)
+            el = int(it.get("end_line") or 0)
+            if sl > 0:
+                entry["start_line"] = sl
+                entry["end_line"] = el if el >= sl else sl
+        except (TypeError, ValueError):
+            pass
+        conf = str(it.get("confidence") or "").strip()
+        if conf:
+            entry["confidence"] = conf[:32]
+        out.append(entry)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _compact_test_entries(items: Any, *, limit: int = 8) -> list[str]:
+    out: list[str] = []
+    if not isinstance(items, (list, tuple)):
+        return out
+    for it in items:
+        if isinstance(it, Mapping):
+            p = str(it.get("path") or "").replace("\\", "/").strip()
+            q = str(it.get("qualname") or "").strip()
+            val = f"{p}::{q}" if (p and q) else p
+        else:
+            val = str(it or "").replace("\\", "/").strip()
+        if val and val not in out:
+            out.append(val[:200])
+            if len(out) >= limit:
+                break
+    return out
+
+
+def classify_headshot_outcome(
+    *,
+    injected: bool,
+    reused: bool,
+    target_count: int,
+    candidate_count: int,
+    test_count: int,
+    skipped_reason: str = "",
+    abstained: bool = False,
+    inferred_mode: str = "",
+    source: str = "",
+    tier2_status: str = "",
+    tier2_accepted: int = 0,
+) -> str:
+    """Map Head-Shot execution state into one of the 7 canonical outcomes."""
+    skip_l = str(skipped_reason or "").strip().lower()
+    if skip_l.startswith("error:") or skip_l == "error":
+        return "error"
+    if injected:
+        if reused:
+            return "reused"
+        if target_count > 0:
+            return "injected_extracted"
+        t2_st = str(tier2_status or "").strip().lower()
+        inf_m = str(inferred_mode or "").strip().lower()
+        src_l = str(source or "").strip().lower()
+        if (
+            tier2_accepted > 0
+            or t2_st in ("ok", "cache_hit")
+            or "tier2" in inf_m
+            or "tier2" in src_l
+        ):
+            return "injected_inferred_t2"
+        if candidate_count > 0 or test_count > 0:
+            return "injected_inferred_t1"
+        return "injected_extracted"
+    if abstained or skip_l.startswith("abstain") or skip_l.startswith("inferred_abstain"):
+        return "abstained"
+    return "skipped"
+
+
+def _build_headshot_event_record(
+    *,
+    prompt: str = "",
+    workspace: Path | str | None = None,
+    sid: str = "",
+    invocation_num: int | None = None,
+    event_type: str = "pre_invocation",
+    injected: bool = False,
+    reused: bool = False,
+    pack_hash: str = "",
+    source: str = "none",
+    latency_ms: float = 0.0,
+    pack_bytes: int = 0,
+    targets: Any = None,
+    candidates: Any = None,
+    tests: Any = None,
+    target_count: int | None = None,
+    candidate_count: int | None = None,
+    test_count: int | None = None,
+    graph_expanded: bool = False,
+    inferred_mode: str = "",
+    margin: float | None = None,
+    unknown_ratio: float | None = None,
+    abstained: bool = False,
+    abstain_reason: str = "",
+    skipped_reason: str = "",
+    note: str = "",
+    tier2: Mapping[str, Any] | None = None,
+    rendered: str = "",
+    ts: str = "",
+) -> dict[str, Any]:
+    t_list = _compact_coord_entries(targets, limit=12)
+    c_list = _compact_coord_entries(candidates, limit=8)
+    tst_list = _compact_test_entries(tests, limit=8)
+
+    t_cnt = len(t_list) if target_count is None else max(len(t_list), int(target_count or 0))
+    c_cnt = len(c_list) if candidate_count is None else max(len(c_list), int(candidate_count or 0))
+    tst_cnt = len(tst_list) if test_count is None else max(len(tst_list), int(test_count or 0))
+
+    t2_raw = tier2 if isinstance(tier2, Mapping) else {}
+    t2_status = str(t2_raw.get("status") or "").strip()
+    t2_accepted = int(t2_raw.get("accepted") or 0)
+    t2_rejected = int(t2_raw.get("rejected") or 0)
+    try:
+        t2_ms = round(float(t2_raw.get("ms") or 0.0), 2)
+    except (TypeError, ValueError):
+        t2_ms = 0.0
+    t2_attempted = bool(t2_raw.get("attempted") or t2_status or t2_accepted or t2_rejected or t2_ms > 0)
+    t2_cache_hit = bool(t2_raw.get("cache_hit") or t2_status.lower() == "cache_hit")
+
+    outcome = classify_headshot_outcome(
+        injected=bool(injected),
+        reused=bool(reused),
+        target_count=t_cnt,
+        candidate_count=c_cnt,
+        test_count=tst_cnt,
+        skipped_reason=skipped_reason,
+        abstained=bool(abstained),
+        inferred_mode=inferred_mode,
+        source=source,
+        tier2_status=t2_status,
+        tier2_accepted=t2_accepted,
+    )
+
+    prompt_clean, _ = sanitize_headshot_log_text(
+        " ".join(str(prompt or "").split()),
+        max_chars=_EVENT_PROMPT_PREVIEW_MAX,
+    )
+    ws_name, ws_disp = sanitize_headshot_workspace(workspace)
+
+    # Store rendered pack ONLY for injected/reused outcomes (<=3.2 KB, redacted)
+    rendered_clean = ""
+    rendered_truncated = False
+    if outcome in ("injected_extracted", "injected_inferred_t1", "injected_inferred_t2", "reused") and rendered:
+        rendered_clean, rendered_truncated = sanitize_headshot_log_text(
+            rendered,
+            max_bytes=_EVENT_RENDERED_MAX_BYTES,
+        )
+
+    eff_abstain_reason = str(abstain_reason or "").strip()
+    eff_skipped_reason = str(skipped_reason or "").strip()
+    if outcome == "abstained" and not eff_abstain_reason:
+        eff_abstain_reason = eff_skipped_reason or "low_confidence_abstain"
+
+    eff_note, _ = sanitize_headshot_log_text(note, max_chars=240)
+    try:
+        lat_val = round(float(latency_ms or 0.0), 2)
+    except (TypeError, ValueError):
+        lat_val = 0.0
+
+    rec: dict[str, Any] = {
+        "ts": str(ts or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+        "sid": str(sid or "")[:80],
+        "invocation_num": int(invocation_num) if isinstance(invocation_num, int) else None,
+        "event_type": str(event_type or "pre_invocation")[:40],
+        "workspace": ws_name[:80],
+        "workspace_path": ws_disp[:240],
+        "prompt_preview": prompt_clean,
+        "outcome": outcome,
+        "source": str(source or "none")[:40],
+        "reused": bool(reused),
+        "pack_hash": str(pack_hash or "")[:32],
+        "latency_ms": lat_val,
+        "pack_bytes": int(pack_bytes or (len(rendered.encode("utf-8", errors="replace")) if rendered else 0)),
+        "target_count": t_cnt,
+        "candidate_count": c_cnt,
+        "test_count": tst_cnt,
+        "targets": t_list,
+        "candidates": c_list,
+        "tests": tst_list,
+        "graph_expanded": bool(graph_expanded),
+        "inferred_mode": str(inferred_mode or "")[:40],
+        "margin": round(float(margin), 4) if isinstance(margin, (int, float)) else None,
+        "unknown_ratio": round(float(unknown_ratio), 4) if isinstance(unknown_ratio, (int, float)) else None,
+        "abstained": bool(abstained or outcome == "abstained"),
+        "abstain_reason": eff_abstain_reason[:120],
+        "skipped_reason": eff_skipped_reason[:120],
+        "note": eff_note,
+        "tier2": {
+            "attempted": t2_attempted,
+            "trigger": str(t2_raw.get("trigger") or "")[:64],
+            "status": t2_status[:48],
+            "model": str(t2_raw.get("model") or "")[:80],
+            "ms": t2_ms,
+            "accepted": t2_accepted,
+            "rejected": t2_rejected,
+            "cache_hit": t2_cache_hit,
+        },
+        "rendered": rendered_clean,
+        "rendered_truncated": bool(rendered_truncated),
+        "legacy": False,
+    }
+    return rec
+
+
+def append_headshot_event(
+    *,
+    prompt: str = "",
+    workspace: Path | str | None = None,
+    sid: str = "",
+    invocation_num: int | None = None,
+    event_type: str = "pre_invocation",
+    injected: bool = False,
+    reused: bool = False,
+    pack_hash: str = "",
+    source: str = "none",
+    latency_ms: float = 0.0,
+    pack_bytes: int = 0,
+    targets: Any = None,
+    candidates: Any = None,
+    tests: Any = None,
+    target_count: int | None = None,
+    candidate_count: int | None = None,
+    test_count: int | None = None,
+    graph_expanded: bool = False,
+    inferred_mode: str = "",
+    margin: float | None = None,
+    unknown_ratio: float | None = None,
+    abstained: bool = False,
+    abstain_reason: str = "",
+    skipped_reason: str = "",
+    note: str = "",
+    tier2: Mapping[str, Any] | None = None,
+    rendered: str = "",
+    ts: str = "",
+    data_dir: Path | str | None = None,
+    max_events: int = _EVENTS_MAX_COUNT,
+    max_bytes: int = _EVENTS_MAX_BYTES,
+) -> dict[str, Any] | None:
+    """Append one bounded, redacted Head-Shot event to ``<data_dir>/headshot_events.jsonl``.
+
+    Fail-open: never raises; protected by ``file_flock(..., timeout_sec<=1.0)`` and
+    rotates/trims atomically when exceeding ``max_events`` or ``max_bytes``.
+    """
+    try:
+        rec = _build_headshot_event_record(
+            prompt=prompt,
+            workspace=workspace,
+            sid=sid,
+            invocation_num=invocation_num,
+            event_type=event_type,
+            injected=injected,
+            reused=reused,
+            pack_hash=pack_hash,
+            source=source,
+            latency_ms=latency_ms,
+            pack_bytes=pack_bytes,
+            targets=targets,
+            candidates=candidates,
+            tests=tests,
+            target_count=target_count,
+            candidate_count=candidate_count,
+            test_count=test_count,
+            graph_expanded=graph_expanded,
+            inferred_mode=inferred_mode,
+            margin=margin,
+            unknown_ratio=unknown_ratio,
+            abstained=abstained,
+            abstain_reason=abstain_reason,
+            skipped_reason=skipped_reason,
+            note=note,
+            tier2=tier2,
+            rendered=rendered,
+            ts=ts,
+        )
+        events_path, lock_path = resolve_headshot_events_paths(data_dir)
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        line_bytes = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
+        eff_max_events = max(1, int(max_events or _EVENTS_MAX_COUNT))
+        eff_max_bytes = max(1024, int(max_bytes or _EVENTS_MAX_BYTES))
+
+        with file_flock(lock_path, timeout_sec=_EVENTS_LOCK_TIMEOUT_S):
+            with events_path.open("ab") as fh:
+                fh.write(line_bytes)
+
+            try:
+                raw_bytes = events_path.read_bytes()
+            except OSError:
+                return rec
+            line_count = raw_bytes.count(b"\n")
+            if line_count > eff_max_events or len(raw_bytes) > eff_max_bytes:
+                lines = [ln for ln in raw_bytes.splitlines(keepends=True) if ln.strip()]
+                if len(lines) > eff_max_events:
+                    lines = lines[-eff_max_events:]
+                kept_rev: list[bytes] = []
+                total_b = 0
+                for ln in reversed(lines):
+                    if kept_rev and (total_b + len(ln)) > eff_max_bytes:
+                        break
+                    kept_rev.append(ln)
+                    total_b += len(ln)
+                kept_rev.reverse()
+                trimmed = b"".join(kept_rev)
+                tmp = events_path.parent / f".headshot_events.{os.getpid()}.{time.time_ns()}.tmp"
+                try:
+                    tmp.write_bytes(trimmed)
+                    os.replace(tmp, events_path)
+                finally:
+                    try:
+                        if tmp.exists():
+                            tmp.unlink()
+                    except OSError:
+                        pass
+        return rec
+    except Exception:
+        return None
+
+
+def _parse_iso_ts(ts: str) -> float:
+    raw = str(ts or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        # Handle YYYY-MM-DDTHH:MM:SSZ
+        import calendar
+        if raw.endswith("Z"):
+            raw = raw[:-1]
+        if "." in raw:
+            raw = raw.split(".", 1)[0]
+        return float(calendar.timegm(time.strptime(raw, "%Y-%m-%dT%H:%M:%S")))
+    except Exception:
+        return 0.0
+
+
+def _convert_legacy_auto_route_record(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Convert a legacy ``auto_route.jsonl`` row carrying Head-Shot telemetry."""
+    if not isinstance(raw, Mapping):
+        return None
+    has_hs = any(
+        k in raw
+        for k in (
+            "headshot_hash",
+            "headshot_source",
+            "headshot_skipped_reason",
+            "headshot_targets",
+            "headshot_candidates",
+            "headshot_ms",
+            "headshot_inferred_abstained",
+            "headshot_tier2_status",
+        )
+    )
+    if not has_hs:
+        return None
+
+    pack_hash = str(raw.get("headshot_hash") or "").strip()
+    t_cnt = int(raw.get("headshot_targets") or 0)
+    c_cnt = int(raw.get("headshot_candidates") or 0)
+    tst_cnt = int(raw.get("headshot_tests") or 0)
+    pack_bytes = int(raw.get("headshot_bytes") or 0)
+    skipped_reason = str(raw.get("headshot_skipped_reason") or "").strip()
+    reused = bool(raw.get("headshot_reused"))
+    abstained = bool(raw.get("headshot_inferred_abstained"))
+    inferred_mode = str(raw.get("headshot_inferred_mode") or "").strip()
+    source = str(raw.get("headshot_source") or "none").strip()
+    t2_status = str(raw.get("headshot_tier2_status") or "").strip()
+    t2_accepted = int(raw.get("headshot_tier2_accepted") or 0)
+    t2_rejected = int(raw.get("headshot_tier2_rejected") or 0)
+    try:
+        t2_ms = float(raw.get("headshot_tier2_ms") or 0.0)
+    except (TypeError, ValueError):
+        t2_ms = 0.0
+    injected = bool((pack_bytes > 0 or pack_hash) and not skipped_reason)
+
+    inv_raw = raw.get("invocation_num")
+    inv_num = int(inv_raw) if isinstance(inv_raw, int) else None
+    margin_raw = raw.get("headshot_inferred_margin")
+    unk_raw = raw.get("headshot_inferred_unknown_ratio")
+    margin = float(margin_raw) if isinstance(margin_raw, (int, float)) and inferred_mode else None
+    unk = float(unk_raw) if isinstance(unk_raw, (int, float)) and inferred_mode else None
+
+    rec = _build_headshot_event_record(
+        prompt=str(raw.get("prompt_preview") or ""),
+        workspace=str(raw.get("workspace") or ""),
+        sid=str(raw.get("conversation_id") or raw.get("sid") or ""),
+        invocation_num=inv_num,
+        event_type="legacy_auto_route",
+        injected=injected,
+        reused=reused,
+        pack_hash=pack_hash,
+        source=source,
+        latency_ms=float(raw.get("headshot_ms") or 0.0),
+        pack_bytes=pack_bytes,
+        target_count=t_cnt,
+        candidate_count=c_cnt,
+        test_count=tst_cnt,
+        graph_expanded=bool(raw.get("headshot_graph_expanded")),
+        inferred_mode=inferred_mode,
+        margin=margin,
+        unknown_ratio=unk,
+        abstained=abstained,
+        skipped_reason=skipped_reason,
+        tier2={
+            "attempted": bool(t2_status or t2_accepted or t2_rejected or t2_ms > 0),
+            "status": t2_status,
+            "ms": t2_ms,
+            "accepted": t2_accepted,
+            "rejected": t2_rejected,
+            "cache_hit": t2_status.lower() == "cache_hit",
+        },
+        rendered="",
+        ts=str(raw.get("ts") or ""),
+    )
+    rec["legacy"] = True
+    return rec
+
+
+def _read_jsonl_tail(path: Path, *, max_lines: int = 1000) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    if max_lines > 0 and len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(float(ordered[0]), 2)
+    idx = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = idx - lo
+    val = ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+    return round(float(val), 2)
+
+
+def _normalize_loaded_event(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Ensure every loaded event has consistent schema & scrubbed text."""
+    rec = dict(raw)
+    prompt_clean, _ = sanitize_headshot_log_text(
+        str(rec.get("prompt_preview") or ""),
+        max_chars=_EVENT_PROMPT_PREVIEW_MAX,
+    )
+    rec["prompt_preview"] = prompt_clean
+    rendered_raw = str(rec.get("rendered") or "")
+    if rendered_raw:
+        ren_clean, ren_trunc = sanitize_headshot_log_text(
+            rendered_raw,
+            max_bytes=_EVENT_RENDERED_MAX_BYTES,
+        )
+        rec["rendered"] = ren_clean
+        rec["rendered_truncated"] = bool(rec.get("rendered_truncated") or ren_trunc)
+    else:
+        rec["rendered"] = ""
+        rec["rendered_truncated"] = False
+
+    outcome = str(rec.get("outcome") or "").strip()
+    if outcome not in _CANONICAL_OUTCOMES:
+        outcome = classify_headshot_outcome(
+            injected=bool(rec.get("pack_bytes") or rec.get("pack_hash")) and not str(rec.get("skipped_reason") or ""),
+            reused=bool(rec.get("reused")),
+            target_count=int(rec.get("target_count") or len(rec.get("targets") or [])),
+            candidate_count=int(rec.get("candidate_count") or len(rec.get("candidates") or [])),
+            test_count=int(rec.get("test_count") or len(rec.get("tests") or [])),
+            skipped_reason=str(rec.get("skipped_reason") or ""),
+            abstained=bool(rec.get("abstained")),
+            inferred_mode=str(rec.get("inferred_mode") or ""),
+            source=str(rec.get("source") or ""),
+            tier2_status=str((rec.get("tier2") or {}).get("status") or ""),
+            tier2_accepted=int((rec.get("tier2") or {}).get("accepted") or 0),
+        )
+    rec["outcome"] = outcome
+    rec["targets"] = _compact_coord_entries(rec.get("targets"), limit=12)
+    rec["candidates"] = _compact_coord_entries(rec.get("candidates"), limit=8)
+    rec["tests"] = _compact_test_entries(rec.get("tests"), limit=8)
+    rec["target_count"] = max(len(rec["targets"]), int(rec.get("target_count") or 0))
+    rec["candidate_count"] = max(len(rec["candidates"]), int(rec.get("candidate_count") or 0))
+    rec["test_count"] = max(len(rec["tests"]), int(rec.get("test_count") or 0))
+    t2 = rec.get("tier2") if isinstance(rec.get("tier2"), Mapping) else {}
+    rec["tier2"] = {
+        "attempted": bool(t2.get("attempted") or t2.get("status")),
+        "trigger": str(t2.get("trigger") or ""),
+        "status": str(t2.get("status") or ""),
+        "model": str(t2.get("model") or ""),
+        "ms": round(float(t2.get("ms") or 0.0), 2),
+        "accepted": int(t2.get("accepted") or 0),
+        "rejected": int(t2.get("rejected") or 0),
+        "cache_hit": bool(t2.get("cache_hit") or str(t2.get("status") or "").lower() == "cache_hit"),
+    }
+    rec["legacy"] = bool(rec.get("legacy"))
+    return rec
+
+
+def _merge_headshot_events_dedup(
+    primary_events: list[dict[str, Any]],
+    legacy_events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge new events with legacy ``auto_route.jsonl`` fallback without duplicates."""
+    # Build lookup index for primary (native headshot_events.jsonl) records
+    primary_by_hash: list[tuple[str, str, float]] = []
+    primary_by_prompt: list[tuple[str, str, int | None, float]] = []
+    for ev in primary_events:
+        t_s = _parse_iso_ts(ev.get("ts", ""))
+        sid = str(ev.get("sid") or "")
+        ph = str(ev.get("pack_hash") or "")
+        pp = str(ev.get("prompt_preview") or "")[:80]
+        inv = ev.get("invocation_num") if isinstance(ev.get("invocation_num"), int) else None
+        if ph:
+            primary_by_hash.append((sid, ph, t_s))
+        primary_by_prompt.append((sid, pp, inv, t_s))
+
+    merged: list[dict[str, Any]] = list(primary_events)
+    for lev in legacy_events:
+        lt = _parse_iso_ts(lev.get("ts", ""))
+        lsid = str(lev.get("sid") or "")
+        lph = str(lev.get("pack_hash") or "")
+        lpp = str(lev.get("prompt_preview") or "")[:80]
+        linv = lev.get("invocation_num") if isinstance(lev.get("invocation_num"), int) else None
+
+        dup = False
+        if lph:
+            for sid, ph, pt in primary_by_hash:
+                if sid == lsid and ph == lph and (pt == 0.0 or lt == 0.0 or abs(pt - lt) <= 10.0):
+                    dup = True
+                    break
+        if not dup:
+            for sid, pp, inv, pt in primary_by_prompt:
+                if sid != lsid:
+                    continue
+                if pp and lpp and pp == lpp and (pt == 0.0 or lt == 0.0 or abs(pt - lt) <= 10.0):
+                    dup = True
+                    break
+                if (
+                    inv is not None
+                    and linv is not None
+                    and inv > 0
+                    and inv == linv
+                    and (pt == 0.0 or lt == 0.0 or abs(pt - lt) <= 10.0)
+                ):
+                    dup = True
+                    break
+        if not dup:
+            merged.append(lev)
+
+    # Sort newest first (stable on ts string / parsed epoch)
+    merged.sort(key=lambda e: (_parse_iso_ts(e.get("ts", "")), str(e.get("ts") or "")), reverse=True)
+    return merged
+
+
+def summarize_headshot_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute deduplicated KPI metrics over merged Head-Shot events."""
+    outcomes: dict[str, int] = {k: 0 for k in _CANONICAL_OUTCOMES}
+    latencies_t1: list[float] = []
+    latencies_t2: list[float] = []
+    pack_bytes_list: list[int] = []
+    reason_counts: dict[str, int] = {}
+    workspaces: set[str] = set()
+    legacy_count = 0
+
+    t2_calls = 0
+    t2_accepted = 0
+    t2_rejected = 0
+    t2_timeout = 0
+    t2_no_auth = 0
+    t2_cache_hit = 0
+    t2_error = 0
+    t2_status_counts: dict[str, int] = {}
+
+    # Dedupe hit-rate runs by (sid, pack_hash) or (sid, invocation_num>0) so
+    # reused/MITM mirror entries never double-count hits.
+    seen_hash_keys: set[tuple[str, str]] = set()
+    seen_inv_keys: set[tuple[str, int]] = set()
+    dedup_total_runs = 0
+    dedup_injected_runs = 0
+    dedup_injected_by_outcome: dict[str, int] = {
+        "injected_extracted": 0,
+        "injected_inferred_t1": 0,
+        "injected_inferred_t2": 0,
+    }
+
+    # Process chronologically (oldest first) for clean first-occurrence dedupe
+    for ev in reversed(events):
+        outcome = str(ev.get("outcome") or "skipped")
+        if outcome not in outcomes:
+            outcome = "skipped"
+        outcomes[outcome] += 1
+
+        if ev.get("legacy"):
+            legacy_count += 1
+        ws = str(ev.get("workspace") or "").strip()
+        if ws:
+            workspaces.add(ws)
+
+        lat = float(ev.get("latency_ms") or 0.0)
+        if not ev.get("reused") and lat > 0:
+            latencies_t1.append(lat)
+        elif not ev.get("reused") and outcome != "skipped":
+            latencies_t1.append(lat)
+
+        pb = int(ev.get("pack_bytes") or 0)
+        if pb > 0 and outcome in ("injected_extracted", "injected_inferred_t1", "injected_inferred_t2", "reused"):
+            pack_bytes_list.append(pb)
+
+        if outcome in ("abstained", "skipped", "error"):
+            rsn = (
+                str(ev.get("abstain_reason") or "").strip()
+                or str(ev.get("skipped_reason") or "").strip()
+                or outcome
+            )
+            reason_counts[rsn] = reason_counts.get(rsn, 0) + 1
+
+        t2 = ev.get("tier2") if isinstance(ev.get("tier2"), Mapping) else {}
+        t2_st = str(t2.get("status") or "").strip().lower()
+        t2_att = bool(t2.get("attempted") or t2_st)
+        if t2_att:
+            t2_calls += 1
+            if t2_st:
+                t2_status_counts[t2_st] = t2_status_counts.get(t2_st, 0) + 1
+            t2_accepted += int(t2.get("accepted") or 0)
+            t2_rejected += int(t2.get("rejected") or 0)
+            if t2.get("cache_hit") or t2_st == "cache_hit":
+                t2_cache_hit += 1
+            if "timeout" in t2_st:
+                t2_timeout += 1
+            if "no_auth" in t2_st or "unauth" in t2_st:
+                t2_no_auth += 1
+            if "error" in t2_st or "fail" in t2_st:
+                t2_error += 1
+            t2_m = float(t2.get("ms") or 0.0)
+            if t2_m > 0:
+                latencies_t2.append(t2_m)
+
+        # Dedupe run accounting for hit-rate
+        sid = str(ev.get("sid") or "")
+        ph = str(ev.get("pack_hash") or "")
+        inv = ev.get("invocation_num") if isinstance(ev.get("invocation_num"), int) else None
+        is_injected = outcome in ("injected_extracted", "injected_inferred_t1", "injected_inferred_t2")
+
+        is_dup_run = False
+        if outcome == "reused":
+            if ph and (sid, ph) in seen_hash_keys:
+                is_dup_run = True
+        elif str(ev.get("event_type") or "") == "mitm":
+            if ph and (sid, ph) in seen_hash_keys:
+                is_dup_run = True
+            elif inv is not None and inv > 0 and (sid, inv) in seen_inv_keys:
+                is_dup_run = True
+        elif is_injected and ph and (sid, ph) in seen_hash_keys and inv is not None and inv > 0 and (sid, inv) in seen_inv_keys:
+            is_dup_run = True
+
+        if not is_dup_run:
+            dedup_total_runs += 1
+            if is_injected:
+                dedup_injected_runs += 1
+                dedup_injected_by_outcome[outcome] = dedup_injected_by_outcome.get(outcome, 0) + 1
+            elif outcome == "reused":
+                dedup_injected_runs += 1
+
+        if ph and (is_injected or outcome == "reused"):
+            seen_hash_keys.add((sid, ph))
+        if inv is not None and inv > 0:
+            seen_inv_keys.add((sid, inv))
+
+    hit_rate = round(dedup_injected_runs / dedup_total_runs, 4) if dedup_total_runs > 0 else 0.0
+    top_reasons = [
+        {"reason": k, "count": v}
+        for k, v in sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+    ]
+    avg_t1 = round(sum(latencies_t1) / len(latencies_t1), 2) if latencies_t1 else 0.0
+    avg_t2 = round(sum(latencies_t2) / len(latencies_t2), 2) if latencies_t2 else 0.0
+    avg_bytes = int(round(sum(pack_bytes_list) / len(pack_bytes_list))) if pack_bytes_list else 0
+
+    return {
+        "total_events": len(events),
+        "total_runs": dedup_total_runs,
+        "injected_runs": dedup_injected_runs,
+        "hit_rate": hit_rate,
+        "outcomes": outcomes,
+        "dedup_injected_outcomes": dedup_injected_by_outcome,
+        "latency_ms": {
+            "p50": _percentile(latencies_t1, 50.0),
+            "p95": _percentile(latencies_t1, 95.0),
+            "avg": avg_t1,
+        },
+        "tier2": {
+            "calls": t2_calls,
+            "accepted": t2_accepted,
+            "rejected": t2_rejected,
+            "timeout": t2_timeout,
+            "no_auth": t2_no_auth,
+            "cache_hit": t2_cache_hit,
+            "error": t2_error,
+            "p50_ms": _percentile(latencies_t2, 50.0),
+            "p95_ms": _percentile(latencies_t2, 95.0),
+            "avg_ms": avg_t2,
+            "status_counts": t2_status_counts,
+        },
+        "avg_pack_bytes": avg_bytes,
+        "top_reasons": top_reasons,
+        "distinct_workspaces": len(workspaces),
+        "workspaces": sorted(workspaces),
+        "legacy_count": legacy_count,
+    }
+
+
+def _event_matches_filter(ev: Mapping[str, Any], status_filter: str) -> bool:
+    flt = str(status_filter or "all").strip().lower()
+    if not flt or flt == "all":
+        return True
+    outcome = str(ev.get("outcome") or "").strip().lower()
+    if flt == "injected":
+        return outcome in ("injected_extracted", "injected_inferred_t1", "injected_inferred_t2", "reused")
+    if flt == "extracted":
+        return outcome == "injected_extracted"
+    if flt == "inferred_t1":
+        return outcome == "injected_inferred_t1"
+    if flt == "tier2":
+        t2 = ev.get("tier2") if isinstance(ev.get("tier2"), Mapping) else {}
+        return outcome == "injected_inferred_t2" or bool(t2.get("attempted") or t2.get("status"))
+    if flt == "reused":
+        return outcome == "reused" or bool(ev.get("reused"))
+    if flt in ("abstained", "skipped", "error"):
+        return outcome == flt
+    return True
+
+
+def _event_matches_query(ev: Mapping[str, Any], query: str) -> bool:
+    q = str(query or "").strip().lower()
+    if not q:
+        return True
+    haystack_parts = [
+        str(ev.get("prompt_preview") or ""),
+        str(ev.get("workspace") or ""),
+        str(ev.get("workspace_path") or ""),
+        str(ev.get("outcome") or ""),
+        str(ev.get("source") or ""),
+        str(ev.get("abstain_reason") or ""),
+        str(ev.get("skipped_reason") or ""),
+        str(ev.get("note") or ""),
+        str((ev.get("tier2") or {}).get("status") or ""),
+    ]
+    for item in ev.get("targets") or []:
+        if isinstance(item, Mapping):
+            haystack_parts.append(str(item.get("path") or ""))
+            haystack_parts.append(str(item.get("qualname") or ""))
+    for item in ev.get("candidates") or []:
+        if isinstance(item, Mapping):
+            haystack_parts.append(str(item.get("path") or ""))
+            haystack_parts.append(str(item.get("qualname") or ""))
+    for tst in ev.get("tests") or []:
+        haystack_parts.append(str(tst or ""))
+    haystack = " ".join(haystack_parts).lower()
+    return q in haystack
+
+
+def load_headshot_log(
+    *,
+    data_dir: Path | str | None = None,
+    collab_dir: Path | str | None = None,
+    limit: int = 100,
+    status_filter: str = "all",
+    query: str = "",
+) -> dict[str, Any]:
+    """Load Head-Shot events (with legacy ``auto_route.jsonl`` fallback), dedupe, filter & summarize."""
+    eff_limit = max(1, min(500, int(limit or 100)))
+    ddir = cbm_index.resolve_cbm_index_data_dir(data_dir)
+    events_path, _ = resolve_headshot_events_paths(ddir)
+
+    raw_primary = _read_jsonl_tail(events_path, max_lines=_EVENTS_MAX_COUNT)
+    primary_events = [_normalize_loaded_event(r) for r in raw_primary]
+
+    cdir = Path(collab_dir) if collab_dir is not None else (ddir / "collab")
+    legacy_path = cdir / "auto_route.jsonl"
+    legacy_events: list[dict[str, Any]] = []
+    if legacy_path.is_file():
+        for raw in _read_jsonl_tail(legacy_path, max_lines=600):
+            conv = _convert_legacy_auto_route_record(raw)
+            if conv is not None:
+                legacy_events.append(conv)
+
+    merged = _merge_headshot_events_dedup(primary_events, legacy_events)
+    summary = summarize_headshot_events(merged)
+
+    filtered = [
+        ev
+        for ev in merged
+        if _event_matches_filter(ev, status_filter) and _event_matches_query(ev, query)
+    ]
+    return {
+        "ok": True,
+        "summary": summary,
+        "events": filtered[:eff_limit],
+        "total_matched": len(filtered),
+        "limit": eff_limit,
+        "filter": str(status_filter or "all").strip().lower() or "all",
+        "query": str(query or "").strip(),
+    }

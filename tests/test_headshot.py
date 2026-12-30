@@ -2000,3 +2000,138 @@ def test_tier2_manifest_covers_large_repo_and_pure_conceptual_selection(
         "src/frostbyte/cie_wake.py",
         "src/frostbyte/supervisor.py",
     ]
+
+
+def test_headshot_event_log_writer_rotation_redaction_and_fail_open(tmp_path: Path) -> None:
+    """Verify bounded rotation/trim, secret redaction, rendered cap, and fail-open behavior."""
+    ddir = tmp_path / "fb_data"
+    jwt_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+
+    # 1. Secret redaction + >3.2 KB rendered truncation + home path scrubbing
+    big_rendered = "[FrostByte Head-Shot Target Pack]\n" + ("A" * 4000) + f"\nAuthorization: Basic dXNlcjpwYXNz\n{jwt_tok}"
+    rec = headshot.append_headshot_event(
+        prompt=f"Check sk-ant-secret1234567890 and https://api.test/v1?token=myquerytok and {jwt_tok}",
+        workspace=Path.home() / "projects" / "demo-repo",
+        sid="sid-redact",
+        injected=True,
+        pack_hash="h_big",
+        source="cbm",
+        latency_ms=15.5,
+        targets=[{"path": "src/a.py", "qualname": "fn", "start_line": 1, "end_line": 10, "excerpt": "RAW_CODE_MUST_BE_DROPPED"}],
+        rendered=big_rendered,
+        data_dir=ddir,
+    )
+    assert rec is not None
+    assert "sk-ant-secret1234567890" not in rec["prompt_preview"]
+    assert "myquerytok" not in rec["prompt_preview"]
+    assert jwt_tok not in rec["prompt_preview"]
+    assert rec["rendered_truncated"] is True
+    assert len(rec["rendered"].encode("utf-8")) <= headshot._EVENT_RENDERED_MAX_BYTES
+    assert "dXNlcjpwYXNz" not in rec["rendered"]
+    assert "RAW_CODE_MUST_BE_DROPPED" not in json.dumps(rec)
+    assert rec["workspace"] == "demo-repo"
+    assert rec["workspace_path"].startswith("~/")
+
+    # 2. Rotation/trim by max_events and max_bytes
+    rot_dir = tmp_path / "rot_data"
+    for i in range(12):
+        headshot.append_headshot_event(
+            prompt=f"event number {i}",
+            workspace=tmp_path / "repo",
+            sid=f"sid-{i}",
+            injected=True,
+            pack_hash=f"hash_{i}",
+            source="cbm",
+            latency_ms=10 + i,
+            rendered=f"pack-{i}-" + ("x" * 200),
+            ts=f"2026-12-30T10:00:{i:02d}Z",
+            data_dir=rot_dir,
+            max_events=5,
+            max_bytes=50_000,
+        )
+    ev_path, _ = headshot.resolve_headshot_events_paths(rot_dir)
+    kept_lines = [ln for ln in ev_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(kept_lines) == 5
+    kept_hashes = [json.loads(ln)["pack_hash"] for ln in kept_lines]
+    assert kept_hashes == ["hash_7", "hash_8", "hash_9", "hash_10", "hash_11"]
+
+    # 3. Fail-open when data_dir points to an existing regular file instead of a directory
+    bad_file = tmp_path / "not_a_dir"
+    bad_file.write_text("blocker", encoding="utf-8")
+    res_fail = headshot.append_headshot_event(
+        prompt="fail open check",
+        workspace=tmp_path,
+        sid="sid-fail",
+        injected=False,
+        skipped_reason="disabled",
+        data_dir=bad_file,
+    )
+    assert res_fail is None
+
+
+def test_headshot_event_log_hook_emission_and_legacy_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _resolve_pre_invocation_headshot writes headshot_events.jsonl and merges legacy auto_route."""
+    from frostbyte import hook
+
+    repo = tmp_path / "demo_repo"
+    (repo / "src" / "app").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "app" / "billing.py").write_text(
+        "def charge_invoice(amount: int) -> int:\n    return amount * 2\n",
+        encoding="utf-8",
+    )
+    ddir = tmp_path / "fb_data"
+    cdir = ddir / "collab"
+    cdir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_TIER2", "0")
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+
+    # Trigger hook resolution on explicit file prompt
+    rendered, telem, phash = hook._resolve_pre_invocation_headshot(
+        prompt="Perbaiki fungsi charge_invoice di src/app/billing.py",
+        ws_cwd=repo,
+        rid="sid-hook-1",
+        cdir=cdir,
+        prev_board={},
+        is_followup_msg=False,
+        primary_goal_now="Perbaiki fungsi charge_invoice",
+        prev_primary="",
+        user_step="1",
+        explicit_cwd=True,
+        is_pytest=True,
+        invocation_num=1,
+        data_dir=ddir,
+    )
+    assert rendered
+    assert phash
+    assert telem["headshot_targets"] >= 1
+
+    # Also trigger conversational skip
+    r_skip, _, _ = hook._resolve_pre_invocation_headshot(
+        prompt="oke lanjut",
+        ws_cwd=repo,
+        rid="sid-hook-2",
+        cdir=cdir,
+        prev_board={},
+        is_followup_msg=False,
+        primary_goal_now="oke lanjut",
+        prev_primary="",
+        user_step="1",
+        explicit_cwd=True,
+        is_pytest=True,
+        invocation_num=2,
+        data_dir=ddir,
+    )
+    assert r_skip == ""
+
+    loaded = headshot.load_headshot_log(data_dir=ddir, collab_dir=cdir)
+    assert loaded["ok"] is True
+    assert loaded["summary"]["total_events"] == 2
+    outcomes = {e["sid"]: e["outcome"] for e in loaded["events"]}
+    assert outcomes["sid-hook-1"] == "injected_extracted"
+    assert outcomes["sid-hook-2"] == "skipped"
+    ev_inj = next(e for e in loaded["events"] if e["sid"] == "sid-hook-1")
+    assert any(t["path"] == "src/app/billing.py" for t in ev_inj["targets"])
+    assert ev_inj["rendered"]
+    ev_skp = next(e for e in loaded["events"] if e["sid"] == "sid-hook-2")
+    assert ev_skp["rendered"] == ""

@@ -1137,44 +1137,100 @@
     word-break: break-word;
   }
 
-  /* Prompt Composer & History Viewer */
-  .pi-body {
-    display: flex;
-    flex-direction: column;
+  /* Head-Shot Log & Inspector */
+  .hs-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 10px;
     padding: 12px 14px;
-    flex: 1;
   }
-  .pi-textarea {
-    width: 100%;
-    min-height: 210px;
-    resize: vertical;
+  @media (max-width: 1180px) {
+    .hs-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 720px) {
+    .hs-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .hs-kpi-card {
     padding: 10px 12px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
     background: var(--surface-inset);
-    color: var(--text);
-    font-size: 12px;
-    line-height: 1.5;
-    outline: none;
-    transition: border-color 0.14s ease;
-  }
-  .pi-textarea:focus,
-  .pi-input:focus {
-    border-color: rgba(56, 189, 248, 0.52);
-  }
-  .pi-textarea.output {
-    min-height: 266px;
-  }
-  .pi-controls {
     display: flex;
-    gap: 8px;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .hs-kpi-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .hs-kpi-val {
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text);
+    line-height: 1.2;
+  }
+  .hs-kpi-val.ok { color: var(--green); }
+  .hs-kpi-val.accent { color: var(--accent); }
+  .hs-kpi-val.purple { color: var(--purple); }
+  .hs-kpi-val.warn { color: var(--amber); }
+  .hs-kpi-sub {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    line-height: 1.35;
+    word-break: break-word;
+  }
+  .hs-toolbar {
+    display: flex;
     align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+  }
+  .hs-filter-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     flex-wrap: wrap;
   }
-  .pi-input {
+  .hs-pill-btn {
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-inset);
+    color: var(--text-2);
+    font-family: var(--mono);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+  }
+  .hs-pill-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+  .hs-pill-btn.active {
+    border-color: rgba(56, 189, 248, 0.5);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .hs-search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     flex: 1;
-    min-width: 180px;
+    min-width: 220px;
+    justify-content: flex-end;
+  }
+  .hs-input {
+    flex: 1;
+    max-width: 340px;
+    min-width: 160px;
     height: 30px;
     padding: 0 10px;
     border-radius: var(--radius-sm);
@@ -1184,45 +1240,33 @@
     font-size: 12px;
     outline: none;
   }
-  .pi-warnings {
-    white-space: pre-wrap;
-    font-family: var(--mono);
-    font-size: 11px;
-    line-height: 1.45;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid rgba(245, 158, 11, 0.32);
-    background: var(--amber-soft);
-    color: var(--amber);
+  .hs-input:focus {
+    border-color: rgba(56, 189, 248, 0.52);
   }
-  .pi-warnings:empty {
-    display: none;
-  }
-  .pi-history-grid {
+  .hs-main-grid {
     display: grid;
-    grid-template-columns: minmax(300px, 0.92fr) minmax(0, 1.4fr);
+    grid-template-columns: minmax(340px, 1.05fr) minmax(0, 1.25fr);
     gap: 12px;
     padding: 12px 14px;
     align-items: start;
   }
-  @media (max-width: 960px) {
-    .pi-history-grid { grid-template-columns: 1fr; }
+  @media (max-width: 980px) {
+    .hs-main-grid { grid-template-columns: 1fr; }
   }
-  .pi-log-list {
-    max-height: 460px;
+  .hs-log-list {
+    max-height: 560px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 8px;
     padding-right: 2px;
   }
-  .pi-log-item {
+  .hs-log-item {
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: 6px;
+    gap: 5px;
     width: 100%;
-    height: auto;
     padding: 10px 12px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
@@ -1234,33 +1278,33 @@
     cursor: pointer;
     transition: border-color 0.14s ease, background-color 0.14s ease;
   }
-  .pi-log-item:hover {
+  .hs-log-item:hover {
     background: var(--surface-2);
     border-color: var(--border-strong);
   }
-  .pi-log-item.active {
+  .hs-log-item.active {
     background: var(--accent-soft);
-    border-color: rgba(56, 189, 248, 0.48);
+    border-color: rgba(56, 189, 248, 0.5);
   }
-  .pi-log-top {
+  .hs-log-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     flex-wrap: wrap;
   }
-  .pi-log-ts {
+  .hs-log-ts {
     font-family: var(--mono);
     font-size: 11px;
     color: var(--muted);
   }
-  .pi-badges {
+  .hs-badges {
     display: flex;
     align-items: center;
     gap: 4px;
     flex-wrap: wrap;
   }
-  .pi-chip {
+  .hs-chip {
     font-family: var(--mono);
     font-size: 10px;
     font-weight: 500;
@@ -1272,27 +1316,32 @@
     color: var(--text-2);
     white-space: nowrap;
   }
-  .pi-chip.ok {
+  .hs-chip.ok {
     border-color: rgba(34, 197, 94, 0.34);
     background: var(--green-soft);
     color: var(--green);
   }
-  .pi-chip.warn {
+  .hs-chip.accent {
+    border-color: rgba(56, 189, 248, 0.34);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .hs-chip.purple {
+    border-color: rgba(167, 139, 250, 0.34);
+    background: var(--purple-soft);
+    color: var(--purple);
+  }
+  .hs-chip.warn {
     border-color: rgba(245, 158, 11, 0.34);
     background: var(--amber-soft);
     color: var(--amber);
   }
-  .pi-chip.err {
+  .hs-chip.err {
     border-color: rgba(239, 68, 68, 0.34);
     background: rgba(239, 68, 68, 0.12);
     color: var(--red);
   }
-  .pi-chip.accent {
-    border-color: rgba(56, 189, 248, 0.32);
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .pi-log-prompt {
+  .hs-log-prompt {
     font-size: 12px;
     line-height: 1.4;
     color: var(--text);
@@ -1302,7 +1351,7 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
-  .pi-log-meta {
+  .hs-log-meta {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -1311,8 +1360,8 @@
     font-size: 10.5px;
     color: var(--muted);
   }
-  .pi-detail {
-    max-height: 460px;
+  .hs-detail {
+    max-height: 560px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -1324,13 +1373,13 @@
     color: var(--text);
     font-size: 12px;
   }
-  .pi-detail-empty {
+  .hs-detail-empty {
     color: var(--muted);
     font-family: var(--mono);
     font-size: 11.5px;
     padding: 8px 2px;
   }
-  .pi-detail-head {
+  .hs-detail-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1339,7 +1388,7 @@
     padding-bottom: 8px;
     border-bottom: 1px solid var(--border);
   }
-  .pi-detail-kv {
+  .hs-detail-kv {
     display: flex;
     gap: 10px;
     flex-wrap: wrap;
@@ -1347,19 +1396,37 @@
     font-size: 11px;
     color: var(--text-2);
   }
-  .pi-section {
+  .hs-section {
     display: flex;
     flex-direction: column;
     gap: 4px;
   }
-  .pi-section-title {
+  .hs-section-title {
     font-size: 10.5px;
     font-weight: 600;
     letter-spacing: 0.04em;
     text-transform: uppercase;
     color: var(--muted);
   }
-  .pi-pre {
+  .hs-coord-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .hs-coord-item {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    word-break: break-all;
+  }
+  .hs-pre {
     margin: 0;
     padding: 9px 10px;
     border-radius: var(--radius-sm);
@@ -1371,6 +1438,14 @@
     line-height: 1.5;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  .hs-pack-details summary {
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--accent);
+    padding: 4px 0;
+    user-select: none;
   }
 
   /* 3D Engineer Office */
@@ -2127,7 +2202,7 @@
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="cli" onclick="setTab('cli', this)">CLI Condenser</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="mitm" onclick="setTab('mitm', this)">MITM &amp; Logs</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="prompt" onclick="setTab('prompt', this)">Prompt Inspector</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="composer" onclick="setTab('composer', this)">Composer</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="headshot" onclick="setTab('headshot', this)">Head-Shot Log</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="office3d" onclick="setTab('office3d', this)">3D Office</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="byom" onclick="setTab('byom', this)">BYOM Studio</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="config" onclick="setTab('config', this)">Config</button>
@@ -2630,81 +2705,76 @@
     </article>
   </section>
 
-  <!-- Prompt Composer Tab Section (Tahap 1: no IDE injection) -->
-  <section id="sec-composer" class="grid-12 is-hidden" aria-label="Prompt Composer">
+  <!-- Head-Shot Log & Inspector Tab Section (Read-Only Telemetry) -->
+  <section id="sec-headshot" class="grid-12 is-hidden" aria-label="Head-Shot Log">
     <article class="panel span-12">
       <div class="panel-head">
         <div class="panel-title-wrap">
-          <h2>Tactical Briefing &amp; Scout Composer</h2>
-          <span id="pi-config-meta" class="panel-meta">Mode: prefix · Fast-Path AST (0 LLM) + Scout Verifier</span>
+          <h2>Head-Shot Log &amp; Inspector</h2>
+          <span id="headshot-log-meta" class="panel-meta">Memuat telemetri Head-Shot...</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <select id="pi-model-select" class="cfg-input" style="width:auto;min-width:210px;" aria-label="Model Scout LLM" onchange="setPromptImproveModel(this.value)">
-            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (CloudCode)</option>
+          <select id="headshot-limit-select" class="cfg-input" style="width:auto;min-width:96px;" aria-label="Batas jumlah log Head-Shot" onchange="loadHeadshotLog()">
+            <option value="50">50 rows</option>
+            <option value="100" selected>100 rows</option>
+            <option value="250">250 rows</option>
+            <option value="500">500 rows</option>
           </select>
-          <select id="pi-mode-select" class="cfg-input" style="width:auto;min-width:175px;" aria-label="Mode Tactical Briefing & Scout" onchange="setPromptImproveMode(this.value)">
-            <option value="prefix">Mode: Prefix (++)</option>
-            <option value="auto">Mode: Auto (Fast-Path + Scout)</option>
-            <option value="off">Mode: Off (Mati)</option>
-          </select>
-          <button id="btn-pi-toggle" type="button" class="btn active" aria-pressed="true" onclick="togglePromptImproveEnabled()" title="Aktifkan atau matikan Tactical Briefing & Scout (live, tanpa restart)">
-            <span id="pi-toggle-dot" class="dot on" aria-hidden="true"></span>
-            <span id="pi-toggle-badge">Briefing + Scout: ON</span>
-          </button>
+          <button id="btn-headshot-refresh" type="button" class="btn active" onclick="loadHeadshotLog()">Refresh</button>
         </div>
       </div>
-    </article>
-    <article class="panel span-5">
-      <div class="panel-head">
-        <div class="panel-title-wrap">
-          <h2>Uji Prompt &amp; Resolver Lokal / Scout</h2>
-          <span class="panel-meta">Fast-Path AST (0 LLM) atau BYOM Scout · preview / salin</span>
+
+      <div class="hs-kpi-grid" aria-label="Head-Shot KPI Summary">
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Total Runs (Dedup)</span>
+          <span id="hs-kpi-runs" class="hs-kpi-val">0</span>
+          <span id="hs-kpi-runs-sub" class="hs-kpi-sub">0 events · 0 workspaces</span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer;" title="Panggil model BYOM Scout terpilih (mis. GPT-6-Luna) untuk prompt samar">
-            <input id="composer-use-scout" type="checkbox" />
-            <span>Pakai Scout BYOM</span>
-          </label>
-          <button id="btn-composer-run" type="button" class="btn active" onclick="runPromptImprove()">Buat Briefing</button>
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Hit Rate</span>
+          <span id="hs-kpi-hitrate" class="hs-kpi-val ok">0%</span>
+          <span id="hs-kpi-hitrate-sub" class="hs-kpi-sub">ext 0 · T1 0 · T2 0 · reuse 0</span>
+        </div>
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Latency T1 (p50 / p95)</span>
+          <span id="hs-kpi-latency" class="hs-kpi-val accent">0 / 0 ms</span>
+          <span id="hs-kpi-latency-sub" class="hs-kpi-sub">avg 0 ms · pack 0 B</span>
+        </div>
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Tier-2 Flash-Lite</span>
+          <span id="hs-kpi-tier2" class="hs-kpi-val purple">0 calls</span>
+          <span id="hs-kpi-tier2-sub" class="hs-kpi-sub">acc 0 · rej 0 · cache 0 · p50 0 ms</span>
+        </div>
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Abstain / Skip</span>
+          <span id="hs-kpi-skip" class="hs-kpi-val warn">0 / 0</span>
+          <span id="hs-kpi-skip-sub" class="hs-kpi-sub">top: -</span>
         </div>
       </div>
-      <div class="pi-body">
-        <label class="cfg-label" for="composer-input">Prompt tugas teknis</label>
-        <textarea id="composer-input" rows="10" class="mono pi-textarea" placeholder="Contoh: Perbaiki classify_turn_kind di generation_shaper.py agar exit 0 tidak dilabeli tool_error."></textarea>
-        <div class="pi-controls">
-          <input id="composer-cwd" type="text" class="mono pi-input" placeholder="Repo dir (opsional)" />
-          <span id="composer-status" class="panel-meta">Siap</span>
+
+      <div class="hs-toolbar">
+        <div id="headshot-filter-bar" class="hs-filter-pills" role="group" aria-label="Filter status Head-Shot">
+          <button type="button" class="hs-pill-btn active" data-hs-filter="all" onclick="setHeadshotFilter('all', this)">All</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="injected" onclick="setHeadshotFilter('injected', this)">Injected</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="extracted" onclick="setHeadshotFilter('extracted', this)">Extracted</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="inferred_t1" onclick="setHeadshotFilter('inferred_t1', this)">Tier-1</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="tier2" onclick="setHeadshotFilter('tier2', this)">Tier-2</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="reused" onclick="setHeadshotFilter('reused', this)">Reused</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="abstained" onclick="setHeadshotFilter('abstained', this)">Abstained</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="skipped" onclick="setHeadshotFilter('skipped', this)">Skipped</button>
+          <button type="button" class="hs-pill-btn" data-hs-filter="error" onclick="setHeadshotFilter('error', this)">Error</button>
         </div>
-        <div id="composer-warnings" class="pi-warnings"></div>
-      </div>
-    </article>
-    <article class="panel span-7">
-      <div class="panel-head">
-        <div class="panel-title-wrap">
-          <h2>Tactical Pointer Briefing &amp; Hasil Terstruktur</h2>
-          <span id="composer-metrics" class="panel-meta">briefing=none · targets=0 · tests=0</span>
+        <div class="hs-search-wrap">
+          <input id="headshot-search-input" type="search" class="mono hs-input" placeholder="Cari prompt, workspace, file, simbol, alasan..." oninput="onHeadshotSearchInput()" aria-label="Cari log Head-Shot" />
         </div>
-        <button id="btn-composer-copy" type="button" class="btn" onclick="copyImprovedPrompt()">Salin</button>
       </div>
-      <div class="pi-body">
-        <div id="composer-briefing-card" class="pi-section" style="display:none;margin-bottom:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:rgba(56,189,248,0.06);"></div>
-        <textarea id="composer-output" rows="11" class="mono pi-textarea output" placeholder="Briefing koordinat (TARGETS / TESTS / VERIFY / INVARIANTS) dan hasil terstruktur akan muncul di sini."></textarea>
-      </div>
-    </article>
-    <article class="panel span-12">
-      <div class="panel-head">
-        <div class="panel-title-wrap">
-          <h2>Riwayat Tactical Briefing &amp; Scout (Live MITM + Composer)</h2>
-          <span id="composer-log-meta" class="panel-meta">Memuat...</span>
+
+      <div class="hs-main-grid">
+        <div id="headshot-log-list" class="hs-log-list" aria-label="Daftar event Head-Shot">
+          <div class="hs-detail-empty">Belum ada event Head-Shot.</div>
         </div>
-        <button id="btn-composer-log-refresh" type="button" class="btn" onclick="loadPromptImproveLog()">Refresh</button>
-      </div>
-      <div class="pi-history-grid">
-        <div id="composer-log-list" class="pi-log-list">
-          <div class="pi-detail-empty">Belum ada riwayat Tactical Briefing / Scout.</div>
-        </div>
-        <div id="composer-log-detail" class="pi-detail">
-          <div class="pi-detail-empty">Pilih salah satu item di kiri untuk melihat Tactical Pointer Briefing, hasil Scout, halusinasi yang dibuang, &amp; hasil akhir.</div>
+        <div id="headshot-log-detail" class="hs-detail" aria-label="Detail inspektor Head-Shot">
+          <div class="hs-detail-empty">Pilih salah satu event di kiri untuk melihat koordinat TARGETS/CANDIDATES, metrik Tier-1/Tier-2, alasan skip/abstain, dan Rendered Pack.</div>
         </div>
       </div>
     </article>
@@ -3435,9 +3505,12 @@ function shortTime(ts) {
 }
 
 function setTab(tab, el) {
+  if (tab === 'composer') tab = 'headshot';
   activeTab = tab;
+  try { localStorage.setItem('frostbyte_active_tab', tab); } catch (e) {}
+  const targetBtn = el || document.querySelector(`.nav-tab[data-tab="${tab}"]`);
   document.querySelectorAll('.nav-tab').forEach(b => {
-    const on = b === el;
+    const on = b === targetBtn;
     b.classList.toggle('active', on);
     b.setAttribute('aria-selected', String(on));
   });
@@ -3449,7 +3522,7 @@ function setTab(tab, el) {
   const secConfig = document.getElementById('sec-config');
   const secOffice3d = document.getElementById('sec-office3d');
   const secPrompt = document.getElementById('sec-prompt');
-  const secComposer = document.getElementById('sec-composer');
+  const secHeadshot = document.getElementById('sec-headshot');
   const secByom = document.getElementById('sec-byom');
   const pCliRec = document.getElementById('panel-cli-recent');
   const pCliTop = document.getElementById('panel-cli-top');
@@ -3463,7 +3536,7 @@ function setTab(tab, el) {
   if (secConfig) secConfig.classList.add('is-hidden');
   if (secOffice3d) secOffice3d.classList.add('is-hidden');
   if (secPrompt) secPrompt.classList.add('is-hidden');
-  if (secComposer) secComposer.classList.add('is-hidden');
+  if (secHeadshot) secHeadshot.classList.add('is-hidden');
   if (secByom) secByom.classList.add('is-hidden');
 
   if (tab === 'overview') {
@@ -3497,14 +3570,14 @@ function setTab(tab, el) {
     if (secQuota) secQuota.classList.add('is-hidden');
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
-  } else if (tab === 'composer') {
+  } else if (tab === 'headshot') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
     if (secQuota) secQuota.classList.add('is-hidden');
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
-    if (secComposer) secComposer.classList.remove('is-hidden');
-    loadPromptImproveLog();
+    if (secHeadshot) secHeadshot.classList.remove('is-hidden');
+    loadHeadshotLog();
   } else if (tab === 'office3d') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
@@ -3546,400 +3619,359 @@ function openConfigTab() {
   if (btn) setTab('config', btn);
 }
 
-function _renderBriefingCardHtml(br, fallbackImproved) {
-  const b = (br && typeof br === 'object') ? br : {};
-  let source = String(b.source || 'none');
-  const targets = Array.isArray(b.targets) ? b.targets : [];
-  const tests = Array.isArray(b.tests) ? b.tests : [];
-  const invariants = Array.isArray(b.invariants) ? b.invariants : [];
-  const verifyCmd = String(b.verify_cmd || '').trim();
-  const sUsed = Array.isArray(b.scout_terms_used) ? b.scout_terms_used : [];
-  const sDropped = Array.isArray(b.scout_terms_dropped) ? b.scout_terms_dropped : [];
+let _headshotLogItems = [];
+let _headshotLogSummary = null;
+let _headshotLogSelectedIdx = -1;
+let _headshotFilter = 'all';
+let _headshotSearchTimer = null;
+let _headshotLastPollTs = 0;
 
-  if (source === 'none' && !targets.length && typeof fallbackImproved === 'string') {
-    const m = fallbackImproved.match(/TARGETS\s*\(([^)]+)\):\s*([^\n]+)/);
-    if (m) {
-      source = m[1].trim();
-      return `<div class="pi-badges" style="margin-bottom:6px;">` +
-        `<span class="pi-chip accent">${_escPi(source === 'scout_resolved' ? 'Scout + AST Verified' : 'Fast-Path AST (0 LLM)')}</span>` +
-      `</div>` +
-      `<pre class="pi-pre" style="margin:0;">${_escPi(m[0])}</pre>`;
-    }
-    return '';
-  }
-  if (source === 'none' && !targets.length && !tests.length) return '';
-
-  const srcLabel = source === 'scout_resolved' ? 'Scout + AST Verified' : 'Fast-Path AST (0 LLM)';
-  const srcTone = source === 'scout_resolved' ? 'accent' : 'ok';
-  const rows = [
-    `<div class="pi-badges" style="margin-bottom:6px;">` +
-      `<span class="pi-chip ${srcTone}">${_escPi(srcLabel)}</span>` +
-      `<span class="pi-chip">targets=${targets.length}</span>` +
-      `<span class="pi-chip">tests=${tests.length}</span>` +
-      (sUsed.length ? `<span class="pi-chip ok">scout valid=${sUsed.length}</span>` : '') +
-      (sDropped.length ? `<span class="pi-chip warn">halusinasi dibuang=${sDropped.length}</span>` : '') +
-    `</div>`,
-  ];
-  if (targets.length) {
-    rows.push(`<div class="mono" style="font-size:11.5px;line-height:1.5;"><b>TARGETS:</b><br>` +
-      targets.map(t => _escPi(t.qualname ? `${t.path}::${t.qualname} (L${t.start_line}-L${t.end_line})` : `${t.path} (L${t.start_line}-L${t.end_line})`)).join('<br>') +
-    `</div>`);
-  }
-  if (tests.length) {
-    rows.push(`<div class="mono" style="font-size:11.5px;line-height:1.5;margin-top:4px;"><b>TESTS:</b><br>` +
-      tests.map(t => _escPi(t.qualname ? `${t.path}::${t.qualname} (L${t.start_line}-L${t.end_line})` : t.path)).join('<br>') +
-    `</div>`);
-  }
-  if (verifyCmd) {
-    rows.push(`<div class="mono" style="font-size:11.5px;margin-top:4px;"><b>VERIFY:</b> <code>${_escPi(verifyCmd)}</code></div>`);
-  }
-  if (invariants.length) {
-    rows.push(`<div style="font-size:11.5px;margin-top:4px;opacity:0.9;"><b>INVARIANTS:</b> ${_escPi(invariants.join(' · '))}</div>`);
-  }
-  if (sDropped.length) {
-    rows.push(`<div style="font-size:11px;margin-top:4px;color:var(--warn);"><b>Scout ditolak (tidak ada di disk):</b> ${_escPi(sDropped.join(', '))}</div>`);
-  }
-  return rows.join('');
-}
-
-async function runPromptImprove() {
-  const inp = document.getElementById('composer-input');
-  const out = document.getElementById('composer-output');
-  const cwdEl = document.getElementById('composer-cwd');
-  const st = document.getElementById('composer-status');
-  const warn = document.getElementById('composer-warnings');
-  const met = document.getElementById('composer-metrics');
-  const brCard = document.getElementById('composer-briefing-card');
-  if (!inp || !out) return;
-  const useScoutEl = document.getElementById('composer-use-scout');
-  const modelSel = document.getElementById('pi-model-select');
-  const useScout = Boolean(useScoutEl && useScoutEl.checked);
-  const chosenModel = modelSel ? modelSel.value : '';
-  if (st) st.textContent = useScout ? `Memanggil Scout (${chosenModel})...` : 'Memproses...';
-  if (warn) warn.textContent = '';
-  if (brCard) { brCard.style.display = 'none'; brCard.innerHTML = ''; }
-  try {
-    const resp = await fetch('/api/prompt-improve', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({prompt: inp.value, cwd: cwdEl ? cwdEl.value.trim() : '', use_helper: useScout, model: chosenModel})
-    });
-    const data = await resp.json();
-    if (!data.ok) {
-      if (st) st.textContent = 'Gagal: ' + (data.error || 'unknown');
-      return;
-    }
-    out.value = data.improved || inp.value;
-    if (st) st.textContent = `${data.status} · ${data.action} · ${data.evidence_mode}`;
-    const m = data.metrics || {};
-    const br = data.briefing || {};
-    const bSrc = br.source || m.briefing_source || 'none';
-    const bTgt = Array.isArray(br.targets) ? br.targets.length : (m.briefing_targets || 0);
-    const bTst = Array.isArray(br.tests) ? br.tests.length : (m.briefing_tests || 0);
-    if (met) met.textContent = `briefing=${bSrc} · targets=${bTgt} · tests=${bTst} · ${m.briefing_ms || m.latency_ms || 0}ms · helper=${data.helper_used}`;
-    if (brCard) {
-      const cardHtml = _renderBriefingCardHtml(br, data.improved || '');
-      if (cardHtml) {
-        brCard.innerHTML = cardHtml;
-        brCard.style.display = 'block';
-      }
-    }
-    const notes = [];
-    if (data.typo_warnings && data.typo_warnings.length) notes.push(...data.typo_warnings);
-    if (data.rejected_items && data.rejected_items.length) {
-      notes.push(`Ditolak gate (${data.rejected_items.length}): ` + data.rejected_items.map(r => `${r.field}:${r.reason || 'rejected'}`).join(', '));
-    }
-    if (warn) warn.textContent = notes.join('\n');
-    loadPromptImproveLog();
-  } catch (err) {
-    out.value = inp.value;
-    if (st) st.textContent = 'Fallback (error jaringan)';
-  }
-}
-
-let _composerLogItems = [];
-let _composerLogSelectedIdx = -1;
-let _promptImproveMode = 'prefix';
-let _lastActivePiMode = 'prefix';
-let _piConfigBusy = false;
-
-function renderPromptImproveConfig(mode) {
-  const norm = (mode === 'off' || mode === 'auto' || mode === 'prefix') ? mode : 'prefix';
-  _promptImproveMode = norm;
-  if (norm !== 'off') _lastActivePiMode = norm;
-  const enabled = norm !== 'off';
-  const btn = document.getElementById('btn-pi-toggle');
-  const dot = document.getElementById('pi-toggle-dot');
-  const badge = document.getElementById('pi-toggle-badge');
-  const sel = document.getElementById('pi-mode-select');
-  const meta = document.getElementById('pi-config-meta');
-  if (btn) {
-    btn.classList.toggle('active', enabled);
-    btn.setAttribute('aria-pressed', String(enabled));
-  }
-  if (dot) dot.className = enabled ? 'dot on' : 'dot off';
-  if (badge) badge.textContent = enabled ? `Prompt Improvement: ON (${norm})` : 'Prompt Improvement: OFF';
-  if (sel && sel.value !== norm) sel.value = norm;
-  if (meta) {
-    const desc = norm === 'auto'
-      ? 'Auto (gerbang otomatis aktif, live tanpa restart)'
-      : (norm === 'prefix'
-        ? 'Prefix (aktif saat awalan ++, live tanpa restart)'
-        : 'Mati (tidak menyuntikkan improvement ke IDE)');
-    meta.textContent = `Mode: ${desc}`;
-  }
-}
-
-async function setPromptImproveMode(nextMode) {
-  if (_piConfigBusy) return;
-  const norm = (nextMode === 'off' || nextMode === 'auto' || nextMode === 'prefix') ? nextMode : 'prefix';
-  _piConfigBusy = true;
-  const btn = document.getElementById('btn-pi-toggle');
-  const sel = document.getElementById('pi-mode-select');
-  if (btn) btn.disabled = true;
-  if (sel) sel.disabled = true;
-  try {
-    await saveShapingPatch(
-      { prompt_improve_mode: norm },
-      `Prompt Improvement mode: ${norm}`
-    );
-    renderPromptImproveConfig(norm);
-  } finally {
-    _piConfigBusy = false;
-    if (btn) btn.disabled = false;
-    if (sel) sel.disabled = false;
-  }
-}
-
-async function togglePromptImproveEnabled() {
-  const nextMode = _promptImproveMode === 'off' ? (_lastActivePiMode || 'prefix') : 'off';
-  await setPromptImproveMode(nextMode);
-}
-
-function renderScoutModelSelect(currentModel, availableModels) {
-  const sel = document.getElementById('pi-model-select');
-  if (!sel) return;
-  const cur = String(currentModel || 'gemini-3.5-flash-lite').trim() || 'gemini-3.5-flash-lite';
-  if (Array.isArray(availableModels) && availableModels.length) {
-    const list = availableModels.slice();
-    if (!list.some(m => m && m.id === cur)) {
-      list.push({ id: cur, label: cur });
-    }
-    sel.innerHTML = list.map(m => `<option value="${_escPi(m.id)}">${_escPi(m.label || m.id)}</option>`).join('');
-  }
-  sel.value = cur;
-}
-
-async function setPromptImproveModel(nextModel) {
-  const val = String(nextModel || '').trim();
-  if (!val || _piConfigBusy) return;
-  _piConfigBusy = true;
-  const sel = document.getElementById('pi-model-select');
-  if (sel) sel.disabled = true;
-  try {
-    await saveShapingPatch(
-      { prompt_improve_model: val },
-      `Scout model: ${val}`
-    );
-  } finally {
-    _piConfigBusy = false;
-    if (sel) sel.disabled = false;
-  }
-}
-function _escPi(val) {
-  return String(val == null ? '' : val)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function _piStatusTone(status) {
-  const s = String(status || '').toLowerCase();
-  if (s === 'improved') return 'ok';
-  if (s === 'fallback' || s === 'flagged' || s === 'error') return 'err';
-  if (s === 'skipped' || s === 'backoff') return 'warn';
+function _hsOutcomeTone(outcome) {
+  const s = String(outcome || '').toLowerCase();
+  if (s === 'injected_extracted') return 'ok';
+  if (s === 'injected_inferred_t1') return 'accent';
+  if (s === 'injected_inferred_t2') return 'purple';
+  if (s === 'reused') return 'ok';
+  if (s === 'abstained') return 'warn';
+  if (s === 'error') return 'err';
   return '';
 }
 
-function _renderComposerLogList() {
-  const listEl = document.getElementById('composer-log-list');
+function _hsOutcomeLabel(outcome) {
+  const map = {
+    injected_extracted: 'Extracted',
+    injected_inferred_t1: 'Inferred T1',
+    injected_inferred_t2: 'Inferred T2',
+    reused: 'Reused',
+    abstained: 'Abstained',
+    skipped: 'Skipped',
+    error: 'Error',
+  };
+  return map[String(outcome || '').toLowerCase()] || String(outcome || '-');
+}
+
+function _hsMakeEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function _hsFormatCoord(item) {
+  const path = String((item && item.path) || '');
+  const qual = String((item && item.qualname) || '');
+  const sl = Number((item && item.start_line) || 0);
+  const el = Number((item && item.end_line) || 0);
+  const conf = String((item && item.confidence) || '');
+  let text = qual ? `${path}::${qual}` : path;
+  if (sl > 0) text += el > sl ? ` (L${sl}-L${el})` : ` (L${sl})`;
+  if (conf) text += ` [${conf}]`;
+  return text;
+}
+
+function setHeadshotFilter(filterName, btnEl) {
+  _headshotFilter = String(filterName || 'all').toLowerCase();
+  const bar = document.getElementById('headshot-filter-bar');
+  if (bar) {
+    bar.querySelectorAll('.hs-pill-btn').forEach(b => {
+      const on = btnEl ? (b === btnEl) : (b.getAttribute('data-hs-filter') === _headshotFilter);
+      b.classList.toggle('active', on);
+    });
+  }
+  _headshotLogSelectedIdx = -1;
+  loadHeadshotLog();
+}
+
+function onHeadshotSearchInput() {
+  if (_headshotSearchTimer) clearTimeout(_headshotSearchTimer);
+  _headshotSearchTimer = setTimeout(() => {
+    _headshotLogSelectedIdx = -1;
+    loadHeadshotLog();
+  }, 220);
+}
+
+function _renderHeadshotKpis(summary) {
+  const s = (summary && typeof summary === 'object') ? summary : {};
+  const outcomes = (s.outcomes && typeof s.outcomes === 'object') ? s.outcomes : {};
+  const lat = (s.latency_ms && typeof s.latency_ms === 'object') ? s.latency_ms : {};
+  const t2 = (s.tier2 && typeof s.tier2 === 'object') ? s.tier2 : {};
+  const topReasons = Array.isArray(s.top_reasons) ? s.top_reasons : [];
+
+  const elRuns = document.getElementById('hs-kpi-runs');
+  const elRunsSub = document.getElementById('hs-kpi-runs-sub');
+  if (elRuns) elRuns.textContent = fmtNum(s.total_runs || 0);
+  if (elRunsSub) {
+    const leg = Number(s.legacy_count || 0);
+    elRunsSub.textContent = `${fmtNum(s.total_events || 0)} events · ${fmtNum(s.distinct_workspaces || 0)} ws` + (leg > 0 ? ` · ${fmtNum(leg)} legacy` : '');
+  }
+
+  const elHit = document.getElementById('hs-kpi-hitrate');
+  const elHitSub = document.getElementById('hs-kpi-hitrate-sub');
+  const pct = Math.round(Number(s.hit_rate || 0) * 1000) / 10;
+  if (elHit) elHit.textContent = `${pct}%`;
+  if (elHitSub) {
+    elHitSub.textContent = `ext ${fmtNum(outcomes.injected_extracted || 0)} · T1 ${fmtNum(outcomes.injected_inferred_t1 || 0)} · T2 ${fmtNum(outcomes.injected_inferred_t2 || 0)} · reuse ${fmtNum(outcomes.reused || 0)}`;
+  }
+
+  const elLat = document.getElementById('hs-kpi-latency');
+  const elLatSub = document.getElementById('hs-kpi-latency-sub');
+  if (elLat) elLat.textContent = `${Math.round(Number(lat.p50 || 0))} / ${Math.round(Number(lat.p95 || 0))} ms`;
+  if (elLatSub) elLatSub.textContent = `avg ${Math.round(Number(lat.avg || 0))} ms · avg pack ${fmtNum(s.avg_pack_bytes || 0)} B`;
+
+  const elT2 = document.getElementById('hs-kpi-tier2');
+  const elT2Sub = document.getElementById('hs-kpi-tier2-sub');
+  if (elT2) elT2.textContent = `${fmtNum(t2.calls || 0)} calls`;
+  if (elT2Sub) {
+    const errs = Number(t2.timeout || 0) + Number(t2.no_auth || 0) + Number(t2.error || 0);
+    elT2Sub.textContent = `acc ${fmtNum(t2.accepted || 0)} · rej ${fmtNum(t2.rejected || 0)} · cache ${fmtNum(t2.cache_hit || 0)} · err ${fmtNum(errs)} · p50 ${Math.round(Number(t2.p50_ms || 0))} ms`;
+  }
+
+  const elSkip = document.getElementById('hs-kpi-skip');
+  const elSkipSub = document.getElementById('hs-kpi-skip-sub');
+  if (elSkip) elSkip.textContent = `${fmtNum(outcomes.abstained || 0)} / ${fmtNum(outcomes.skipped || 0)}`;
+  if (elSkipSub) {
+    const topStr = topReasons.length ? `${topReasons[0].reason} (${topReasons[0].count})` : '-';
+    const errCnt = Number(outcomes.error || 0);
+    elSkipSub.textContent = errCnt > 0 ? `top: ${topStr} · err ${errCnt}` : `top: ${topStr}`;
+  }
+}
+
+function _renderHeadshotLogList() {
+  const listEl = document.getElementById('headshot-log-list');
   if (!listEl) return;
-  if (!_composerLogItems.length) {
-    listEl.innerHTML = '<div class="pi-detail-empty">Belum ada riwayat prompt improvement.</div>';
+  listEl.replaceChildren();
+  if (!_headshotLogItems.length) {
+    listEl.appendChild(_hsMakeEl('div', 'hs-detail-empty', 'Belum ada event Head-Shot yang cocok dengan filter.'));
     return;
   }
-  listEl.innerHTML = _composerLogItems.map((it, idx) => {
-    const ts = _escPi(String(it.ts || '').replace('T', ' ').replace('Z', ''));
-    const mode = _escPi(it.mode || '-');
-    const status = String(it.status || '-');
-    const statusTone = _piStatusTone(status);
-    const model = _escPi(it.model || '-');
-    const orig = _escPi(String(it.original || '').trim() || '(kosong)');
-    const rejCount = Number(it.rejected || 0);
-    const rejChips = Array.isArray(it.rejected_meta)
-      ? it.rejected_meta.slice(0, 3).map(r =>
-          `<span class="pi-chip warn">${_escPi(`${r.field}:${r.reason}`)}</span>`
-        ).join('')
-      : '';
-    const activeCls = idx === _composerLogSelectedIdx ? ' active' : '';
-    const brSrc = String(it.briefing_source || (it.briefing && it.briefing.source) || (String(it.improved || '').includes('TARGETS (scout_resolved)') ? 'scout_resolved' : (String(it.improved || '').includes('TARGETS (local_fast_path)') ? 'local_fast_path' : 'none')));
-    const brChip = brSrc === 'scout_resolved'
-      ? '<span class="pi-chip accent">Scout+AST</span>'
-      : (brSrc === 'local_fast_path' ? '<span class="pi-chip ok">Fast-Path AST</span>' : '');
-    const tgtCount = Number(it.briefing_targets || (it.briefing && Array.isArray(it.briefing.targets) ? it.briefing.targets.length : 0));
-    const dropCount = Array.isArray(it.scout_dropped) ? it.scout_dropped.length : 0;
-    return `<button type="button" class="pi-log-item${activeCls}" onclick="selectPromptImproveLog(${idx})">` +
-      `<div class="pi-log-top">` +
-        `<span class="pi-log-ts">${ts}</span>` +
-        `<div class="pi-badges">` +
-          brChip +
-          `<span class="pi-chip">${mode}</span>` +
-          `<span class="pi-chip ${statusTone}">${_escPi(status)}</span>` +
-        `</div>` +
-      `</div>` +
-      `<div class="pi-log-prompt mono">${orig}</div>` +
-      `<div class="pi-log-meta">` +
-        `<span>${model}</span>` +
-        `<span>pt=${Number(it.prompt_tokens || 0)} ot=${Number(it.output_tokens || 0)}</span>` +
-        `<span>${Number(it.latency_ms || 0)}ms</span>` +
-        (tgtCount ? `<span>targets=${tgtCount}</span>` : `<span>acc=${Number(it.accepted || 0)} rej=${rejCount}</span>`) +
-        (dropCount ? `<span>dropped=${dropCount}</span>` : '') +
-      `</div>` +
-      (rejChips ? `<div class="pi-badges">${rejChips}</div>` : '') +
-      `</button>`;
-  }).join('');
+
+  const frag = document.createDocumentFragment();
+  _headshotLogItems.forEach((ev, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'hs-log-item' + (idx === _headshotLogSelectedIdx ? ' active' : '');
+    btn.addEventListener('click', () => selectHeadshotLog(idx));
+
+    const top = _hsMakeEl('div', 'hs-log-top');
+    const tsStr = String(ev.ts || '-').replace('T', ' ').replace('Z', '');
+    top.appendChild(_hsMakeEl('span', 'hs-log-ts', tsStr));
+
+    const badges = _hsMakeEl('div', 'hs-badges');
+    badges.appendChild(_hsMakeEl('span', `hs-chip ${_hsOutcomeTone(ev.outcome)}`, _hsOutcomeLabel(ev.outcome)));
+    if (ev.source && ev.source !== 'none') {
+      badges.appendChild(_hsMakeEl('span', 'hs-chip', ev.source));
+    }
+    if (ev.tier2 && ev.tier2.attempted && ev.tier2.status) {
+      const t2Cls = (ev.tier2.status === 'ok' || ev.tier2.status === 'cache_hit') ? 'purple' : 'warn';
+      badges.appendChild(_hsMakeEl('span', `hs-chip ${t2Cls}`, `T2:${ev.tier2.status}`));
+    }
+    if (ev.legacy) {
+      badges.appendChild(_hsMakeEl('span', 'hs-chip', 'legacy'));
+    }
+    top.appendChild(badges);
+    btn.appendChild(top);
+
+    const promptText = String(ev.prompt_preview || '').trim() || '(tanpa preview prompt)';
+    btn.appendChild(_hsMakeEl('div', 'hs-log-prompt mono', promptText));
+
+    const meta = _hsMakeEl('div', 'hs-log-meta');
+    if (ev.workspace) meta.appendChild(_hsMakeEl('span', '', `ws:${ev.workspace}`));
+    const tCnt = Number(ev.target_count || (Array.isArray(ev.targets) ? ev.targets.length : 0));
+    const cCnt = Number(ev.candidate_count || (Array.isArray(ev.candidates) ? ev.candidates.length : 0));
+    const tstCnt = Number(ev.test_count || (Array.isArray(ev.tests) ? ev.tests.length : 0));
+    meta.appendChild(_hsMakeEl('span', '', `T=${tCnt} C=${cCnt} tests=${tstCnt}`));
+    meta.appendChild(_hsMakeEl('span', '', `${Math.round(Number(ev.latency_ms || 0))}ms`));
+    if (Number(ev.pack_bytes || 0) > 0) {
+      meta.appendChild(_hsMakeEl('span', '', `${fmtNum(ev.pack_bytes)} B`));
+    }
+    const rsn = String(ev.abstain_reason || ev.skipped_reason || '').trim();
+    if (rsn) meta.appendChild(_hsMakeEl('span', '', rsn));
+    btn.appendChild(meta);
+
+    frag.appendChild(btn);
+  });
+  listEl.appendChild(frag);
 }
 
-async function loadPromptImproveLog() {
-  const listEl = document.getElementById('composer-log-list');
-  const metaEl = document.getElementById('composer-log-meta');
+function selectHeadshotLog(idx) {
+  const detEl = document.getElementById('headshot-log-detail');
+  const ev = _headshotLogItems[idx];
+  if (!ev) return;
+  _headshotLogSelectedIdx = idx;
+  _renderHeadshotLogList();
+  if (!detEl) return;
+  detEl.replaceChildren();
+
+  const head = _hsMakeEl('div', 'hs-detail-head');
+  const badges = _hsMakeEl('div', 'hs-badges');
+  badges.appendChild(_hsMakeEl('span', `hs-chip ${_hsOutcomeTone(ev.outcome)}`, _hsOutcomeLabel(ev.outcome)));
+  if (ev.source) badges.appendChild(_hsMakeEl('span', 'hs-chip', `src:${ev.source}`));
+  if (ev.reused) badges.appendChild(_hsMakeEl('span', 'hs-chip ok', 'reused'));
+  if (ev.event_type) badges.appendChild(_hsMakeEl('span', 'hs-chip', ev.event_type));
+  if (ev.legacy) badges.appendChild(_hsMakeEl('span', 'hs-chip warn', 'legacy auto_route'));
+  head.appendChild(badges);
+  head.appendChild(_hsMakeEl('span', 'hs-log-ts', String(ev.ts || '-').replace('T', ' ').replace('Z', '')));
+  detEl.appendChild(head);
+
+  const kv = _hsMakeEl('div', 'hs-detail-kv');
+  const addKv = (k, v) => {
+    const sp = document.createElement('span');
+    sp.textContent = `${k}=`;
+    const b = document.createElement('b');
+    b.textContent = String(v);
+    sp.appendChild(b);
+    kv.appendChild(sp);
+  };
+  if (ev.workspace) addKv('workspace', ev.workspace_path || ev.workspace);
+  if (ev.sid) addKv('sid', String(ev.sid).slice(0, 18));
+  if (ev.pack_hash) addKv('hash', ev.pack_hash);
+  addKv('latency', `${Number(ev.latency_ms || 0)}ms`);
+  addKv('bytes', `${fmtNum(ev.pack_bytes || 0)}B`);
+  addKv('graph', ev.graph_expanded ? 'yes' : 'no');
+  detEl.appendChild(kv);
+
+  const pSec = _hsMakeEl('div', 'hs-section');
+  pSec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Prompt Preview (Sanitized)'));
+  pSec.appendChild(_hsMakeEl('pre', 'hs-pre', String(ev.prompt_preview || '(kosong)')));
+  detEl.appendChild(pSec);
+
+  const targets = Array.isArray(ev.targets) ? ev.targets : [];
+  if (targets.length) {
+    const sec = _hsMakeEl('div', 'hs-section');
+    sec.appendChild(_hsMakeEl('div', 'hs-section-title', `TARGETS [EXTRACTED] (${targets.length})`));
+    const ul = _hsMakeEl('ul', 'hs-coord-list');
+    targets.forEach(t => ul.appendChild(_hsMakeEl('li', 'hs-coord-item', _hsFormatCoord(t))));
+    sec.appendChild(ul);
+    detEl.appendChild(sec);
+  }
+
+  const cands = Array.isArray(ev.candidates) ? ev.candidates : [];
+  if (cands.length) {
+    const sec = _hsMakeEl('div', 'hs-section');
+    sec.appendChild(_hsMakeEl('div', 'hs-section-title', `CANDIDATES [INFERRED] (${cands.length})`));
+    const ul = _hsMakeEl('ul', 'hs-coord-list');
+    cands.forEach(c => ul.appendChild(_hsMakeEl('li', 'hs-coord-item', _hsFormatCoord(c))));
+    sec.appendChild(ul);
+    detEl.appendChild(sec);
+  }
+
+  const tests = Array.isArray(ev.tests) ? ev.tests : [];
+  if (tests.length) {
+    const sec = _hsMakeEl('div', 'hs-section');
+    sec.appendChild(_hsMakeEl('div', 'hs-section-title', `TESTS (${tests.length})`));
+    const ul = _hsMakeEl('ul', 'hs-coord-list');
+    tests.forEach(t => ul.appendChild(_hsMakeEl('li', 'hs-coord-item', String(t || ''))));
+    sec.appendChild(ul);
+    detEl.appendChild(sec);
+  }
+
+  if (ev.inferred_mode || ev.abstained || ev.abstain_reason || ev.skipped_reason || ev.note) {
+    const sec = _hsMakeEl('div', 'hs-section');
+    sec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Tier-1 & Decision Details'));
+    const info = _hsMakeEl('div', 'hs-detail-kv');
+    const addInfo = (k, v) => {
+      const sp = document.createElement('span');
+      sp.textContent = `${k}=`;
+      const b = document.createElement('b');
+      b.textContent = String(v);
+      sp.appendChild(b);
+      info.appendChild(sp);
+    };
+    if (ev.inferred_mode) addInfo('mode', ev.inferred_mode);
+    if (ev.margin !== null && ev.margin !== undefined) addInfo('margin', ev.margin);
+    if (ev.unknown_ratio !== null && ev.unknown_ratio !== undefined) addInfo('unknown_ratio', ev.unknown_ratio);
+    if (ev.abstained) addInfo('abstained', 'true');
+    if (ev.abstain_reason) addInfo('abstain_reason', ev.abstain_reason);
+    if (ev.skipped_reason) addInfo('skipped_reason', ev.skipped_reason);
+    if (ev.note) addInfo('note', ev.note);
+    sec.appendChild(info);
+    detEl.appendChild(sec);
+  }
+
+  const t2 = (ev.tier2 && typeof ev.tier2 === 'object') ? ev.tier2 : null;
+  if (t2 && (t2.attempted || t2.status)) {
+    const sec = _hsMakeEl('div', 'hs-section');
+    sec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Tier-2 Flash-Lite Telemetry'));
+    const info = _hsMakeEl('div', 'hs-detail-kv');
+    const addT2 = (k, v) => {
+      const sp = document.createElement('span');
+      sp.textContent = `${k}=`;
+      const b = document.createElement('b');
+      b.textContent = String(v);
+      sp.appendChild(b);
+      info.appendChild(sp);
+    };
+    addT2('status', t2.status || '-');
+    if (t2.trigger) addT2('trigger', t2.trigger);
+    if (t2.model) addT2('model', t2.model);
+    addT2('ms', `${Number(t2.ms || 0)}ms`);
+    addT2('accepted', Number(t2.accepted || 0));
+    addT2('rejected', Number(t2.rejected || 0));
+    if (t2.cache_hit) addT2('cache', 'hit');
+    sec.appendChild(info);
+    detEl.appendChild(sec);
+  }
+
+  if (ev.rendered) {
+    const sec = _hsMakeEl('div', 'hs-section');
+    const details = document.createElement('details');
+    details.className = 'hs-pack-details';
+    const summary = document.createElement('summary');
+    summary.textContent = `Rendered Pack (${fmtNum(ev.pack_bytes || ev.rendered.length)} B` + (ev.rendered_truncated ? ', truncated' : '') + ')';
+    details.appendChild(summary);
+    details.appendChild(_hsMakeEl('pre', 'hs-pre', ev.rendered));
+    sec.appendChild(details);
+    detEl.appendChild(sec);
+  } else if (ev.legacy) {
+    detEl.appendChild(_hsMakeEl('div', 'hs-detail-empty', 'Entri legacy dari auto_route.jsonl tidak menyimpan daftar koordinat atau Rendered Pack.'));
+  }
+}
+
+async function loadHeadshotLog() {
+  const listEl = document.getElementById('headshot-log-list');
+  const metaEl = document.getElementById('headshot-log-meta');
+  const detEl = document.getElementById('headshot-log-detail');
   if (!listEl) return;
+  _headshotLastPollTs = Date.now();
+  const limitSel = document.getElementById('headshot-limit-select');
+  const searchInp = document.getElementById('headshot-search-input');
+  const limit = limitSel ? Number(limitSel.value || 100) : 100;
+  const q = searchInp ? searchInp.value.trim() : '';
+  const qs = new URLSearchParams({
+    limit: String(limit),
+    filter: _headshotFilter || 'all',
+  });
+  if (q) qs.set('q', q);
   try {
-    const resp = await fetch('/api/prompt-improve/log?limit=30');
+    const resp = await fetch(`/api/headshot/log?${qs.toString()}`);
     const data = await resp.json();
     if (!data.ok) {
-      if (metaEl) metaEl.textContent = 'Gagal memuat log';
+      if (metaEl) metaEl.textContent = 'Gagal memuat Head-Shot log';
       return;
     }
-    if (data.prompt_improve_mode) {
-      renderPromptImproveConfig(data.prompt_improve_mode);
+    _headshotLogSummary = data.summary || null;
+    _headshotLogItems = Array.isArray(data.events) ? data.events : [];
+    _renderHeadshotKpis(_headshotLogSummary);
+    if (metaEl) {
+      const matched = Number(data.total_matched || _headshotLogItems.length);
+      const totalEv = Number((_headshotLogSummary && _headshotLogSummary.total_events) || _headshotLogItems.length);
+      metaEl.textContent = `Menampilkan ${_headshotLogItems.length} dari ${matched} cocok (total buffer ${totalEv} event · read-only)`;
     }
-    if (data.prompt_improve_model || Array.isArray(data.available_scout_models)) {
-      renderScoutModelSelect(data.prompt_improve_model, data.available_scout_models);
-    }
-    _composerLogItems = Array.isArray(data.items) ? data.items : [];
-    if (metaEl) metaEl.textContent = `${_composerLogItems.length} entri`;
-    if (!_composerLogItems.length) {
-      _composerLogSelectedIdx = -1;
-      _renderComposerLogList();
+    if (!_headshotLogItems.length) {
+      _headshotLogSelectedIdx = -1;
+      _renderHeadshotLogList();
+      if (detEl) {
+        detEl.replaceChildren(_hsMakeEl('div', 'hs-detail-empty', 'Belum ada event Head-Shot untuk filter saat ini.'));
+      }
       return;
     }
-    if (_composerLogSelectedIdx < 0 || _composerLogSelectedIdx >= _composerLogItems.length) {
-      _composerLogSelectedIdx = 0;
+    if (_headshotLogSelectedIdx < 0 || _headshotLogSelectedIdx >= _headshotLogItems.length) {
+      _headshotLogSelectedIdx = 0;
     }
-    _renderComposerLogList();
-    selectPromptImproveLog(_composerLogSelectedIdx);
+    _renderHeadshotLogList();
+    selectHeadshotLog(_headshotLogSelectedIdx);
   } catch (e) {
-    if (metaEl) metaEl.textContent = 'Error memuat log';
-  }
-}
-
-function selectPromptImproveLog(idx) {
-  const detEl = document.getElementById('composer-log-detail');
-  const it = _composerLogItems[idx];
-  if (!it) return;
-  _composerLogSelectedIdx = idx;
-  _renderComposerLogList();
-  if (!detEl) return;
-
-  const ts = _escPi(String(it.ts || '-').replace('T', ' ').replace('Z', ''));
-  const status = String(it.status || '-');
-  const statusTone = _piStatusTone(status);
-  const rejItems = Array.isArray(it.rejected_meta) ? it.rejected_meta : [];
-  const errInfo = Array.isArray(it.err_info) ? it.err_info : [];
-  const typoWarn = Array.isArray(it.typo_warnings) ? it.typo_warnings : [];
-  const staleWarn = Array.isArray(it.stale_warnings) ? it.stale_warnings : [];
-
-  const parts = [
-    `<div class="pi-detail-head">` +
-      `<div class="pi-badges">` +
-        `<span class="pi-chip ${statusTone}">${_escPi(status)}</span>` +
-        `<span class="pi-chip">${_escPi(it.mode || '-')}</span>` +
-        `<span class="pi-chip accent">${_escPi(it.model || '-')}</span>` +
-      `</div>` +
-      `<span class="pi-log-ts">${ts}</span>` +
-    `</div>`,
-    `<div class="pi-detail-kv">` +
-      `<span>pt=<b>${Number(it.prompt_tokens || 0)}</b></span>` +
-      `<span>ot=<b>${Number(it.output_tokens || 0)}</b></span>` +
-      `<span>latency=<b>${Number(it.latency_ms || 0)}ms</b></span>` +
-      `<span>acc=<b>${Number(it.accepted || 0)}</b></span>` +
-      `<span>rej=<b>${Number(it.rejected || 0)}</b></span>` +
-      `<span>evidence=<b>${_escPi(it.evidence_mode || '-')}</b></span>` +
-    `</div>`,
-  ];
-
-  if (rejItems.length) {
-    parts.push(
-      `<div class="pi-section">` +
-        `<div class="pi-section-title">Rejected Meta (tanpa konten sensitif)</div>` +
-        `<div class="pi-badges">` +
-          rejItems.map(r => `<span class="pi-chip warn">${_escPi(`${r.field}:${r.reason}`)}</span>`).join('') +
-        `</div>` +
-      `</div>`
-    );
-  }
-  if (errInfo.length) {
-    parts.push(
-      `<div class="pi-section">` +
-        `<div class="pi-section-title">Error Info</div>` +
-        `<div class="pi-badges">${errInfo.map(e => `<span class="pi-chip err">${_escPi(e)}</span>`).join('')}</div>` +
-      `</div>`
-    );
-  }
-  if (typoWarn.length || staleWarn.length) {
-    const warns = [...typoWarn, ...staleWarn].map(w => `<span class="pi-chip warn">${_escPi(w)}</span>`).join('');
-    parts.push(
-      `<div class="pi-section">` +
-        `<div class="pi-section-title">Peringatan</div>` +
-        `<div class="pi-badges">${warns}</div>` +
-      `</div>`
-    );
-  }
-  const brHtml = _renderBriefingCardHtml(it.briefing, String(it.improved || ''));
-  if (brHtml) {
-    parts.push(
-      `<div class="pi-section">` +
-        `<div class="pi-section-title">Tactical Pointer Briefing &amp; Scout (Terverifikasi AST)</div>` +
-        brHtml +
-      `</div>`
-    );
-  }
-  parts.push(
-    `<div class="pi-section">` +
-      `<div class="pi-section-title">Prompt Asli</div>` +
-      `<pre class="pi-pre">${_escPi(it.original || '')}</pre>` +
-    `</div>`,
-    `<div class="pi-section">` +
-      `<div class="pi-section-title">Hasil Briefing / Improvement</div>` +
-      `<pre class="pi-pre">${_escPi(it.improved || '')}</pre>` +
-    `</div>`
-  );
-  detEl.innerHTML = parts.join('');
-}
-
-async function copyImprovedPrompt() {
-  const out = document.getElementById('composer-output');
-  const btn = document.getElementById('btn-composer-copy');
-  if (!out) return;
-  try {
-    await navigator.clipboard.writeText(out.value);
-    if (btn) { btn.textContent = 'Disalin!'; setTimeout(() => { btn.textContent = 'Salin'; }, 1200); }
-  } catch (e) {
-    out.select();
-    document.execCommand('copy');
+    if (metaEl) metaEl.textContent = 'Error memuat Head-Shot log';
   }
 }
 
@@ -4706,9 +4738,6 @@ function renderOutputUsage(d) {
   }
   if (badgeFs) {
     badgeFs.textContent = frostShieldEnabled ? 'FrostShield: ON' : 'FrostShield: OFF';
-  }
-  if (typeof renderPromptImproveConfig === 'function' && sc.prompt_improve_mode) {
-    renderPromptImproveConfig(sc.prompt_improve_mode);
   }
   const fsStatsEl = document.getElementById('cfg-frostshield-stats');
   const cxResets = Number(mitm.codex_chain_resets || 0);
@@ -6048,12 +6077,29 @@ document.addEventListener('visibilitychange', () => {
 });
 
 
+(function restoreInitialTab() {
+  try {
+    let saved = localStorage.getItem('frostbyte_active_tab') || localStorage.getItem('activeTab') || '';
+    if (saved === 'composer') {
+      saved = 'headshot';
+      localStorage.setItem('frostbyte_active_tab', 'headshot');
+    }
+    if (saved && saved !== 'overview') {
+      const btn = document.querySelector(`.nav-tab[data-tab="${saved}"]`);
+      if (btn) setTab(saved, btn);
+    }
+  } catch (e) {}
+})();
+
 refreshNow();
 refreshOffice3d();
 setInterval(() => {
   if (autoRefresh && !document.hidden) {
     refreshNow();
     if (activeTab === 'office3d') refreshOffice3d();
+    if (activeTab === 'headshot' && (Date.now() - _headshotLastPollTs) >= 6000) {
+      loadHeadshotLog();
+    }
   }
 }, 2000);
 
