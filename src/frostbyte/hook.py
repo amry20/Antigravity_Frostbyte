@@ -3895,6 +3895,114 @@ def _empty_headshot_telemetry(skipped_reason: str = "") -> dict[str, Any]:
     }
 
 
+def _collect_headshot_session_context(
+    *,
+    ws_cwd: Path,
+    prev_board: dict[str, Any],
+    primary_goal_now: str,
+    prev_primary: str,
+    explicit_cwd: bool,
+    ws_norm: str,
+) -> tuple[dict[str, Any], str]:
+    """Gather bounded, workspace-contained session/task signals for Head-Shot activation & refresh."""
+    from . import cbm_bridge, headshot
+
+    board = prev_board if isinstance(prev_board, dict) else {}
+    prev_hs = board.get("last_headshot_pack") if isinstance(board.get("last_headshot_pack"), dict) else None
+    hs_same_ws = (
+        isinstance(prev_hs, dict)
+        and str(prev_hs.get("workspace") or "") == ws_norm
+        and (time.time() - float(prev_hs.get("created_ts") or 0.0)) <= 3600.0
+    )
+
+    prev_board_mods = [str(f) for f in (board.get("modified_files") or []) if str(f or "").strip()]
+
+    # Active coding goal from prior session history (never invent active session from ambient git diff
+    # on a brand-new conversation with zero prior board/goal/pack/touched files).
+    prior_goal_candidates = [
+        str(prev_primary or "").strip(),
+        str(board.get("primary_goal") or "").strip(),
+        str(board.get("goal_summary") or "").strip(),
+    ]
+    prior_goal = ""
+    for g in prior_goal_candidates:
+        if g and not headshot._SLASH_COMMAND_RE.match(g):
+            prior_goal = g
+            break
+
+    pending_rev = board.get("pending_collab_job") or board.get("pending_web_task")
+    has_pending = bool(
+        board.get("task_active")
+        or (isinstance(pending_rev, dict) and str(pending_rev.get("status") or "") == "running")
+    )
+    has_session_signal = bool(prior_goal or hs_same_ws or prev_board_mods or has_pending)
+    if not has_session_signal:
+        return {}, ""
+
+    git_act = (
+        headshot.collect_workspace_git_activity(ws_cwd, extra_modified=prev_board_mods)
+        if explicit_cwd and ws_cwd.is_dir()
+        else {"modified_files": [], "diff_hunks": {}, "diff_sig": ""}
+    )
+    modified_files: list[str] = list(git_act.get("modified_files") or [])
+    diff_hunks: dict[str, Any] = dict(git_act.get("diff_hunks") or {})
+    diff_sig = str(git_act.get("diff_sig") or "")
+
+    active_goal = prior_goal or (
+        str(primary_goal_now or "").strip()
+        if str(primary_goal_now or "").strip() and not headshot._SLASH_COMMAND_RE.match(str(primary_goal_now or "").strip())
+        else ""
+    )
+
+    prev_anchors = prev_hs.get("anchors") if (hs_same_ws and isinstance(prev_hs, dict) and isinstance(prev_hs.get("anchors"), dict)) else None
+    active_symbols: list[str] = []
+    if hs_same_ws and isinstance(prev_hs, dict):
+        for t in (prev_hs.get("targets") or []):
+            if isinstance(t, dict):
+                qn = str(t.get("qualname") or "").strip()
+                if qn and qn not in active_symbols:
+                    active_symbols.append(qn)
+
+    recent_files: list[str] = []
+    if has_session_signal and explicit_cwd:
+        try:
+            from .edit_guards import load_read_tracker_state_summary
+
+            rt = load_read_tracker_state_summary()
+            rt_files = rt.get("files") if isinstance(rt, dict) else {}
+            if isinstance(rt_files, dict):
+                now_ts = time.time()
+                scored_rt: list[tuple[float, str]] = []
+                ws_prefix = ws_norm.rstrip("/") + "/"
+                for raw_key, rec in rt_files.items():
+                    if not isinstance(rec, dict):
+                        continue
+                    ts_val = float(rec.get("updated_at") or rec.get("ts") or 0.0)
+                    if ts_val > 0.0 and (now_ts - ts_val) > 1800.0:
+                        continue
+                    kn = cbm_bridge._norm_path_key(raw_key)
+                    if kn.startswith(ws_prefix):
+                        rel = kn[len(ws_prefix) :]
+                        if rel and rel not in modified_files:
+                            scored_rt.append((ts_val, rel))
+                scored_rt.sort(key=lambda pair: -pair[0])
+                recent_files = [rel for _, rel in scored_rt[:8]]
+        except Exception:
+            pass
+
+    ctx = {
+        "active_goal": active_goal,
+        "prev_anchors": prev_anchors,
+        "modified_files": modified_files,
+        "recent_files": recent_files,
+        "active_symbols": active_symbols[:10],
+        "diff_hunks": diff_hunks,
+        "diff_sig": diff_sig,
+        "pending_job": has_pending,
+    }
+    return ctx, diff_sig
+
+
 def _resolve_pre_invocation_headshot(
     *,
     prompt: str,
@@ -3908,6 +4016,7 @@ def _resolve_pre_invocation_headshot(
     user_step: str,
     explicit_cwd: bool,
     is_pytest: bool,
+    mid_task_refresh: bool = False,
 ) -> tuple[str, dict[str, Any], str]:
     """Compute or reuse Head-Shot Target Pack (fail-open, never raises).
 
@@ -3930,12 +4039,22 @@ def _resolve_pre_invocation_headshot(
         prev_inj_hash = str(prev_board.get("headshot_injected_hash") or "") if isinstance(prev_board, dict) else ""
         prev_inj_prompt = str(prev_board.get("headshot_injected_prompt_hash") or "") if isinstance(prev_board, dict) else ""
 
+        session_ctx, cur_diff_sig = _collect_headshot_session_context(
+            ws_cwd=ws_cwd,
+            prev_board=prev_board if isinstance(prev_board, dict) else {},
+            primary_goal_now=primary_goal_now,
+            prev_primary=prev_primary,
+            explicit_cwd=explicit_cwd,
+            ws_norm=ws_norm,
+        )
+
         from .tactical_briefing import (
             discover_known_files_fast,
             extract_explicit_code_anchors,
             extract_explicit_line_anchors,
         )
 
+        prev_hs_diff_sig = str(prev_hs.get("session_diff_sig") or "") if isinstance(prev_hs, dict) else ""
         can_reuse_prev = (
             is_followup_msg
             and bool(prev_primary)
@@ -3944,7 +4063,9 @@ def _resolve_pre_invocation_headshot(
             and bool(prev_hs.get("targets"))
             and bool(prev_hs.get("rendered"))
             and str(prev_hs.get("workspace") or "") == ws_norm
+            and prev_hs_diff_sig == cur_diff_sig
             and (time.time() - float(prev_hs.get("created_ts") or 0.0)) <= 1800.0
+            and not headshot._SLASH_COMMAND_RE.match(str(prompt or "").strip())
         )
 
         known_files: list[str] | None = None
@@ -3984,6 +4105,7 @@ def _resolve_pre_invocation_headshot(
                     explicit_workspace=explicit_cwd,
                     auto_index_cbm=explicit_cwd,
                     structured_anchors=prev_hs.get("anchors") if isinstance(prev_hs.get("anchors"), dict) else None,
+                    session_context=session_ctx,
                     deadline_ms=300.0,
                 )
                 if not pack_obj.has_content:
@@ -4010,6 +4132,7 @@ def _resolve_pre_invocation_headshot(
                 sid=rid,
                 explicit_workspace=explicit_cwd,
                 auto_index_cbm=explicit_cwd,
+                session_context=session_ctx,
                 deadline_ms=300.0,
             )
             if not pack_obj.has_content:
@@ -4031,15 +4154,23 @@ def _resolve_pre_invocation_headshot(
                 "headshot_skipped_reason": "",
             }
 
-        if (user_step and user_step == prev_inj_step and pack_hash == prev_inj_hash) or (
-            prompt_hash and prompt_hash == prev_inj_prompt and pack_hash == prev_inj_hash and not is_followup_msg
+        if (
+            (user_step and user_step == prev_inj_step and pack_hash == prev_inj_hash)
+            or (mid_task_refresh and pack_hash == prev_inj_hash)
+            or (prompt_hash and prompt_hash == prev_inj_prompt and pack_hash == prev_inj_hash and not is_followup_msg)
         ):
             telem["headshot_skipped_reason"] = "already_injected"
+            if mid_task_refresh and cur_diff_sig:
+                try:
+                    collab_blackboard.update_blackboard(rid, {"headshot_last_diff_sig": cur_diff_sig}, base_dir=cdir)
+                except Exception:
+                    pass
             return "", telem, ""
 
         board_hs_patch: dict[str, Any] = {
             "headshot_injected_hash": pack_hash,
             "headshot_injected_prompt_hash": prompt_hash,
+            "headshot_last_diff_sig": cur_diff_sig,
         }
         if user_step:
             board_hs_patch["headshot_injected_step"] = user_step
@@ -4401,6 +4532,68 @@ def _handle_pre_invocation_core(
                             }
                             if not _try_dashboard_collab_dispatch(rev_job, timeout_sec=0.35).get("task_id"):
                                 smart_router.trigger_collab_job_async(rev_job, allow_subprocess=True)
+            # Mid-task Head-Shot refresh on follow-up invocations ONLY when workspace diff/modified
+            # files actually changed since the last Head-Shot pack (bounded, anti-spam, cache-safe).
+            try:
+                explicit_fup = _has_explicit_workspace_cwd(data)
+                if explicit_fup and isinstance(board, dict):
+                    has_active_work = bool(
+                        str(board.get("primary_goal") or "").strip()
+                        or board.get("last_headshot_pack")
+                        or board.get("modified_files")
+                        or board.get("task_active")
+                    )
+                    if has_active_work:
+                        ws_fup = _extract_workspace_cwd(data)
+                        from . import cbm_bridge as _cbm_fup
+
+                        ws_norm_fup = _cbm_fup._norm_path_key(ws_fup)
+                        prev_prim_fup = str(board.get("primary_goal") or board.get("goal_summary") or "").strip()
+                        sctx_fup, cur_diff_fup = _collect_headshot_session_context(
+                            ws_cwd=ws_fup,
+                            prev_board=board,
+                            primary_goal_now=prev_prim_fup,
+                            prev_primary=prev_prim_fup,
+                            explicit_cwd=True,
+                            ws_norm=ws_norm_fup,
+                        )
+                        prev_diff_fup = str(board.get("headshot_last_diff_sig") or "")
+                        prev_hs_fup = board.get("last_headshot_pack") if isinstance(board.get("last_headshot_pack"), dict) else {}
+                        prev_target_paths = {
+                            str(t.get("path") or "").replace("\\", "/").lstrip("./").lower()
+                            for t in (prev_hs_fup.get("targets") or [])
+                            if isinstance(t, dict)
+                        }
+                        from . import headshot as _hs_fup
+
+                        cur_mod_paths = [
+                            str(f).replace("\\", "/").lstrip("./").lower()
+                            for f in (sctx_fup.get("modified_files") or [])
+                            if str(f or "").strip() and _hs_fup._is_code_file_rel(str(f))
+                        ]
+                        has_uncovered_mod = any(p not in prev_target_paths for p in cur_mod_paths)
+                        if cur_diff_fup and cur_diff_fup != prev_diff_fup and has_uncovered_mod:
+                            hs_blk_f, hs_tel_f, hs_hash_f = _resolve_pre_invocation_headshot(
+                                prompt=prompt or prev_prim_fup,
+                                ws_cwd=ws_fup,
+                                rid=rid,
+                                cdir=cdir,
+                                prev_board=board,
+                                is_followup_msg=True,
+                                primary_goal_now=prev_prim_fup,
+                                prev_primary=prev_prim_fup,
+                                user_step=user_step,
+                                explicit_cwd=True,
+                                is_pytest=is_pytest,
+                                mid_task_refresh=True,
+                            )
+                            if hs_blk_f and _meta is not None:
+                                _meta["headshot_block"] = hs_blk_f
+                                _meta["headshot_pack_hash"] = hs_hash_f
+                                _meta["ws_cwd"] = ws_fup
+                                _meta["prompt"] = prompt or prev_prim_fup
+            except Exception:
+                pass
             return {}
 
         if _meta is not None and prompt:

@@ -807,3 +807,305 @@ def test_graph_advisory_truncates_on_token_boundary() -> None:
         "NEIGHBORS",
         "FLOW",
     }
+
+
+def _init_git_repo_for_headshot(repo: Path) -> None:
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+
+def test_session_active_goal_and_diff_next_apa_returns_code_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 3 Test #1: active Head-Shot goal + diff in headshot.py/cbm_bridge.py + 'Next apa?' -> targets, NOT 0."""
+    from frostbyte import collab_blackboard, hook, smart_router
+    from frostbyte.config import Config
+
+    repo = tmp_path / "repo_active"
+    (repo / "src" / "frostbyte").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    hs_file = repo / "src" / "frostbyte" / "headshot.py"
+    cbm_file = repo / "src" / "frostbyte" / "cbm_bridge.py"
+    hs_file.write_text(
+        "def build_headshot_pack(prompt: str):\n    return {'targets': []}\n",
+        encoding="utf-8",
+    )
+    cbm_file.write_text(
+        "def query_cbm_inferred_candidates(cwd, terms):\n    return []\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_headshot.py").write_text(
+        "def test_ok():\n    assert True\n",
+        encoding="utf-8",
+    )
+    _init_git_repo_for_headshot(repo)
+
+    # Create real git diff inside build_headshot_pack and query_cbm_inferred_candidates
+    hs_file.write_text(
+        "def build_headshot_pack(prompt: str):\n    # session-aware edit\n    return {'targets': ['ok']}\n",
+        encoding="utf-8",
+    )
+    cbm_file.write_text(
+        "def query_cbm_inferred_candidates(cwd, terms):\n    # token-boundary guard\n    return list(terms)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(tmp_path / "collab"))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "no_cbm"))
+    cdir = tmp_path / "collab"
+    collab_blackboard.update_blackboard(
+        "sid-active-next",
+        {
+            "primary_goal": "Implement Head-Shot Target Pack precision guard",
+            "goal_summary": "Implement Head-Shot Target Pack precision guard",
+            "workspace_cwd": str(repo),
+            "task_active": True,
+        },
+        base_dir=cdir,
+    )
+
+    cfg = Config.from_env()
+    dec = {
+        "route": "tools",
+        "reason": "followup",
+        "router_source": "heuristic",
+        "router_ms": 1,
+        "requires_post_review": False,
+        "plan_prespin": False,
+    }
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec):
+        out = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-active-next",
+                "workspacePath": str(repo),
+                "prompt": "Next apa?",
+            },
+            config=cfg,
+        )
+    msg = "\n".join(
+        str((s.get("systemMessage") or {}).get("systemMessage") or "")
+        for s in (out.get("injectSteps") or [])
+    )
+    assert headshot.HEADSHOT_MARKER in msg
+    assert "src/frostbyte/headshot.py::build_headshot_pack" in msg
+    assert "src/frostbyte/cbm_bridge.py::query_cbm_inferred_candidates" in msg
+    assert "READ_NEXT" in msg
+
+
+def test_clean_session_without_goal_or_diff_next_apa_injects_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 3 Test #2: brand-new clean session without goal/diff + 'Next apa?' -> 0 injection."""
+    from frostbyte import hook, smart_router
+    from frostbyte.config import Config
+
+    repo = tmp_path / "repo_clean"
+    (repo / "src" / "byom").mkdir(parents=True)
+    (repo / "src" / "byom" / "chatgpt_auth.py").write_text(
+        "class ChatGPTAccount:\n    def next_token(self):\n        return 'x'\n",
+        encoding="utf-8",
+    )
+    _init_git_repo_for_headshot(repo)
+
+    db_dir = tmp_path / "cbm_db"
+    _create_fake_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "ChatGPTAccount", "src.byom.chatgpt_auth.ChatGPTAccount", "Class", "src/byom/chatgpt_auth.py", 1, 3),
+            (2, "next_token", "src.byom.chatgpt_auth.ChatGPTAccount.next_token", "Method", "src/byom/chatgpt_auth.py", 2, 3),
+        ],
+    )
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(tmp_path / "collab"))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    cfg = Config.from_env()
+    dec = {
+        "route": "tools",
+        "reason": "clean_chat",
+        "router_source": "heuristic",
+        "router_ms": 1,
+        "requires_post_review": False,
+        "plan_prespin": False,
+    }
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec):
+        out = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-brand-new-clean",
+                "workspacePath": str(repo),
+                "prompt": "Next apa?",
+            },
+            config=cfg,
+        )
+    msg = "\n".join(
+        str((s.get("systemMessage") or {}).get("systemMessage") or "")
+        for s in (out.get("injectSteps") or [])
+    )
+    assert headshot.HEADSHOT_MARKER not in msg
+    assert "ChatGPTAccount" not in msg
+
+
+def test_session_active_cek_chat_uses_goal_and_diff_not_chatgpt_noise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 3 Test #3: active session + 'cek chat' -> pack from active goal/diff, NEVER ChatGPTAccount/openai_chat."""
+    from frostbyte import collab_blackboard, hook, smart_router
+    from frostbyte.config import Config
+
+    repo = tmp_path / "repo_cek_chat"
+    (repo / "src" / "frostbyte").mkdir(parents=True)
+    (repo / "src" / "byom").mkdir(parents=True)
+    hs_file = repo / "src" / "frostbyte" / "headshot.py"
+    hs_file.write_text(
+        "def build_headshot_pack(prompt: str):\n    return {}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "byom" / "chatgpt_auth.py").write_text(
+        "class ChatGPTAccount:\n    def check_chat(self):\n        return True\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "byom" / "openai_chat.py").write_text(
+        "def translate_chat_request(body):\n    return body\n",
+        encoding="utf-8",
+    )
+    _init_git_repo_for_headshot(repo)
+
+    # Edit headshot.py in working tree
+    hs_file.write_text(
+        "def build_headshot_pack(prompt: str):\n    # active session diff\n    return {'verified': True}\n",
+        encoding="utf-8",
+    )
+
+    db_dir = tmp_path / "cbm_db_chat"
+    _create_fake_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "ChatGPTAccount", "src.byom.chatgpt_auth.ChatGPTAccount", "Class", "src/byom/chatgpt_auth.py", 1, 3),
+            (2, "translate_chat_request", "src.byom.openai_chat.translate_chat_request", "Function", "src/byom/openai_chat.py", 1, 2),
+            (3, "build_headshot_pack", "src.frostbyte.headshot.build_headshot_pack", "Function", "src/frostbyte/headshot.py", 1, 3),
+        ],
+    )
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(tmp_path / "collab"))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    cdir = tmp_path / "collab"
+    collab_blackboard.update_blackboard(
+        "sid-active-cek-chat",
+        {
+            "primary_goal": "Audit Head-Shot Target Pack in headshot.py",
+            "goal_summary": "Audit Head-Shot Target Pack in headshot.py",
+            "workspace_cwd": str(repo),
+            "task_active": True,
+        },
+        base_dir=cdir,
+    )
+
+    cfg = Config.from_env()
+    dec = {
+        "route": "tools",
+        "reason": "followup_chat",
+        "router_source": "heuristic",
+        "router_ms": 1,
+        "requires_post_review": False,
+        "plan_prespin": False,
+    }
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec):
+        out = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-active-cek-chat",
+                "workspacePath": str(repo),
+                "prompt": "cek chat",
+            },
+            config=cfg,
+        )
+    msg = "\n".join(
+        str((s.get("systemMessage") or {}).get("systemMessage") or "")
+        for s in (out.get("injectSteps") or [])
+    )
+    assert headshot.HEADSHOT_MARKER in msg
+    assert "src/frostbyte/headshot.py::build_headshot_pack" in msg
+    assert "ChatGPTAccount" not in msg
+    assert "openai_chat" not in msg
+
+
+def test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 3 Point #4: inv_num>0 refreshes pack when workspace diff changes, then stays quiet (no spam)."""
+    from frostbyte import collab_blackboard, hook
+    from frostbyte.config import Config
+
+    repo = tmp_path / "repo_midtask"
+    (repo / "src").mkdir(parents=True)
+    f1 = repo / "src" / "alpha.py"
+    f2 = repo / "src" / "beta.py"
+    f1.write_text("def compute_alpha(x):\n    return x + 1\n", encoding="utf-8")
+    f2.write_text("def compute_beta(y):\n    return y * 2\n", encoding="utf-8")
+    _init_git_repo_for_headshot(repo)
+
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(tmp_path / "collab"))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "no_cbm"))
+    cdir = tmp_path / "collab"
+    collab_blackboard.update_blackboard(
+        "sid-midtask",
+        {
+            "primary_goal": "Refactor compute_alpha and compute_beta",
+            "goal_summary": "Refactor compute_alpha and compute_beta",
+            "workspace_cwd": str(repo),
+            "task_active": True,
+            "headshot_last_diff_sig": "old-sig-before-edit",
+        },
+        base_dir=cdir,
+    )
+
+    # Mid-task edit introduces a diff in beta.py
+    f2.write_text("def compute_beta(y):\n    # mid-task change\n    return y * 3\n", encoding="utf-8")
+
+    cfg = Config.from_env()
+    out1 = hook.handle_pre_invocation(
+        {
+            "conversationId": "sid-midtask",
+            "workspacePath": str(repo),
+            "invocationNum": 1,
+            "prompt": "Refactor compute_alpha and compute_beta",
+        },
+        config=cfg,
+    )
+    msg1 = "\n".join(
+        str((s.get("systemMessage") or {}).get("systemMessage") or "")
+        for s in (out1.get("injectSteps") or [])
+    )
+    assert headshot.HEADSHOT_MARKER in msg1
+    assert "src/beta.py::compute_beta" in msg1
+
+    # Next invocation with UNCHANGED diff -> zero spam (no headshot injected)
+    out2 = hook.handle_pre_invocation(
+        {
+            "conversationId": "sid-midtask",
+            "workspacePath": str(repo),
+            "invocationNum": 2,
+            "prompt": "Refactor compute_alpha and compute_beta",
+        },
+        config=cfg,
+    )
+    msg2 = "\n".join(
+        str((s.get("systemMessage") or {}).get("systemMessage") or "")
+        for s in (out2.get("injectSteps") or [])
+    )
+    assert headshot.HEADSHOT_MARKER not in msg2

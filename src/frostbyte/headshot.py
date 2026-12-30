@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import time
 from typing import Any, Mapping, Sequence
 
@@ -93,6 +94,189 @@ _CODE_TOKEN_SHAPE_RE = re.compile(
     r"\b[\w.-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|c|h|cc|cpp|hpp|java|kt|sql|json|toml|ya?ml|sh|ps1)\b|"
     r"\b(?:L?\d+\s*[-:]\s*L?\d+)\b)"
 )
+_SLASH_COMMAND_RE = re.compile(r"^\s*/[a-zA-Z0-9_-]+(?:\s|$)")
+_DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+_CODE_FILE_EXTS = frozenset(
+    {
+        ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+        ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".kt",
+        ".cs", ".rb", ".php", ".swift", ".scala", ".sql", ".sh", ".ps1",
+        ".toml", ".yaml", ".yml", ".json",
+    }
+)
+
+
+def _is_code_file_rel(rel: str) -> bool:
+    return Path(str(rel or "")).suffix.lower() in _CODE_FILE_EXTS
+
+
+def _parse_porcelain_v2_paths(stdout: str) -> tuple[list[str], list[str]]:
+    """Parse ``git status --porcelain=v2`` into ``(tracked_changed, untracked_code)``."""
+    tracked: list[str] = []
+    untracked: list[str] = []
+    seen: set[str] = set()
+    for raw in (stdout or "").splitlines():
+        path_val = ""
+        is_untracked = False
+        if raw.startswith("1 "):
+            parts = raw.split(" ", 8)
+            if len(parts) >= 9:
+                path_val = parts[8].strip()
+        elif raw.startswith("2 "):
+            parts = raw.split(" ", 9)
+            if len(parts) >= 10:
+                path_val = parts[9].split("\t", 1)[0].strip()
+        elif raw.startswith("u "):
+            parts = raw.split(" ", 10)
+            if len(parts) >= 11:
+                path_val = parts[10].strip()
+        elif raw.startswith("? "):
+            path_val = raw[2:].strip()
+            is_untracked = True
+        if not path_val:
+            continue
+        if path_val.startswith('"') and path_val.endswith('"') and len(path_val) >= 2:
+            path_val = path_val[1:-1]
+        norm = path_val.replace("\\", "/").lstrip("./")
+        if not norm or norm.endswith("/") or norm in seen:
+            continue
+        seen.add(norm)
+        if is_untracked:
+            if _is_code_file_rel(norm):
+                untracked.append(norm)
+        else:
+            tracked.append(norm)
+    return tracked, untracked
+
+
+def _parse_unified0_diff_hunks(stdout: str) -> dict[str, list[tuple[int, int]]]:
+    """Parse ``git diff -U0`` into ``{norm_rel: [(start_line, end_line), ...]}``."""
+    hunks: dict[str, list[tuple[int, int]]] = {}
+    cur_file = ""
+    for line in (stdout or "").splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = line[6:].strip().replace("\\", "/").lstrip("./")
+            continue
+        if line.startswith("+++ "):
+            cur_file = ""
+            continue
+        if not cur_file:
+            continue
+        m = _DIFF_HUNK_RE.match(line)
+        if not m:
+            continue
+        start_ln = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        if start_ln <= 0:
+            continue
+        end_ln = start_ln + max(0, count - 1)
+        bucket = hunks.setdefault(cur_file, [])
+        if len(bucket) < 8:
+            bucket.append((start_ln, end_ln))
+    return hunks
+
+
+def collect_workspace_git_activity(
+    cwd: Path | str,
+    *,
+    extra_modified: Sequence[str] = (),
+    timeout_sec: float = 0.35,
+) -> dict[str, Any]:
+    """Fast, fail-open snapshot of modified workspace files, diff hunks, and fingerprint."""
+    empty = {"modified_files": [], "diff_hunks": {}, "diff_sig": ""}
+    try:
+        root = Path(cwd).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return empty
+    if not root.is_dir():
+        return empty
+
+    tracked: list[str] = []
+    untracked: list[str] = []
+    has_git = False
+    cur = root
+    for _ in range(6):
+        if (cur / ".git").exists():
+            has_git = True
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    if has_git:
+        try:
+            proc = subprocess.run(
+                ["git", "status", "--porcelain=v2", "--untracked-files=normal"],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(0.15, float(timeout_sec)),
+                check=False,
+            )
+            if proc.returncode == 0:
+                tracked, untracked = _parse_porcelain_v2_paths(proc.stdout or "")
+        except Exception:
+            pass
+
+    # Merge tracked + extra board modified files + untracked code files, code files first
+    merged_raw: list[str] = []
+    seen_m: set[str] = set()
+    for src_list in (tracked, list(extra_modified), untracked):
+        for raw_f in src_list:
+            abs_p, norm_rel = _safe_contained_file(root, str(raw_f or ""))
+            if abs_p is None or norm_rel in seen_m:
+                continue
+            seen_m.add(norm_rel)
+            merged_raw.append(norm_rel)
+
+    code_mod = [f for f in merged_raw if _is_code_file_rel(f) and not _is_test_rel(f)]
+    test_mod = [f for f in merged_raw if _is_code_file_rel(f) and _is_test_rel(f)]
+    other_mod = [f for f in merged_raw if not _is_code_file_rel(f)]
+    modified_files = (code_mod + test_mod + other_mod)[:16]
+
+    diff_hunks: dict[str, list[tuple[int, int]]] = {}
+    diff_probe_files = [f for f in (code_mod + test_mod) if f in set(tracked)][:8]
+    if has_git and diff_probe_files:
+        for cmd in (
+            ["git", "diff", "-U0", "--no-color", "--", *diff_probe_files],
+            ["git", "diff", "--cached", "-U0", "--no-color", "--", *diff_probe_files],
+        ):
+            try:
+                p_diff = subprocess.run(
+                    cmd,
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=max(0.15, float(timeout_sec)),
+                    check=False,
+                )
+                if p_diff.returncode == 0 and p_diff.stdout:
+                    for rel_f, ranges in _parse_unified0_diff_hunks(p_diff.stdout).items():
+                        bucket = diff_hunks.setdefault(rel_f, [])
+                        for r in ranges:
+                            if r not in bucket and len(bucket) < 8:
+                                bucket.append(r)
+            except Exception:
+                pass
+
+    sig_parts: list[str] = []
+    for rel_f in sorted(modified_files):
+        sig = _file_sig(root / rel_f)
+        sig_parts.append(f"{rel_f}:{sig[0] if sig else 0}:{sig[1] if sig else 0}")
+    diff_sig = (
+        hashlib.sha256("|".join(sig_parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+        if sig_parts
+        else ""
+    )
+    return {
+        "modified_files": modified_files,
+        "diff_hunks": diff_hunks,
+        "diff_sig": diff_sig,
+    }
 
 
 def _is_low_value_symbol(qualname: str) -> bool:
@@ -186,6 +370,7 @@ class HeadshotPack:
     truncated: bool = False
     graph_expanded: bool = False
     skipped_reason: str = ""
+    session_diff_sig: str = ""
 
     @property
     def has_content(self) -> bool:
@@ -211,6 +396,7 @@ class HeadshotPack:
             "graph_expanded": self.graph_expanded,
             "invariants": self.invariants[:2],
             "file_sigs": self.file_sigs,
+            "session_diff_sig": self.session_diff_sig,
             "rendered": self.rendered,
             "created_ts": time.time(),
         }
@@ -622,6 +808,7 @@ def build_headshot_pack(
     explicit_workspace: bool = False,
     auto_index_cbm: bool = True,
     structured_anchors: Mapping[str, Any] | None = None,
+    session_context: Mapping[str, Any] | None = None,
     memory_facts: Sequence[str] = (),
     memory_constraints: Sequence[str] = (),
     deadline_ms: float = _DEFAULT_DEADLINE_MS,
@@ -639,8 +826,10 @@ def build_headshot_pack(
         return deadline_ms > 0 and ((time.perf_counter() - t0) * 1000.0) > deadline_ms
 
     text = str(prompt or "").strip()
-    if not text and not structured_anchors:
+    if not text and not structured_anchors and not session_context:
         return HeadshotPack(skipped_reason="empty_prompt", latency_ms=_elapsed_ms())
+    if text and not structured_anchors and _SLASH_COMMAND_RE.match(text):
+        return HeadshotPack(source="none", skipped_reason="conversational_or_low_signal", latency_ms=_elapsed_ms())
 
     try:
         root = Path(cwd).expanduser().resolve()
@@ -696,11 +885,126 @@ def build_headshot_pack(
         if abs_p is not None and norm_rel not in verified_explicit_files:
             verified_explicit_files.append(norm_rel)
 
+    # 1B. Session-context activation for conversational/follow-up prompts in active coding sessions:
+    # Keep lexical stopwords/token-boundary guard intact (never let "chat"/"next" match noise symbols),
+    # while grounding non-code follow-ups in verified active goal + modified/touched files + diff hunks.
+    session_diff_sig = ""
+    session_diff_hunks: dict[str, list[tuple[int, int]]] = {}
+    session_context_active = False
+    session_goal_text = ""
+    lexical_inferred_keywords = _filter_inferred_keywords(keywords)
+    has_lexical_explicit = bool(verified_line_anchors or verified_explicit_files or explicit_syms)
+    has_lexical_intent = _has_code_intent(text, lexical_inferred_keywords)
+
+    if isinstance(session_context, Mapping):
+        session_diff_sig = str(session_context.get("diff_sig") or "").strip()
+        if not has_lexical_explicit and not has_lexical_intent:
+            ctx_goal = str(session_context.get("active_goal") or "").strip()
+            ctx_prev_anc = (
+                session_context.get("prev_anchors")
+                if isinstance(session_context.get("prev_anchors"), Mapping)
+                else None
+            )
+            ctx_mod_raw = [str(f) for f in (session_context.get("modified_files") or []) if str(f or "").strip()]
+            ctx_rec_raw = [str(f) for f in (session_context.get("recent_files") or []) if str(f or "").strip()]
+            ctx_syms_raw = [str(s) for s in (session_context.get("active_symbols") or []) if str(s or "").strip()]
+            raw_hunks = session_context.get("diff_hunks")
+            if isinstance(raw_hunks, Mapping):
+                for hf, hranges in raw_hunks.items():
+                    abs_hp, norm_hp = _safe_contained_file(root, str(hf or ""))
+                    if abs_hp is None or not isinstance(hranges, Sequence):
+                        continue
+                    valid_r: list[tuple[int, int]] = []
+                    for item in hranges:
+                        if isinstance(item, (list, tuple)) and len(item) >= 2:
+                            try:
+                                s0, e0 = int(item[0]), int(item[1])
+                                if s0 > 0:
+                                    valid_r.append((s0, max(s0, e0)))
+                            except (TypeError, ValueError):
+                                pass
+                    if valid_r:
+                        session_diff_hunks[norm_hp] = valid_r[:6]
+
+            ctx_line_anchors: list[dict[str, Any]] = []
+            ctx_files_ordered: list[str] = []
+            ctx_syms_ordered: list[str] = []
+
+            def _push_ctx_file(raw_p: str) -> None:
+                abs_cf, norm_cf = _safe_contained_file(root, raw_p)
+                if abs_cf is not None and norm_cf not in ctx_files_ordered:
+                    ctx_files_ordered.append(norm_cf)
+
+            def _push_ctx_sym(raw_s: str) -> None:
+                sv = str(raw_s or "").strip()
+                if sv and not _is_low_value_symbol(sv) and sv not in ctx_syms_ordered:
+                    ctx_syms_ordered.append(sv)
+
+            # Priority: modified code files -> goal-extracted anchors -> prev_anchors -> modified non-code -> recent code
+            mod_code = [f for f in ctx_mod_raw if _is_code_file_rel(f)]
+            mod_non_code = [f for f in ctx_mod_raw if not _is_code_file_rel(f)]
+            for mf in mod_code:
+                _push_ctx_file(mf)
+
+            if ctx_goal:
+                g_lines = extract_explicit_line_anchors(ctx_goal, norm_known, root=root)
+                g_files, g_syms = extract_explicit_code_anchors(ctx_goal, norm_known)
+                for gla in g_lines:
+                    abs_gl, norm_gl = _safe_contained_file(root, str(gla.get("path") or ""))
+                    if abs_gl is not None:
+                        ctx_line_anchors.append({**gla, "path": norm_gl})
+                        _push_ctx_file(norm_gl)
+                for gf in g_files:
+                    _push_ctx_file(gf)
+                for gs in g_syms:
+                    _push_ctx_sym(gs)
+
+            if ctx_prev_anc is not None:
+                for pla in (ctx_prev_anc.get("line_ranges") or []):
+                    if isinstance(pla, Mapping):
+                        abs_pl, norm_pl = _safe_contained_file(root, str(pla.get("path") or ""))
+                        if abs_pl is not None:
+                            ctx_line_anchors.append({**dict(pla), "path": norm_pl})
+                            _push_ctx_file(norm_pl)
+                for pf in (ctx_prev_anc.get("files") or []):
+                    _push_ctx_file(str(pf or ""))
+                for ps in (ctx_prev_anc.get("symbols") or []):
+                    _push_ctx_sym(str(ps or ""))
+
+            for asym in ctx_syms_raw:
+                _push_ctx_sym(asym)
+
+            for rf in ctx_rec_raw:
+                if _is_code_file_rel(rf):
+                    _push_ctx_file(rf)
+
+            # Include modified non-code files (e.g. Reviewer Chat.md) only if active session has code context
+            # or a non-empty goal referencing work in progress
+            ctx_goal_raw_toks = _split_ident_tokens(ctx_goal) if ctx_goal else []
+            ctx_goal_kws = _filter_inferred_keywords(
+                [t for t in ctx_goal_raw_toks if len(t) >= 3 and t not in _IDENT_STOPWORDS and t not in _GENERIC_SYM_TOKENS]
+            )[:16]
+            goal_has_code_intent = bool(ctx_goal and _has_code_intent(ctx_goal, ctx_goal_kws))
+            has_code_files = any(_is_code_file_rel(f) for f in ctx_files_ordered)
+            if has_code_files or goal_has_code_intent:
+                for mnf in mod_non_code[:2]:
+                    _push_ctx_file(mnf)
+
+            if ctx_line_anchors or has_code_files or ctx_syms_ordered or goal_has_code_intent:
+                session_context_active = True
+                session_goal_text = ctx_goal
+                verified_line_anchors = ctx_line_anchors[:16]
+                verified_explicit_files = ctx_files_ordered[:12]
+                explicit_syms = ctx_syms_ordered[:12]
+                # CRITICAL: replace lexical prompt keywords ("chat"/"next") with goal keywords only!
+                keywords = ctx_goal_kws
+
     anchors_struct = {
         "line_ranges": verified_line_anchors[:16],
         "files": verified_explicit_files[:16],
         "symbols": explicit_syms[:16],
         "keywords": keywords[:16],
+        "session_context": session_context_active,
     }
 
     lines_cache: dict[str, list[str] | None] = {}
@@ -789,6 +1093,72 @@ def build_headshot_pack(
                 "explicit_line_range": True,
             }
         )
+
+    # 2A-bis. Session diff hunks: pinpoint exact edited symbols in modified workspace files!
+    if session_context_active and session_diff_hunks and len(targets) < target_cap and not _past_deadline():
+        for rel_f in verified_explicit_files:
+            if len(targets) >= target_cap or _past_deadline():
+                break
+            hranges = session_diff_hunks.get(rel_f)
+            if not hranges:
+                continue
+            abs_p, norm_rel = _safe_contained_file(root, rel_f)
+            if abs_p is None:
+                continue
+            lines = _read_lines_cached(abs_p, norm_rel, lines_cache)
+            if not lines:
+                continue
+            total = len(lines)
+            sym_hunk_entries: list[dict[str, Any]] = []
+            raw_hunk_fallback: tuple[int, int] | None = None
+            goal_kw_set = set(_filter_inferred_keywords(keywords))
+            for s_ln, e_ln in hranges:
+                if s_ln < 1 or s_ln > total:
+                    continue
+                enc_qual, enc_s, enc_e, enc_kind = _enclosing_symbol_for_line(abs_p, s_ln)
+                used_ast = True
+                if enc_qual and not _is_low_value_symbol(enc_qual) and enc_s > 0:
+                    stoks = set(_split_ident_tokens(enc_qual))
+                    kw_boost = sum(3 for k in goal_kw_set if k in stoks)
+                    kind_boost = 2 if str(enc_kind or "").lower() in {"function", "method", "async_function"} else 0
+                    sym_hunk_entries.append(
+                        {
+                            "path": norm_rel,
+                            "qualname": enc_qual,
+                            "start_line": enc_s,
+                            "end_line": min(enc_e, total),
+                            "kind": enc_kind or "function",
+                            "score": 90 + kw_boost + kind_boost,
+                            "confidence": "EXTRACTED",
+                            "reason": "session_diff_hunk",
+                            "explicit_line_range": False,
+                        }
+                    )
+                elif raw_hunk_fallback is None:
+                    raw_hunk_fallback = (s_ln, e_ln)
+
+            sym_hunk_entries.sort(key=lambda e: (-int(e["score"]), int(e["start_line"])))
+            added_for_file = 0
+            for ent in sym_hunk_entries:
+                if added_for_file >= 2 or len(targets) >= target_cap:
+                    break
+                if _add_target(ent):
+                    added_for_file += 1
+            if added_for_file == 0 and raw_hunk_fallback is not None and len(targets) < target_cap:
+                s0, e0 = raw_hunk_fallback
+                _add_target(
+                    {
+                        "path": norm_rel,
+                        "qualname": "",
+                        "start_line": max(1, s0 - 3),
+                        "end_line": min(total, max(e0, s0 + 15)),
+                        "kind": "range",
+                        "score": 76,
+                        "confidence": "EXTRACTED",
+                        "reason": "session_diff_hunk",
+                        "explicit_line_range": False,
+                    }
+                )
 
     # 2B. Priority 2: CBM verified symbols (include_tests=True so explicit test files resolve!)
     explicit_sym_low = {s.lower() for s in explicit_syms}
@@ -1024,8 +1394,10 @@ def build_headshot_pack(
                 source="none",
                 latency_ms=_elapsed_ms(),
                 skipped_reason="conversational_or_low_signal",
+                session_diff_sig=session_diff_sig,
             )
-        has_intent = _has_code_intent(text, inferred_keywords)
+        intent_text = session_goal_text if session_context_active and session_goal_text else text
+        has_intent = _has_code_intent(intent_text, inferred_keywords)
         req_terms = 1 if has_intent else 2
         cbm_cands = cbm_bridge.query_cbm_inferred_candidates(
             root,
@@ -1237,6 +1609,7 @@ def build_headshot_pack(
         truncated=truncated,
         graph_expanded=bool(graph_advisory.get("rendered")),
         skipped_reason="",
+        session_diff_sig=session_diff_sig,
     )
 
 

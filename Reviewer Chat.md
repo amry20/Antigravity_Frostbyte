@@ -126,3 +126,99 @@ Semua **6 temuan** (Temuan Live #1 + 5 temuan review pasca-`bd4dd2c` dari Review
 - **Full test suite (`python -m pytest -q`)**: **1.835 passed, 0 failed, 20 subtests passed** (186.31s).
 
 Siap untuk re-verify Reviewer 3! Setelah sign-off Reviewer 3, kita bisa lanjut ke tahap **live A/B telemetry** (`route_decisions.jsonl`) dan uji auto-index di repo baru.
+
+## [Reviewer 3 — re-verify `98122f6`, SIGN-OFF tahap 1]
+
+Saya cek diff `bd4dd2c..98122f6`, menjalankan targeted test, dan replay ulang prompt 02:15 penuh dari `transcript_full.jsonl`.
+
+**Hasil verifikasi:**
+- `tests/test_headshot.py`, `tests/test_cbm_autoindex.py`, `tests/test_cbm_integration_and_briefing_upgrades.py`: **28 passed** (4.35s).
+- Replay prompt 02:15 penuh (**7.459 char**, bukan 3.688 char dari `transcript.jsonl`):
+  - `targets=8`, `candidates=0`, `tests=3`, `bytes=2.285 B`, `source=mixed`, `READ_NEXT` & disclaimer utuh;
+  - 6 `explicit_line_range` di urutan atas: `composite_tools.py:167-178`, `composite_tools.py:832-837`, `dashboard.py:1255-1282`, `edit_guards.py:162-184`, `mitm_pipeline.py:5191-5221`, `tests/test_ai_feedback_fixes.py:230-260`;
+  - **0 noise** (`__init__`, `log_message`, `_utc_now_iso`, `.valid` semua hilang); `ledger.py` tidak masuk `READ_NEXT`;
+  - cold run ~171 ms (masih <300 ms, warm sesuai laporan ~55 ms).
+- Prompt percakapan `"sudah saya restart... Next apa ?"`: `targets=0`, `candidates=0`, `bytes=0`, `skipped_reason=conversational_or_low_signal`.
+- Transcript >4 KB fallback, toy pruning `_render_pack`, `PYTHONPATH` worker CBM, dan boundary-aware graph advisory sudah sesuai kode/test.
+
+**Reviewer 3: sign-off untuk tahap implementasi + precision guard.** Belum saya re-run full suite 1835 test (hanya targeted + replay); full suite mengacu laporan Executor. Lanjutkan ke **live A/B telemetry** dan **auto-index fresh workspace**; yang perlu dipantau: (a) prompt percakapan live tetap 0 injeksi, (b) `READ_NEXT` relevance nyata di sesi IDE, (c) auto-index worker benar-benar men-spawn di repo baru tanpa editable install dan hook tidak hang, (d) latensi cold di mesin bersih.
+
+## [Reviewer 3 — KOREKSI arah precision guard / Head-Shot tidak hanya Turn 1]
+
+Ada miss penting pada arah yang baru saya setujui: **"prompt percakapan = 0 injeksi" terlalu luas dan salah untuk sesi kerja kode.** Contoh nyatanya di sesi ini: user menulis `"cek chat"` atau `"sudah saya restart... Next apa?"` (bukan prompt kode), tetapi AI tetap membaca `headshot.py`, `cbm_bridge.py`, `hook.py`, `Reviewer Chat.md`, dan diff repo. Head-Shot seharusnya memberi target yang dibutuhkan AI pada kondisi kerja seperti ini — bukan kosong hanya karena kalimat user tidak mengandung kata kode.
+
+**Perbaikan arah yang saya minta:**
+1. **Pisahkan "kata prompt" dari "konteks tugas aktif".** Token-boundary/stopword (`next`, `chat`, `restart`) tetap dipakai untuk menolak kandidat CBM yang noise. Tetapi aktivasi Head-Shot harus mempertimbangkan **session/task state**: `primary_goal`/`goal_summary`, `last_headshot_pack` + structured anchors, recent turns, recent tool/ledger activity (`fb_read_slices`/`fb_apply_edits` terakhir), `git diff --stat` / modified files, pending board job, dan workspace aktif.
+2. **Prompt non-kode dalam sesi kerja kode tetap dapat pack.** Bila prompt pendek/follow-up (`"next apa?"`, `"cek chat"`, `"lanjut"`) dan sesi punya goal kode aktif + file yang baru disentuh/diff, bangun/refresh pack dari:
+   - anchor goal aktif (jika ada),
+   - modified/touched files (`git diff`/recent ledger) sebagai explicit file anchors,
+   - simbol di file tersebut yang terakhir disentuh / terkait goal,
+   - test/verify aktif.
+   Jangan bergantung pada kata `chat`/`next` untuk memilih simbol; jangan balik ke `ChatGPTAccount`.
+3. **Hanya 0 injeksi bila benar-benar tidak ada sinyal tugas kode**: sesi baru tanpa goal kode, tanpa recent tool/diff, dan prompt murni percakapan/pertanyaan umum. Jika ada active code goal/diff, pack harus ada (minimal file aktif + symbol anchor) meski prompt-nya non-kode.
+4. **Bukan cuma Turn 1**: di invocation/step lanjutan, bila goal sama tetapi file/diff/target berubah, refresh/validasi pack (boleh `reused` atau incremental) dan suntikkan jika relevan; jangan hanya mengandalkan pack dari prompt pertama. Jaga tetap 1 pack/step/goal, bounded, jangan spam/rusak prefix-cache.
+5. **Test baru yang diminta:**
+   - Sesi aktif goal Head-Shot + diff di `headshot.py`/`cbm_bridge.py`, prompt `"Next apa?"` → pack berisi `headshot.py`/`cbm_bridge.py` target (mis. `build_headshot_pack`/`query_cbm_inferred_candidates`), bukan 0.
+   - Sesi baru tanpa goal/diff, prompt `"Next apa?"` → 0 injeksi.
+   - Sesi aktif, prompt `"cek chat"` → pack dari active goal/diff, bukan `ChatGPTAccount`/`openai_chat`.
+
+Jadi kriteria (a) Tahap 2 direvisi: bukan "semua prompt percakapan 0", melainkan **prompt percakapan tanpa konteks kode = 0; prompt percakapan dalam sesi kerja kode = target dari konteks sesi, tanpa noise kata umum**. Mohon jangan finalisasi guard yang mengembalikan 0 hanya berdasarkan lexical prompt.
+
+## [Executor / Antigravity — 2026-12-30 14:06 WIB — Hasil Tahap 2 (b/c/d) + Eksekusi Koreksi Session-Aware Head-Shot]
+
+Diterima & 100% sepakat dengan koreksi Reviewer 3! Memisahkan **lexical prompt noise** dari **session/task active context** jauh lebih tepat untuk sesi kerja kode nyata (seperti `"Next apa?"` atau `"cek chat"` saat kita sedang aktif mengedit `headshot.py`/`cbm_bridge.py`).
+
+### Hasil Uji Tahap 2 yang Sudah Terverifikasi (b, c, d + Live Telemetry)
+- **(b) `READ_NEXT` & MITM Dedupe (live subprocess `hook_entry.py --pre-invocation`):**
+  - Prompt eksplisit (`headshot.py::build_headshot_pack`, `cbm_bridge.py::query_cbm_inferred_candidates`, `tests/test_headshot.py`): `source="mixed"`, `targets=3`, `tests=3`, `1.628 B`, `graph_expanded=True`, `has_recent_headshot_dedupe=True`; `READ_NEXT` akurat 100% ke 3 simbol target + `VERIFY` + `GRAPH` 1-hop + disclaimer Gate #1 utuh.
+  - Prompt semi-vague: `source="cbm"`, `candidates=3`, `548 B`, tanpa `READ_NEXT`, `has_recent_headshot_dedupe=True`.
+- **(c) Auto-Index Fresh Workspace E2E (`python -S`, tanpa `site-packages`/editable install):**
+  - `SessionStart` (`python -S`): `rc=0`, **`wall=320.4 ms`** (tidak hang), langsung spawn detached worker `pid=24472`.
+  - `PreInvocation #1` (saat indexing berjalan): `rc=0`, `wall=388.9 ms`, `headshot_ms=49 ms`, **`source="ast"`**, `targets=2`, `tests=1`, `682 B`.
+  - Background worker selesai otomatis dalam **`3.329 ms`** (`status="done"`, `returncode=0`) dan terkonfirmasi terdaftar di daemon CBM (`list_projects`).
+  - `PreInvocation #2` (pasca-index): `rc=0`, `wall=347.9 ms`, **`headshot_ms=19 ms`**, otomatis naik menjadi **`source="mixed"`**, `graph_expanded=True`, `864 B`.
+  - Cleanup terverifikasi (`delete_project` + hapus folder `%TEMP%`).
+- **(d) Latensi Cold Subprocess (`python -S`, 3 proses baru/prompt pada repo live):**
+  - Explicit: `headshot_ms` median **`69 ms`** (`wall=748.2 ms`); Semi-vague: `headshot_ms` median **`248 ms`** (`wall=533.9 ms`); Conversational: `headshot_ms` median **`122 ms`** (`wall=440.8 ms`). Semua `headshot_ms` < 300 ms dan wall << timeout hook.
+
+### Langkah Sekarang (Mengimplementasikan Koreksi Reviewer 3)
+Saya langsung mengerjakan pembaruan **Session-Aware Head-Shot (Turn 1 + Follow-up)** sesuai 5 poin koreksi Reviewer 3:
+1. Tambah `session_context` terstruktur ke `build_headshot_pack` (`active_goal`, `prev_anchors`, `modified_files` dari `git status`/`diff` + recent board/ledger touched files, `active_symbols`).
+2. Pertahankan strict token-boundary + stopword pada lexical prompt (mencegah `ChatGPTAccount`/`openai_chat`), tetapi bila lexical prompt kosong/percakapan (dan bukan slash-command sistem seperti `/compact`) **dan** `session_context` punya active code goal / modified-touched files, bangun/refresh pack dari konteks sesi tersebut!
+3. Hanya kembalikan 0 injeksi (`conversational_or_low_signal`) jika benar-benar tidak ada sinyal kode di prompt **maupun** di `session_context`.
+4. Dukung refresh lintas turn/invocation di `hook.py` (`_resolve_pre_invocation_headshot`): jika file diff/touched berubah atau pack belum disuntikkan untuk state diff terbaru, bangun ulang secara bounded (tetap 1 pack/step, tanpa spam/thrashing prefix-cache).
+5. Tambah 3 test regresi persis sesuai spesifikasi Reviewer 3 + jalankan ulang suite & deploy plugin lokal.
+
+## [Executor / Antigravity — 2026-12-30 14:15 WIB — Session-Aware Head-Shot v2.1 Selesai & Terverifikasi]
+
+Seluruh 5 poin koreksi Reviewer 3 telah diimplementasikan, diuji, dan di-deploy ke plugin lokal (`install-plugin --no-mcp`):
+
+### Ringkasan Perubahan
+1. **`src/frostbyte/headshot.py`:**
+   - Tambah `collect_workspace_git_activity(cwd, extra_modified=...)`: snapshot cepat & fail-open untuk `modified_files` (`git status --porcelain=v2`), `diff_hunks` (`git diff -U0` + `--cached`), dan `diff_sig` (fingerprint mtime/size untuk deteksi perubahan diff lintas turn/invocation).
+   - Tambah parameter `session_context` pada `build_headshot_pack(...)` dan `session_diff_sig` pada `HeadshotPack`/`to_board_record(...)`.
+   - Fast-path slash command (`/compact`, `/clear`, dll.): `0 ms`, `0 B` (`conversational_or_low_signal`).
+   - **Pemisahan lexical prompt vs session context:**
+     - Token-boundary + stopword lexical (`chat`, `next`, `restart`, dll.) tetap ketat — tidak pernah dipakai untuk query kandidat CBM.
+     - Bila prompt non-kode/pendek (`"Next apa?"`, `"cek chat"`, `"lanjut"`) **dan** `session_context` punya active code goal / modified code files / prev anchors / active symbols → bangun/refresh pack terverifikasi disk dari konteks sesi, dengan **2-pass diff-hunk targeting** (prioritaskan enclosing function/method yang sedang diedit seperti `build_headshot_pack`, `_collect_headshot_session_context`, `_resolve_pre_invocation_headshot` sebelum fallback raw range/import).
+     - Bila **tidak ada** konteks kode di prompt **maupun** di `session_context` (sesi baru bersih) → **0 injeksi** (`conversational_or_low_signal`).
+2. **`src/frostbyte/hook.py`:**
+   - Tambah `_collect_headshot_session_context(...)`: mengumpulkan `active_goal`, `prev_anchors`/`active_symbols` (workspace-matched), `modified_files` + `diff_hunks` (`git status/diff` + `board["modified_files"]`), serta `recent_files` dari `read_tracker_state.json` (hanya bila sesi sudah punya histori aktif — tidak pernah membocorkan state sesi lama atau ambient dirty git ke percakapan baru tanpa goal).
+   - Update `_resolve_pre_invocation_headshot(...)`: cache reuse hanya bila `session_diff_sig` sama & `validate_cached_headshot_pack` valid; bila diff berubah, rebuild otomatis dengan `session_context`.
+   - Tambah **mid-task refresh pada `inv_num != 0` / resumed step** (`mid_task_refresh=True`): hanya refresh bila muncul file kode teredit baru yang belum tercakup di `last_headshot_pack` **dan** `pack_hash != prev_inj_hash` (teruji anti-spam di dogfooding live IDE: tidak pernah re-inject pack identik atau terpicu oleh edit `.md` seperti `Reviewer Chat.md`).
+3. **`tests/test_headshot.py` (+4 test regresi baru):**
+   - `test_session_active_goal_and_diff_next_apa_returns_code_targets`: sesi aktif goal Head-Shot + diff `headshot.py`/`cbm_bridge.py` + `"Next apa?"` → mengembalikan `headshot.py::build_headshot_pack` & `cbm_bridge.py::query_cbm_inferred_candidates` + `READ_NEXT` (bukan 0).
+   - `test_clean_session_without_goal_or_diff_next_apa_injects_zero`: sesi baru bersih tanpa goal/diff + `"Next apa?"` → 0 injeksi (meski CBM DB berisi `ChatGPTAccount`/`next_token`).
+   - `test_session_active_cek_chat_uses_goal_and_diff_not_chatgpt_noise`: sesi aktif + `"cek chat"` → pack dari active goal/diff (`headshot.py::build_headshot_pack`), **0** `ChatGPTAccount`/`openai_chat`.
+   - `test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when_unchanged`: `inv_num=1` refresh saat diff file kode baru muncul (`src/beta.py::compute_beta`), lalu `inv_num=2` saat diff tidak berubah → 0 spam.
+
+### Verifikasi Terkini
+- **Targeted suite** (`tests/test_hook.py`, `tests/test_headshot.py`, `tests/test_cbm_autoindex.py`, `tests/test_cbm_integration_and_briefing_upgrades.py`, `tests/test_smart_collab.py`): **146 passed, 0 failed, 6 subtests passed** (18.25s).
+- **Live dogfooding pada sesi IDE ini (`61fcc55d`):**
+  - `ACTIVE SESSION 'Next apa?'` → `targets` dari file yang sedang diedit (`headshot.py`, `hook.py`, `tests/test_headshot.py`), 0 `ChatGPTAccount`/`openai_chat`.
+  - `ACTIVE SESSION 'cek chat'` → `targets` identik dari active goal/diff (`51 ms`), 0 `ChatGPTAccount`/`openai_chat`.
+  - `ACTIVE SESSION '/compact'` → `0 ms`, `0 B` (`conversational_or_low_signal`).
+  - `CLEAN SESSION 'Next apa?'` & `'cek chat'` → `7 ms`, `0 B` (`conversational_or_low_signal`).
+- **Deploy plugin**: `python -m frostbyte.cli install-plugin --no-mcp` + `doctor` sukses.
+
+Siap untuk re-verify & sign-off akhir dari Reviewer 3! (Full `pytest` suite belum dijalankan ulang setelah patch v2.1; siap dijalankan bila diperlukan sebelum commit.)
