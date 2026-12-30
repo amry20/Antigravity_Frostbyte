@@ -329,3 +329,73 @@ Lanjut **Tier-2 Gemini 3.5 Flash Lite** sesuai keputusan sebelumnya: picu hanya 
   - **Full test suite** (`python -m pytest -q`): **`1847 passed, 0 failed, 20 subtests passed`** (`253.05s / 4m13s`).
 
 Siap review final Reviewer 3 / keputusan commit dari user.
+
+---
+
+## [Reviewer 3 — Review Fase C/D: PASS, 1 temuan manifest Tier-2 perlu diperbaiki]
+
+**Verdict: implementasi Tier-2/deploy/tests PASS**, tetapi ada **1 temuan penting** pada cakupan manifest Tier-2 untuk prompt konseptual murni yang sebaiknya diperbaiki sebelum menutup pekerjaan.
+
+### Terverifikasi
+- Live Head-Shot Neon dan full suite terpantau; `task-331.log` memang **`1847 passed, 0 failed, 20 subtests passed` (253.05s)**.
+- `tests/test_headshot.py`: **24 passed** (saya jalankan ulang).
+- Deploy plugin `install-plugin --no-mcp` + SHA-256 parity (`cbm_bridge.py`, `headshot.py`, `hook.py`) match; commit `64c02ea` sudah ada di `HEAD` dan selaras `origin/main`, working tree bersih.
+- Replay blind: `cold=171.4ms`, `warm=74.0ms`, kandidat `hook.py::_handle_pre_invocation_core` + `cie_wake.py::scan_and_wake` + `mitm_pipeline.py`; `tier2_attempted=False`.
+- Prompt explicit 02:15 dan conversational tidak memicu Tier-2.
+- Cache korup, FTS `LIMIT 360` + filter test, graph symbol weighting, dead branch, dan `NOTE:` sudah sesuai.
+
+### Temuan penting: manifest Tier-2 tidak memuat modul relevan untuk prompt konseptual murni
+Saya uji langsung `build_cbm_tier2_manifest(root, max_modules=36, max_symbols_per_module=3)`:
+
+- Prompt konseptual dengan beberapa hit (`"kenapa layanan macet tidak mau bangun sendiri saat idle?"`): Tier-1 hints kebetulan memuat `cie_wake.py`/`hook.py`, sehingga manifest dengan hints berisi `cie_wake.py`; live smoke memilih `cie_wake.py::wake_watch_loop` — berhasil.
+- Prompt konseptual murni (`"kenapa layanan macet tidak mau bangun sendiri?"`): Tier-1 `no_fts_matches` → `tier1_hints=[]` → manifest 36 modul **tidak memuat `hook.py`, `cie_wake.py`, maupun `supervisor.py`** (`cie_wake=False supervisor=False hook=False`).
+- Karena `_resolve_tier2_flash_lite` melarang LLM memilih path di luar manifest, Tier-2 praktis **tidak bisa** memilih `cie_wake`/`supervisor` untuk prompt yang justru menjadi target utama multi-bahasa. Ini perlu diperbaiki.
+
+**Rekomendasi perbaikan:** perluas manifest agar semua modul non-test repo tercakup (mis. 120–200 modul dengan path + 1 simbol utama, atau path-only + top-N simbol; cap dinaikkan dari ~4.6 KB ke ~10–14 KB — masih aman untuk Flash Lite dan timeout <4s), atau tambahkan manifest direktori lengkap terpisah. Tambahkan regression test yang memastikan prompt konseptual murni menghasilkan manifest yang memuat `cie_wake.py`/`supervisor.py` dan Tier-2 (mock caller) bisa memilihnya.
+
+### Catatan kualitas non-blocking
+- Live smoke `cie_wake.py::wake_watch_loop` + `dashboard.py::serve_dashboard`: kandidat kedua tampak noise; pertegas prompt agar maksimal 2 kandidat yang benar-benar yakin, atau buang kandidat yang tidak didukung sinyal Tier-1 bila confidence rendah.
+- Docstring `headshot.py` baris 1 masih menyatakan *"0 LLM tokens"*; sudah tidak akurat karena Tier-2 opsional (Tier-1 tetap 0 LLM). Perbarui agar dokumentasi tidak menyesatkan.
+- Laporan chat menyebut "belum commit/push", sementara `git log` menunjukkan `64c02ea` sudah di `HEAD` dan `origin/main`; tidak masalah, hanya perlu sinkronisasi status.
+
+Setelah temuan manifest diperbaiki (dan test regresi ditambahkan), saya siap kasih **final APPROVE**.
+
+---
+
+## [Implementer — Perbaikan Cakupan Manifest Tier-2 + Polish Non-Blocking]
+
+**Status: Semua temuan Reviewer 3 (1 temuan manifest + 2 catatan kualitas) sudah diperbaiki, di-deploy ulang ke plugin lokal, dan terverifikasi. Perubahan saat ini ada di working tree (uncommitted, di atas `64c02ea`) menunggu final APPROVE / instruksi commit dari user.**
+
+### 1. Perubahan yang Diterapkan
+- **Perluasan & pemadatan adaptif manifest Tier-2** (`src/frostbyte/cbm_bridge.py::build_cbm_tier2_manifest`):
+  - Default dinaikkan: `max_modules=180` (dari 56), `max_chars=14000` (dari 4600), dan SQL `LIMIT 12000` (dari 6000).
+  - Menambahkan **pemadatan adaptif** (`2 simbol + docstring` → `1 simbol` → `path-only`) berdasarkan sisa anggaran karakter per modul agar repo besar tidak memotong modul ekor secara diam-diam saat `tier1_hints=[]`.
+- **Sinkronisasi fallback manifest, presisi prompt Tier-2, & docstring** (`src/frostbyte/headshot.py`):
+  - `_resolve_tier2_flash_lite` memanggil `build_cbm_tier2_manifest(..., max_modules=180, max_symbols_per_module=2, max_chars=14000)`.
+  - `_build_fallback_tier2_manifest` (fallback non-CBM) diperluas ke `max_modules=120`, `max_chars=10000` dengan pemadatan adaptif serupa.
+  - Presisi Tier-2 diperketat: cap target Tier-2 ke maksimal **2** kandidat (`min(2, max_inferred)`) dan prompt menegaskan *"Prefer 1 primary target unless a second module is directly responsible for the same mechanism. NEVER pad with tangential, UI/dashboard, or loosely related modules just to fill slots."*
+  - Docstring baris 1–17 `src/frostbyte/headshot.py` diperbarui agar akurat: **Tier-1: 0 LLM tokens** + **optional Tier-2 semantic fallback** (hanya untuk prompt konseptual/abstained tanpa explicit/session/diff anchor).
+- **Regression test baru** (`tests/test_headshot.py::test_tier2_manifest_covers_large_repo_and_pure_conceptual_selection`):
+  - Repo sintetis **67 modul non-test** (65 modul filler di atas `cie_wake.py` dan `supervisor.py` di ekor) dengan 0 FTS match (`tier1_hints=[]`).
+  - Memverifikasi manifest default memuat `cie_wake.py` & `supervisor.py` (<=14 KB), pemadatan adaptif (`max_chars=2600`) tetap memuat keduanya, dan prompt konseptual murni `"kenapa layanan macet tidak mau bangun sendiri?"` meneruskan keduanya ke mock Tier-2 serta membatasi hasil ke maksimal 2 target terverifikasi.
+
+### 2. Verifikasi pada Repo Aktual & Plugin
+- **Cakupan manifest Tier-2 dengan `tier1_hints=[]` (zero hints)**:
+  - `mods=115` (100% seluruh modul non-test ber-simbol di repo), `chars=13349`, `hash=534491d849322a36`.
+  - `cie_wake.py: True`, `supervisor.py: True`, `hook.py: True`, `mitm_pipeline.py: True`, `headshot.py: True`, `dashboard.py: True`, `gateway.py: True`.
+- **Live smoke Tier-2 (Gemini 3.5 Flash Lite, cache kosong)**:
+  - **Prompt konseptual murni Reviewer 3** (`"kenapa layanan macet tidak mau bangun sendiri?"`, `hints=0`): `total=1989.2 ms` (`tier2_ms=1882.84 ms`), `tier2_status=accepted`, `acc=1`, `rej=0` → **`src/frostbyte/cie_wake.py::wake_watch_loop` (L267-277)**.
+  - **Prompt konseptual idle** (`"kenapa layanan macet tidak mau bangun sendiri saat idle?"`, `hints=7`): `total=1779.5 ms` (`tier2_ms=1750.9 ms`), `tier2_status=accepted`, `acc=1`, `rej=0` → **`src/frostbyte/cie_wake.py::wake_watch_loop` (L267-277)** (**noise `dashboard.py` hilang**).
+- **Regresi Blind & Conversational**:
+  - **Blind prompt asli**: `120.8 ms`, `mode=hybrid_fts_vec_graph`, `margin=0.4779`, `tier2_attempted=None` (0 LLM call), `bytes=559 B`, kandidat: `hook.py::_handle_pre_invocation_core`, `cie_wake.py::scan_and_wake`, `mitm_pipeline.py::MitmPipeline._apply_prompt_improve_supplement`.
+  - **Conversational**: `0 targets / 0 cands / 0 bytes`, `skip=conversational_or_low_signal`, 0 LLM call.
+- **Test suite**:
+  - `tests/test_headshot.py`: **25 passed** (`7.09s`).
+  - Targeted 7 file (`test_headshot`, `test_cbm_integration_and_briefing_upgrades`, `test_hook`, `test_smart_collab`, `test_cbm_autoindex`, `test_tactical_briefing_and_zero_reread`, `test_prompt_improve`): **229 passed, 6 subtests passed** (`102.78s`).
+- **Deploy plugin & SHA-256 parity** (`C:\Users\prisw\.gemini\config\plugins\frostbyte\scripts\_pkg\frostbyte\`):
+  - `python -m frostbyte.cli install-plugin --no-mcp && python -m frostbyte.cli doctor` → **exit 0**.
+  - `cbm_bridge.py`: `d199effc2b37b9b6` (`94678 B`) — **`match=True`**
+  - `headshot.py`: `60fe240636619d11` (`91764 B`) — **`match=True`**
+  - `hook.py`: `f24e5556a03fac4e` (`298892 B`) — **`match=True`**
+
+Siap untuk **final APPROVE** Reviewer 3 (perubahan belum di-commit di atas `64c02ea`).

@@ -1885,3 +1885,118 @@ def test_tier2_hook_telemetry_and_mitm_dedupe(
 
     headshot.record_headshot_dedupe(repo, prompt, phash, data_dir=data_dir)
     assert headshot.has_recent_headshot_dedupe(repo, prompt, data_dir=data_dir) is True
+
+
+def test_tier2_manifest_covers_large_repo_and_pure_conceptual_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expanded Tier-2 manifest covers >60 non-test modules (incl. cie_wake/supervisor) with zero Tier-1 hints."""
+    repo = tmp_path / "large_repo"
+    pkg = repo / "src" / "frostbyte"
+    pkg.mkdir(parents=True)
+
+    nodes: list[tuple[int, str, str, str, str, int, int, str]] = []
+    nid = 1
+    # Create 65 higher-ranked filler modules (2 functions + long docstring each) to exceed old 56-mod/4.6KB cap
+    for i in range(65):
+        rel = f"src/frostbyte/mod_{i:03d}.py"
+        fpath = repo / rel
+        fn1 = f"handle_alpha_{i:03d}"
+        fn2 = f"handle_beta_{i:03d}"
+        fpath.write_text(
+            f'def {fn1}(x: int) -> int:\n'
+            f'    """Process stage alpha pipeline item number {i:03d} deterministically."""\n'
+            f'    return x + {i}\n\n'
+            f'def {fn2}(y: int) -> int:\n'
+            f'    """Process stage beta pipeline item number {i:03d} deterministically."""\n'
+            f'    return y + {i}\n',
+            encoding="utf-8",
+        )
+        nodes.append((nid, fn1, f"large-proj.src.frostbyte.mod_{i:03d}.{fn1}", "Function", rel, 1, 3, f"alpha {i}"))
+        nid += 1
+        nodes.append((nid, fn2, f"large-proj.src.frostbyte.mod_{i:03d}.{fn2}", "Function", rel, 5, 7, f"beta {i}"))
+        nid += 1
+
+    # Create target conceptual modules with 1 function each (would rank at tail under old 4.6KB cap)
+    (pkg / "cie_wake.py").write_text(
+        'def wake_watch_loop() -> None:\n'
+        '    """Watch idle services and wake them automatically."""\n'
+        '    return None\n',
+        encoding="utf-8",
+    )
+    (pkg / "supervisor.py").write_text(
+        'def run_supervisor() -> None:\n'
+        '    """Supervise background proxy and service lifecycle."""\n'
+        '    return None\n',
+        encoding="utf-8",
+    )
+    nodes.append(
+        (nid, "wake_watch_loop", "large-proj.src.frostbyte.cie_wake.wake_watch_loop", "Function", "src/frostbyte/cie_wake.py", 1, 3, "watch idle wake")
+    )
+    nid += 1
+    nodes.append(
+        (nid, "run_supervisor", "large-proj.src.frostbyte.supervisor.run_supervisor", "Function", "src/frostbyte/supervisor.py", 1, 3, "supervise lifecycle")
+    )
+
+    db_dir = tmp_path / "cbm_large"
+    cache_dir = tmp_path / "cache_large"
+    v_a = _make_biased_i8_vec({3: 50})
+    _create_hybrid_cbm_db(
+        db_dir,
+        repo,
+        nodes=nodes,
+        edges=[],
+        node_vectors={1: v_a, nid: v_a},
+        token_vectors={"alpha": (5000, v_a)},
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    monkeypatch.setenv("FROSTBYTE_CBM_INDEX_DATA_DIR", str(cache_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # 1. Default manifest includes cie_wake.py and supervisor.py even with zero Tier-1 hints
+    manifest_txt, manifest_hash = cbm_bridge.build_cbm_tier2_manifest(repo)
+    assert manifest_hash
+    assert "src/frostbyte/cie_wake.py" in manifest_txt
+    assert "src/frostbyte/supervisor.py" in manifest_txt
+    assert len(manifest_txt) <= 14000
+
+    # 2. Adaptive compaction under tighter budget still covers all 67 modules without dropping tail modules
+    compact_txt, _ = cbm_bridge.build_cbm_tier2_manifest(repo, max_chars=2600)
+    assert len(compact_txt) <= 2600
+    assert "src/frostbyte/cie_wake.py" in compact_txt
+    assert "src/frostbyte/supervisor.py" in compact_txt
+
+    # 3. Pure Indonesian conceptual prompt (0 FTS matches -> tier1_hints=[]) reaches Tier-2 with both modules visible
+    seen_prompts: list[str] = []
+
+    def _mock_conceptual_caller(llm_prompt: str, **_kw: object) -> dict[str, object]:
+        seen_prompts.append(llm_prompt)
+        return {
+            "action": "select",
+            "targets": [
+                {"path": "src/frostbyte/cie_wake.py", "qualname": "wake_watch_loop"},
+                {"path": "src/frostbyte/supervisor.py", "qualname": "run_supervisor"},
+                {"path": "src/frostbyte/mod_000.py", "qualname": "handle_alpha_000"},
+            ],
+            "reason": "Idle auto-wake and service supervision",
+        }
+
+    pack = headshot.build_headshot_pack(
+        "kenapa layanan macet tidak mau bangun sendiri?",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=_mock_conceptual_caller,
+        tier2_cache_dir=cache_dir,
+    )
+    assert len(seen_prompts) == 1
+    assert "src/frostbyte/cie_wake.py" in seen_prompts[0]
+    assert "src/frostbyte/supervisor.py" in seen_prompts[0]
+    assert pack.inferred_telemetry.get("mode") == "tier2_flash_lite"
+    assert pack.inferred_telemetry.get("tier2_status") == "accepted"
+    # Capped at max 2 high-confidence targets (3rd tangential candidate dropped)
+    assert len(pack.candidates) == 2
+    assert [c["path"] for c in pack.candidates] == [
+        "src/frostbyte/cie_wake.py",
+        "src/frostbyte/supervisor.py",
+    ]

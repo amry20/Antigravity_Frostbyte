@@ -1,10 +1,12 @@
-"""Head-Shot Target Pack v2 — deterministic Turn-1 verified coordinates (0 LLM tokens).
+"""Head-Shot Target Pack v2 — deterministic Turn-1 verified coordinates (Tier-1: 0 LLM tokens).
 
 Thin orchestration/presentation layer built on top of the shared resolver primitives in
 ``tactical_briefing.py``, ``cbm_bridge.py``, ``symbol_reader.py``, and ``cbm_index.py``.
 
 Design invariants:
-- Zero LLM calls; deterministic, bounded, fail-open.
+- Tier-1 (explicit/session/diff/CBM hybrid) uses zero LLM calls; deterministic, bounded, fail-open.
+- Optional Tier-2 Flash Lite fallback triggers ONLY on pure-conceptual/abstained inferred prompts
+  with no explicit/session/diff anchors (strict JSON, disk/CBM verified, cached, fail-open).
 - ``TARGETS [EXTRACTED]`` contains ONLY disk-verified coordinates (including explicit test files).
 - ``CANDIDATES [INFERRED]`` is strictly separated (max 3, only when no EXTRACTED targets),
   never enters ``READ_NEXT`` or opt-in excerpts.
@@ -953,14 +955,12 @@ def _build_fallback_tier2_manifest(
     root: Path,
     norm_known: Sequence[str],
     *,
-    max_modules: int = 30,
-    max_chars: int = 3600,
+    max_modules: int = 120,
+    max_chars: int = 10000,
 ) -> tuple[str, str]:
-    lines: list[str] = ["MODULES:"]
-    cur_len = len(lines[0]) + 1
-    count = 0
+    entries: list[tuple[str, list[str]]] = []
     for rel in norm_known[:400]:
-        if count >= max_modules:
+        if len(entries) >= max_modules:
             break
         if _is_test_rel(rel):
             continue
@@ -975,16 +975,35 @@ def _build_fallback_tier2_manifest(
                     continue
                 if s.qualname not in syms:
                     syms.append(s.qualname)
-                if len(syms) >= 3:
+                if len(syms) >= 2:
                     break
         except Exception:
             pass
-        ln = f"- {norm_rel}: " + ", ".join(syms) if syms else f"- {norm_rel}"
-        if cur_len + len(ln) + 1 > max_chars:
+        entries.append((norm_rel, syms))
+
+    if not entries:
+        return "", ""
+
+    lines: list[str] = ["MODULES:"]
+    cur_len = len(lines[0]) + 1
+    total_entries = len(entries)
+    for idx_e, (norm_rel, syms) in enumerate(entries):
+        rem = max(1, total_entries - idx_e)
+        per_mod = (max_chars - cur_len) // rem
+        full_ln = f"- {norm_rel}: " + ", ".join(syms) if syms else f"- {norm_rel}"
+        compact_ln = f"- {norm_rel}: {syms[0]}" if syms else f"- {norm_rel}"
+        path_ln = f"- {norm_rel}"
+        chosen: str | None = None
+        if per_mod >= 72 and cur_len + len(full_ln) + 1 <= max_chars:
+            chosen = full_ln
+        elif per_mod >= 44 and cur_len + len(compact_ln) + 1 <= max_chars:
+            chosen = compact_ln
+        elif cur_len + len(path_ln) + 1 <= max_chars:
+            chosen = path_ln
+        if chosen is None:
             break
-        lines.append(ln)
-        cur_len += len(ln) + 1
-        count += 1
+        lines.append(chosen)
+        cur_len += len(chosen) + 1
     if len(lines) <= 1:
         return "", ""
     m_txt = "\n".join(lines)
@@ -1156,9 +1175,10 @@ def _resolve_tier2_flash_lite(
     hints_list = top_hints if isinstance(top_hints, list) else None
     manifest_txt, manifest_hash = cbm_bridge.build_cbm_tier2_manifest(
         root,
-        max_modules=56,
+        max_modules=180,
         max_symbols_per_module=2,
         top_hints=hints_list,
+        max_chars=14000,
     )
     if not manifest_txt:
         manifest_txt, manifest_hash = _build_fallback_tier2_manifest(root, norm_known)
@@ -1169,11 +1189,12 @@ def _resolve_tier2_flash_lite(
     p_hash = normalize_prompt_hash(prompt_text)
     cache_key = f"{ws_norm}::{manifest_hash}::{p_hash}"
 
+    cap = max(1, min(2, int(max_inferred)))
     cached = _load_tier2_cache(cache_key, data_dir=cache_data_dir)
     if cached is not None:
         if cached.get("action") == "abstain":
             return _finish("cache_hit_abstain", [])
-        verified_c, rej_c = _verify_tier2_targets(root, cached.get("targets") or [], max_items=max_inferred)
+        verified_c, rej_c = _verify_tier2_targets(root, cached.get("targets") or [], max_items=cap)
         if verified_c:
             return _finish("cache_hit", verified_c, rejected=rej_c)
 
@@ -1192,13 +1213,14 @@ def _resolve_tier2_flash_lite(
             except Exception:
                 resolved_mitm_dir = None
 
-    cap = max(1, min(3, int(max_inferred)))
     clipped_prompt = " ".join(str(prompt_text or "").split())[:1000]
     llm_prompt = (
-        "You are a fast code-target locator for a software repository.\n"
+        "You are a fast, high-precision code-target locator for a software repository.\n"
         f"Given the USER PROMPT (may be Indonesian, English, or conceptual) and the REPO MANIFEST below, "
-        f"select up to {cap} most relevant existing file path + symbol qualname targets from the manifest.\n"
+        f"select at most {cap} highest-confidence existing file path + symbol qualname targets from the manifest.\n"
         "STRICT RULES:\n"
+        "- Prefer 1 primary target unless a second module is directly responsible for the same mechanism.\n"
+        "- NEVER pad with tangential, UI/dashboard, or loosely related modules just to fill slots.\n"
         "- ONLY choose paths and symbol qualnames that appear in the manifest. NEVER invent or guess paths/symbols.\n"
         "- If the prompt is conversational, off-topic, too vague, or does not clearly map to any module in the manifest, "
         'return {"action":"abstain","targets":[],"reason":"..."}.\n'

@@ -2242,12 +2242,16 @@ def _clean_one_line_doc(raw_doc: Any, max_len: int = 72) -> str:
 def build_cbm_tier2_manifest(
     cwd: Path | str,
     *,
-    max_modules: int = 56,
+    max_modules: int = 180,
     max_symbols_per_module: int = 2,
     top_hints: Sequence[Mapping[str, Any]] | None = None,
-    max_chars: int = 4600,
+    max_chars: int = 14000,
 ) -> tuple[str, str]:
     """Build a compact, deterministic repo module manifest from CBM (read-only) for Tier-2 Flash Lite.
+
+    Covers up to ``max_modules`` non-test modules (default 180) inside ``max_chars`` (default 14 KB),
+    adaptively compacting tail entries (2 symbols+doc -> 1 symbol -> path-only) so large repos do not
+    silently drop key modules when Tier-1 has zero lexical hints.
 
     Returns ``(manifest_text, manifest_hash)``. Fail-open -> ``("", "")``.
     """
@@ -2274,7 +2278,7 @@ def build_cbm_tier2_manifest(
                   AND lower(file_path) NOT LIKE '%/tests/%'
                   AND lower(file_path) NOT LIKE 'test_%'
                   AND lower(file_path) NOT LIKE '%/test_%'
-                LIMIT 6000
+                LIMIT 12000
                 """,
                 (project,),
             ).fetchall()
@@ -2288,7 +2292,7 @@ def build_cbm_tier2_manifest(
                     WHERE project = ?
                       AND label IN ('Function', 'Method', 'Class', 'Route')
                       AND file_path != ''
-                    LIMIT 6000
+                    LIMIT 12000
                     """,
                     (project,),
                 ).fetchall()
@@ -2376,28 +2380,55 @@ def build_cbm_tier2_manifest(
         file_entries.append((1 if fp_s in hint_set else 0, file_sc, fp_s, dedup_syms))
 
     file_entries.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    selected = file_entries[: max(1, int(max_modules))]
+    hint_budget = min(420, max_chars // 4) if hint_lines else 0
+    mod_budget = max(256, int(max_chars) - hint_budget)
+
     lines: list[str] = ["MODULES:"]
     cur_len = len(lines[0]) + 1
-    for _, _, fp_s, syms in file_entries[: max(1, int(max_modules))]:
-        parts: list[str] = []
+    total_sel = len(selected)
+    for idx_m, (_, _, fp_s, syms) in enumerate(selected):
+        rem_mods = max(1, total_sel - idx_m)
+        rem_chars = mod_budget - cur_len
+        if rem_chars <= 0:
+            break
+        per_mod = rem_chars // rem_mods
+
+        full_parts: list[str] = []
         for idx, (_, sq, doc) in enumerate(syms):
             if doc and idx == 0:
-                parts.append(f"{sq} ({doc})")
+                full_parts.append(f"{sq} ({doc})")
             else:
-                parts.append(sq)
-        ln = f"- {fp_s}: " + ", ".join(parts)
-        if cur_len + len(ln) + 1 > max_chars - (320 if hint_lines else 0):
+                full_parts.append(sq)
+        full_ln = f"- {fp_s}: " + ", ".join(full_parts)
+        compact_ln = f"- {fp_s}: {syms[0][1]}" if syms else f"- {fp_s}"
+        path_ln = f"- {fp_s}"
+
+        chosen: str | None = None
+        if per_mod >= 95 and cur_len + len(full_ln) + 1 <= mod_budget:
+            chosen = full_ln
+        elif per_mod >= 48 and cur_len + len(compact_ln) + 1 <= mod_budget:
+            chosen = compact_ln
+        elif cur_len + len(path_ln) + 1 <= mod_budget:
+            chosen = path_ln
+        elif cur_len + len(compact_ln) + 1 <= mod_budget:
+            chosen = compact_ln
+
+        if chosen is None:
             break
-        lines.append(ln)
-        cur_len += len(ln) + 1
+        lines.append(chosen)
+        cur_len += len(chosen) + 1
 
     if hint_lines:
-        lines.append("TOP_BM25_HINTS:")
-        for hl in hint_lines[:6]:
-            if cur_len + len(hl) + 1 > max_chars:
-                break
-            lines.append(hl)
-            cur_len += len(hl) + 1
+        hdr = "TOP_BM25_HINTS:"
+        if cur_len + len(hdr) + 1 <= max_chars:
+            lines.append(hdr)
+            cur_len += len(hdr) + 1
+            for hl in hint_lines[:6]:
+                if cur_len + len(hl) + 1 > max_chars:
+                    break
+                lines.append(hl)
+                cur_len += len(hl) + 1
 
     manifest_text = "\n".join(lines)
     manifest_hash = hashlib.sha256(manifest_text.encode("utf-8", errors="replace")).hexdigest()[:16]
