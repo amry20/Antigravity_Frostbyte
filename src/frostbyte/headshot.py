@@ -65,6 +65,8 @@ _HEADSHOT_MAX_TOTAL_INPUT_BYTES = 16384
 _HEADSHOT_TAIL_DEFAULT_LINES = 80
 _HEADSHOT_TAIL_MIN_LINES = 60
 _HEADSHOT_TAIL_MAX_LINES = 100
+_HEADSHOT_TAIL_MAX_BYTES = 5000
+_HEADSHOT_TAIL_BYTE_FLOOR_LINES = 20
 _HEADSHOT_READ_NEXT_LIMIT = 3
 
 _EXPLICIT_PATH_LINE_REF_RE = re.compile(
@@ -1121,8 +1123,14 @@ def _render_pack(
     """
     sid_part = f" | fb_sid={sid}" if sid else ""
     disclaimer_extracted = (
-        "NOTE: Koordinat terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
+        "NOTE: Koordinat terverifikasi disk & diukur muat dalam 1 batch `fb_read_slices` (non-eksklusif; abaikan bila tidak relevan). "
+        "Panggil persis `READ_NEXT` di atas lebih dulu (jangan perluas rentang baris ke L1-200 atau baca ulang bagian yang sama bila sudah cukup). "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — panggil `fb_read_slices` di atas sebelum edit."
+    )
+    disclaimer_tail = (
+        "NOTE: Target ini adalah ekor (tail) file chat/log terbaru & diukur muat utuh dalam 1 call `fb_read_slices`. "
+        "Langsung panggil persis `start_line`..`end_line` pada `READ_NEXT` di atas — JANGAN baca mulai L1 dan jangan baca ulang rentang yang sama. "
+        "Pack ini BELUM mengkredit Gate #1 (ReadTracker)."
     )
     disclaimer_extracted_no_rn = (
         "NOTE: Koordinat terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
@@ -1200,7 +1208,11 @@ def _render_pack(
             secs.append(f"VERIFY: {cur_verify}")
         secs.extend(cur_opt)
         if cur_targets:
-            secs.append(disclaimer_extracted if cur_read_next else disclaimer_extracted_no_rn)
+            all_tail = all(str(t.get("mode") or "") == "tail" for t in cur_targets)
+            if cur_read_next and all_tail:
+                secs.append(disclaimer_tail)
+            else:
+                secs.append(disclaimer_extracted if cur_read_next else disclaimer_extracted_no_rn)
         else:
             secs.append(disclaimer_inferred)
         return "\n".join(secs)
@@ -1663,7 +1675,11 @@ def _build_recent_turns_block(
             if not txt:
                 continue
             txt, _ = smart_router.scrub_secrets(txt)
-            formatted.append(f"{role}: {_clip_with_marker(txt, 460)}")
+            if role == "ASSISTANT" and len(txt) > 980:
+                clipped_turn = f"{txt[:340].rstrip()} ... {txt[-620:].lstrip()}"
+            else:
+                clipped_turn = _clip_with_marker(txt, 520 if role == "USER" else 980)
+            formatted.append(f"{role}: {clipped_turn}")
 
     if not formatted:
         goal = " ".join(str(session_context.get("active_goal") or session_context.get("goal") or "").split()).strip()
@@ -2063,6 +2079,19 @@ def _verify_llm_router_targets(
             req_span = (e_req - s_req + 1) if (s_req > 0 and e_req >= s_req) else _HEADSHOT_TAIL_DEFAULT_LINES
             tail_n = max(_HEADSHOT_TAIL_MIN_LINES, min(_HEADSHOT_TAIL_MAX_LINES, req_span))
             s_ln = max(1, total_lines - tail_n + 1)
+            # Keep tail slice safely under fb_read_slices 6 KB single-slice cap so 1 read fetches it completely without [PARTIAL].
+            byte_budget = _HEADSHOT_TAIL_MAX_BYTES
+            floor_s_ln = max(s_ln, total_lines - _HEADSHOT_TAIL_BYTE_FLOOR_LINES + 1)
+            if s_ln < floor_s_ln:
+                acc_bytes = 0
+                best_s_ln = total_lines
+                for idx in range(total_lines, s_ln - 1, -1):
+                    line_bytes = len(file_lines[idx - 1].encode("utf-8", errors="replace")) + 8
+                    if acc_bytes + line_bytes > byte_budget and (total_lines - idx + 1) >= _HEADSHOT_TAIL_BYTE_FLOOR_LINES:
+                        break
+                    acc_bytes += line_bytes
+                    best_s_ln = idx
+                s_ln = max(s_ln, min(best_s_ln, floor_s_ln))
             resolved = {
                 "path": norm_rel,
                 "qualname": "",
@@ -2300,10 +2329,10 @@ def _resolve_llm_router(
         "with NO concrete implementation plan and NO relevant active diff.\n"
         "- If the user asks to read/check a chat or workspace coordination markdown file listed in WORKSPACE_FILES, "
         "select ONLY that single file with mode='tail' (no unrelated code/test files). If no matching file is in WORKSPACE_FILES, return action='skip'.\n"
-        "- If the user gives a continuation ('kerjakan', 'ya', 'lanjut', 'next') and RECENT_TURNS describe a concrete plan "
-        "or ACTIVE_DIFF shows concrete work in progress, select the relevant src/ files and symbols (do NOT include .md docs unless explicitly needed).\n"
+        "- If the user gives a continuation ('kerjakan', 'ya', 'lanjut', 'next') and RECENT_TURNS describe a concrete implementation/debugging/verification plan or proposed next steps referencing code/modules, "
+        "or ACTIVE_DIFF shows concrete work in progress, select 1-3 relevant src/ files and symbols (do NOT include .md docs unless explicitly needed).\n"
         "- For blind/conceptual bug-investigation, code-tracing, or implementation tasks (Indonesian or English, e.g. 'kenapa worker macet tidak mau bangun?'), "
-        "select 1-3 highest-confidence src/ files+symbols from the manifest.\n"
+        "prefer 2-3 highest-confidence core src/ entry-point symbols across the responsible workflow modules from the manifest (avoid picking only a tiny thin loop wrapper when the real trigger/guard/supervisor logic sits in sibling functions).\n"
         "- ONLY choose paths and symbols that appear in REPO_MANIFEST or ACTIVE_DIFF. NEVER invent paths or symbols.\n"
         "- Return STRICT JSON: {\"action\":\"skip\"|\"read\",\"targets\":[{\"path\":\"...\",\"symbol\":\"...\",\"mode\":\"symbol|tail|lines\",\"start_line\":0,\"end_line\":0,\"reason\":\"...\"}],\"reason\":\"...\"}.\n\n"
         f"REPO_MANIFEST:\n<UNTRUSTED_DATA>\n{manifest_txt}\n</UNTRUSTED_DATA>\n\n"

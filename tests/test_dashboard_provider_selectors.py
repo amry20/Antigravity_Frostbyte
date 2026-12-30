@@ -134,3 +134,35 @@ assert.equal(meterCalls.at(-2)[1].remaining_pct, 0);
                             input=json.dumps({'scripts': scripts, 'functions': functions}),
                             capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_headshot_and_office3d_tabs_dom_and_js_integrity() -> None:
+    """Regression guard for #sec-headshot panel-head closing div, setTab('office3d') branch, and loadHeadshotLog limitSel."""
+    html = DASHBOARD.read_text(encoding='utf-8')
+
+    # 1. #sec-headshot .panel-head must close cleanly before .hs-kpi-grid
+    idx_sec = html.index('<section id="sec-headshot"')
+    idx_kpi = html.index('<div class="hs-kpi-grid"', idx_sec)
+    head_seg = html[idx_sec:idx_kpi]
+    assert len(re.findall(r'<div\b', head_seg)) == len(re.findall(r'</div\s*>', head_seg))
+
+    # 2. Both #sec-headshot and #sec-office3d must have balanced <div> tags
+    for sec_id in ('sec-headshot', 'sec-office3d'):
+        m = re.search(rf'<section id="{sec_id}"[\s\S]*?</section>', html)
+        assert m is not None
+        seg = m.group(0)
+        assert len(re.findall(r'<div\b', seg)) == len(re.findall(r'</div\s*>', seg))
+
+    # 3. setTab must keep headshot and office3d in separate else-if branches
+    assert "} else if (tab === 'office3d') {" in html
+    hs_branch_start = html.index("} else if (tab === 'headshot') {")
+    off_branch_start = html.index("} else if (tab === 'office3d') {", hs_branch_start)
+    hs_branch = html[hs_branch_start:off_branch_start]
+    assert "secHeadshot.classList.remove('is-hidden')" in hs_branch
+    assert "secOffice3d.classList.remove('is-hidden')" not in hs_branch
+
+    # 4. loadHeadshotLog must declare limitSel before referencing it
+    m_fn = re.search(r'async function loadHeadshotLog\(\)\s*\{[\s\S]*?const limit\s*=', html)
+    assert m_fn is not None
+    assert "const limitSel = document.getElementById('headshot-limit-select');" in m_fn.group(0)
+    assert "_headshotLastPollTs = Date.now();" in m_fn.group(0)

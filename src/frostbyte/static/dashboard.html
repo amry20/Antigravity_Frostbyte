@@ -2735,6 +2735,7 @@
           </select>
           <button id="btn-headshot-refresh" type="button" class="btn active" onclick="loadHeadshotConfig(); loadHeadshotLog()">Refresh</button>
         </div>
+      </div>
 
       <div class="hs-kpi-grid" aria-label="Head-Shot KPI Summary">
         <div class="hs-kpi-card">
@@ -3678,6 +3679,7 @@ function setTab(tab, el) {
     loadHeadshotConfig();
     loadHeadshotLog();
     loadPromptPolishLog();
+  } else if (tab === 'office3d') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
     if (secQuota) secQuota.classList.add('is-hidden');
@@ -4100,6 +4102,8 @@ async function loadHeadshotLog() {
   const metaEl = document.getElementById('headshot-log-meta');
   const detEl = document.getElementById('headshot-log-detail');
   if (!listEl) return;
+  _headshotLastPollTs = Date.now();
+  const limitSel = document.getElementById('headshot-limit-select');
   const searchInp = document.getElementById('headshot-search-input');
   const limit = limitSel ? Number(limitSel.value || 100) : 100;
   const q = searchInp ? searchInp.value.trim() : '';

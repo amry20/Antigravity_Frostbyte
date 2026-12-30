@@ -3666,12 +3666,19 @@ def _extract_recent_transcript_turns(
             ):
                 skipped_current = True
                 continue
-            turns.append({"role": "user", "text": ext_norm[:600]})
+            item_txt = ext_norm[:600]
+            if turns and turns[-1]["role"] == "user" and turns[-1]["text"] == item_txt:
+                continue
+            turns.append({"role": "user", "text": item_txt})
         elif src == "MODEL" and rtype == "PLANNER_RESPONSE" and isinstance(rec.get("content"), str):
             reply = " ".join(rec["content"].split()).strip()
             if not reply:
                 continue
-            turns.append({"role": "assistant", "text": reply[:700]})
+            if len(reply) > 980:
+                reply = f"{reply[:340].rstrip()} ... {reply[-620:].lstrip()}"
+            if turns and turns[-1]["role"] == "assistant" and turns[-1]["text"] == reply:
+                continue
+            turns.append({"role": "assistant", "text": reply})
 
         if len(turns) >= max(2, int(max_turns or 4)):
             break

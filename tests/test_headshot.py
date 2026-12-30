@@ -2775,3 +2775,67 @@ def test_headshot_byom_selector_config_env_fallback_provider_down_and_plaintext_
     assert "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456" not in seen_retry_prompts[0]
     assert ".env" not in seen_retry_prompts[0]
     assert "<UNTRUSTED_DATA>" in seen_retry_prompts[0]
+
+
+def test_headshot_dense_tail_byte_budget_and_long_assistant_plan_tail(
+    tmp_path: Path,
+) -> None:
+    """Dense markdown tail shrinks to <=5KB so 1 fb_read_slices call fits without [PARTIAL],
+    and long assistant replies preserve their trailing plan for 'kerjakan' continuation."""
+    from frostbyte import hook
+
+    repo = tmp_path / "repo_dense"
+    (repo / "src" / "app").mkdir(parents=True)
+    (repo / "src" / "app" / "worker.py").write_text(
+        "def wake_worker() -> bool:\n    return True\n",
+        encoding="utf-8",
+    )
+    # 120 lines x ~260 bytes/line (~31 KB total; last 80 lines would be ~21 KB > 6 KB fb_read_slices cap)
+    dense_lines = [f"L{i:03d}: " + ("diskusi_panjang_" * 15) for i in range(1, 121)]
+    (repo / "Reviewer Chat.md").write_text("\n".join(dense_lines) + "\n", encoding="utf-8")
+
+    pack_dense = headshot.build_headshot_pack(
+        "cek chat",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_kw: {
+            "action": "read",
+            "targets": [{"path": "Reviewer Chat.md", "symbol": "", "mode": "tail"}],
+            "reason": "read latest chat",
+        },
+        tier2_cache_dir=tmp_path / "cache_dense",
+    )
+    assert len(pack_dense.targets) == 1
+    t = pack_dense.targets[0]
+    assert t["end_line"] == 120
+    # Must shrink below 80 lines to fit safely under 6 KB, while respecting >= 20 line floor
+    span = t["end_line"] - t["start_line"] + 1
+    assert 20 <= span < 60
+    sliced_bytes = sum(
+        len(dense_lines[i - 1].encode("utf-8")) + 8
+        for i in range(t["start_line"], t["end_line"] + 1)
+    )
+    assert sliced_bytes <= 5600
+    assert "JANGAN baca mulai L1" in pack_dense.rendered
+
+    # Long assistant reply with concrete plan in its tail + repeated duplicate user prompt
+    tr_path = tmp_path / "tr_long_plan.jsonl"
+    long_reply = (
+        "Ringkasan pembuka: " + ("evaluasi panjang " * 45)
+        + "\nRencana aksi konkret: 1) perbaiki wake_worker di src/app/worker.py, 2) jalankan verifikasi."
+    )
+    entries = [
+        {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>baca chat</USER_REQUEST>"},
+        {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>baca chat</USER_REQUEST>"},
+        {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": long_reply},
+        {"step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>kerjakan</USER_REQUEST>"},
+    ]
+    tr_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+    turns = hook._extract_recent_transcript_turns(
+        str(tr_path), current_user_step="4", current_prompt="kerjakan", max_turns=4
+    )
+    # Duplicate 'baca chat' collapsed, current 'kerjakan' excluded, trailing plan preserved
+    assert [x["role"] for x in turns] == ["user", "assistant"]
+    assert "wake_worker di src/app/worker.py" in turns[1]["text"]
+    block, _ = headshot._build_recent_turns_block({"recent_turns": turns})
+    assert "wake_worker di src/app/worker.py" in block

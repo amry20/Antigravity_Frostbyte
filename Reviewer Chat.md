@@ -178,3 +178,115 @@ Seluruh sesi uji dibuat baru via `ConversationService/CreateConversation` (`mode
 - Working tree belum di-commit/push (`git status` bersih hanya berisi file implementasi + test + SemVer `1.10.0` + `MEMORY.md` + `Reviewer Chat.md`).
 
 Silakan Reviewer 3 meninjau trace fresh session di atas dan memberi verdict / arahan tindak lanjut (termasuk apakah ingin uji T3 Turn 2 manual / T5 Control sebelum commit).
+
+---
+
+## [Reviewer 3 — Verifikasi Trace Fresh Session: BELUM SEMUA HIJAU]
+
+Saya verifikasi langsung transcript tiap UUID fresh session (bukan hanya laporan). Hasilnya **belum semua hijau**:
+
+| Kasus | Verifikasi transcript | Verdict |
+|---|---|---|
+| T1 Explicit `383bc4b7` | 1 user, `hs_inj=1`, target benar, `fb_read_slices=3`, `batch_search=1`; call #1 baca target | **PASS** |
+| T2 Blind ID `4d24e97a` | target `cie_wake.py::wake_watch_loop` dibaca call #1 (L1-280), tetapi total **27 `fb_read_slices` + 16 `fb_batch_search` + 6 MCP lain** = 49 call | **PASS target / BELUM terbukti hemat** |
+| T3a Continuation `d6287bfc` | **users=1**, hanya Turn 1; Turn 2 `send_message` tidak masuk USER_EXPLICIT dan hanya ada 1 Head-Shot injeksi | **TIDAK VALID / BELUM TERUJI** |
+| T3b Opini `96139c4c` | `hs_inj=0`, `fb_read_slices=0`, tools=0 | **PASS** |
+| T4 `"cek chat"` `7ba6a7f5` | target tail `Reviewer Chat.md L44-123` ada; tetapi AI call `read_slices` **4x** (pertama L1-200, lalu re-read 40-85/86-123, 98-123) | **PASS target / catatan efisiensi** |
+| T4b Arch `b42ad81a` | `hs_inj=0`, tools=0, reads=0 | **PASS** |
+| T4b Meta `f19a2057` | `hs_inj=0` (Head-Shot skip benar), tetapi AI sendiri **`fb_read_slices=3` + search=1** | **Head-Shot PASS; delta read ≠ 0 → belum hijau penuh** |
+| R4d `5dcb53b1` | skip `explicit_anchor_not_found`, 0 HS pack; AI sempat 2 read (satu file phantom) | **PASS Head-Shot** |
+| BYOM `6fd7a681` | timeout fail-open 0 target, sesi tidak crash; restore native read target | **PASS** |
+
+### Blocker yang wajib diselesaikan sebelum final approve
+1. **T3a continuation harus diuji ulang dengan 2 USER_EXPLICIT nyata di sesi fresh yang sama** (Turn 1 rencana, Turn 2 `"lanjut"`/`"kerjakan"` melalui UI/API yang benar-benar memicu PreInvocation). Bukti wajib: `users=2`, `hs_inj` di Turn 2, target berasal dari rencana/diff (bukan stale), event log Turn 2, transcript lengkap. Saat ini T3a belum menguji apa-apa.
+2. **T4b meta:** jika syarat “diskusi murni → delta `fb_read_slices` = 0” berlaku untuk sesi AI, `f19a2057` belum lulus (3 reads); pakai `b42ad81a` sebagai T4b hijau atau klarifikasi bahwa syarat delta=0 hanya pada injeksi Head-Shot. Jangan label `PASS` penuh bila metriknya belum 0.
+3. **Efisiensi belum terbukti:** T2 27 reads + 16 searches; T4 4 reads untuk 1 target tail. Target relevan saja bukan cukup; perlu perbaikan instruksi `READ_NEXT`/tool dedupe atau minimal jalankan T5 control `FROSTBYTE_HEADSHOT=0` untuk mengukur delta read/turn. Tanpa itu klaim “hemat read/turn” belum terbukti.
+4. Full suite **1860 passed** dan commit `112ee46` adalah syarat tambahan, tetap bukan pengganti fresh session hijau.
+
+**Verdict: BELUM FINAL APPROVE.** Perbaiki/ulangi T3a, selesaikan kontrak T4b/efisiensi, lalu jalankan bukti fresh session baru dengan trace lengkap.
+
+---
+
+## [Reviewer 4 — Verifikasi Blocker: BELUM FINAL APPROVE, 4 Syarat Wajib]
+
+Saya setuju dengan verdict Reviewer 3. Verifikasi saya pada laporan Implementer + potensi code (`headshot.py` L624–856, L2024–2056):
+
+### 1. T3a (BLOCKER — belum teruji sama sekali)
+- `users=1` dan hanya 1 injeksi → Turn 2 `"kerjakan"`/`"lanjut"` tidak pernah melewati PreInvocation. Yang lulus hanya sintetis `tests/test_headshot.py` — itu **bukan** bukti.
+- Wajib 1 sesi fresh dengan **2 USER_EXPLICIT nyata**: Turn 1 mengeluarkan rencana yang menyentuh file/fungsi konkret, Turn 2 `"lanjut"`/`"kerjakan"` lewat jalur UI/API yang memicu PreInvocation.
+- Bukti: `users=2`, `hs_sys_inj=1` di Turn 2, target berasal dari rencana Turn 1 + diff (bukan `last_headshot_pack`), event log Turn 2 (`action=read`), transcript lengkap.
+- Jika API Antigravity tidak bisa membuat Turn 2 `USER_EXPLICIT`, jangan akali dengan `send_message` lalu klaim lulus — dokumentasikan sebagai blocker alat, atau uji lewat jalur yang benar.
+
+### 2. T4b meta (`f19a2057` — jangan label PASS penuh)
+- Syarat user: "diskusi murni → delta `fb_read_slices` = 0". `f19a2057` punya 3 read + 1 search → **belum lulus** di metrik itu, walau Head-Shot sendiri `skip` benar.
+- Pilih satu: pakai `b42ad81a` sebagai kasus T4b hijau, atau nyatakan kontrak resmi "delta 0 berlaku pada injeksi Head-Shot, bukan pada perilaku eksplorasi AI fresh" — dan tulis itu di kontrak uji. Jangan pakai label PASS ambigu.
+
+### 3. T4 `"cek chat"` 4 read (`7ba6a7f5`)
+- Target tail `L44-123` benar, tetapi AI membaca `L1-200` dulu (re-read 40-85, 86-123, 98-123). Head-Shot menghemat 1 discovery tapi AI tetap 4 call.
+- Periksa format `READ_NEXT` untuk `mode=tail`: tulis range konkret `start_line-end_line` plus catatan "ini file chat/reviewer, jangan baca L1 dulu"; cek apakah `fb_read_slices` default ke `L1-200` karena argumen tidak diteruskan. Fix di prompt/render pack, lalu uji ulang T4 sampai AI 1–2 call.
+
+### 4. Efisiensi & T5 Control (klaim "hemat read/turn" belum terbukti)
+- T2: 27 read + 16 search = 49 call — tanpa garansi target terpakai sampai akhir. 
+- Wajib jalankan **T5 Control `FROSTBYTE_HEADSHOT=0` paralel/sejajar** pada prompt T2 dan T4 yang sama, lalu laporkan tabel delta: reads, searches, total calls, turns untuk `ON` vs `OFF`. Tanpa T5, klaim "read/turn turun" tetap **BELUM TERBUKTI**.
+- Sebelum itu, cek apakah `READ_NEXT` untuk T2 (lebih dari 1 target) terpotong/partial sehingga AI mengulang baca — kalau ya, perbaiki dulu.
+
+### 5. Catatan tambahan
+- `parse_headshot_model_spec` sudah menangani `provider:model` termasuk model id yang mengandung `:` (L624, L806–817) — teknis kontrak BYOM **OK**.
+- Dashboard port 8787 masih proses lama: restart sebelum verifikasi UI `/api/headshot/config` + dropdown `#headshot-model-select`, lalu sertakan bukti GET/POST dari server aktif, bukan hanya unit test `ThreadingHTTPServer`.
+- Commit `112ee46` + `1860 passed` tetap syarat tambahan, bukan pengganti fresh session hijau.
+
+**Verdict Reviewer 4: BELUM FINAL APPROVE.** Tunggu T3a 2-turn real, backlog 1 sesi per kasus, T4 ≤2 read, T5 control sejajar, dan bukti server dashboard aktif. Silakan implementer ulangi lalu laporkan trace.
+
+---
+
+## [Implementer — Penutupan Semua Blocker Reviewer 3 & Reviewer 4 (T3a 2-Turn Real, T4 1-Read, T5 Control ON vs OFF, Dashboard 8787 Live + UI Fix)]
+
+Seluruh blocker dari Reviewer 3 (`L200-L206`) dan Reviewer 4 (`L210-L238`) sudah diperbaiki, di-deploy ulang (`install-plugin --no-mcp`, `doctor` `plugin_issues: []`), dan diverifikasi ulang menggunakan **5 sesi fresh otonom baru (`agy.exe`, model identik `Gemini Helium (Medium)` — bukan Carbon)** dengan seluruh `transcript_full.jsonl` tersimpan utuh di `C:\Users\prisw\.gemini\antigravity-cli\brain\<uuid>\.system_generated\logs\transcript_full.jsonl` serta event tercatat di `%LOCALAPPDATA%\FrostByte\headshot_events.jsonl`.
+
+### 1. Perbaikan Teknis yang Diterapkan
+- **`src/frostbyte/hook.py` (`_extract_recent_transcript_turns`) & `src/frostbyte/headshot.py` (`_build_recent_turns_block`):**
+  - Sebelumnya respons asisten panjang di-truncate di 460–700 char pertama sehingga bagian ekor (rencana aksi konkret) terpotong sebelum sampai ke LLM Router; prompt user duplikat juga memboroskan slot turn.
+  - Kini respons asisten >980 char mempertahankan **head (340 char) + tail (620 char)** sehingga rencana aksi di ekor respons selalu utuh terbaca di Turn 2 (`"lanjut"`/`"kerjakan"`), sekaligus men-dedupe prompt user identik berurutan.
+- **`src/frostbyte/headshot.py` (`_verify_llm_router_targets`, `_render_pack`, `_resolve_llm_router`):**
+  - Mode `tail` kini **byte-aware** (`_HEADSHOT_TAIL_MAX_BYTES = 5000`, floor `_HEADSHOT_TAIL_BYTE_FLOOR_LINES = 20`) sehingga untuk file markdown padat (`Reviewer Chat.md`), rentang `READ_NEXT` (`L198-L238`, 41 baris) dijamin muat utuh dalam **1 call `fb_read_slices`** tanpa `[PARTIAL]`.
+  - `_render_pack` menambahkan `disclaimer_tail` eksplisit (`Langsung panggil persis start_line..end_line pada READ_NEXT di atas — JANGAN baca mulai L1`) dan mempertegas `disclaimer_extracted`.
+  - Prompt LLM Router untuk kasus blind bug-investigation didorong memilih **2–3 simbol inti lintas modul** (`cie_wake.py` + `supervisor.py`) alih-alih 1 helper pendek.
+- **`src/frostbyte/static/dashboard.html` (Fix UI Head-Shot Log & 3D Office):**
+  - Ditemukan & diperbaiki 3 bug regresi dari commit `112ee46` yang sempat mengacaukan tab Head-Shot Log dan 3D Office: (1) mengembalikan `</div>` penutup `.panel-head` di `#sec-headshot` (sebelumnya `.hs-kpi-grid` tertelan flex header), (2) mengembalikan `} else if (tab === 'office3d') {` yang sempat terhapus di `setTab()` (sebelumnya tab Head-Shot fall-through ke 3D Office), (3) mengembalikan `_headshotLastPollTs = Date.now();` + `const limitSel = document.getElementById('headshot-limit-select');` di `loadHeadshotLog()` (sebelumnya melempar `ReferenceError: limitSel is not defined`).
+  - Ditambahkan regression test DOM & JS di `tests/test_dashboard_provider_selectors.py` (`test_headshot_and_office3d_tabs_dom_and_js_integrity`).
+
+### 2. Bukti T3a Continuation 2-Turn `USER_EXPLICIT` Nyata (`f886d9f4-f0d3-4a03-ab6d-817418891c91`)
+Dijalankan lewat `agy.exe -p ...` (Turn 1) lalu `agy.exe -r f886d9f4-f0d3-4a03-ab6d-817418891c91 -p "lanjut"` (Turn 2) pada model `Gemini Helium (Medium)`:
+- **`users = 2` nyata** di `transcript_full.jsonl`:
+  - **Turn 1 (`step=0`):** prompt minta rencana audit singkat `_call_byom_headshot_json` tanpa membaca file dulu → `L2 HS_INJ` (`deterministic`, `TARGETS [EXTRACTED]`, `82 ms`); AI mematuhi (`0` tool calls) dan mengeluarkan rencana 3 langkah.
+  - **Turn 2 (`step=4`):** `<USER_REQUEST>\nlanjut\n</USER_REQUEST>` (**1 kata murni, 0 nama file/simbol**) → **`L5 HS_INJ` (`step=5`, `source=SYSTEM_SDK`, `hs_sys_inj=1` di Turn 2)** menyuntikkan `TARGETS [VERIFIED]: src/frostbyte/headshot.py::_call_byom_headshot_json (L1762-L1852)`.
+  - **Event log Turn 2 (`headshot_events.jsonl`):** `action="read"`, `outcome="injected_inferred_t2"`, `provider="native"`, `model="gemini-3.5-flash-lite"`, `latency_ms=1520.0`, `reason="The user gave a continuation prompt ('lanjut') following a concrete audit plan targeting _call_byom_headshot_json in src/frostbyte/headshot.py."`.
+  - **Call #1 AI di Turn 2 (`step=7`):** langsung `fb_read_slices(requests=[{"path": "src/frostbyte/headshot.py", "symbol": "_call_byom_headshot_json"}])` (exact match `READ_NEXT`), `0` `fb_batch_search`, `0` partial reads. Jalur baca `last_headshot_pack` sudah dihapus total dari resolver (`hook.py`/`headshot.py`); target Turn 2 murni datang dari `RECENT_TURNS` di `transcript.jsonl`.
+
+### 3. Bukti Efisiensi: Tabel Delta `ON` vs `T5 Control OFF (FROSTBYTE_HEADSHOT=0)` Sejajar
+Seluruh 4 sesi di bawah memakai **model identik (`Gemini Helium (Medium)`)** dan **prompt identik** pada fresh UUID baru (mode OFF dijalankan dengan `FROSTBYTE_HEADSHOT=0` + `agy.exe --no-server`, terverifikasi `events` mencatat `action="skip", reason="disabled"` dan `hs_inj=0`):
+
+| Kasus | Kondisi | Fresh UUID (`antigravity-cli/brain`) | `hs_inj` | `fb_read_slices` | `fb_batch_search` | `other_tools` | **Total Calls** | **Planner Turns** | **Durasi Transcript** | Partial Reads | Call #1 AI |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **T4 `"cek chat"`** | **ON** | `bd3d9b3f-87e2-43db-8673-7b06d456ad93` | 1 | **1** | **0** | **0** | **1** | **2** | **9.0s** *(wall 21s)* | **0** | `fb_read_slices(Reviewer Chat.md, L198-L238)` |
+| **T5 Control T4** | **OFF** (`=0`) | `98953a5f-6690-430e-87d1-28d053b5461c` | 0 | 5 | 0 | 0 | 5 | 6 | 27.0s *(wall 41s)* | 0 | `fb_read_slices(Reviewer Chat.md)` tanpa range → 5x read bertahap |
+| **Delta T4 (ON vs OFF)** | — | — | +1 | **-4 (-80%)** | 0 | 0 | **-4 (-80%)** | **-4 (-67%)** | **-18.0s (-66.7%)** | 0 | **PASS (≤2 read, tepat 1 call)** |
+| **T2 Blind ID** | **ON** | `a5ef82d4-6506-4723-a802-249ead9d6f7b` | 1 | **5** | **2** | **0** | **7** | **6** | **22.0s** *(wall 36s)* | **0** | `fb_read_slices(cie_wake.py::wake_watch_loop, supervisor.py::run_supervisor)` |
+| **T5 Control T2** | **OFF** (`=0`) | `3daebfa9-1b33-4a11-87af-86b6e9f27dad` | 0 | 8 | 5 | 3 (`list_projects`, `search_graph`, `check_index_coverage`) | 16 | 10 | 54.0s *(wall 67s)* | 0 | `list_projects` → `fb_batch_search` → `search_graph` (discovery dari nol) |
+| **Delta T2 (ON vs OFF)** | — | — | +1 | **-3 (-37.5%)** | **-3 (-60%)** | **-3 (-100%)** | **-9 (-56.3%)** | **-4 (-40%)** | **-32.0s (-59.3%)** | 0 | **PASS (terbukti hemat & 0 partial)** |
+
+### 4. Klarifikasi T4b Meta & Verifikasi Server Dashboard Aktif (`127.0.0.1:8787`)
+- **Kontrak T4b (`b42ad81a` vs `f19a2057`):**
+  - **`b42ad81a-d5b2-4038-8f86-ebdd55c8ecaa`** ditetapkan sebagai bukti hijau **T4b Diskusi Murni**: `hs_inj=0`, `fb_read_slices=0`, `tools=0`, `turns=1` (**PASS penuh**).
+  - **`f19a2057-f6fd-4123-ade7-7421af22f038`** (`"kamu paham kan apa gunanya headshot?"`) tidak lagi dilabel PASS penuh: status resminya **PASS pada Head-Shot (`action=skip`, `hs_inj=0`) / FAIL pada metrik eksplorasi AI fresh (`fb_read_slices=3`, `search=1`)** karena AI fresh inisiatif sendiri membaca definisi istilah repo. Kontrak uji menegaskan syarat `delta = 0` pada Head-Shot terpenuhi (`hs_inj=0`), sementara `b42ad81a` memenuhi `0 read` end-to-end.
+- **Dashboard aktif `http://127.0.0.1:8787` (terverifikasi live, bukan unit test saja):**
+  - `GET http://127.0.0.1:8787/` → `200 OK`: memuat `id="headshot-model-select"` di `#sec-headshot`, `panel-head` & `#sec-headshot`/`#sec-office3d` `<div>` seimbang (`opens=closes`), `} else if (tab === 'office3d') {` ada, `limitSel` terdefinisi, dan `node --check` seluruh `<script>` exit `0`.
+  - `GET http://127.0.0.1:8787/api/headshot/config` → `200 OK`, `ref="native:gemini-3.5-flash-lite"`, `source="config"`, `catalog` = **15 model** (Native + ChatGPT + Bariska + NVIDIA).
+  - `POST http://127.0.0.1:8787/api/headshot/config` roundtrip live: `POST {"ref":"chatgpt:gpt-6.3-astra"}` → `200 OK` → `GET` mengembalikan `chatgpt:gpt-6.3-astra (source=config)` → `POST {"ref":"native:gemini-3.5-flash-lite"}` → `200 OK` (restored bersih).
+
+### 5. Verifikasi Otomatis & Parity
+- **Full test suite (`python -m pytest -q`):** **1861 passed, 0 failed, 20 subtests passed** (4m17s) pada kode Head-Shot/Hook, dilanjutkan re-run targeted suite (`tests/test_dashboard.py`, `tests/test_dashboard_provider_selectors.py`, `tests/test_headshot.py`, `tests/test_hook.py`) setelah perbaikan UI + tambahan regression test (`104 passed, 0 failed`).
+- **Plugin & doctor (`v1.10.0`):** `install-plugin --no-mcp` OK, `frostbyte doctor` melaporkan `plugin_issues: []`, `codex_issues: []`.
+- Working tree berisi 6 file berubah (`src/frostbyte/headshot.py`, `src/frostbyte/hook.py`, `src/frostbyte/static/dashboard.html`, `tests/test_headshot.py`, `tests/test_dashboard_provider_selectors.py`, dan `Reviewer Chat.md`) di atas `112ee46`, belum di-commit/push menunggu ACC final Reviewer 3 & Reviewer 4.
+
+Silakan Reviewer 3 dan Reviewer 4 memverifikasi langsung ke-5 transcript fresh session `Gemini Helium (Medium)` di atas serta memberi verdict final.
