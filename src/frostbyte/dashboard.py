@@ -2000,6 +2000,15 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 )
                 self._send_json(HTTPStatus.OK, payload)
                 return
+            if path == "/api/headshot/config":
+                from .headshot import resolve_headshot_model_config
+
+                cfg_hs = resolve_headshot_model_config(
+                    data_dir=config.data_dir,
+                    mitm_dir=m_dir,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, **cfg_hs})
+                return
             if path == "/api/prompt-polish/log":
                 from urllib.parse import parse_qs
                 from .prompt_improve import load_prompt_polish_log
@@ -2442,6 +2451,41 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown BYOM endpoint: {path}"})
+                return
+            if path == "/api/headshot/config":
+                from .byom.browser_guard import browser_request_allowed
+                from .headshot import save_headshot_model_config
+
+                allowed_req, guard_reason = browser_request_allowed(self.headers)
+                if not allowed_req:
+                    try:
+                        clen = int(self.headers.get("Content-Length") or "0")
+                        if 0 < clen <= 65536 and getattr(self, "rfile", None) is not None:
+                            self.rfile.read(clen)
+                    except Exception:
+                        pass
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": guard_reason})
+                    return
+                body = self._read_json_body(max_bytes=16384)
+                if body is None:
+                    return
+                raw_ref = str(body.get("ref") or body.get("model_ref") or body.get("model") or "").strip()
+                raw_prov = str(body.get("provider") or "").strip()
+                if not raw_ref and not raw_prov:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "model ref is required"})
+                    return
+                try:
+                    updated = save_headshot_model_config(
+                        raw_ref,
+                        provider=raw_prov,
+                        data_dir=config.data_dir,
+                        mitm_dir=m_dir,
+                        validate_catalog=True,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, **updated})
                 return
             if path == "/api/epoch-memory/idea-status":
                 from .context_store import ContextStore

@@ -3599,6 +3599,85 @@ def _extract_prompt_from_transcript(transcript_path_raw: Any) -> str:
     return extracted
 
 
+def _extract_recent_transcript_turns(
+    transcript_path_raw: Any,
+    *,
+    current_user_step: str = "",
+    current_prompt: str = "",
+    max_turns: int = 4,
+) -> list[dict[str, str]]:
+    """Extract the last 2-4 conversational turns (USER_EXPLICIT + MODEL PLANNER_RESPONSE) from transcript."""
+    raw_path = str(transcript_path_raw or "").strip()
+    if not raw_path:
+        return []
+    try:
+        p = Path(raw_path).expanduser()
+        if not p.is_file():
+            return []
+        fsize = p.stat().st_size
+        win = 524288
+        if fsize > win:
+            with p.open("rb") as fh:
+                fh.seek(-win, os.SEEK_END)
+                raw_text = fh.read().decode("utf-8", errors="replace")
+            lines = raw_text.splitlines()[1:]
+        else:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    cur_step_s = str(current_user_step or "").strip()
+    cur_norm = " ".join(str(current_prompt or "").split()).strip()
+    turns: list[dict[str, str]] = []
+    skipped_current = False
+
+    for ln in reversed(lines[-400:]):
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        src = str(rec.get("source") or "").strip().upper()
+        rtype = str(rec.get("type") or "").strip().upper()
+        step_s = str(rec.get("step_index") or "").strip()
+
+        if src == "USER_EXPLICIT" and isinstance(rec.get("content"), str):
+            content = rec["content"]
+            trunc_fields = rec.get("truncated_fields")
+            if (isinstance(trunc_fields, list) and "content" in trunc_fields) or (
+                "<USER_REQUEST>" in content and "</USER_REQUEST>" not in content
+            ):
+                full_c = _resolve_full_transcript_content(
+                    p,
+                    step_index=rec.get("step_index"),
+                    created_at=str(rec.get("created_at") or ""),
+                    content_prefix=content[:200],
+                )
+                if full_c:
+                    content = full_c
+            extracted = _extract_user_request_text(content)
+            if not extracted:
+                continue
+            ext_norm = " ".join(extracted.split()).strip()
+            if not skipped_current and (
+                (cur_step_s and step_s == cur_step_s)
+                or (cur_norm and ext_norm == cur_norm and not turns)
+            ):
+                skipped_current = True
+                continue
+            turns.append({"role": "user", "text": ext_norm[:600]})
+        elif src == "MODEL" and rtype == "PLANNER_RESPONSE" and isinstance(rec.get("content"), str):
+            reply = " ".join(rec["content"].split()).strip()
+            if not reply:
+                continue
+            turns.append({"role": "assistant", "text": reply[:700]})
+
+        if len(turns) >= max(2, int(max_turns or 4)):
+            break
+
+    turns.reverse()
+    return turns
 def _extract_workspace_cwd(data: dict[str, Any]) -> Path:
     import urllib.parse
 
@@ -3911,41 +3990,19 @@ def _collect_headshot_session_context(
     prev_primary: str,
     explicit_cwd: bool,
     ws_norm: str,
+    rid: str = "",
+    transcript_path: Any = None,
+    current_user_step: str = "",
+    current_prompt: str = "",
 ) -> tuple[dict[str, Any], str]:
-    """Gather bounded, workspace-contained session/task signals for Head-Shot activation & refresh."""
-    from . import cbm_bridge, headshot
+    """Gather bounded, workspace-contained live git diff + recent 2-4 transcript turns for Head-Shot.
+
+    NEVER reads ``last_headshot_pack`` for carry-over targets.
+    """
+    from . import headshot
 
     board = prev_board if isinstance(prev_board, dict) else {}
-    prev_hs = board.get("last_headshot_pack") if isinstance(board.get("last_headshot_pack"), dict) else None
-    hs_same_ws = (
-        isinstance(prev_hs, dict)
-        and str(prev_hs.get("workspace") or "") == ws_norm
-        and (time.time() - float(prev_hs.get("created_ts") or 0.0)) <= 3600.0
-    )
-
     prev_board_mods = [str(f) for f in (board.get("modified_files") or []) if str(f or "").strip()]
-
-    # Active coding goal from prior session history (never invent active session from ambient git diff
-    # on a brand-new conversation with zero prior board/goal/pack/touched files).
-    prior_goal_candidates = [
-        str(prev_primary or "").strip(),
-        str(board.get("primary_goal") or "").strip(),
-        str(board.get("goal_summary") or "").strip(),
-    ]
-    prior_goal = ""
-    for g in prior_goal_candidates:
-        if g and not headshot._SLASH_COMMAND_RE.match(g):
-            prior_goal = g
-            break
-
-    pending_rev = board.get("pending_collab_job") or board.get("pending_web_task")
-    has_pending = bool(
-        board.get("task_active")
-        or (isinstance(pending_rev, dict) and str(pending_rev.get("status") or "") == "running")
-    )
-    has_session_signal = bool(prior_goal or hs_same_ws or prev_board_mods or has_pending)
-    if not has_session_signal:
-        return {}, ""
 
     git_act = (
         headshot.collect_workspace_git_activity(ws_cwd, extra_modified=prev_board_mods)
@@ -3956,58 +4013,33 @@ def _collect_headshot_session_context(
     diff_hunks: dict[str, Any] = dict(git_act.get("diff_hunks") or {})
     diff_sig = str(git_act.get("diff_sig") or "")
 
-    active_goal = prior_goal or (
-        str(primary_goal_now or "").strip()
-        if str(primary_goal_now or "").strip() and not headshot._SLASH_COMMAND_RE.match(str(primary_goal_now or "").strip())
-        else ""
+    recent_turns = _extract_recent_transcript_turns(
+        transcript_path,
+        current_user_step=current_user_step,
+        current_prompt=current_prompt,
+        max_turns=4,
     )
 
-    prev_anchors = prev_hs.get("anchors") if (hs_same_ws and isinstance(prev_hs, dict) and isinstance(prev_hs.get("anchors"), dict)) else None
-    active_symbols: list[str] = []
-    if hs_same_ws and isinstance(prev_hs, dict):
-        for t in (prev_hs.get("targets") or []):
-            if isinstance(t, dict):
-                t_path = str(t.get("path") or "").strip()
-                qn = str(t.get("qualname") or "").strip()
-                if qn and not headshot._is_nested_private_test_symbol(t_path, qn) and qn not in active_symbols:
-                    active_symbols.append(qn)
+    prior_goal = ""
+    for g in (
+        str(prev_primary or "").strip(),
+        str(board.get("primary_goal") or "").strip(),
+        str(board.get("goal_summary") or "").strip(),
+    ):
+        if g and not headshot._SLASH_COMMAND_RE.match(g):
+            prior_goal = g
+            break
 
-    recent_files: list[str] = []
-    if has_session_signal and explicit_cwd:
-        try:
-            from .edit_guards import load_read_tracker_state_summary
-
-            rt = load_read_tracker_state_summary()
-            rt_files = rt.get("files") if isinstance(rt, dict) else {}
-            if isinstance(rt_files, dict):
-                now_ts = time.time()
-                scored_rt: list[tuple[float, str]] = []
-                ws_prefix = ws_norm.rstrip("/") + "/"
-                for raw_key, rec in rt_files.items():
-                    if not isinstance(rec, dict):
-                        continue
-                    ts_val = float(rec.get("updated_at") or rec.get("ts") or 0.0)
-                    if ts_val > 0.0 and (now_ts - ts_val) > 1800.0:
-                        continue
-                    kn = cbm_bridge._norm_path_key(raw_key)
-                    if kn.startswith(ws_prefix):
-                        rel = kn[len(ws_prefix) :]
-                        if rel and rel not in modified_files:
-                            scored_rt.append((ts_val, rel))
-                scored_rt.sort(key=lambda pair: -pair[0])
-                recent_files = [rel for _, rel in scored_rt[:8]]
-        except Exception:
-            pass
+    plan_summary = str(board.get("plan_summary") or board.get("current_plan") or "").strip()
 
     ctx = {
-        "active_goal": active_goal,
-        "prev_anchors": prev_anchors,
+        "sid": str(rid or "").strip(),
+        "recent_turns": recent_turns,
+        "active_goal": prior_goal,
+        "plan_summary": plan_summary,
         "modified_files": modified_files,
-        "recent_files": recent_files,
-        "active_symbols": active_symbols[:10],
         "diff_hunks": diff_hunks,
         "diff_sig": diff_sig,
-        "pending_job": has_pending,
     }
     return ctx, diff_sig
 
@@ -4029,9 +4061,11 @@ def _resolve_pre_invocation_headshot(
     mitm_dir: Path | None = None,
     invocation_num: int | None = None,
     data_dir: Path | str | None = None,
+    transcript_path: Any = None,
 ) -> tuple[str, dict[str, Any], str]:
-    """Compute or reuse Head-Shot Target Pack (fail-open, never raises).
+    """Compute Head-Shot Target Pack (3-step: Deterministic Fast Path -> LLM Router -> Strict Verify).
 
+    NEVER carries over stale ``last_headshot_pack`` targets across prompts.
     Returns ``(rendered_block, telemetry_fields, pack_hash)``.
     """
     _ev_type = "mid_task_refresh" if mid_task_refresh else "pre_invocation"
@@ -4084,15 +4118,25 @@ def _resolve_pre_invocation_headshot(
                 abstain_reason=str(it.get("abstain_reason") or ""),
                 skipped_reason=skipped_reason_val,
                 note=note_val,
+                action=str(it.get("tier2_action") or ("read" if injected else "skip")),
+                reason=str(it.get("tier2_reason") or skipped_reason_val or ""),
+                provider=str(it.get("tier2_provider") or ""),
+                model=str(it.get("tier2_model") or ""),
+                fallback_reason=str(it.get("tier2_fallback_reason") or ""),
+                prompt_hash=_hs_log.normalize_prompt_hash(prompt),
                 tier2={
                     "attempted": bool(it.get("tier2_attempted") or it.get("tier2_status")),
                     "trigger": str(it.get("tier2_trigger") or ""),
                     "status": str(it.get("tier2_status") or ""),
+                    "action": str(it.get("tier2_action") or ("read" if injected else "skip")),
+                    "reason": str(it.get("tier2_reason") or skipped_reason_val or ""),
+                    "provider": str(it.get("tier2_provider") or ""),
                     "model": str(it.get("tier2_model") or ""),
+                    "fallback_reason": str(it.get("tier2_fallback_reason") or ""),
                     "ms": float(it.get("tier2_ms") or 0.0),
                     "accepted": int(it.get("tier2_accepted") or 0),
                     "rejected": int(it.get("tier2_rejected") or 0),
-                    "cache_hit": str(it.get("tier2_status") or "").lower() == "cache_hit",
+                    "cache_hit": str(it.get("tier2_status") or "").lower() in ("cache_hit", "cache_hit_skip"),
                 },
                 rendered=rendered_val,
                 data_dir=data_dir,
@@ -4114,7 +4158,6 @@ def _resolve_pre_invocation_headshot(
             return "", _empty_headshot_telemetry("empty_prompt_or_cwd"), ""
         ws_norm = cbm_bridge._norm_path_key(ws_cwd)
         prompt_hash = headshot.normalize_prompt_hash(prompt)
-        prev_hs = prev_board.get("last_headshot_pack") if isinstance(prev_board, dict) else None
         prev_inj_step = str(prev_board.get("headshot_injected_step") or "") if isinstance(prev_board, dict) else ""
         prev_inj_hash = str(prev_board.get("headshot_injected_hash") or "") if isinstance(prev_board, dict) else ""
         prev_inj_prompt = str(prev_board.get("headshot_injected_prompt_hash") or "") if isinstance(prev_board, dict) else ""
@@ -4126,155 +4169,80 @@ def _resolve_pre_invocation_headshot(
             prev_primary=prev_primary,
             explicit_cwd=explicit_cwd,
             ws_norm=ws_norm,
+            rid=rid,
+            transcript_path=transcript_path,
+            current_user_step=user_step,
+            current_prompt=prompt,
         )
 
-        if mid_task_refresh and isinstance(session_ctx, dict) and session_ctx:
-            session_ctx = {**session_ctx, "mid_task_refresh": True}
-
-        from .tactical_briefing import (
-            discover_known_files_fast,
-            extract_explicit_code_anchors,
-            extract_explicit_line_anchors,
+        pack_obj = headshot.build_headshot_pack(
+            prompt,
+            ws_cwd,
+            sid=rid,
+            explicit_workspace=explicit_cwd,
+            auto_index_cbm=explicit_cwd,
+            session_context=session_ctx,
+            deadline_ms=300.0,
+            mitm_dir=mitm_dir,
+            tier2_cache_dir=data_dir,
         )
-
-        prev_hs_diff_sig = str(prev_hs.get("session_diff_sig") or "") if isinstance(prev_hs, dict) else ""
-        can_reuse_prev = (
-            is_followup_msg
-            and (mid_task_refresh or headshot.is_session_continuation_prompt(prompt))
-            and bool(prev_primary)
-            and primary_goal_now == prev_primary
-            and isinstance(prev_hs, dict)
-            and bool(prev_hs.get("targets"))
-            and bool(prev_hs.get("rendered"))
-            and str(prev_hs.get("workspace") or "") == ws_norm
-            and prev_hs_diff_sig == cur_diff_sig
-            and (time.time() - float(prev_hs.get("created_ts") or 0.0)) <= 1800.0
-            and not headshot._SLASH_COMMAND_RE.match(str(prompt or "").strip())
-        )
-
-        known_files: list[str] | None = None
-        if can_reuse_prev:
-            known_files = discover_known_files_fast(ws_cwd, limit=2000)
-            cur_lines = extract_explicit_line_anchors(prompt, known_files, root=ws_cwd)
-            cur_files, cur_syms = extract_explicit_code_anchors(prompt, known_files)
-            if cur_lines or cur_files or cur_syms:
-                can_reuse_prev = False
-
-        rendered = ""
-        pack_hash = ""
-        pack_obj: headshot.HeadshotPack | None = None
-
-        if can_reuse_prev and isinstance(prev_hs, dict):
-            if headshot.validate_cached_headshot_pack(prev_hs, ws_cwd):
-                rendered = str(prev_hs.get("rendered") or "")
-                pack_hash = str(prev_hs.get("pack_hash") or "")
-                telem = {
-                    "headshot_hash": pack_hash,
-                    "headshot_targets": len(prev_hs.get("targets") or []),
-                    "headshot_candidates": len(prev_hs.get("candidates") or []),
-                    "headshot_tests": len(prev_hs.get("tests") or []),
-                    "headshot_bytes": len(rendered.encode("utf-8", errors="replace")),
-                    "headshot_ms": 0,
-                    "headshot_source": str(prev_hs.get("source") or "none"),
-                    "headshot_reused": True,
-                    "headshot_graph_expanded": bool(prev_hs.get("graph_expanded")),
-                    "headshot_skipped_reason": "",
-                }
-            else:
-                pack_obj = headshot.build_headshot_pack(
-                    prompt,
-                    ws_cwd,
-                    known_files=known_files,
-                    sid=rid,
-                    explicit_workspace=explicit_cwd,
-                    auto_index_cbm=explicit_cwd,
-                    structured_anchors=prev_hs.get("anchors") if isinstance(prev_hs.get("anchors"), dict) else None,
-                    session_context=session_ctx,
-                    deadline_ms=300.0,
-                )
-                if not pack_obj.has_content:
-                    _emit_hs_event(
-                        injected=False,
-                        latency_val=pack_obj.latency_ms,
-                        source_val=pack_obj.source,
-                        inf_t_val=pack_obj.inferred_telemetry if isinstance(pack_obj.inferred_telemetry, dict) else None,
-                        skipped_reason_val="stale_re_resolve_empty",
-                    )
-                    return "", _empty_headshot_telemetry("stale_re_resolve_empty"), ""
-                rendered = pack_obj.rendered
-                pack_hash = pack_obj.pack_hash
-                telem = {
-                    "headshot_hash": pack_hash,
-                    "headshot_targets": len(pack_obj.targets),
-                    "headshot_candidates": len(pack_obj.candidates),
-                    "headshot_tests": len(pack_obj.tests),
-                    "headshot_bytes": len(rendered.encode("utf-8", errors="replace")),
-                    "headshot_ms": pack_obj.latency_ms,
-                    "headshot_source": pack_obj.source,
-                    "headshot_reused": True,
-                    "headshot_graph_expanded": pack_obj.graph_expanded,
-                    "headshot_skipped_reason": "",
-                }
-        else:
-            pack_obj = headshot.build_headshot_pack(
-                prompt,
-                ws_cwd,
-                known_files=known_files,
-                sid=rid,
-                explicit_workspace=explicit_cwd,
-                auto_index_cbm=explicit_cwd,
-                session_context=session_ctx,
-                deadline_ms=300.0,
-                mitm_dir=mitm_dir,
+        inf_t = pack_obj.inferred_telemetry if isinstance(pack_obj.inferred_telemetry, dict) else {}
+        if not pack_obj.has_content:
+            skip_rsn = pack_obj.skipped_reason or "no_verified_targets"
+            telem = _empty_headshot_telemetry(skip_rsn)
+            telem["headshot_ms"] = pack_obj.latency_ms
+            telem["headshot_inferred_mode"] = str(inf_t.get("mode") or "")
+            telem["headshot_inferred_margin"] = float(inf_t.get("margin") or 0.0)
+            telem["headshot_inferred_unknown_ratio"] = float(inf_t.get("unknown_token_ratio") or 0.0)
+            telem["headshot_inferred_abstained"] = bool(inf_t.get("abstained"))
+            telem["headshot_tier2_status"] = str(inf_t.get("tier2_status") or "")
+            telem["headshot_tier2_ms"] = float(inf_t.get("tier2_ms") or 0.0)
+            telem["headshot_tier2_accepted"] = int(inf_t.get("tier2_accepted") or 0)
+            telem["headshot_tier2_rejected"] = int(inf_t.get("tier2_rejected") or 0)
+            telem["headshot_action"] = str(inf_t.get("tier2_action") or "skip")
+            telem["headshot_provider"] = str(inf_t.get("tier2_provider") or "")
+            telem["headshot_model"] = str(inf_t.get("tier2_model") or "")
+            telem["headshot_fallback_reason"] = str(inf_t.get("tier2_fallback_reason") or "")
+            _emit_hs_event(
+                injected=False,
+                source_val=pack_obj.source,
+                latency_val=pack_obj.latency_ms,
+                inf_t_val=inf_t,
+                skipped_reason_val=skip_rsn,
             )
-            inf_t = pack_obj.inferred_telemetry if isinstance(pack_obj.inferred_telemetry, dict) else {}
-            if not pack_obj.has_content:
-                skip_rsn = pack_obj.skipped_reason or "no_verified_targets"
-                telem = _empty_headshot_telemetry(skip_rsn)
-                telem["headshot_ms"] = pack_obj.latency_ms
-                telem["headshot_inferred_mode"] = str(inf_t.get("mode") or "")
-                telem["headshot_inferred_margin"] = float(inf_t.get("margin") or 0.0)
-                telem["headshot_inferred_unknown_ratio"] = float(inf_t.get("unknown_token_ratio") or 0.0)
-                telem["headshot_inferred_abstained"] = bool(inf_t.get("abstained"))
-                telem["headshot_tier2_status"] = str(inf_t.get("tier2_status") or "")
-                telem["headshot_tier2_ms"] = float(inf_t.get("tier2_ms") or 0.0)
-                telem["headshot_tier2_accepted"] = int(inf_t.get("tier2_accepted") or 0)
-                telem["headshot_tier2_rejected"] = int(inf_t.get("tier2_rejected") or 0)
-                _emit_hs_event(
-                    injected=False,
-                    source_val=pack_obj.source,
-                    latency_val=pack_obj.latency_ms,
-                    inf_t_val=inf_t,
-                    skipped_reason_val=skip_rsn,
-                )
-                return "", telem, ""
-            rendered = pack_obj.rendered
-            pack_hash = pack_obj.pack_hash
-            telem = {
-                "headshot_hash": pack_hash,
-                "headshot_targets": len(pack_obj.targets),
-                "headshot_candidates": len(pack_obj.candidates),
-                "headshot_tests": len(pack_obj.tests),
-                "headshot_bytes": len(rendered.encode("utf-8", errors="replace")),
-                "headshot_ms": pack_obj.latency_ms,
-                "headshot_source": pack_obj.source,
-                "headshot_reused": False,
-                "headshot_graph_expanded": pack_obj.graph_expanded,
-                "headshot_skipped_reason": "",
-                "headshot_inferred_mode": str(inf_t.get("mode") or ""),
-                "headshot_inferred_margin": float(inf_t.get("margin") or 0.0),
-                "headshot_inferred_unknown_ratio": float(inf_t.get("unknown_token_ratio") or 0.0),
-                "headshot_inferred_abstained": bool(inf_t.get("abstained")),
-                "headshot_tier2_status": str(inf_t.get("tier2_status") or ""),
-                "headshot_tier2_ms": float(inf_t.get("tier2_ms") or 0.0),
-                "headshot_tier2_accepted": int(inf_t.get("tier2_accepted") or 0),
-                "headshot_tier2_rejected": int(inf_t.get("tier2_rejected") or 0),
-            }
+            return "", telem, ""
 
-        ev_targets = pack_obj.targets if pack_obj is not None else (prev_hs.get("targets") if isinstance(prev_hs, dict) else [])
-        ev_cands = pack_obj.candidates if pack_obj is not None else (prev_hs.get("candidates") if isinstance(prev_hs, dict) else [])
-        ev_tests = pack_obj.tests if pack_obj is not None else (prev_hs.get("tests") if isinstance(prev_hs, dict) else [])
-        ev_inf_t = pack_obj.inferred_telemetry if (pack_obj is not None and isinstance(pack_obj.inferred_telemetry, dict)) else {}
+        rendered = pack_obj.rendered
+        pack_hash = pack_obj.pack_hash
+        telem = {
+            "headshot_hash": pack_hash,
+            "headshot_targets": len(pack_obj.targets),
+            "headshot_candidates": len(pack_obj.candidates),
+            "headshot_tests": len(pack_obj.tests),
+            "headshot_bytes": len(rendered.encode("utf-8", errors="replace")),
+            "headshot_ms": pack_obj.latency_ms,
+            "headshot_source": pack_obj.source,
+            "headshot_reused": False,
+            "headshot_graph_expanded": pack_obj.graph_expanded,
+            "headshot_skipped_reason": "",
+            "headshot_inferred_mode": str(inf_t.get("mode") or ""),
+            "headshot_inferred_margin": float(inf_t.get("margin") or 0.0),
+            "headshot_inferred_unknown_ratio": float(inf_t.get("unknown_token_ratio") or 0.0),
+            "headshot_inferred_abstained": bool(inf_t.get("abstained")),
+            "headshot_tier2_status": str(inf_t.get("tier2_status") or ""),
+            "headshot_tier2_ms": float(inf_t.get("tier2_ms") or 0.0),
+            "headshot_tier2_accepted": int(inf_t.get("tier2_accepted") or 0),
+            "headshot_tier2_rejected": int(inf_t.get("tier2_rejected") or 0),
+            "headshot_action": str(inf_t.get("tier2_action") or "read"),
+            "headshot_provider": str(inf_t.get("tier2_provider") or ""),
+            "headshot_model": str(inf_t.get("tier2_model") or ""),
+            "headshot_fallback_reason": str(inf_t.get("tier2_fallback_reason") or ""),
+        }
+
+        ev_targets = pack_obj.targets
+        ev_cands = pack_obj.candidates
+        ev_tests = pack_obj.tests
+        ev_inf_t = inf_t
 
         if (
             (user_step and user_step == prev_inj_step and pack_hash == prev_inj_hash)
@@ -4284,15 +4252,16 @@ def _resolve_pre_invocation_headshot(
             telem["headshot_skipped_reason"] = "already_injected"
             if mid_task_refresh and cur_diff_sig:
                 try:
-                    _skip_patch: dict[str, Any] = {"headshot_last_diff_sig": cur_diff_sig}
-                    if pack_obj is not None:
-                        _skip_patch["last_headshot_pack"] = pack_obj.to_board_record(str(ws_cwd), prompt_hash)
+                    _skip_patch: dict[str, Any] = {
+                        "headshot_last_diff_sig": cur_diff_sig,
+                        "last_headshot_pack": pack_obj.to_board_record(str(ws_cwd), prompt_hash),
+                    }
                     collab_blackboard.update_blackboard(rid, _skip_patch, base_dir=cdir)
                 except Exception:
                     pass
             _emit_hs_event(
                 injected=False,
-                reused=bool(telem.get("headshot_reused")),
+                reused=False,
                 pack_hash_val=pack_hash,
                 source_val=str(telem.get("headshot_source") or "none"),
                 latency_val=float(telem.get("headshot_ms") or 0.0),
@@ -4310,11 +4279,11 @@ def _resolve_pre_invocation_headshot(
             "headshot_injected_hash": pack_hash,
             "headshot_injected_prompt_hash": prompt_hash,
             "headshot_last_diff_sig": cur_diff_sig,
+            # Written strictly as isolated telemetry metadata (NEVER read by resolver for carry-over)
+            "last_headshot_pack": pack_obj.to_board_record(str(ws_cwd), prompt_hash),
         }
         if user_step:
             board_hs_patch["headshot_injected_step"] = user_step
-        if pack_obj is not None:
-            board_hs_patch["last_headshot_pack"] = pack_obj.to_board_record(str(ws_cwd), prompt_hash)
         try:
             collab_blackboard.update_blackboard(rid, board_hs_patch, base_dir=cdir)
         except Exception:
@@ -4322,7 +4291,7 @@ def _resolve_pre_invocation_headshot(
 
         _emit_hs_event(
             injected=True,
-            reused=bool(telem.get("headshot_reused")),
+            reused=False,
             pack_hash_val=pack_hash,
             source_val=str(telem.get("headshot_source") or "none"),
             latency_val=float(telem.get("headshot_ms") or 0.0),
@@ -4745,6 +4714,7 @@ def _handle_pre_invocation_core(
                                 mid_task_refresh=True,
                                 mitm_dir=mdir,
                                 invocation_num=inv_num,
+                                transcript_path=t_path,
                             )
                             if hs_blk_f and _meta is not None:
                                 _meta["headshot_block"] = hs_blk_f
@@ -4791,6 +4761,7 @@ def _handle_pre_invocation_core(
                     is_pytest=is_pytest,
                     mitm_dir=mdir,
                     invocation_num=inv_num,
+                    transcript_path=t_path,
                 )
                 if hs_blk_off:
                     if _meta is not None:
@@ -4965,6 +4936,26 @@ def _handle_pre_invocation_core(
                        router_source=router_src, router_model=router_mdl,
                        helper_error=helper_err, router_ms=router_ms,
                        headshot_fields=_empty_headshot_telemetry("route_skip"))
+            if prompt and (not is_pytest or os.environ.get("FROSTBYTE_DATA_DIR")):
+                try:
+                    from . import headshot as _hs_skip_log
+
+                    _hs_skip_log.append_headshot_event(
+                        prompt=prompt,
+                        workspace=ws_cwd,
+                        sid=rid,
+                        invocation_num=inv_num,
+                        injected=False,
+                        source="none",
+                        skipped_reason="route_skip",
+                        action="skip",
+                        reason=f"route_skip:{reason}" if reason else "route_skip",
+                        provider="router",
+                        model=str(router_mdl or ""),
+                        prompt_hash=_hs_skip_log.normalize_prompt_hash(prompt),
+                    )
+                except Exception:
+                    pass
             return {}
 
         if route == "helper_direct":
@@ -4974,7 +4965,26 @@ def _handle_pre_invocation_core(
                        router_model=router_mdl, helper_error=helper_err,
                        outcome="helper_direct", router_ms=router_ms,
                        headshot_fields=_empty_headshot_telemetry("route_helper_direct"))
-            if direct_ans:
+            if prompt and (not is_pytest or os.environ.get("FROSTBYTE_DATA_DIR")):
+                try:
+                    from . import headshot as _hs_hd_log
+
+                    _hs_hd_log.append_headshot_event(
+                        prompt=prompt,
+                        workspace=ws_cwd,
+                        sid=rid,
+                        invocation_num=inv_num,
+                        injected=False,
+                        source="none",
+                        skipped_reason="route_helper_direct",
+                        action="skip",
+                        reason=f"route_helper_direct:{reason}" if reason else "route_helper_direct",
+                        provider="router",
+                        model=str(router_mdl or "gemini-3.5-flash-lite"),
+                        prompt_hash=_hs_hd_log.normalize_prompt_hash(prompt),
+                    )
+                except Exception:
+                    pass
                 return {
                     "injectSteps": [
                         {
@@ -5006,6 +5016,7 @@ def _handle_pre_invocation_core(
             is_pytest=is_pytest,
             mitm_dir=mdir,
             invocation_num=inv_num,
+            transcript_path=t_path,
         )
         if _hs_block and _meta is not None:
             _meta["headshot_block"] = _hs_block

@@ -2722,15 +2722,19 @@
           <span id="headshot-log-meta" class="panel-meta">Memuat telemetri Head-Shot...</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <label for="headshot-model-select" style="font-size:12px;color:var(--muted);white-space:nowrap;">Resolver Model:</label>
+          <select id="headshot-model-select" class="cfg-input" style="width:auto;min-width:210px;max-width:340px;" aria-label="Head-Shot Resolver Model (Native / BYOM)" onchange="saveHeadshotModelConfig()">
+            <option value="native:gemini-3.5-flash-lite">Native · gemini-3.5-flash-lite (Default)</option>
+          </select>
+          <span id="headshot-model-status" class="panel-meta" style="font-size:11px;"></span>
           <select id="headshot-limit-select" class="cfg-input" style="width:auto;min-width:96px;" aria-label="Batas jumlah log Head-Shot" onchange="loadHeadshotLog()">
             <option value="50">50 rows</option>
             <option value="100" selected>100 rows</option>
             <option value="250">250 rows</option>
             <option value="500">500 rows</option>
           </select>
-          <button id="btn-headshot-refresh" type="button" class="btn active" onclick="loadHeadshotLog()">Refresh</button>
+          <button id="btn-headshot-refresh" type="button" class="btn active" onclick="loadHeadshotConfig(); loadHeadshotLog()">Refresh</button>
         </div>
-      </div>
 
       <div class="hs-kpi-grid" aria-label="Head-Shot KPI Summary">
         <div class="hs-kpi-card">
@@ -3671,9 +3675,9 @@ function setTab(tab, el) {
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
     if (secHeadshot) secHeadshot.classList.remove('is-hidden');
+    loadHeadshotConfig();
     loadHeadshotLog();
     loadPromptPolishLog();
-  } else if (tab === 'office3d') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
     if (secQuota) secQuota.classList.add('is-hidden');
@@ -3960,9 +3964,9 @@ function selectHeadshotLog(idx) {
     detEl.appendChild(sec);
   }
 
-  if (ev.inferred_mode || ev.abstained || ev.abstain_reason || ev.skipped_reason || ev.note) {
+  if (ev.action || ev.reason || ev.inferred_mode || ev.abstained || ev.abstain_reason || ev.skipped_reason || ev.note) {
     const sec = _hsMakeEl('div', 'hs-section');
-    sec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Tier-1 & Decision Details'));
+    sec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Router & Decision Details'));
     const info = _hsMakeEl('div', 'hs-detail-kv');
     const addInfo = (k, v) => {
       const sp = document.createElement('span');
@@ -3972,9 +3976,12 @@ function selectHeadshotLog(idx) {
       sp.appendChild(b);
       info.appendChild(sp);
     };
+    if (ev.action) addInfo('action', ev.action);
+    if (ev.reason) addInfo('reason', ev.reason);
+    if (ev.provider) addInfo('provider', ev.provider);
+    if (ev.model) addInfo('model', ev.model);
+    if (ev.fallback_reason) addInfo('fallback', ev.fallback_reason);
     if (ev.inferred_mode) addInfo('mode', ev.inferred_mode);
-    if (ev.margin !== null && ev.margin !== undefined) addInfo('margin', ev.margin);
-    if (ev.unknown_ratio !== null && ev.unknown_ratio !== undefined) addInfo('unknown_ratio', ev.unknown_ratio);
     if (ev.abstained) addInfo('abstained', 'true');
     if (ev.abstain_reason) addInfo('abstain_reason', ev.abstain_reason);
     if (ev.skipped_reason) addInfo('skipped_reason', ev.skipped_reason);
@@ -3986,7 +3993,7 @@ function selectHeadshotLog(idx) {
   const t2 = (ev.tier2 && typeof ev.tier2 === 'object') ? ev.tier2 : null;
   if (t2 && (t2.attempted || t2.status)) {
     const sec = _hsMakeEl('div', 'hs-section');
-    sec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Tier-2 Flash-Lite Telemetry'));
+    sec.appendChild(_hsMakeEl('div', 'hs-section-title', 'LLM Router Telemetry'));
     const info = _hsMakeEl('div', 'hs-detail-kv');
     const addT2 = (k, v) => {
       const sp = document.createElement('span');
@@ -3997,8 +4004,10 @@ function selectHeadshotLog(idx) {
       info.appendChild(sp);
     };
     addT2('status', t2.status || '-');
-    if (t2.trigger) addT2('trigger', t2.trigger);
+    if (t2.action) addT2('action', t2.action);
+    if (t2.provider) addT2('provider', t2.provider);
     if (t2.model) addT2('model', t2.model);
+    if (t2.fallback_reason) addT2('fallback', t2.fallback_reason);
     addT2('ms', `${Number(t2.ms || 0)}ms`);
     addT2('accepted', Number(t2.accepted || 0));
     addT2('rejected', Number(t2.rejected || 0));
@@ -4006,7 +4015,6 @@ function selectHeadshotLog(idx) {
     sec.appendChild(info);
     detEl.appendChild(sec);
   }
-
   if (ev.rendered) {
     const sec = _hsMakeEl('div', 'hs-section');
     const details = document.createElement('details');
@@ -4022,13 +4030,76 @@ function selectHeadshotLog(idx) {
   }
 }
 
+async function loadHeadshotConfig() {
+  const sel = document.getElementById('headshot-model-select');
+  const st = document.getElementById('headshot-model-status');
+  if (!sel) return;
+  try {
+    const resp = await fetch('/api/headshot/config');
+    const data = await resp.json();
+    if (!data || !data.ok) return;
+    const catalog = Array.isArray(data.catalog) ? data.catalog : [];
+    sel.replaceChildren();
+    catalog.forEach(item => {
+      const opt = document.createElement('option');
+      opt.value = String(item.ref || '');
+      const availTag = (item.is_native || item.available) ? '' : ' [BYOM off]';
+      opt.textContent = String(item.label || item.ref || '') + availTag;
+      sel.appendChild(opt);
+    });
+    const activeRef = String(data.ref || 'native:gemini-3.5-flash-lite');
+    if (![...sel.options].some(o => o.value === activeRef)) {
+      const opt = document.createElement('option');
+      opt.value = activeRef;
+      opt.textContent = activeRef;
+      sel.appendChild(opt);
+    }
+    sel.value = activeRef;
+    sel.disabled = (data.source === 'env');
+    if (st) {
+      if (data.source === 'env') {
+        st.textContent = `ENV override (${activeRef})`;
+      } else if (data.fallback_reason === 'model_missing') {
+        st.textContent = `Fallback native (${data.configured_ref} tidak tersedia)`;
+      } else {
+        st.textContent = data.provider === 'native' ? 'Native default' : `BYOM: ${data.provider}`;
+      }
+    }
+  } catch (err) {
+    if (st) st.textContent = 'Gagal muat model';
+  }
+}
+
+async function saveHeadshotModelConfig() {
+  const sel = document.getElementById('headshot-model-select');
+  const st = document.getElementById('headshot-model-status');
+  if (!sel) return;
+  const ref = String(sel.value || '').trim();
+  if (!ref) return;
+  if (st) st.textContent = 'Menyimpan...';
+  try {
+    const resp = await fetch('/api/headshot/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ref}),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data || !data.ok) {
+      if (st) st.textContent = `Gagal: ${(data && data.error) || resp.status}`;
+      await loadHeadshotConfig();
+      return;
+    }
+    if (st) st.textContent = `Tersimpan (${data.ref})`;
+  } catch (err) {
+    if (st) st.textContent = 'Error menyimpan';
+  }
+}
+
 async function loadHeadshotLog() {
   const listEl = document.getElementById('headshot-log-list');
   const metaEl = document.getElementById('headshot-log-meta');
   const detEl = document.getElementById('headshot-log-detail');
   if (!listEl) return;
-  _headshotLastPollTs = Date.now();
-  const limitSel = document.getElementById('headshot-limit-select');
   const searchInp = document.getElementById('headshot-search-input');
   const limit = limitSel ? Number(limitSel.value || 100) : 100;
   const q = searchInp ? searchInp.value.trim() : '';

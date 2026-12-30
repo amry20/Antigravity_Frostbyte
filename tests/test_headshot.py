@@ -199,6 +199,7 @@ def test_cbm_include_tests_disk_verification_and_line_shift(tmp_path: Path, monk
 
 
 def test_inferred_candidates_strictly_separated_from_extracted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Step-2 LLM router verifies symbol targets on disk and never falls back to BM25 when disabled."""
     repo = _make_sample_repo(tmp_path)
     db_dir = tmp_path / "cbm_db"
     _create_fake_cbm_db(
@@ -213,25 +214,41 @@ def test_inferred_candidates_strictly_separated_from_extracted(tmp_path: Path, m
     monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
     cbm_bridge.invalidate_cbm_db_cache()
 
-    # Vague prompt without explicit file or symbol names
-    pack = headshot.build_headshot_pack(
+    # With LLM disabled under pytest (no caller) -> 0 targets, NO BM25 heuristic fallback
+    pack_off = headshot.build_headshot_pack(
         "kenapa perhitungan billing invoice terasa aneh?",
         repo,
         auto_index_cbm=False,
     )
-    assert pack.targets == []
-    assert 1 <= len(pack.candidates) <= 3
-    assert all(c["confidence"] == "INFERRED" for c in pack.candidates)
-    # INFERRED candidates must NEVER enter READ_NEXT
-    assert pack.read_next_requests == []
-    assert "CANDIDATES [INFERRED]" in pack.rendered
-    assert "READ_NEXT" not in pack.rendered
+    assert pack_off.targets == []
+    assert pack_off.candidates == []
+    assert pack_off.rendered == ""
+
+    # With Step-2 LLM router returning verified symbol -> TARGETS [VERIFIED] + READ_NEXT
+    pack = headshot.build_headshot_pack(
+        "kenapa perhitungan billing invoice terasa aneh?",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_kw: {
+            "action": "read",
+            "targets": [{"path": "src/app/billing.py", "symbol": "charge_invoice", "mode": "symbol"}],
+            "reason": "billing invoice calculation",
+        },
+        tier2_cache_dir=tmp_path / "cache_sep",
+    )
+    assert len(pack.targets) == 1
+    assert pack.targets[0]["path"] == "src/app/billing.py"
+    assert pack.targets[0]["qualname"] == "charge_invoice"
+    assert pack.targets[0]["confidence"] == "LLM_VERIFIED"
+    assert pack.read_next_requests == [{"path": "src/app/billing.py", "symbol": "charge_invoice"}]
+    assert "TARGETS [VERIFIED]:" in pack.rendered
+    assert "READ_NEXT" in pack.rendered
 
 
 def test_inferred_uses_full_prompt_not_first_16_and_ignores_git_meta_noise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Long blind design prompt: hooks/wake/supervisor after >16 preamble tokens must win over 'commit' noise."""
+    """Long blind design prompt passes full scrubbed prompt & manifest to Step-2 LLM router without commit noise."""
     repo = _make_sample_repo(tmp_path)
     fb = repo / "src" / "frostbyte"
     fb.mkdir(parents=True, exist_ok=True)
@@ -269,18 +286,36 @@ def test_inferred_uses_full_prompt_not_first_16_and_ignores_git_meta_noise(
         + "Catatan konteks tambahan untuk memastikan prompt panjang tidak terpotong. " * 12
     )
     assert len(prompt) > 1000
-    pack = headshot.build_headshot_pack(prompt, repo, auto_index_cbm=False)
-    assert pack.source == "cbm"
-    assert 1 <= len(pack.candidates) <= 3
-    cand_paths = {c["path"] for c in pack.candidates}
-    assert "src/frostbyte/hook.py" in cand_paths
-    assert "src/frostbyte/cie_wake.py" in cand_paths or "src/frostbyte/supervisor.py" in cand_paths
-    assert "src/frostbyte/cost_governor.py" not in cand_paths
-    assert all("commit" not in str(c.get("qualname") or "").lower() for c in pack.candidates)
-    assert pack.read_next_requests == []
-    assert "INVARIANTS" not in pack.rendered
-    assert "CANDIDATES [INFERRED]" in pack.rendered
+    seen_inputs: list[str] = []
 
+    def _caller(llm_prompt: str, **_kw: object) -> dict[str, object]:
+        seen_inputs.append(llm_prompt)
+        return {
+            "action": "read",
+            "targets": [
+                {"path": "src/frostbyte/hook.py", "symbol": "handle_pre_invocation", "mode": "symbol"},
+                {"path": "src/frostbyte/cie_wake.py", "symbol": "scan_and_wake", "mode": "symbol"},
+            ],
+            "reason": "Pre-invocation hook and auto-wake worker",
+        }
+
+    pack = headshot.build_headshot_pack(
+        prompt,
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=_caller,
+        tier2_cache_dir=tmp_path / "cache_blind",
+    )
+    assert len(seen_inputs) == 1
+    assert "auto-wake background worker" in seen_inputs[0]
+    assert pack.source == "cbm"
+    assert len(pack.targets) == 2
+    t_paths = {t["path"] for t in pack.targets}
+    assert "src/frostbyte/hook.py" in t_paths
+    assert "src/frostbyte/cie_wake.py" in t_paths
+    assert "src/frostbyte/cost_governor.py" not in t_paths
+    assert all("commit" not in str(t.get("qualname") or "").lower() for t in pack.targets)
+    assert "READ_NEXT" in pack.rendered
 
 def test_sensitive_and_traversal_blocked_and_optin_excerpts_scrubbed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _make_sample_repo(tmp_path)
@@ -471,7 +506,7 @@ def test_pre_invocation_route_matrix_followup_reuse_and_fail_open(tmp_path: Path
         )
         assert "src/app/calc.py" in _msg(out_t1)
 
-        # Follow-up Turn 2 (short, no anchors) reuses cached structured pack
+        # Follow-up Turn 2 (short, no anchors) MUST NOT carry over stale last_headshot_pack when LLM is off
         out_t2 = hook.handle_pre_invocation(
             {
                 "conversationId": "sid-followup",
@@ -481,16 +516,16 @@ def test_pre_invocation_route_matrix_followup_reuse_and_fail_open(tmp_path: Path
             },
             config=cfg,
         )
-        assert "src/app/calc.py" in _msg(out_t2)
+        assert headshot.HEADSHOT_MARKER not in _msg(out_t2)
 
-        # Modify file on disk (shift lines) -> Turn 3 detects stale sig and re-resolves from structured anchors!
+        # Turn 3 with explicit anchor re-resolves shifted line numbers fresh from disk
         orig = (repo / "src" / "app" / "calc.py").read_text(encoding="utf-8")
         (repo / "src" / "app" / "calc.py").write_text("# shift1\n# shift2\n# shift3\n" + orig, encoding="utf-8")
         out_t3 = hook.handle_pre_invocation(
             {
                 "conversationId": "sid-followup",
                 "workspacePath": str(repo),
-                "prompt": "lanjutkan fix nomor 1",
+                "prompt": "lanjutkan fix compute_total di src/app/calc.py",
                 "userStepId": "step-3",
             },
             config=cfg,
@@ -501,7 +536,7 @@ def test_pre_invocation_route_matrix_followup_reuse_and_fail_open(tmp_path: Path
     log_path = cdir / "auto_route.jsonl"
     records = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     fup_recs = [r for r in records if r.get("conversation_id") == "sid-followup"]
-    assert any(r.get("headshot_reused") is True for r in fup_recs)
+    assert len(fup_recs) >= 2
     for key in (
         "headshot_hash",
         "headshot_targets",
@@ -515,7 +550,6 @@ def test_pre_invocation_route_matrix_followup_reuse_and_fail_open(tmp_path: Path
         "headshot_skipped_reason",
     ):
         assert key in fup_recs[-1]
-
 
 def test_mitm_dedupe_trusted_and_anti_spoof_and_prompt_improve_line_fast_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -656,13 +690,17 @@ def test_baseline_replay_on_live_repo() -> None:
 def test_conversational_prompt_skips_inferred_injection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     conv_prompt = "sudah saya restart. Tetap pakai Reviewer Chat.md untuk diskusi dengan deepseek. Next apa ?"
-    pack = headshot.build_headshot_pack(conv_prompt, repo_root, auto_index_cbm=False)
+    pack = headshot.build_headshot_pack(
+        conv_prompt,
+        repo_root,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_kw: {"action": "skip", "targets": [], "reason": "conversational_or_low_signal"},
+        tier2_cache_dir=tmp_path / "cache_conv",
+    )
     assert pack.targets == []
     assert pack.candidates == []
     assert pack.rendered == ""
     assert pack.skipped_reason == "conversational_or_low_signal"
-
-    # Also verify hook PreInvocation injects 0 Head-Shot packs on conversational prompt
     monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
     cfg = Config.from_env()
@@ -896,6 +934,7 @@ def test_session_active_goal_and_diff_next_apa_returns_code_targets(
         base_dir=cdir,
     )
 
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM", "1")
     cfg = Config.from_env()
     dec = {
         "route": "tools",
@@ -905,7 +944,22 @@ def test_session_active_goal_and_diff_next_apa_returns_code_targets(
         "requires_post_review": False,
         "plan_prespin": False,
     }
-    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec):
+    seen_llm_prompt: list[str] = []
+
+    def _fake_helper(p_txt: str, **_kw: object) -> dict[str, object]:
+        seen_llm_prompt.append(p_txt)
+        return {
+            "action": "read",
+            "targets": [
+                {"path": "src/frostbyte/headshot.py", "symbol": "build_headshot_pack", "mode": "symbol"},
+                {"path": "src/frostbyte/cbm_bridge.py", "symbol": "query_cbm_inferred_candidates", "mode": "symbol"},
+            ],
+            "reason": "active git diff targets for continuation",
+        }
+
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec), mock.patch.object(
+        smart_router, "call_helper_llm_json", side_effect=_fake_helper
+    ):
         out = hook.handle_pre_invocation(
             {
                 "conversationId": "sid-active-next",
@@ -918,12 +972,12 @@ def test_session_active_goal_and_diff_next_apa_returns_code_targets(
         str((s.get("systemMessage") or {}).get("systemMessage") or "")
         for s in (out.get("injectSteps") or [])
     )
+    assert seen_llm_prompt and "ACTIVE_DIFF:" in seen_llm_prompt[0]
+    assert "src/frostbyte/headshot.py" in seen_llm_prompt[0]
     assert headshot.HEADSHOT_MARKER in msg
     assert "src/frostbyte/headshot.py::build_headshot_pack" in msg
     assert "src/frostbyte/cbm_bridge.py::query_cbm_inferred_candidates" in msg
     assert "READ_NEXT" in msg
-
-
 def test_clean_session_without_goal_or_diff_next_apa_injects_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1070,10 +1124,9 @@ def test_session_active_cek_chat_uses_goal_and_diff_not_chatgpt_noise(
     evs = [e for e in loaded["events"] if e.get("sid") == "sid-active-cek-chat"]
     assert evs
     assert evs[-1]["outcome"] == "skipped"
+    assert evs[-1]["action"] == "skip"
     assert evs[-1]["targets"] == []
-    assert evs[-1]["skipped_reason"] == "conversational_or_low_signal"
     assert evs[-1]["rendered"] == ""
-
 
 def test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1370,25 +1423,22 @@ def test_tier1_hybrid_fts_centered_vectors_graph_coherence_and_note_hygiene(
         "Konteks baseline commit 08c4322: desain pre-invocation hook bersama supervisor "
         "dan auto-wake background worker agar tetap responsif saat idle."
     )
-    pack = headshot.build_headshot_pack(prompt, repo, auto_index_cbm=False)
-    assert pack.source == "cbm"
-    assert pack.targets == []
-    assert 2 <= len(pack.candidates) <= 3
-    cand_paths = {c["path"] for c in pack.candidates}
+    telem: dict[str, Any] = {}
+    cands = cbm_bridge.query_cbm_inferred_candidates(
+        repo,
+        ["hook", "invocation", "supervisor", "wake", "worker"],
+        limit=3,
+        prompt_text=prompt,
+        telemetry_out=telem,
+    )
+    assert 2 <= len(cands) <= 3
+    cand_paths = {c["path"] for c in cands}
     assert "src/frostbyte/hook.py" in cand_paths
     assert "src/frostbyte/cie_wake.py" in cand_paths or "src/frostbyte/supervisor.py" in cand_paths
     assert "src/frostbyte/cost_governor.py" not in cand_paths
-    assert pack.inferred_telemetry["mode"] == "hybrid_fts_vec_graph"
-    assert pack.inferred_telemetry["capabilities"]["vector_bytes"] == 768
-    assert pack.inferred_telemetry["abstained"] is False
-    # Hygiene: inferred-only pack has no READ_NEXT, no INVARIANTS, and NOTE must not refer to fb_read_slices above
-    assert pack.read_next_requests == []
-    assert "READ_NEXT" not in pack.rendered
-    assert "INVARIANTS" not in pack.rendered
-    note_lines = [ln for ln in pack.rendered.splitlines() if ln.startswith("NOTE:")]
-    assert len(note_lines) == 1
-    assert "fb_read_slices" not in note_lines[0]
-
+    assert telem["mode"] == "hybrid_fts_vec_graph"
+    assert telem["capabilities"]["vector_bytes"] == 768
+    assert telem["abstained"] is False
 
 def test_tier1_hybrid_abstention_fts5_sanitization_and_malformed_vector_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1420,33 +1470,40 @@ def test_tier1_hybrid_abstention_fts5_sanitization_and_malformed_vector_fallback
     cbm_bridge.invalidate_cbm_db_cache()
 
     # 1. Off-topic prompt with FTS5 operators -> must NOT raise sqlite3.OperationalError and must abstain cleanly
-    p_ops = headshot.build_headshot_pack(
-        'kenapa error "foo:bar" NOT OR NEAR/3 cuaca* --- jakarta?',
+    t_ops: dict[str, Any] = {}
+    c_ops = cbm_bridge.query_cbm_inferred_candidates(
         repo,
-        auto_index_cbm=False,
+        ["cuaca", "jakarta"],
+        limit=3,
+        prompt_text='kenapa error "foo:bar" NOT OR NEAR/3 cuaca* --- jakarta?',
+        telemetry_out=t_ops,
     )
-    assert p_ops.candidates == []
-    assert p_ops.source == "none"
-    assert p_ops.inferred_telemetry.get("abstained") is True
-    assert p_ops.skipped_reason.startswith("inferred_abstained")
+    assert c_ops == []
+    assert t_ops.get("abstained") is True
 
     # 2. Orphan body-only weak term with 0 name/stem match and 0 edges -> must abstain cleanly
-    p_orphan = headshot.build_headshot_pack(
-        "kenapa bug pada generic terjadi?",
+    t_orphan: dict[str, Any] = {}
+    c_orphan = cbm_bridge.query_cbm_inferred_candidates(
         repo,
-        auto_index_cbm=False,
+        ["generic"],
+        limit=3,
+        prompt_text="kenapa bug pada generic terjadi?",
+        telemetry_out=t_orphan,
     )
-    assert p_orphan.candidates == []
-    assert p_orphan.inferred_telemetry.get("abstained") is True
+    assert c_orphan == []
+    assert t_orphan.get("abstained") is True
 
     # 3. Genuine billing/invoice vague prompt STILL succeeds (no over-abstention)
-    p_bill = headshot.build_headshot_pack(
-        "kenapa perhitungan billing invoice terasa aneh?",
+    t_bill: dict[str, Any] = {}
+    c_bill = cbm_bridge.query_cbm_inferred_candidates(
         repo,
-        auto_index_cbm=False,
+        ["billing", "invoice"],
+        limit=3,
+        prompt_text="kenapa perhitungan billing invoice terasa aneh?",
+        telemetry_out=t_bill,
     )
-    assert len(p_bill.candidates) >= 1
-    assert p_bill.candidates[0]["path"] == "src/app/billing.py"
+    assert len(c_bill) >= 1
+    assert c_bill[0]["path"] == "src/app/billing.py"
 
     # 4. Corrupt/non-768 BLOB in node_vectors -> capability probe disables vectors & falls back to FTS+graph cleanly
     db_bad = tmp_path / "cbm_bad_blob"
@@ -1461,13 +1518,18 @@ def test_tier1_hybrid_abstention_fts5_sanitization_and_malformed_vector_fallback
     )
     monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_bad))
     cbm_bridge.invalidate_cbm_db_cache()
-    p_bad = headshot.build_headshot_pack("kenapa billing invoice gagal?", repo, auto_index_cbm=False)
-    assert len(p_bad.candidates) == 1
-    assert p_bad.inferred_telemetry["capabilities"]["fts5"] is True
-    assert p_bad.inferred_telemetry["capabilities"]["node_vectors"] is False
-    assert p_bad.inferred_telemetry["mode"] == "hybrid_fts_graph"
-
-
+    t_bad: dict[str, Any] = {}
+    c_bad = cbm_bridge.query_cbm_inferred_candidates(
+        repo,
+        ["billing", "invoice"],
+        limit=3,
+        prompt_text="kenapa billing invoice gagal?",
+        telemetry_out=t_bad,
+    )
+    assert len(c_bad) == 1
+    assert t_bad["capabilities"]["fts5"] is True
+    assert t_bad["capabilities"]["node_vectors"] is False
+    assert t_bad["mode"] == "hybrid_fts_graph"
 def test_filter_inferred_keywords_preserves_domain_and_alpha_hex_words() -> None:
     """Hex hash filter drops commit hashes/numbers while keeping real words like facade/decade/scrub/secret."""
     got = headshot._filter_inferred_keywords(
@@ -1572,17 +1634,18 @@ def test_tier1_hardening_corrupt_disk_mean_cache_and_test_heavy_pool_no_starvati
     )
 
     # Must NOT raise IndexError/TypeError; must reject invalid cache, re-probe DB, and find real node
-    pack = headshot.build_headshot_pack(
-        "kenapa perhitungan billing invoice gagal?",
+    t_corrupt: dict[str, Any] = {}
+    c_corrupt = cbm_bridge.query_cbm_inferred_candidates(
         repo,
-        auto_index_cbm=False,
+        ["billing", "invoice"],
+        limit=3,
+        prompt_text="kenapa perhitungan billing invoice gagal?",
+        telemetry_out=t_corrupt,
     )
-    assert len(pack.candidates) == 1
-    assert pack.candidates[0]["path"] == "src/app/billing.py"
-    assert pack.candidates[0]["qualname"] == "charge_invoice"
-    assert pack.inferred_telemetry.get("mode") == "hybrid_fts_vec_graph"
-
-    # Also verify NOTE renderer for extracted pack without READ_NEXT does NOT say "Kandidat awal"
+    assert len(c_corrupt) == 1
+    assert c_corrupt[0]["path"] == "src/app/billing.py"
+    assert c_corrupt[0]["qualname"] == "charge_invoice"
+    assert t_corrupt.get("mode") == "hybrid_fts_vec_graph"
     rendered_no_rn, _ = headshot._render_pack(
         sid="s1",
         source="cbm",
@@ -1651,22 +1714,21 @@ def test_tier2_flash_lite_conceptual_select_cache_and_hallucination_rejection(
     assert len(calls) == 1
     assert "MODULES:" in str(calls[0]["prompt"])
     assert "src/app/billing.py" in str(calls[0]["prompt"])
-    assert pack1.targets == []
-    assert len(pack1.candidates) == 1
-    assert pack1.candidates[0]["path"] == "src/app/billing.py"
-    assert pack1.candidates[0]["qualname"] == "charge_invoice"
-    assert pack1.candidates[0]["confidence"] == "INFERRED"
-    assert pack1.read_next_requests == []
-    assert "READ_NEXT" not in pack1.rendered
-    assert "INVARIANTS" not in pack1.rendered
-    assert "CANDIDATES [INFERRED]" in pack1.rendered
-    assert pack1.inferred_telemetry.get("mode") == "tier2_flash_lite"
+    assert len(pack1.targets) == 1
+    assert pack1.targets[0]["path"] == "src/app/billing.py"
+    assert pack1.targets[0]["qualname"] == "charge_invoice"
+    assert pack1.targets[0]["confidence"] == "LLM_VERIFIED"
+    assert pack1.read_next_requests == [{"path": "src/app/billing.py", "symbol": "charge_invoice"}]
+    assert "TARGETS [VERIFIED]:" in pack1.rendered
+    assert "READ_NEXT" in pack1.rendered
+    assert pack1.inferred_telemetry.get("mode") == "llm_router"
     assert pack1.inferred_telemetry.get("tier2_status") == "accepted"
     assert pack1.inferred_telemetry.get("tier2_accepted") == 1
-    assert pack1.inferred_telemetry.get("tier2_rejected") == 3
+    assert pack1.inferred_telemetry.get("tier2_rejected") == 2
+    assert any(t["path"] == "tests/test_calc.py" for t in pack1.tests)
     assert pack1.inferred_telemetry.get("abstained") is False
 
-    # Second call with same prompt -> served from Tier-2 disk cache (0 additional LLM calls)
+    # Second call with same prompt -> served from LLM disk cache (0 additional LLM calls)
     pack2 = headshot.build_headshot_pack(
         prompt,
         repo,
@@ -1675,10 +1737,9 @@ def test_tier2_flash_lite_conceptual_select_cache_and_hallucination_rejection(
         tier2_cache_dir=cache_dir,
     )
     assert len(calls) == 1
-    assert len(pack2.candidates) == 1
-    assert pack2.candidates[0]["path"] == "src/app/billing.py"
+    assert len(pack2.targets) == 1
+    assert pack2.targets[0]["path"] == "src/app/billing.py"
     assert pack2.inferred_telemetry.get("tier2_status") == "cache_hit"
-
 
 def test_tier2_flash_lite_failure_modes_and_strict_gating(
     tmp_path: Path,
@@ -1716,97 +1777,78 @@ def test_tier2_flash_lite_failure_modes_and_strict_gating(
     p_to = headshot.build_headshot_pack(
         conceptual_p, repo, auto_index_cbm=False, tier2_caller=_timeout_caller, tier2_cache_dir=cache_dir
     )
-    assert p_to.candidates == []
+    assert p_to.targets == [] and p_to.candidates == []
     assert p_to.inferred_telemetry.get("tier2_status") == "timeout"
-    assert p_to.inferred_telemetry.get("abstained") is True
+    assert p_to.inferred_telemetry.get("tier2_action") == "skip"
 
-    # 2. Malformed JSON / wrong schema -> fail-open abstain
+    # 2. Malformed JSON / wrong schema -> fail-open 0 targets
     def _bad_schema_caller(_p: str, **_kw: object) -> dict[str, object]:
         return {"unexpected_key": "garbage"}
 
     p_mal = headshot.build_headshot_pack(
         conceptual_p, repo, auto_index_cbm=False, tier2_caller=_bad_schema_caller, tier2_cache_dir=cache_dir
     )
-    assert p_mal.candidates == []
+    assert p_mal.targets == [] and p_mal.candidates == []
     assert p_mal.inferred_telemetry.get("tier2_status") == "malformed_json"
 
-    # 3. All hallucinated targets -> fail-open abstain, rejected count tracked
+    # 3. All hallucinated targets -> fail-open 0 targets, rejected count tracked
     def _halluc_caller(_p: str, **_kw: object) -> dict[str, object]:
         return {
-            "action": "select",
+            "action": "read",
             "targets": [
-                {"path": "src/app/does_not_exist.py", "qualname": "foo"},
-                {"path": "src/app/billing.py", "qualname": "fake_fn"},
+                {"path": "src/app/does_not_exist.py", "symbol": "foo", "mode": "symbol"},
+                {"path": "src/app/billing.py", "symbol": "fake_fn", "mode": "symbol"},
             ],
         }
 
     p_hal = headshot.build_headshot_pack(
         conceptual_p, repo, auto_index_cbm=False, tier2_caller=_halluc_caller, tier2_cache_dir=cache_dir
     )
-    assert p_hal.candidates == []
+    assert p_hal.targets == [] and p_hal.candidates == []
     assert p_hal.inferred_telemetry.get("tier2_status") == "all_rejected"
     assert p_hal.inferred_telemetry.get("tier2_rejected") == 2
 
-    # 4. Explicit LLM abstain -> cached on 2nd call
-    abstain_calls = 0
+    # 4. Explicit LLM skip -> cached on 2nd call
+    skip_calls = 0
 
     def _abstain_caller(_p: str, **_kw: object) -> dict[str, object]:
-        nonlocal abstain_calls
-        abstain_calls += 1
-        return {"action": "abstain", "targets": [], "reason": "no matching module"}
+        nonlocal skip_calls
+        skip_calls += 1
+        return {"action": "skip", "targets": [], "reason": "no matching module"}
 
     p_ab1 = headshot.build_headshot_pack(
         conceptual_p, repo, auto_index_cbm=False, tier2_caller=_abstain_caller, tier2_cache_dir=cache_dir
     )
-    assert p_ab1.candidates == []
-    assert p_ab1.inferred_telemetry.get("tier2_status") == "abstained"
-    assert abstain_calls == 1
+    assert p_ab1.targets == [] and p_ab1.candidates == []
+    assert p_ab1.inferred_telemetry.get("tier2_status") == "skipped_by_llm"
+    assert skip_calls == 1
 
     p_ab2 = headshot.build_headshot_pack(
         conceptual_p, repo, auto_index_cbm=False, tier2_caller=_abstain_caller, tier2_cache_dir=cache_dir
     )
-    assert p_ab2.candidates == []
-    assert p_ab2.inferred_telemetry.get("tier2_status") == "cache_hit_abstain"
-    assert abstain_calls == 1
+    assert p_ab2.targets == [] and p_ab2.candidates == []
+    assert p_ab2.inferred_telemetry.get("tier2_status") == "cache_hit_skip"
+    assert skip_calls == 1
 
-    # 5. Strict gating: Tier-2 MUST NOT be invoked for explicit, confident Tier-1, conversational, or session prompts
+    # 5. Step-1 fast path MUST NOT invoke LLM for explicit anchors, slash commands, or nonexistent explicit path:line
     forbidden_calls = 0
 
     def _must_not_call(_p: str, **_kw: object) -> dict[str, object]:
         nonlocal forbidden_calls
         forbidden_calls += 1
-        return {"action": "abstain", "targets": []}
+        return {"action": "skip", "targets": []}
 
-    # 5a. Explicit file/symbol
     p_exp = headshot.build_headshot_pack(
         "perbaiki src/app/billing.py charge_invoice", repo, auto_index_cbm=False, tier2_caller=_must_not_call
     )
     assert len(p_exp.targets) >= 1
-    # 5b. Confident Tier-1 inferred
-    p_t1 = headshot.build_headshot_pack(
-        "kenapa perhitungan billing invoice terasa aneh?", repo, auto_index_cbm=False, tier2_caller=_must_not_call
+    p_slash = headshot.build_headshot_pack("/compact", repo, auto_index_cbm=False, tier2_caller=_must_not_call)
+    assert p_slash.targets == [] and p_slash.skipped_reason == "slash_command"
+    p_missing = headshot.build_headshot_pack(
+        "cek bug di src/app/missing_ghost_file.py:42", repo, auto_index_cbm=False, tier2_caller=_must_not_call
     )
-    assert len(p_t1.candidates) >= 1
-    # 5c. Conversational low-signal
-    p_conv = headshot.build_headshot_pack(
-        "sudah saya restart. Tetap pakai Reviewer Chat.md untuk diskusi dengan deepseek. Next apa ?",
-        repo,
-        auto_index_cbm=False,
-        tier2_caller=_must_not_call,
-    )
-    assert p_conv.targets == [] and p_conv.candidates == []
-    # 5d. Session-active prompt
-    p_sess = headshot.build_headshot_pack(
-        "lanjut cek lagi dong",
-        repo,
-        auto_index_cbm=False,
-        session_context={"active": True, "modified_files": ["src/app/billing.py"], "goal": "fix billing"},
-        tier2_caller=_must_not_call,
-    )
-    assert len(p_sess.targets) >= 1
+    assert p_missing.targets == [] and p_missing.skipped_reason == "explicit_anchor_not_found"
     assert forbidden_calls == 0
-
-
 def test_tier2_hook_telemetry_and_mitm_dedupe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1857,14 +1899,13 @@ def test_tier2_hook_telemetry_and_mitm_dedupe(
         )
     assert blk and "src/app/billing.py::charge_invoice" in blk
     assert phash
-    assert telem["headshot_inferred_mode"] == "tier2_flash_lite"
+    assert telem["headshot_inferred_mode"] == "llm_router"
     assert telem["headshot_tier2_status"] == "accepted"
     assert telem["headshot_tier2_accepted"] == 1
     assert telem["headshot_tier2_rejected"] == 0
 
     headshot.record_headshot_dedupe(repo, prompt, phash, data_dir=data_dir)
     assert headshot.has_recent_headshot_dedupe(repo, prompt, data_dir=data_dir) is True
-
 
 def test_tier2_manifest_covers_large_repo_and_pure_conceptual_selection(
     tmp_path: Path,
@@ -1971,16 +2012,12 @@ def test_tier2_manifest_covers_large_repo_and_pure_conceptual_selection(
     assert len(seen_prompts) == 1
     assert "src/frostbyte/cie_wake.py" in seen_prompts[0]
     assert "src/frostbyte/supervisor.py" in seen_prompts[0]
-    assert pack.inferred_telemetry.get("mode") == "tier2_flash_lite"
+    assert pack.inferred_telemetry.get("mode") == "llm_router"
     assert pack.inferred_telemetry.get("tier2_status") == "accepted"
-    # Capped at max 2 high-confidence targets (3rd tangential candidate dropped)
-    assert len(pack.candidates) == 2
-    assert [c["path"] for c in pack.candidates] == [
-        "src/frostbyte/cie_wake.py",
-        "src/frostbyte/supervisor.py",
-    ]
-
-
+    assert 2 <= len(pack.targets) <= 5
+    assert "src/frostbyte/cie_wake.py" in [t["path"] for t in pack.targets]
+    assert "src/frostbyte/supervisor.py" in [t["path"] for t in pack.targets]
+    assert len(pack.read_next_requests) <= 3
 def test_headshot_event_log_writer_rotation_redaction_and_fail_open(tmp_path: Path) -> None:
     """Verify bounded rotation/trim, secret redaction, rendered cap, and fail-open behavior."""
     ddir = tmp_path / "fb_data"
@@ -2265,7 +2302,7 @@ def test_session_carryover_opt_in_continuation_vs_chat_and_meta(
         msg_meta = _extract_msg(out_meta)
         assert "TARGETS [EXTRACTED]" not in msg_meta
 
-        # (b) Explicit continuation prompts MUST remain session-aware
+        # (b) Even with stale last_headshot_pack in blackboard, LLM-off MUST NOT carry over stale targets
         for idx, cont_prompt in enumerate(("Next apa?", "lanjut", "kerjakan", "fix yang tadi"), start=1):
             out_cont = hook.handle_pre_invocation(
                 {
@@ -2277,10 +2314,9 @@ def test_session_carryover_opt_in_continuation_vs_chat_and_meta(
                 config=cfg,
             )
             msg_cont = _extract_msg(out_cont)
-            assert headshot.HEADSHOT_MARKER in msg_cont, f"expected session pack for {cont_prompt!r}"
-            assert "src/frostbyte/headshot.py::build_headshot_pack" in msg_cont
+            assert headshot.HEADSHOT_MARKER not in msg_cont, f"stale carry-over leaked for {cont_prompt!r}"
 
-    # (e) Event log recorded skipped events with 0 targets
+    # (e) Event log recorded skipped events with 0 targets and action='skip'
     loaded = headshot.load_headshot_log(data_dir=ddir, collab_dir=cdir)
     chat_events = [
         e for e in loaded["events"]
@@ -2289,11 +2325,9 @@ def test_session_carryover_opt_in_continuation_vs_chat_and_meta(
     assert len(chat_events) >= 4
     for ev in chat_events:
         assert ev["outcome"] == "skipped"
+        assert ev["action"] == "skip"
         assert ev["targets"] == []
-        assert ev["skipped_reason"] == "conversational_or_low_signal"
         assert ev["rendered"] == ""
-
-
 def test_nested_private_test_helper_excluded_and_impl_prioritized_in_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2369,22 +2403,32 @@ def test_nested_private_test_helper_excluded_and_impl_prioritized_in_session(
     assert test_targets
     assert test_targets[0]["qualname"] == "test_engine_flow"
     assert any(t["path"] == "src/app/engine.py" for t in pack_explicit.targets)
-
-    # (d) Session carry-over ('kerjakan') with active diff in impl + tests:
-    # impl file occupies TARGETS; test files go to TESTS/VERIFY and NEVER crowd TARGETS or inject ._fake_helper.
+    # (d) Step-2 LLM router on ('kerjakan') with active diff in impl + tests:
+    # impl file occupies TARGETS; test files route to TESTS/VERIFY and ._fake_helper is strictly rejected!
     git_act = headshot.collect_workspace_git_activity(repo)
     pack_sess = headshot.build_headshot_pack(
         "kerjakan",
         repo,
         auto_index_cbm=False,
         session_context={
-            "active_goal": "Update compute_score in engine.py",
+            "sid": "sid-nested",
+            "recent_turns": [
+                {"role": "assistant", "text": "Rencana: perbarui compute_score di src/app/engine.py lalu jalankan tests/test_engine.py."}
+            ],
             "modified_files": git_act["modified_files"],
             "diff_hunks": git_act["diff_hunks"],
             "diff_sig": git_act["diff_sig"],
-            "active_symbols": ["test_engine_flow._fake_helper", "compute_score"],
-            "recent_files": ["tests/test_engine.py", "tests/test_extra.py"],
         },
+        tier2_caller=lambda _p, **_kw: {
+            "action": "read",
+            "targets": [
+                {"path": "tests/test_engine.py", "symbol": "test_engine_flow._fake_helper", "mode": "symbol"},
+                {"path": "tests/test_engine.py", "symbol": "test_engine_flow", "mode": "symbol"},
+                {"path": "src/app/engine.py", "symbol": "compute_score", "mode": "symbol"},
+            ],
+            "reason": "implement plan in engine.py",
+        },
+        tier2_cache_dir=tmp_path / "cache_nested",
     )
     assert pack_sess.targets
     assert any(t["path"] == "src/app/engine.py" and t["qualname"] == "compute_score" for t in pack_sess.targets)
@@ -2393,3 +2437,341 @@ def test_nested_private_test_helper_excluded_and_impl_prioritized_in_session(
     test_paths = [t["path"] for t in pack_sess.tests]
     assert "tests/test_engine.py" in test_paths
     assert "tests/test_engine.py" in pack_sess.verify_cmd
+
+
+def test_headshot_3step_continuation_plan_vs_opinion_and_cek_chat_tail_and_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 3 & 4 mandatory tests:
+    - 'kerjakan' with recent assistant plan from transcript -> concrete src/ target, NO .md leak, NO stale pack.
+    - 'lanjut' after pure discussion/opinion -> action='skip' + reason in headshot_events.jsonl.
+    - 'cek chat' with Reviewer Chat.md -> 1 target mode='tail' (60..100 lines), READ_NEXT range valid.
+    - 'cek chat' when Reviewer Chat.md absent/empty -> action='skip', 0 targets.
+    - Pure discussion -> action='skip' + reason logged.
+    """
+    from frostbyte import collab_blackboard, hook, smart_router
+    from frostbyte.config import Config
+
+    repo = tmp_path / "repo_3step"
+    (repo / "src" / "app").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "src" / "app" / "router.py").write_text(
+        "def route_request(req: dict) -> str:\n    return str(req.get('kind', 'default'))\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "app" / "stale_old.py").write_text(
+        "def old_stale_fn() -> int:\n    return 0\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_router.py").write_text("def test_route():\n    assert True\n", encoding="utf-8")
+    chat_lines = [f"line {i}: diskusi reviewer" for i in range(1, 141)]
+    (repo / "Reviewer Chat.md").write_text("\n".join(chat_lines) + "\n", encoding="utf-8")
+    (repo / "NOTES.md").write_text("# Unrelated notes\nhello\n", encoding="utf-8")
+    _init_git_repo_for_headshot(repo)
+
+    ddir = tmp_path / "data_3s"
+    cdir = tmp_path / "collab_3s"
+    mdir = ddir / "mitm"
+    mdir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(cdir))
+    monkeypatch.setenv("FROSTBYTE_MITM_DIR", str(mdir))
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM", "1")
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "no_cbm_3s"))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # Seed a STALE last_headshot_pack pointing to stale_old.py (must NEVER leak!)
+    seed_pack = headshot.build_headshot_pack("Audit src/app/stale_old.py old_stale_fn", repo, auto_index_cbm=False)
+    collab_blackboard.update_blackboard(
+        "sid-3step",
+        {
+            "primary_goal": "Audit stale_old.py",
+            "workspace_cwd": str(repo),
+            "last_headshot_pack": seed_pack.to_board_record(str(repo), headshot.normalize_prompt_hash("seed")),
+        },
+        base_dir=cdir,
+    )
+
+    tr_path = tmp_path / "transcript.jsonl"
+    tr_entries = [
+        {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>rencanakan perbaikan router</USER_REQUEST>"},
+        {"step_index": 2, "source": "MODEL", "type": "GENERIC", "content": "HUGE TOOL DUMP SHOULD BE IGNORED"},
+        {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Rencana: perbarui route_request di src/app/router.py untuk validasi input."},
+        {"step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>kerjakan</USER_REQUEST>"},
+    ]
+    tr_path.write_text("\n".join(json.dumps(e) for e in tr_entries) + "\n", encoding="utf-8")
+
+    captured_prompts: list[str] = []
+
+    def _plan_llm(prompt_txt: str, **_kw: object) -> dict[str, object]:
+        captured_prompts.append(prompt_txt)
+        return {
+            "action": "read",
+            "targets": [
+                {"path": "NOTES.md", "symbol": "", "mode": "lines", "start_line": 1, "end_line": 2},
+                {"path": "src/app/router.py", "symbol": "route_request", "mode": "symbol"},
+            ],
+            "reason": "execute planned edit on route_request",
+        }
+
+    cfg = Config.from_env()
+    dec = {"route": "tools", "reason": "test", "router_source": "heuristic", "router_ms": 1, "requires_post_review": False, "plan_prespin": False}
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec), mock.patch.object(
+        smart_router, "call_helper_llm_json", side_effect=_plan_llm
+    ):
+        out_k = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-3step",
+                "workspacePath": str(repo),
+                "prompt": "kerjakan",
+                "userStepId": "4",
+                "transcriptPath": str(tr_path),
+            },
+            config=cfg,
+        )
+    msg_k = "\n".join(str((s.get("systemMessage") or {}).get("systemMessage") or "") for s in (out_k.get("injectSteps") or []))
+    assert "src/app/router.py::route_request" in msg_k
+    assert "stale_old.py" not in msg_k
+    assert "NOTES.md" not in msg_k
+    assert "READ_NEXT" in msg_k
+    assert captured_prompts
+    p0 = captured_prompts[0]
+    assert p0.index("REPO_MANIFEST:") < p0.index("ACTIVE_DIFF:") < p0.index("RECENT_TURNS:") < p0.index("USER_PROMPT:")
+    assert "HUGE TOOL DUMP" not in p0
+    assert "route_request di src/app/router.py" in p0
+
+    tr_opinion = tmp_path / "transcript_opinion.jsonl"
+    tr_opinion.write_text(
+        "\n".join(
+            json.dumps(e)
+            for e in [
+                {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>menurutmu arsitektur ini bagus?</USER_REQUEST>"},
+                {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Secara konseptual bagus karena sederhana."},
+                {"step_index": 3, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>lanjut</USER_REQUEST>"},
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with mock.patch.object(smart_router, "classify_prompt_hybrid", return_value=dec), mock.patch.object(
+        smart_router,
+        "call_helper_llm_json",
+        return_value={"action": "skip", "targets": [], "reason": "last turn was opinion discussion without concrete plan"},
+    ):
+        out_op = hook.handle_pre_invocation(
+            {
+                "conversationId": "sid-opinion",
+                "workspacePath": str(repo),
+                "prompt": "lanjut",
+                "userStepId": "3",
+                "transcriptPath": str(tr_opinion),
+            },
+            config=cfg,
+        )
+    msg_op = "\n".join(str((s.get("systemMessage") or {}).get("systemMessage") or "") for s in (out_op.get("injectSteps") or []))
+    assert headshot.HEADSHOT_MARKER not in msg_op
+    loaded_op = headshot.load_headshot_log(data_dir=ddir, collab_dir=cdir)
+    ev_op = next(e for e in loaded_op["events"] if e.get("sid") == "sid-opinion")
+    assert ev_op["action"] == "skip"
+    assert "opinion" in ev_op["reason"]
+
+    pack_chat = headshot.build_headshot_pack(
+        "cek chat",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda p_txt, **_kw: {
+            "action": "read",
+            "targets": [{"path": "Reviewer Chat.md", "symbol": "", "mode": "tail", "reason": "read latest chat"}],
+            "reason": "user asked to check chat",
+        }
+        if "Reviewer Chat.md (140 lines)" in p_txt
+        else {"action": "skip", "targets": [], "reason": "chat file missing"},
+        tier2_cache_dir=tmp_path / "cache_chat_tail",
+    )
+    assert len(pack_chat.targets) == 1
+    t_chat = pack_chat.targets[0]
+    assert t_chat["path"] == "Reviewer Chat.md"
+    assert t_chat["mode"] == "tail"
+    assert t_chat["end_line"] == 140
+    assert 60 <= (t_chat["end_line"] - t_chat["start_line"] + 1) <= 100
+    assert pack_chat.read_next_requests == [
+        {"path": "Reviewer Chat.md", "start_line": t_chat["start_line"], "end_line": 140}
+    ]
+    assert pack_chat.tests == []
+
+    (repo / "Reviewer Chat.md").write_text("   \n\n", encoding="utf-8")
+    pack_empty_chat = headshot.build_headshot_pack(
+        "cek chat",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_kw: {
+            "action": "read",
+            "targets": [{"path": "Reviewer Chat.md", "symbol": "", "mode": "tail"}],
+            "reason": "attempt tail on empty file",
+        },
+        tier2_cache_dir=tmp_path / "cache_chat_empty",
+    )
+    assert pack_empty_chat.targets == []
+    assert pack_empty_chat.rendered == ""
+    (repo / "Reviewer Chat.md").unlink()
+    pack_absent_chat = headshot.build_headshot_pack(
+        "cek chat",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda p_txt, **_kw: {
+            "action": "skip",
+            "targets": [],
+            "reason": "Reviewer Chat.md not in manifest",
+        }
+        if "Reviewer Chat.md" not in p_txt
+        else {"action": "read", "targets": [{"path": "Reviewer Chat.md", "mode": "tail"}]},
+        tier2_cache_dir=tmp_path / "cache_chat_absent",
+    )
+    assert pack_absent_chat.targets == []
+    assert pack_absent_chat.rendered == ""
+
+
+def test_headshot_byom_selector_config_env_fallback_provider_down_and_plaintext_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 3 & 4 mandatory BYOM + resilience + security tests."""
+    import threading
+    import urllib.error
+    import urllib.request
+    from frostbyte.byom.config import BYOMConfig, BYOMModelConfig, BYOMProviderConfig, save_byom_config
+    from frostbyte.config import Config
+    from frostbyte.dashboard import ThreadingHTTPServer, make_handler
+
+    repo = _make_sample_repo(tmp_path)
+    (repo / ".env").write_text("OPENAI_API_KEY=sk-live-secret-999999999999\n", encoding="utf-8")
+    ddir = tmp_path / "fb_byom_data"
+    mdir = ddir / "mitm"
+    mdir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    monkeypatch.setenv("FROSTBYTE_MITM_DIR", str(mdir))
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_MODEL", raising=False)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_TIER2_MODEL", raising=False)
+
+    bcfg = BYOMConfig(
+        enabled=True,
+        host="127.0.0.1",
+        port=19876,
+        providers=[
+            BYOMProviderConfig(
+                id="openrouter",
+                name="OpenRouter",
+                dialect="openai-compatible",
+                base_url="https://openrouter.ai/api/v1",
+                enabled=True,
+                models=[
+                    BYOMModelConfig(id="deepseek/deepseek-chat", name="DeepSeek Chat", enabled=True),
+                    BYOMModelConfig(id="qwen/qwen-2.5:free", name="Qwen Free", enabled=True),
+                ],
+            )
+        ],
+    )
+    save_byom_config(bcfg, mdir)
+
+    cfg = Config.from_env()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mdir, mitm_port=59999))
+    port = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base_url}/api/headshot/config", timeout=3) as r:
+            get1 = json.loads(r.read().decode("utf-8"))
+        assert get1["ok"] is True
+        assert get1["ref"] == f"native:{headshot.HEADSHOT_DEFAULT_MODEL}"
+        refs = [item["ref"] for item in get1["catalog"]]
+        assert "openrouter:deepseek/deepseek-chat" in refs
+        assert "openrouter:qwen/qwen-2.5:free" in refs
+
+        req_save = urllib.request.Request(
+            f"{base_url}/api/headshot/config",
+            data=json.dumps({"ref": "openrouter:qwen/qwen-2.5:free"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_save, timeout=3) as r:
+            post_ok = json.loads(r.read().decode("utf-8"))
+        assert post_ok["ok"] is True
+        assert post_ok["provider"] == "openrouter"
+        assert post_ok["model"] == "qwen/qwen-2.5:free"
+        assert (ddir / "config.json").is_file()
+        assert not (mdir / "shaping_config.json").exists()
+
+        req_bad = urllib.request.Request(
+            f"{base_url}/api/headshot/config",
+            data=json.dumps({"ref": "openrouter:nonexistent-model"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_bad, timeout=3)
+        assert exc_info.value.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    pack_down = headshot.build_headshot_pack(
+        "kenapa perhitungan billing invoice terasa aneh?",
+        repo,
+        auto_index_cbm=False,
+        mitm_dir=mdir,
+        tier2_cache_dir=ddir,
+        enable_tier2=True,
+        tier2_timeout_sec=0.5,
+    )
+    assert pack_down.targets == [] and pack_down.candidates == []
+    assert pack_down.rendered == ""
+    assert pack_down.inferred_telemetry.get("tier2_status") in {"byom_unavailable", "timeout"}
+    assert pack_down.inferred_telemetry.get("tier2_provider") == "openrouter"
+    assert pack_down.inferred_telemetry.get("tier2_model") == "qwen/qwen-2.5:free"
+
+    save_byom_config(BYOMConfig(enabled=True, host="127.0.0.1", port=19876, providers=[]), mdir)
+    resolved_fb = headshot.resolve_headshot_model_config(data_dir=ddir, mitm_dir=mdir)
+    assert resolved_fb["provider"] == "native"
+    assert resolved_fb["model"] == headshot.HEADSHOT_DEFAULT_MODEL
+    assert resolved_fb["fallback_reason"] == "model_missing"
+
+    save_byom_config(bcfg, mdir)
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_MODEL", "openrouter:deepseek/deepseek-chat")
+    resolved_env = headshot.resolve_headshot_model_config(data_dir=ddir, mitm_dir=mdir)
+    assert resolved_env["source"] == "env"
+    assert resolved_env["provider"] == "openrouter"
+    assert resolved_env["model"] == "deepseek/deepseek-chat"
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_MODEL", raising=False)
+
+    attempt = 0
+    seen_retry_prompts: list[str] = []
+
+    def _schema_fail_then_prose(p_txt: str, **kw: object) -> Any:
+        nonlocal attempt
+        attempt += 1
+        seen_retry_prompts.append(p_txt)
+        if attempt == 1:
+            err_o = kw.get("error_out")
+            if isinstance(err_o, dict):
+                err_o["error"] = "http_400"
+            return None
+        return {
+            "text": 'Here is the JSON:\n```json\n{"action":"read","targets":[{"path":"src/app/billing.py","symbol":"charge_invoice","mode":"symbol"}],"reason":"billing"}\n```'
+        }
+
+    pack_retry = headshot.build_headshot_pack(
+        "kenapa tagihan dengan sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 gagal?",
+        repo,
+        auto_index_cbm=False,
+        mitm_dir=mdir,
+        tier2_cache_dir=tmp_path / "cache_retry",
+        tier2_caller=_schema_fail_then_prose,
+    )
+    assert attempt == 2
+    assert len(pack_retry.targets) == 1
+    assert pack_retry.targets[0]["path"] == "src/app/billing.py"
+    assert "plain_text_retry" in str(pack_retry.inferred_telemetry.get("tier2_fallback_reason") or "")
+    assert "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456" not in seen_retry_prompts[0]
+    assert ".env" not in seen_retry_prompts[0]
+    assert "<UNTRUSTED_DATA>" in seen_retry_prompts[0]
