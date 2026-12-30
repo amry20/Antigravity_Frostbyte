@@ -310,6 +310,8 @@ def _filter_inferred_keywords(keywords: Sequence[str]) -> list[str]:
         k = str(kw or "").strip().lower()
         if len(k) < 3 or k in blocked or k in seen:
             continue
+        if k.isdigit() or re.fullmatch(r"[0-9a-f]{6,}", k):
+            continue
         seen.add(k)
         out.append(k)
     return out
@@ -867,10 +869,14 @@ def build_headshot_pack(
             if lp and lp not in explicit_files:
                 explicit_files.append(lp)
         raw_toks = _split_ident_tokens(text)
-        keywords = [
-            tok for tok in raw_toks
-            if len(tok) >= 3 and tok not in _IDENT_STOPWORDS and tok not in _GENERIC_SYM_TOKENS
-        ][:16]
+        keywords = _filter_inferred_keywords(
+            [
+                tok for tok in dict.fromkeys(raw_toks)
+                if len(tok) >= 3
+                and tok not in _IDENT_STOPWORDS
+                and tok not in _GENERIC_SYM_TOKENS
+            ]
+        )
 
     # Containment + sensitive filter on all explicit files and line anchors
     verified_line_anchors: list[dict[str, Any]] = []
@@ -983,7 +989,7 @@ def build_headshot_pack(
             ctx_goal_raw_toks = _split_ident_tokens(ctx_goal) if ctx_goal else []
             ctx_goal_kws = _filter_inferred_keywords(
                 [t for t in ctx_goal_raw_toks if len(t) >= 3 and t not in _IDENT_STOPWORDS and t not in _GENERIC_SYM_TOKENS]
-            )[:16]
+            )[:32]
             goal_has_code_intent = bool(ctx_goal and _has_code_intent(ctx_goal, ctx_goal_kws))
             has_code_files = any(_is_code_file_rel(f) for f in ctx_files_ordered)
             if has_code_files or goal_has_code_intent:
@@ -1003,7 +1009,7 @@ def build_headshot_pack(
         "line_ranges": verified_line_anchors[:16],
         "files": verified_explicit_files[:16],
         "symbols": explicit_syms[:16],
-        "keywords": keywords[:16],
+        "keywords": keywords[:64],
         "session_context": session_context_active,
     }
 
@@ -1548,17 +1554,19 @@ def build_headshot_pack(
             used_cbm = True
 
     # 6. MEMORY invariants (1-2 relevant bullets)
-    target_stems = {Path(t["path"]).stem.lower() for t in targets}
-    target_sym_names = [str(t.get("qualname") or "").split(".")[-1] for t in targets if t.get("qualname")]
-    invariants = score_memory_invariants(
-        target_stems,
-        target_sym_names,
-        keywords,
-        memory_facts=memory_facts,
-        memory_constraints=memory_constraints,
-        root=root,
-        max_invariants=2,
-    )
+    invariants: list[str] = []
+    if targets:
+        target_stems = {Path(t["path"]).stem.lower() for t in targets}
+        target_sym_names = [str(t.get("qualname") or "").split(".")[-1] for t in targets if t.get("qualname")]
+        invariants = score_memory_invariants(
+            target_stems,
+            target_sym_names,
+            keywords,
+            memory_facts=memory_facts,
+            memory_constraints=memory_constraints,
+            root=root,
+            max_invariants=2,
+        )
 
     # 7. READ_NEXT (ONLY from verified EXTRACTED targets) + optional opt-in excerpts
     read_next_requests = _build_read_next_requests(targets, limit=6) if targets else []

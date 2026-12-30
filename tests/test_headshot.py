@@ -228,6 +228,60 @@ def test_inferred_candidates_strictly_separated_from_extracted(tmp_path: Path, m
     assert "READ_NEXT" not in pack.rendered
 
 
+def test_inferred_uses_full_prompt_not_first_16_and_ignores_git_meta_noise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Long blind design prompt: hooks/wake/supervisor after >16 preamble tokens must win over 'commit' noise."""
+    repo = _make_sample_repo(tmp_path)
+    fb = repo / "src" / "frostbyte"
+    fb.mkdir(parents=True, exist_ok=True)
+    (fb / "hook.py").write_text(
+        "def process_hook_payload():\n    return 1\n\ndef handle_pre_invocation():\n    return 2\n",
+        encoding="utf-8",
+    )
+    (fb / "cie_wake.py").write_text("def scan_and_wake():\n    return 1\n", encoding="utf-8")
+    (fb / "supervisor.py").write_text("def run_supervisor():\n    return 1\n", encoding="utf-8")
+    (fb / "cost_governor.py").write_text(
+        "class CostGovernor:\n    def commit(self):\n        return 1\n", encoding="utf-8"
+    )
+    db_dir = tmp_path / "cbm_db"
+    _create_fake_cbm_db(
+        db_dir,
+        repo,
+        nodes=[
+            (1, "process_hook_payload", "demo-proj.src.frostbyte.hook.process_hook_payload", "Function", "src/frostbyte/hook.py", 1, 2),
+            (2, "handle_pre_invocation", "demo-proj.src.frostbyte.hook.handle_pre_invocation", "Function", "src/frostbyte/hook.py", 4, 5),
+            (3, "scan_and_wake", "demo-proj.src.frostbyte.cie_wake.scan_and_wake", "Function", "src/frostbyte/cie_wake.py", 1, 2),
+            (4, "run_supervisor", "demo-proj.src.frostbyte.supervisor.run_supervisor", "Function", "src/frostbyte/supervisor.py", 1, 2),
+            (5, "commit", "demo-proj.src.frostbyte.cost_governor.CostGovernor.commit", "Method", "src/frostbyte/cost_governor.py", 2, 3),
+        ],
+        edges=[(4, 3, "CALLS"), (1, 3, "CALLS")],
+    )
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(db_dir))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    prompt = (
+        "[PROMPT UJI — READ ONLY, JANGAN UBAH FILE/REPO] "
+        "Konteks: repo ini baseline commit 08c4322, working tree bersih, saya sedang merancang fitur "
+        "Reviewer Chat Bus + Pre-Task Ide Exchange. Main ditahan sebentar sampai Kernet memberi ide, "
+        "batas waktu <120 detik; Kernet dipilih dari Web UI dan bisa BYOM; gunakan hook pre-invocation, "
+        "supervisor dan auto-wake background worker. Jangan membuat commit atau mengubah file. "
+        + "Catatan konteks tambahan untuk memastikan prompt panjang tidak terpotong. " * 12
+    )
+    assert len(prompt) > 1000
+    pack = headshot.build_headshot_pack(prompt, repo, auto_index_cbm=False)
+    assert pack.source == "cbm"
+    assert 1 <= len(pack.candidates) <= 3
+    cand_paths = {c["path"] for c in pack.candidates}
+    assert "src/frostbyte/hook.py" in cand_paths
+    assert "src/frostbyte/cie_wake.py" in cand_paths or "src/frostbyte/supervisor.py" in cand_paths
+    assert "src/frostbyte/cost_governor.py" not in cand_paths
+    assert all("commit" not in str(c.get("qualname") or "").lower() for c in pack.candidates)
+    assert pack.read_next_requests == []
+    assert "INVARIANTS" not in pack.rendered
+    assert "CANDIDATES [INFERRED]" in pack.rendered
+
+
 def test_sensitive_and_traversal_blocked_and_optin_excerpts_scrubbed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _make_sample_repo(tmp_path)
     outside = tmp_path / "outside.py"

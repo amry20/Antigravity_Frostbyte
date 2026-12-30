@@ -1071,6 +1071,57 @@ _INFERRED_STOPWORDS = frozenset(
 )
 
 
+_INFERRED_META_STOPWORDS = frozenset(
+    {
+        "uji", "konteks", "adalah", "fitur", "merancang", "rancangan", "rancang",
+        "lakukan", "analisis", "terhadap", "aktual", "lalu", "hasilkan", "implementasi",
+        "implementasinya", "matang", "tujuan", "saat", "mengirim", "sama", "sampai",
+        "dipilih", "ditahan", "sebentar", "sebelum", "langkah", "pertama", "kedua",
+        "memberi", "awal", "jawaban", "eksplisit", "termasuk", "ada", "batas", "keras",
+        "detik", "wajib", "dilepas", "lebih", "bila", "lanjut", "diberi", "peringatan",
+        "waktu", "sejak", "boleh", "memblokir", "memaksa", "menuntut", "balasan",
+        "setelah", "memakai", "melewati", "menolak", "fase", "bertanya", "konfirmasi",
+        "ragu", "paham", "berjalan", "tanpa", "jumlah", "selama", "tertarik", "respons",
+        "lambat", "pesan", "pertanyaan", "tercatat", "terstruktur", "bergantung",
+        "saling", "menimpa", "mencakup", "skema", "tabel", "indeks", "cursor",
+        "semua", "harus", "tidak", "jangan", "oleh", "dari", "untuk", "dengan", "yang",
+        "dan", "atau", "jika", "agar", "supaya", "karena", "serta", "dalam", "pada",
+        "akan", "sudah", "belum", "masih", "bukan", "juga", "hanya", "maka", "namun",
+        "tetapi", "sangat", "paling", "secara", "dapat", "bisa", "mau", "ingin", "perlu",
+        "mesti", "tulis", "baca", "buat", "ubah", "hapus", "tambah", "ganti", "cari",
+        "tunjukkan", "sebutkan", "jelaskan", "gunakan", "berikan", "usulkan", "riset",
+        "teliti", "pahami", "pelajari", "bantu", "mohon", "silakan", "tolong",
+        "commit", "baseline", "working", "tree", "bersih", "readonly", "read_only",
+        "branch", "dirty", "clean", "existing", "current", "actual", "design", "plan",
+        "prompt", "output", "input", "should", "must", "using", "create", "answer",
+        "question", "provide", "include", "describe", "explain", "complete", "full",
+        "format", "requirement", "requirements", "constraint", "constraints", "risk",
+        "risks", "metric", "metrics", "phase", "phases", "doc", "docs", "tasks",
+        "rollout", "flag", "acceptance", "penerimaan", "terukur", "latensi", "alasan",
+        "produktif", "regresi", "berubah", "utama", "diverifikasi", "bukti", "temukan",
+        "sendiri", "beserta", "simbol", "rentang", "barisnya", "mengarang", "pun",
+        "jauh", "pendek", "alternatif", "host", "mengizinkan", "kontrak", "aturan",
+        "hak", "skip", "reject", "ukuran", "perlindungan", "injection", "scrub",
+        "secret", "larangan", "menulis", "menjawab", "kebutuhan", "perubahan", "cara",
+        "ketika", "ditindaklanjuti", "lengkap", "batasan", "bahwa", "sesi", "rencana",
+        "machine", "urutan", "siapa", "menunggu", "berapa", "lama", "mengatasi",
+        "dll", "read", "only",
+    }
+)
+_INFERRED_STOPWORDS = _INFERRED_STOPWORDS | _INFERRED_META_STOPWORDS
+_INFERRED_WEAK_TERMS = frozenset(
+    {
+        "gemini", "native", "web", "ide", "state", "message", "pre", "api", "open",
+        "fail", "per", "mcp", "tool", "manifest", "worker", "timeout", "provider",
+        "guard", "release", "streaming", "polling", "readiness", "lock", "thread",
+        "background", "headless", "agent", "idle", "fallback", "prefix", "hang",
+        "jenis", "retensi", "dedupe", "idempotensi", "mekanisme", "lintas", "proses",
+        "offline", "unreachable", "bertukar", "otomatis", "non", "blocking", "driven",
+        "state", "stateful", "diskusi", "rencana",
+    }
+)
+
+
 def _truncate_advisory_boundary(text: str, max_chars: int) -> str:
     """Truncate *text* to <= *max_chars* on a token/separator boundary (never mid-token)."""
     if len(text) <= max_chars:
@@ -1174,30 +1225,36 @@ def query_cbm_inferred_candidates(
         exact_hit = False
         matched_terms: set[str] = set()
         strong_name_or_stem_terms: set[str] = set()
-        for t in clean_terms[:10]:
+        for t in clean_terms[:96]:
+            weak = t in _INFERRED_WEAK_TERMS
             if t == nm_low and len(t) >= 4:
-                tok_score += 14.0
-                exact_hit = True
+                tok_score += 12.0 if weak else 16.0
                 matched_terms.add(t)
-                strong_name_or_stem_terms.add(t)
+                if not weak:
+                    exact_hit = True
+                    strong_name_or_stem_terms.add(t)
             elif t in nm_toks:
-                tok_score += 7.0
+                tok_score += 2.0 if weak else 8.0
                 matched_terms.add(t)
-                strong_name_or_stem_terms.add(t)
-            elif t in stem_toks:
-                tok_score += 4.0
+                if not weak:
+                    strong_name_or_stem_terms.add(t)
+            if t in stem_toks:
+                tok_score += 3.0 if weak else 12.0
                 matched_terms.add(t)
-                strong_name_or_stem_terms.add(t)
+                if not weak:
+                    strong_name_or_stem_terms.add(t)
             elif t in path_toks:
-                tok_score += 2.0
+                tok_score += 1.0 if weak else 4.0
                 matched_terms.add(t)
 
         # Require high-precision evidence: exact name match, >=2 distinct matched tokens,
-        # or (when min_matched_terms <= 1) a specific (>=5 char) token in symbol name / file stem.
+        # or (when min_matched_terms <= 1) one specific (>=4 char, non-weak) token in symbol name / file stem.
         req_terms = max(1, int(min_matched_terms))
         has_specific_single = req_terms <= 1 and any(
-            len(t) >= 5 for t in strong_name_or_stem_terms
+            len(t) >= 4 for t in strong_name_or_stem_terms
         )
+        if len(matched_terms) < req_terms:
+            continue
         if not (exact_hit or len(matched_terms) >= max(2, req_terms) or has_specific_single):
             continue
 
@@ -1231,14 +1288,24 @@ def query_cbm_inferred_candidates(
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["path"], pair[1]["start_line"]))
     out: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+    seen_stem_terms: set[str] = set()
+    clean_term_set = set(clean_terms)
     for _, item in scored:
         if item["path"] in seen_files:
             continue
+        stem_toks = set(_split_cbm_ident_tokens(Path(item["path"]).stem))
+        matched_stem = stem_toks & clean_term_set
+        if matched_stem & seen_stem_terms:
+            continue
         seen_files.add(item["path"])
+        seen_stem_terms.update(matched_stem)
         out.append(item)
         if len(out) >= max(1, int(limit)):
             break
     return out
+
+
 def resolve_cbm_snippet_range(
     cwd: Path | str | None,
     *,
