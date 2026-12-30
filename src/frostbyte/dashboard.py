@@ -2000,6 +2000,40 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 )
                 self._send_json(HTTPStatus.OK, payload)
                 return
+            if path == "/api/prompt-polish/log":
+                from urllib.parse import parse_qs
+                from .prompt_improve import load_prompt_polish_log
+
+                limit = 50
+                status_filter = "all"
+                query = ""
+                if "?" in self.path:
+                    qs = parse_qs(self.path.split("?", 1)[1])
+                    raw_lim = (qs.get("limit") or [""])[0].strip()
+                    if raw_lim:
+                        try:
+                            limit = int(raw_lim)
+                        except ValueError:
+                            limit = 50
+                    status_filter = (qs.get("filter") or ["all"])[0].strip() or "all"
+                    query = (qs.get("q") or [""])[0].strip()
+                payload = load_prompt_polish_log(
+                    Path(m_dir) / "prompt_improve_log.jsonl",
+                    limit=limit,
+                    status_filter=status_filter,
+                    query=query,
+                )
+                shaping_cfg = load_shaping_config(m_dir)
+                env_raw = os.environ.get("FROSTBYTE_PROMPT_IMPROVE", "").strip().lower()
+                env_off = env_raw in {"off", "0", "false", "no"}
+                eff_mode = "off" if env_off else str(shaping_cfg.get("prompt_improve_mode") or "prefix")
+                payload["config"] = {
+                    "mode": eff_mode,
+                    "model": str(shaping_cfg.get("prompt_improve_model") or "gemini-3.5-flash-lite"),
+                    "env_kill_switch": env_off,
+                }
+                self._send_json(HTTPStatus.OK, payload)
+                return
             if path == "/api/epoch-memory":
                 from urllib.parse import parse_qs
                 from .context_store import ContextStore

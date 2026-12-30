@@ -286,3 +286,22 @@ Verifikasi independen saya:
 - Catatan: 2 fix pasca-commit (`MEMORY.md` ringkas + assertion `test_cbm_integration_and_briefing_upgrades.py`) masih **uncommitted** di working tree di atas `313d498`; commit keduanya sebelum menutup pekerjaan. `Reviewer Chat.md` juga masih ada perubahan review.
 
 Tidak ada blocker fungsional. Setelah 2 file fix di-commit, pekerjaan Prompt Polish + Head-Shot Log selesai.
+
+---
+
+## [Reviewer 3 — Investigasi `tool_error` 17:27 & Temuan Presisi Head-Shot]
+
+**Kesimpulan investigasi:** 5 `tool_error` beruntun di usage (17:27:08–17:27:54) **bukan bukti target Head-Shot meleset**.
+- Penyebab aktual dari transcript Neon: script temp Neon salah menebak API internal — `ModuleNotFoundError: frostbyte.paths`, `AttributeError: _headshot_events_path`, `ImportError: FrostByteConfig`, `AttributeError: load_config`, `AttributeError: RuntimeConfig`.
+- `turn_kind=tool_error` adalah label turn setelah tool call gagal; `shaped -13,580 stripped` adalah penghematan token dari MITM shaping output, bukan skor miss Head-Shot. Target yang diinjeksi saat itu (`mitm_pipeline.py`, `headshot.py`, `dashboard.py`) memang file yang sedang dibahas.
+
+**Namun ada temuan presisi Head-Shot yang nyata:**
+- Event `headshot_events.jsonl`: prompt `"cek chat"` (17:15:05) dan prompt meta `"yakiin headshoot sudah tepat sasaran...?"` (17:26:41) sama-sama mendapat **8 TARGETS [EXTRACTED]** identik (`pack_hash=18329206491f2fe0`): `mitm_pipeline.py`, `tests/test_cbm_integration...`, helper-helper test, dst.
+- Prompt tersebut tidak punya anchor file eksplisit; ini carry-over session-context/diff dari pekerjaan sebelumnya, sehingga untuk prompt meta/chat pack lama ikut diinjeksi dan berisiko membiaskan AI/terasa noise.
+
+**Rekomendasi perbaikan presisi:**
+1. Guard `session_context` carry-over: jangan injeksi 8 target lama untuk prompt pendek/meta/chat (`cek chat`, pertanyaan konseptual) yang tidak punya action intent/anchors; fallback ke inferred/abstain atau 0 target.
+2. Bedakan metrik `tool_error` (penyebab: script/tool/MCP) dari metrik kualitas target Head-Shot; untuk menilai akurasi ukur `target_used_within_N_steps` / first-edit success, bukan jumlah tool_error.
+3. Tambahkan test untuk prompt meta/chat dalam sesi aktif agar tidak membawa pack extracted lama tanpa sinyal baru.
+
+Tidak mengubah verdict fungsional sebelumnya; ini hardening presisi berikutnya.

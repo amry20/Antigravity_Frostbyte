@@ -2072,12 +2072,193 @@ class TestDashboard(unittest.TestCase):
         html = (Path(__file__).resolve().parents[1] / "src/frostbyte/static/dashboard.html").read_text(encoding="utf-8")
         self.assertIn("if (tab === 'composer') tab = 'headshot';", html)
         self.assertIn("if (saved === 'composer')", html)
-        # Ensure Head-Shot list & detail renderers never use innerHTML
+        # Ensure Head-Shot & Prompt Polish list/detail renderers never use innerHTML
         hs_start = html.index("function _renderHeadshotLogList()")
         hs_end = html.index("async function refreshQuotaNow()")
         hs_js = html[hs_start:hs_end]
         self.assertNotIn("innerHTML", hs_js)
         self.assertIn("textContent", hs_js)
         self.assertIn("replaceChildren", hs_js)
+        self.assertIn("function _renderPolishLogList()", hs_js)
+        self.assertIn("function selectPolishLog(", hs_js)
+        self.assertIn("/api/prompt-polish/log", hs_js)
+
+    def test_prompt_polish_log_api_filters_summary_redaction_and_legacy_isolation(self) -> None:
+        from frostbyte.generation_shaper import save_shaping_config
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp)
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            save_shaping_config(
+                mitm_dir,
+                {
+                    "prompt_improve_mode": "auto",
+                    "prompt_improve_model": "gemini-3.5-flash-lite",
+                },
+            )
+            rows = [
+                # Legacy briefing row (must be excluded by /api/prompt-polish/log)
+                {
+                    "ts": "2026-12-29T19:00:00Z",
+                    "mode": "auto",
+                    "status": "improved",
+                    "model": "byom/chatgpt/gpt-6-luna",
+                    "original": "legacy scout row",
+                    "improved": "[Briefing Koordinat] ...",
+                },
+                # Polished row with secret token that must be redacted
+                {
+                    "ts": "2026-12-30T17:20:00Z",
+                    "kind": "prompt_polish",
+                    "polish_version": "polish-v1",
+                    "mode": "auto",
+                    "force_prefix": False,
+                    "status": "polished",
+                    "reason": "ok",
+                    "needs_polish": True,
+                    "model": "gemini-3.5-flash-lite",
+                    "helper_used": True,
+                    "prompt_tokens": 320,
+                    "output_tokens": 80,
+                    "latency_ms": 950,
+                    "err_info": [],
+                    "original": "perbaki tab headshoot Bearer sk-secretpolish999111222333",
+                    "improved": "Perbaiki tab head-shot Bearer sk-secretpolish999111222333",
+                    "typo_fixes": ["perbaki -> perbaiki", "headshoot -> head-shot"],
+                },
+                # No-change row
+                {
+                    "ts": "2026-12-30T17:21:00Z",
+                    "kind": "prompt_polish",
+                    "polish_version": "polish-v1",
+                    "mode": "auto",
+                    "force_prefix": False,
+                    "status": "skipped",
+                    "reason": "not_needed",
+                    "needs_polish": False,
+                    "model": "gemini-3.5-flash-lite",
+                    "helper_used": True,
+                    "prompt_tokens": 280,
+                    "output_tokens": 40,
+                    "latency_ms": 620,
+                    "err_info": [],
+                    "original": "Periksa status dashboard sekarang.",
+                    "improved": "",
+                    "typo_fixes": [],
+                },
+                # Guard rejected row
+                {
+                    "ts": "2026-12-30T17:22:00Z",
+                    "kind": "prompt_polish",
+                    "polish_version": "polish-v1",
+                    "mode": "prefix",
+                    "force_prefix": True,
+                    "status": "skipped",
+                    "reason": "guard:added_new_path",
+                    "needs_polish": True,
+                    "model": "gemini-3.5-flash-lite",
+                    "helper_used": True,
+                    "prompt_tokens": 310,
+                    "output_tokens": 70,
+                    "latency_ms": 810,
+                    "err_info": [],
+                    "original": "rapikan log polisher",
+                    "improved": "",
+                    "typo_fixes": [],
+                },
+                # Fallback timeout row
+                {
+                    "ts": "2026-12-30T17:23:00Z",
+                    "kind": "prompt_polish",
+                    "polish_version": "polish-v1",
+                    "mode": "auto",
+                    "force_prefix": False,
+                    "status": "fallback",
+                    "reason": "helper_error:TimeoutError",
+                    "needs_polish": False,
+                    "model": "gemini-3.5-flash-lite",
+                    "helper_used": True,
+                    "prompt_tokens": 0,
+                    "output_tokens": 0,
+                    "latency_ms": 3001,
+                    "err_info": ["TimeoutError"],
+                    "original": "cek latency polisher",
+                    "improved": "",
+                    "typo_fixes": [],
+                },
+            ]
+            (mitm_dir / "prompt_improve_log.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+
+            handler_cls = make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/prompt-polish/log?limit=9999", timeout=10
+                ) as resp:
+                    raw_text = resp.read().decode("utf-8")
+                    data = json.loads(raw_text)
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["limit"], 200)
+                self.assertNotIn("sk-secretpolish999111222333", raw_text)
+                self.assertNotIn("legacy scout row", raw_text)
+                self.assertEqual(data["config"]["mode"], "auto")
+                self.assertEqual(data["config"]["model"], "gemini-3.5-flash-lite")
+
+                s = data["summary"]
+                self.assertEqual(s["total_events"], 4)
+                self.assertEqual(s["outcomes"]["polished"], 1)
+                self.assertEqual(s["outcomes"]["no_change"], 1)
+                self.assertEqual(s["outcomes"]["guard_rejected"], 1)
+                self.assertEqual(s["outcomes"]["fallback"], 1)
+                self.assertAlmostEqual(s["polish_rate"], 0.25, places=4)
+                self.assertGreater(s["latency_ms"]["p95"], 0)
+                self.assertGreater(s["avg_prompt_tokens"], 0)
+
+                # Most recent first: fallback row is index 0
+                self.assertEqual(data["events"][0]["outcome"], "fallback")
+
+                # Filter: polished + rendered print block present
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/prompt-polish/log?filter=polished", timeout=10
+                ) as resp:
+                    pol = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(pol["events"]), 1)
+                ev0 = pol["events"][0]
+                self.assertIn("[Prompt Polish", ev0["rendered"])
+                self.assertIn("headshoot -> head-shot", ev0["rendered"])
+
+                # Filter + search q
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/prompt-polish/log?filter=guard_rejected&q=added_new_path",
+                    timeout=10,
+                ) as resp:
+                    grd = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(grd["events"]), 1)
+                self.assertTrue(grd["events"][0]["force_prefix"])
+                self.assertEqual(grd["events"][0]["rendered"], "")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        html = (Path(__file__).resolve().parents[1] / "src/frostbyte/static/dashboard.html").read_text(encoding="utf-8")
+        for elem_id in (
+            "panel-polish-log",
+            "polish-config-badge",
+            "polish-log-meta",
+            "polish-limit-select",
+            "btn-polish-refresh",
+            "polish-filter-bar",
+            "polish-search-input",
+            "polish-log-list",
+            "polish-log-detail",
+        ):
+            self.assertIn(f'id="{elem_id}"', html)
 if __name__ == "__main__":
     unittest.main()

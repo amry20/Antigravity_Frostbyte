@@ -1144,11 +1144,19 @@
     gap: 10px;
     padding: 12px 14px;
   }
+  .pp-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    padding: 12px 14px;
+  }
   @media (max-width: 1180px) {
     .hs-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .pp-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 720px) {
     .hs-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .pp-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .hs-kpi-card {
     padding: 10px 12px;
@@ -2778,6 +2786,73 @@
         </div>
       </div>
     </article>
+
+    <article id="panel-polish-log" class="panel span-12" aria-label="Prompt Polish Log">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h2>Prompt Polish Log</h2>
+            <span id="polish-config-badge" class="hs-chip accent">mode: -</span>
+          </div>
+          <span id="polish-log-meta" class="panel-meta">Memuat log Prompt Polish...</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="polish-limit-select" class="cfg-input" style="width:auto;min-width:96px;" aria-label="Batas jumlah log Prompt Polish" onchange="loadPromptPolishLog()">
+            <option value="25">25 rows</option>
+            <option value="50" selected>50 rows</option>
+            <option value="100">100 rows</option>
+            <option value="200">200 rows</option>
+          </select>
+          <button id="btn-polish-refresh" type="button" class="btn active" onclick="loadPromptPolishLog()">Refresh</button>
+          <button type="button" class="btn" onclick="openConfigTab()">Config</button>
+        </div>
+      </div>
+
+      <div class="pp-kpi-grid" aria-label="Prompt Polish KPI Summary">
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Polish Calls</span>
+          <span id="pp-kpi-total" class="hs-kpi-val">0</span>
+          <span id="pp-kpi-total-sub" class="hs-kpi-sub">buffer: 0 events</span>
+        </div>
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Polish Rate</span>
+          <span id="pp-kpi-rate" class="hs-kpi-val ok">0%</span>
+          <span id="pp-kpi-rate-sub" class="hs-kpi-sub">polished 0 · no-change 0 · guard 0 · fallback 0</span>
+        </div>
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Latency (p50 / p95)</span>
+          <span id="pp-kpi-latency" class="hs-kpi-val accent">0 / 0 ms</span>
+          <span id="pp-kpi-latency-sub" class="hs-kpi-sub">avg 0 ms</span>
+        </div>
+        <div class="hs-kpi-card">
+          <span class="hs-kpi-label">Avg Tokens (In / Out)</span>
+          <span id="pp-kpi-tokens" class="hs-kpi-val purple">0 / 0</span>
+          <span id="pp-kpi-tokens-sub" class="hs-kpi-sub">top reason: -</span>
+        </div>
+      </div>
+
+      <div class="hs-toolbar">
+        <div id="polish-filter-bar" class="hs-filter-pills" role="group" aria-label="Filter status Prompt Polish">
+          <button type="button" class="hs-pill-btn active" data-pp-filter="all" onclick="setPolishFilter('all', this)">All</button>
+          <button type="button" class="hs-pill-btn" data-pp-filter="polished" onclick="setPolishFilter('polished', this)">Polished</button>
+          <button type="button" class="hs-pill-btn" data-pp-filter="no_change" onclick="setPolishFilter('no_change', this)">No Change</button>
+          <button type="button" class="hs-pill-btn" data-pp-filter="guard_rejected" onclick="setPolishFilter('guard_rejected', this)">Guard Rejected</button>
+          <button type="button" class="hs-pill-btn" data-pp-filter="fallback" onclick="setPolishFilter('fallback', this)">Fallback</button>
+        </div>
+        <div class="hs-search-wrap">
+          <input id="polish-search-input" type="search" class="mono hs-input" placeholder="Cari prompt asli, hasil polish, typo, model, alasan..." oninput="onPolishSearchInput()" aria-label="Cari log Prompt Polish" />
+        </div>
+      </div>
+
+      <div class="hs-main-grid">
+        <div id="polish-log-list" class="hs-log-list" aria-label="Daftar event Prompt Polish">
+          <div class="hs-detail-empty">Belum ada event Prompt Polish.</div>
+        </div>
+        <div id="polish-log-detail" class="hs-detail" aria-label="Detail inspektor Prompt Polish">
+          <div class="hs-detail-empty">Pilih salah satu event di kiri untuk melihat prompt asli, hasil polish, daftar typo, dan blok print yang disuntikkan ke AI.</div>
+        </div>
+      </div>
+    </article>
   </section>
 
   <!-- BYOM Studio Tab Section -->
@@ -3597,6 +3672,7 @@ function setTab(tab, el) {
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
     if (secHeadshot) secHeadshot.classList.remove('is-hidden');
     loadHeadshotLog();
+    loadPromptPolishLog();
   } else if (tab === 'office3d') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
@@ -3991,6 +4067,275 @@ async function loadHeadshotLog() {
     selectHeadshotLog(_headshotLogSelectedIdx);
   } catch (e) {
     if (metaEl) metaEl.textContent = 'Error memuat Head-Shot log';
+  }
+}
+
+let _polishLogItems = [];
+let _polishLogSummary = null;
+let _polishLogSelectedIdx = -1;
+let _polishFilter = 'all';
+let _polishSearchTimer = null;
+
+function _ppOutcomeTone(outcome) {
+  const s = String(outcome || '').toLowerCase();
+  if (s === 'polished') return 'ok';
+  if (s === 'guard_rejected') return 'warn';
+  if (s === 'fallback') return 'err';
+  return '';
+}
+
+function _ppOutcomeLabel(outcome) {
+  const map = {
+    polished: 'Polished',
+    no_change: 'No Change',
+    guard_rejected: 'Guard Rejected',
+    fallback: 'Fallback',
+  };
+  return map[String(outcome || '').toLowerCase()] || String(outcome || '-');
+}
+
+function setPolishFilter(filterName, btnEl) {
+  _polishFilter = String(filterName || 'all').toLowerCase();
+  const bar = document.getElementById('polish-filter-bar');
+  if (bar) {
+    bar.querySelectorAll('.hs-pill-btn').forEach(b => {
+      const on = btnEl ? (b === btnEl) : (b.getAttribute('data-pp-filter') === _polishFilter);
+      b.classList.toggle('active', on);
+    });
+  }
+  _polishLogSelectedIdx = -1;
+  loadPromptPolishLog();
+}
+
+function onPolishSearchInput() {
+  if (_polishSearchTimer) clearTimeout(_polishSearchTimer);
+  _polishSearchTimer = setTimeout(() => {
+    _polishLogSelectedIdx = -1;
+    loadPromptPolishLog();
+  }, 220);
+}
+
+function _renderPolishKpis(summary, cfg) {
+  const s = (summary && typeof summary === 'object') ? summary : {};
+  const outcomes = (s.outcomes && typeof s.outcomes === 'object') ? s.outcomes : {};
+  const lat = (s.latency_ms && typeof s.latency_ms === 'object') ? s.latency_ms : {};
+  const topReasons = Array.isArray(s.top_reasons) ? s.top_reasons : [];
+  const c = (cfg && typeof cfg === 'object') ? cfg : {};
+
+  const badge = document.getElementById('polish-config-badge');
+  if (badge) {
+    const mode = String(c.mode || '-');
+    const model = String(c.model || '');
+    badge.className = 'hs-chip ' + (mode === 'auto' ? 'ok' : (mode === 'off' ? 'warn' : 'accent'));
+    badge.textContent = c.env_kill_switch
+      ? 'mode: off (env kill-switch)'
+      : (model ? `${mode} · ${model}` : `mode: ${mode}`);
+  }
+
+  const elTot = document.getElementById('pp-kpi-total');
+  const elTotSub = document.getElementById('pp-kpi-total-sub');
+  if (elTot) elTot.textContent = fmtNum(s.total_events || 0);
+  if (elTotSub) {
+    const models = Array.isArray(s.models) && s.models.length ? s.models.join(', ') : '-';
+    elTotSub.textContent = `models: ${models}`;
+  }
+
+  const elRate = document.getElementById('pp-kpi-rate');
+  const elRateSub = document.getElementById('pp-kpi-rate-sub');
+  const pct = Math.round(Number(s.polish_rate || 0) * 1000) / 10;
+  if (elRate) elRate.textContent = `${pct}%`;
+  if (elRateSub) {
+    elRateSub.textContent = `polished ${fmtNum(outcomes.polished || 0)} · no-change ${fmtNum(outcomes.no_change || 0)} · guard ${fmtNum(outcomes.guard_rejected || 0)} · fallback ${fmtNum(outcomes.fallback || 0)}`;
+  }
+
+  const elLat = document.getElementById('pp-kpi-latency');
+  const elLatSub = document.getElementById('pp-kpi-latency-sub');
+  if (elLat) elLat.textContent = `${Math.round(Number(lat.p50 || 0))} / ${Math.round(Number(lat.p95 || 0))} ms`;
+  if (elLatSub) elLatSub.textContent = `avg ${Math.round(Number(lat.avg || 0))} ms`;
+
+  const elTok = document.getElementById('pp-kpi-tokens');
+  const elTokSub = document.getElementById('pp-kpi-tokens-sub');
+  if (elTok) elTok.textContent = `${Math.round(Number(s.avg_prompt_tokens || 0))} / ${Math.round(Number(s.avg_output_tokens || 0))}`;
+  if (elTokSub) {
+    const topStr = topReasons.length ? `${topReasons[0].reason} (${topReasons[0].count})` : '-';
+    elTokSub.textContent = `top reason: ${topStr}`;
+  }
+}
+
+function _renderPolishLogList() {
+  const listEl = document.getElementById('polish-log-list');
+  if (!listEl) return;
+  listEl.replaceChildren();
+  if (!_polishLogItems.length) {
+    listEl.appendChild(_hsMakeEl('div', 'hs-detail-empty', 'Belum ada event Prompt Polish yang cocok dengan filter.'));
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  _polishLogItems.forEach((ev, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'hs-log-item' + (idx === _polishLogSelectedIdx ? ' active' : '');
+    btn.addEventListener('click', () => selectPolishLog(idx));
+
+    const top = _hsMakeEl('div', 'hs-log-top');
+    const tsStr = String(ev.ts || '-').replace('T', ' ').replace('Z', '');
+    top.appendChild(_hsMakeEl('span', 'hs-log-ts', tsStr));
+
+    const badges = _hsMakeEl('div', 'hs-badges');
+    badges.appendChild(_hsMakeEl('span', `hs-chip ${_ppOutcomeTone(ev.outcome)}`, _ppOutcomeLabel(ev.outcome)));
+    if (ev.mode) {
+      badges.appendChild(_hsMakeEl('span', 'hs-chip accent', ev.force_prefix ? `${ev.mode} ++` : ev.mode));
+    }
+    if (ev.model) {
+      badges.appendChild(_hsMakeEl('span', 'hs-chip', ev.model));
+    }
+    top.appendChild(badges);
+    btn.appendChild(top);
+
+    const origText = String(ev.original || '').trim() || '(prompt kosong)';
+    btn.appendChild(_hsMakeEl('div', 'hs-log-prompt mono', origText));
+
+    const meta = _hsMakeEl('div', 'hs-log-meta');
+    meta.appendChild(_hsMakeEl('span', '', `${Math.round(Number(ev.latency_ms || 0))}ms`));
+    if (Number(ev.prompt_tokens || 0) > 0 || Number(ev.output_tokens || 0) > 0) {
+      meta.appendChild(_hsMakeEl('span', '', `tok ${fmtNum(ev.prompt_tokens || 0)}/${fmtNum(ev.output_tokens || 0)}`));
+    }
+    const fixes = Array.isArray(ev.typo_fixes) ? ev.typo_fixes : [];
+    if (fixes.length) {
+      meta.appendChild(_hsMakeEl('span', '', `typo:${fixes.length}`));
+    }
+    if (ev.reason) {
+      meta.appendChild(_hsMakeEl('span', '', ev.reason));
+    }
+    btn.appendChild(meta);
+    frag.appendChild(btn);
+  });
+  listEl.appendChild(frag);
+}
+
+function selectPolishLog(idx) {
+  const detEl = document.getElementById('polish-log-detail');
+  const ev = _polishLogItems[idx];
+  if (!ev) return;
+  _polishLogSelectedIdx = idx;
+  _renderPolishLogList();
+  if (!detEl) return;
+  detEl.replaceChildren();
+
+  const head = _hsMakeEl('div', 'hs-detail-head');
+  const badges = _hsMakeEl('div', 'hs-badges');
+  badges.appendChild(_hsMakeEl('span', `hs-chip ${_ppOutcomeTone(ev.outcome)}`, _ppOutcomeLabel(ev.outcome)));
+  if (ev.mode) badges.appendChild(_hsMakeEl('span', 'hs-chip accent', ev.force_prefix ? `${ev.mode} ++` : ev.mode));
+  if (ev.model) badges.appendChild(_hsMakeEl('span', 'hs-chip', ev.model));
+  if (ev.polish_version) badges.appendChild(_hsMakeEl('span', 'hs-chip', ev.polish_version));
+  head.appendChild(badges);
+  head.appendChild(_hsMakeEl('span', 'hs-log-ts', String(ev.ts || '-').replace('T', ' ').replace('Z', '')));
+  detEl.appendChild(head);
+
+  const kv = _hsMakeEl('div', 'hs-detail-kv');
+  const addKv = (k, v) => {
+    const sp = document.createElement('span');
+    sp.textContent = `${k}=`;
+    const b = document.createElement('b');
+    b.textContent = String(v);
+    sp.appendChild(b);
+    kv.appendChild(sp);
+  };
+  addKv('status', ev.status || '-');
+  if (ev.reason) addKv('reason', ev.reason);
+  addKv('needs_polish', ev.needs_polish ? 'true' : 'false');
+  addKv('latency', `${Math.round(Number(ev.latency_ms || 0))}ms`);
+  addKv('tokens', `${fmtNum(ev.prompt_tokens || 0)} in / ${fmtNum(ev.output_tokens || 0)} out`);
+  if (Array.isArray(ev.err_info) && ev.err_info.length) {
+    addKv('err', ev.err_info.join(', '));
+  }
+  detEl.appendChild(kv);
+
+  const origSec = _hsMakeEl('div', 'hs-section');
+  origSec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Original Prompt (Sanitized)'));
+  origSec.appendChild(_hsMakeEl('pre', 'hs-pre', String(ev.original || '(kosong)')));
+  detEl.appendChild(origSec);
+
+  const impSec = _hsMakeEl('div', 'hs-section');
+  impSec.appendChild(_hsMakeEl('div', 'hs-section-title', 'Polished Prompt'));
+  impSec.appendChild(
+    _hsMakeEl(
+      'pre',
+      'hs-pre',
+      String(ev.improved || '').trim() || '(tidak ada perubahan / tidak diinjeksikan ke AI)'
+    )
+  );
+  detEl.appendChild(impSec);
+
+  const fixes = Array.isArray(ev.typo_fixes) ? ev.typo_fixes : [];
+  if (fixes.length) {
+    const sec = _hsMakeEl('div', 'hs-section');
+    sec.appendChild(_hsMakeEl('div', 'hs-section-title', `Typo Fixes (${fixes.length})`));
+    const ul = _hsMakeEl('ul', 'hs-coord-list');
+    fixes.forEach(fx => ul.appendChild(_hsMakeEl('li', 'hs-coord-item', String(fx || ''))));
+    sec.appendChild(ul);
+    detEl.appendChild(sec);
+  }
+
+  if (ev.rendered) {
+    const sec = _hsMakeEl('div', 'hs-section');
+    const details = document.createElement('details');
+    details.className = 'hs-pack-details';
+    details.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = `Injected Print Block (${fmtNum(ev.rendered.length)} chars)`;
+    details.appendChild(summary);
+    details.appendChild(_hsMakeEl('pre', 'hs-pre', ev.rendered));
+    sec.appendChild(details);
+    detEl.appendChild(sec);
+  }
+}
+
+async function loadPromptPolishLog() {
+  const listEl = document.getElementById('polish-log-list');
+  const metaEl = document.getElementById('polish-log-meta');
+  const detEl = document.getElementById('polish-log-detail');
+  if (!listEl) return;
+  const limitSel = document.getElementById('polish-limit-select');
+  const searchInp = document.getElementById('polish-search-input');
+  const limit = limitSel ? Number(limitSel.value || 50) : 50;
+  const q = searchInp ? searchInp.value.trim() : '';
+  const qs = new URLSearchParams({
+    limit: String(limit),
+    filter: _polishFilter || 'all',
+  });
+  if (q) qs.set('q', q);
+  try {
+    const resp = await fetch(`/api/prompt-polish/log?${qs.toString()}`);
+    const data = await resp.json();
+    if (!data.ok) {
+      if (metaEl) metaEl.textContent = 'Gagal memuat Prompt Polish log';
+      return;
+    }
+    _polishLogSummary = data.summary || null;
+    _polishLogItems = Array.isArray(data.events) ? data.events : [];
+    _renderPolishKpis(_polishLogSummary, data.config || null);
+    if (metaEl) {
+      const matched = Number(data.total_matched || _polishLogItems.length);
+      const totalEv = Number((_polishLogSummary && _polishLogSummary.total_events) || _polishLogItems.length);
+      metaEl.textContent = `Menampilkan ${_polishLogItems.length} dari ${matched} cocok (total buffer ${totalEv} event · read-only)`;
+    }
+    if (!_polishLogItems.length) {
+      _polishLogSelectedIdx = -1;
+      _renderPolishLogList();
+      if (detEl) {
+        detEl.replaceChildren(_hsMakeEl('div', 'hs-detail-empty', 'Belum ada event Prompt Polish untuk filter saat ini.'));
+      }
+      return;
+    }
+    if (_polishLogSelectedIdx < 0 || _polishLogSelectedIdx >= _polishLogItems.length) {
+      _polishLogSelectedIdx = 0;
+    }
+    _renderPolishLogList();
+    selectPolishLog(_polishLogSelectedIdx);
+  } catch (e) {
+    if (metaEl) metaEl.textContent = 'Error memuat Prompt Polish log';
   }
 }
 
@@ -6122,6 +6467,7 @@ setInterval(() => {
     if (activeTab === 'office3d') refreshOffice3d();
     if (activeTab === 'headshot' && (Date.now() - _headshotLastPollTs) >= 6000) {
       loadHeadshotLog();
+      loadPromptPolishLog();
     }
   }
 }, 2000);

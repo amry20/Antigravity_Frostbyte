@@ -1047,6 +1047,217 @@ def load_prompt_improve_log(log_path: Path, *, limit: int = 30) -> list[dict[str
     return out
 
 
+def _polish_percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = (len(ordered) - 1) * max(0.0, min(1.0, pct / 100.0))
+    lo = int(idx)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = idx - lo
+    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * frac, 1)
+
+
+def _classify_polish_outcome(status: str, reason: str) -> str:
+    st = str(status or "").strip().lower()
+    rs = str(reason or "").strip().lower()
+    if st == "polished":
+        return "polished"
+    if st == "fallback":
+        return "fallback"
+    if st == "skipped":
+        if rs.startswith("guard:") or (rs and rs not in {"not_needed", "trivial_diff"}):
+            return "guard_rejected"
+        return "no_change"
+    return "no_change"
+
+
+def load_prompt_polish_log(
+    log_path: Path,
+    *,
+    limit: int = 50,
+    status_filter: str = "all",
+    query: str = "",
+    max_scan: int = 500,
+) -> dict[str, Any]:
+    """Load, sanitize, summarize, and filter ``kind=='prompt_polish'`` log entries."""
+    eff_limit = max(1, min(int(limit or 50), 200))
+    eff_filter = str(status_filter or "all").strip().lower() or "all"
+    eff_query = str(query or "").strip()
+    q_low = eff_query.lower()
+
+    try:
+        from .headshot import sanitize_headshot_log_text
+    except Exception:
+        def sanitize_headshot_log_text(text: str, *, max_chars: int = 400) -> tuple[str, bool]:
+            s = str(text or "")
+            if len(s) > max_chars:
+                return s[:max_chars], True
+            return s, False
+
+    raw_rows: list[dict[str, Any]] = []
+    if log_path.exists():
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for raw in reversed(lines[-max(100, min(max_scan, 2000)):]):
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if str(obj.get("kind") or "").strip().lower() != "prompt_polish":
+                continue
+            raw_rows.append(obj)
+
+    outcomes: dict[str, int] = {
+        "polished": 0,
+        "no_change": 0,
+        "guard_rejected": 0,
+        "fallback": 0,
+    }
+    latencies: list[float] = []
+    pt_vals: list[int] = []
+    ot_vals: list[int] = []
+    reason_counts: dict[str, int] = {}
+    models_seen: list[str] = []
+    models_set: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+
+    for obj in raw_rows:
+        status = str(obj.get("status") or "").strip().lower() or "skipped"
+        reason_raw = str(obj.get("reason") or "").strip()
+        reason_clean, _ = sanitize_headshot_log_text(reason_raw, max_chars=120)
+        outcome = _classify_polish_outcome(status, reason_clean)
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+
+        orig_clean, _ = sanitize_headshot_log_text(str(obj.get("original") or ""), max_chars=400)
+        imp_clean, _ = sanitize_headshot_log_text(str(obj.get("improved") or ""), max_chars=500)
+        typo_raw = obj.get("typo_fixes")
+        typo_fixes: list[str] = []
+        if isinstance(typo_raw, list):
+            for tf in typo_raw[:8]:
+                tf_clean, _ = sanitize_headshot_log_text(str(tf or ""), max_chars=120)
+                if tf_clean:
+                    typo_fixes.append(tf_clean)
+        err_raw = obj.get("err_info")
+        err_info: list[str] = []
+        if isinstance(err_raw, list):
+            for ei in err_raw[:4]:
+                ei_clean, _ = sanitize_headshot_log_text(str(ei or ""), max_chars=80)
+                if ei_clean:
+                    err_info.append(ei_clean)
+
+        lat_ms = max(0, int(obj.get("latency_ms") or 0))
+        pt = max(0, int(obj.get("prompt_tokens") or 0))
+        ot = max(0, int(obj.get("output_tokens") or 0))
+        if lat_ms > 0:
+            latencies.append(float(lat_ms))
+        if pt > 0:
+            pt_vals.append(pt)
+        if ot > 0:
+            ot_vals.append(ot)
+        if reason_clean:
+            reason_counts[reason_clean] = reason_counts.get(reason_clean, 0) + 1
+
+        model_name = str(obj.get("model") or "").strip()
+        if model_name and model_name not in models_set:
+            models_set.add(model_name)
+            models_seen.append(model_name)
+
+        rendered = ""
+        if outcome == "polished" and imp_clean:
+            rendered = f"{PROMPT_POLISH_HEADER}\n{imp_clean}"
+            if typo_fixes:
+                rendered += "\nTypo: " + "; ".join(typo_fixes[:4])
+
+        normalized.append(
+            {
+                "ts": str(obj.get("ts") or ""),
+                "kind": "prompt_polish",
+                "polish_version": str(obj.get("polish_version") or ""),
+                "mode": str(obj.get("mode") or ""),
+                "force_prefix": bool(obj.get("force_prefix")),
+                "status": status,
+                "outcome": outcome,
+                "reason": reason_clean,
+                "needs_polish": bool(obj.get("needs_polish")),
+                "model": model_name,
+                "helper_used": bool(obj.get("helper_used", True)),
+                "prompt_tokens": pt,
+                "output_tokens": ot,
+                "latency_ms": lat_ms,
+                "err_info": err_info,
+                "original": orig_clean,
+                "improved": imp_clean,
+                "typo_fixes": typo_fixes,
+                "rendered": rendered,
+            }
+        )
+
+    total_events = len(normalized)
+    polish_rate = round(outcomes["polished"] / total_events, 4) if total_events > 0 else 0.0
+    top_reasons = [
+        {"reason": k, "count": v}
+        for k, v in sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    ]
+    summary = {
+        "total_events": total_events,
+        "outcomes": outcomes,
+        "polish_rate": polish_rate,
+        "latency_ms": {
+            "p50": _polish_percentile(latencies, 50),
+            "p95": _polish_percentile(latencies, 95),
+            "avg": round(sum(latencies) / len(latencies), 1) if latencies else 0.0,
+        },
+        "avg_prompt_tokens": round(sum(pt_vals) / len(pt_vals), 1) if pt_vals else 0.0,
+        "avg_output_tokens": round(sum(ot_vals) / len(ot_vals), 1) if ot_vals else 0.0,
+        "top_reasons": top_reasons,
+        "models": models_seen,
+    }
+
+    matched: list[dict[str, Any]] = []
+    for ev in normalized:
+        out_name = ev["outcome"]
+        if eff_filter != "all":
+            if eff_filter == "skipped":
+                if out_name not in {"no_change", "guard_rejected"}:
+                    continue
+            elif out_name != eff_filter:
+                continue
+        if q_low:
+            hay = " ".join(
+                [
+                    ev["original"],
+                    ev["improved"],
+                    ev["reason"],
+                    ev["model"],
+                    ev["mode"],
+                    ev["status"],
+                    ev["outcome"],
+                    " ".join(ev["typo_fixes"]),
+                    " ".join(ev["err_info"]),
+                ]
+            ).lower()
+            if q_low not in hay:
+                continue
+        matched.append(ev)
+
+    return {
+        "ok": True,
+        "summary": summary,
+        "events": matched[:eff_limit],
+        "total_matched": len(matched),
+        "limit": eff_limit,
+        "filter": eff_filter,
+        "query": eff_query,
+    }
+
+
 def _score_text_relevance(text: str, keywords: set[str]) -> int:
     if not keywords:
         return 0
