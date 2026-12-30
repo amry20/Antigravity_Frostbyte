@@ -1109,3 +1109,67 @@ def test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when
         for s in (out2.get("injectSteps") or [])
     )
     assert headshot.HEADSHOT_MARKER not in msg2
+
+    # Editing a non-code .md file must NOT trigger mid-task refresh spam
+    notes = repo / "Reviewer Chat.md"
+    notes.write_text("# chat update\n", encoding="utf-8")
+    out_md = hook.handle_pre_invocation(
+        {
+            "conversationId": "sid-midtask",
+            "workspacePath": str(repo),
+            "invocationNum": 3,
+            "prompt": "Refactor compute_alpha and compute_beta",
+        },
+        config=cfg,
+    )
+    msg_md = "\n".join(
+        str((s.get("systemMessage") or {}).get("systemMessage") or "")
+        for s in (out_md.get("injectSteps") or [])
+    )
+    assert headshot.HEADSHOT_MARKER not in msg_md
+
+    # Re-editing an ALREADY-COVERED target file (beta.py) with line shift + new hunk
+    # MUST invalidate cached file_sigs and trigger mid-task refresh with updated coordinates.
+    f2.write_text(
+        "# header line 1\n"
+        "# header line 2\n"
+        "# header line 3\n"
+        "# header line 4\n"
+        "def helper_beta(z):\n"
+        "    return z + 10\n\n"
+        "def compute_beta(y):\n"
+        "    # mid-task shifted change\n"
+        "    return helper_beta(y) * 3\n",
+        encoding="utf-8",
+    )
+    out3 = hook.handle_pre_invocation(
+        {
+            "conversationId": "sid-midtask",
+            "workspacePath": str(repo),
+            "invocationNum": 4,
+            "prompt": "Refactor compute_alpha and compute_beta",
+        },
+        config=cfg,
+    )
+    msg3 = "\n".join(
+        str((s.get("systemMessage") or {}).get("systemMessage") or "")
+        for s in (out3.get("injectSteps") or [])
+    )
+    assert headshot.HEADSHOT_MARKER in msg3
+    assert "src/beta.py::compute_beta (L8-L10)" in msg3 or "src/beta.py::helper_beta" in msg3
+
+    # Subsequent invocation without further edits -> zero spam again
+    out4 = hook.handle_pre_invocation(
+        {
+            "conversationId": "sid-midtask",
+            "workspacePath": str(repo),
+            "invocationNum": 5,
+            "prompt": "Refactor compute_alpha and compute_beta",
+        },
+        config=cfg,
+    )
+    msg4 = "\n".join(
+        str((s.get("systemMessage") or {}).get("systemMessage") or "")
+        for s in (out4.get("injectSteps") or [])
+    )
+    assert headshot.HEADSHOT_MARKER not in msg4

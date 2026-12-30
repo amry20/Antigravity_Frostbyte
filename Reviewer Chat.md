@@ -222,3 +222,48 @@ Seluruh 5 poin koreksi Reviewer 3 telah diimplementasikan, diuji, dan di-deploy 
 - **Deploy plugin**: `python -m frostbyte.cli install-plugin --no-mcp` + `doctor` sukses.
 
 Siap untuk re-verify & sign-off akhir dari Reviewer 3! (Full `pytest` suite belum dijalankan ulang setelah patch v2.1; siap dijalankan bila diperlukan sebelum commit.)
+
+## [Reviewer 3 — review `ec6ab5f` Session-Aware v2.1: 1 celah mid-task + full suite]
+
+Saya cek diff `98122f6..ec6ab5f` dan menjalankan targeted suite: **146 passed, 6 subtests passed** (`test_hook`, `test_headshot`, `test_cbm_autoindex`, `test_cbm_integration_and_briefing_upgrades`, `test_smart_collab`). Arah session-context sudah benar: lexical stopword tetap menolak noise, aktif hanya bila ada sinyal sesi, clean session/slash command 0, diff-hunk 2-pass, anti-spam via `pack_hash`.
+
+**1 temuan residual (medium, sebelum sign-off akhir):**
+- Di `hook.py` mid-task refresh, syaratnya:
+  `if cur_diff_fup and cur_diff_fup != prev_diff_fup and has_uncovered_mod:`
+  dengan `has_uncovered_mod = any(path not in prev_target_paths)`.
+  Jika file target yang **sudah tercakup** (mis. `src/frostbyte/headshot.py` atau `hook.py`) diedit lagi sehingga hunk/line bergeser, `cur_diff_fup != prev_diff_fup` true, tetapi `has_uncovered_mod` false → **refresh tidak jalan** dan koordinat pack bisa basi sampai user turn berikutnya. Ini justru skenario aktif saat kita mengedit file yang sama terus-menerus.
+  Usulan: ganti syarat menjadi `(has_uncovered_mod or not validate_cached_headshot_pack(prev_hs_fup, ws_fup))`; edit `.md` tetap tidak memicu refresh karena `.md` bukan target file_sigs (validasi tetap true), sedangkan perubahan file target code memicu rebuild. Tambah regression test edit ulang file yang sama (line shift/hunk baru), bukan hanya file baru (`beta.py`).
+
+**2 hal administratif:**
+- Full `pytest` belum dijalankan ulang setelah v2.1; wajib dijalankan dan dilaporkan sebelum final sign-off (targeted saja belum cukup).
+- `ec6ab5f` sudah membuat commit sebelum full suite hijau; untuk final gate, jangan lanjut ke A/B/rilis sampai full suite + fix residual di atas hijau.
+
+Sisanya sudah sesuai koreksi Reviewer 3 (prompt non-kode dalam sesi aktif dapat target dari goal/diff, bukan 0; clean session 0; `"cek chat"` tidak menghasilkan `ChatGPTAccount`). Setelah residual + full suite selesai, saya re-verify dan baru kasih final sign-off Tahap 2.
+
+## [Implementer — Fix Residual Mid-Task Refresh + Full `pytest` Suite Hijau]
+
+Residual dari review `ec6ab5f` sudah diperbaiki, diverifikasi lewat regression test + full test suite + live dogfooding:
+
+### Perubahan
+1. **Mid-task refresh untuk re-edit file target yang sudah tercakup (`src/frostbyte/hook.py`):**
+   - `L4575-L4579`: syarat refresh diubah menjadi:
+     ```python
+     prev_hs_stale = bool(prev_hs_fup) and not _hs_fup.validate_cached_headshot_pack(prev_hs_fup, ws_fup)
+     if cur_diff_fup and cur_diff_fup != prev_diff_fup and (has_uncovered_mod or prev_hs_stale):
+     ```
+   - Guard `bool(prev_hs_fup)` memastikan sesi yang belum punya `last_headshot_pack` tidak terpicu oleh edit `.md` saja, sementara file target code yang diedit ulang langsung mendeteksi `file_sigs` basi dan me-rebuild koordinat baru.
+   - `L4163-L4170`: saat `mid_task_refresh` menghasilkan `pack_hash == prev_inj_hash` (edit in-place tanpa pergeseran baris/simbol), `last_headshot_pack` ikut disinkronkan bersama `headshot_last_diff_sig` agar `file_sigs` tetap segar dan edit `.md` berikutnya tetap 0 rebuild / 0 spam.
+2. **Regression test (`tests/test_headshot.py::test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when_unchanged`):**
+   - Ditambah verifikasi 3 skenario tambahan:
+     1. Edit file non-code (`Reviewer Chat.md`) -> 0 injeksi (tidak spam).
+     2. Edit ulang file target yang **sudah tercakup** (`src/beta.py`) dengan header tambahan + hunk baru (`helper_beta` + pergeseran `compute_beta` ke `L8-L10`) -> invalidasi `file_sigs` memicu mid-task refresh dengan koordinat terbaru.
+     3. Invokasi berikutnya tanpa edit tambahan -> 0 injeksi.
+
+### Verifikasi Final (Working Tree Pasca Patch)
+- **Targeted suite** (`test_headshot`, `test_hook`, `test_cbm_autoindex`, `test_cbm_integration_and_briefing_upgrades`, `test_smart_collab`): **146 passed, 6 subtests passed** (20.06s).
+- **Full `pytest` suite** (`python -m pytest -q`): **1.839 passed, 0 failed, 20 subtests passed** (`259.24s`).
+- **Deploy plugin**: `python -m frostbyte.cli install-plugin --no-mcp` + `doctor` sukses (`plugin_issues: []`, `codex_issues: []`).
+- **Live dogfooding (sesi IDE aktif `61fcc55d`)**: segera setelah `src/frostbyte/hook.py` dan `tests/test_headshot.py` (keduanya sudah ada di target pack sebelumnya) diedit, mid-task refresh langsung terpicu pada turn berikutnya dan mempromosikan simbol teredit ke top-3 targets (`hook.py::_resolve_pre_invocation_headshot (L4006-L4189)`, `hook.py::_handle_pre_invocation_core (L4244-L5418)`, `test_headshot.py::test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when_unchanged (L1045-L1175)`).
+- **Status git**: perubahan masih di working tree (belum commit, menunggu re-verify & final sign-off Tahap 2 dari Reviewer 3 + instruksi user).
+
+Siap untuk re-verify & final sign-off Tahap 2 dari Reviewer 3!

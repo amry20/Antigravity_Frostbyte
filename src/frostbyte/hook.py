@@ -4162,7 +4162,10 @@ def _resolve_pre_invocation_headshot(
             telem["headshot_skipped_reason"] = "already_injected"
             if mid_task_refresh and cur_diff_sig:
                 try:
-                    collab_blackboard.update_blackboard(rid, {"headshot_last_diff_sig": cur_diff_sig}, base_dir=cdir)
+                    _skip_patch: dict[str, Any] = {"headshot_last_diff_sig": cur_diff_sig}
+                    if pack_obj is not None:
+                        _skip_patch["last_headshot_pack"] = pack_obj.to_board_record(str(ws_cwd), prompt_hash)
+                    collab_blackboard.update_blackboard(rid, _skip_patch, base_dir=cdir)
                 except Exception:
                     pass
             return "", telem, ""
@@ -4572,7 +4575,11 @@ def _handle_pre_invocation_core(
                             if str(f or "").strip() and _hs_fup._is_code_file_rel(str(f))
                         ]
                         has_uncovered_mod = any(p not in prev_target_paths for p in cur_mod_paths)
-                        if cur_diff_fup and cur_diff_fup != prev_diff_fup and has_uncovered_mod:
+                        prev_hs_stale = bool(prev_hs_fup) and not _hs_fup.validate_cached_headshot_pack(
+                            prev_hs_fup,
+                            ws_fup,
+                        )
+                        if cur_diff_fup and cur_diff_fup != prev_diff_fup and (has_uncovered_mod or prev_hs_stale):
                             hs_blk_f, hs_tel_f, hs_hash_f = _resolve_pre_invocation_headshot(
                                 prompt=prompt or prev_prim_fup,
                                 ws_cwd=ws_fup,
