@@ -4889,3 +4889,44 @@ def test_d9_pack_used_separates_pre_attempt_from_post_success(
     assert hook._infer_post_tool_success({"toolResponse": "Read-before-edit gate: lines 1-10 not read"}) is False
     assert hook._infer_post_tool_success({"toolResponse": {"exit_code": 1, "output": "boom"}}) is False
     assert hook._infer_post_tool_success({"toolResponse": "### src/foo.py:1-10\n1: def handle_error():\n2:     return 'error'"}) is True
+
+
+def test_slow_file_discovery_does_not_drop_explicit_line_anchors_into_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: slow file discovery (>300ms) MUST NOT pre-exhaust deadline_ms and drop explicit anchors to skip."""
+    from frostbyte import tactical_briefing
+
+    repo = _make_sample_repo(tmp_path)
+    monkeypatch.setenv("FROSTBYTE_CBM_DB_DIR", str(tmp_path / "empty_cbm"))
+    cbm_bridge.invalidate_cbm_db_cache()
+
+    # 1) Empty fake .git/ directory (no HEAD) must NOT spawn git ls-files
+    with mock.patch("frostbyte.tactical_briefing.subprocess.run") as m_git:
+        files = tactical_briefing.discover_known_files_fast(repo)
+    assert m_git.call_count == 0
+    assert "src/app/calc.py" in files
+
+    # 2) Even if discover_known_files_fast takes 500ms (> 300ms deadline), explicit line anchors MUST still resolve
+    orig_discover = headshot.discover_known_files_fast
+    fake_now = [100.0]
+
+    def _fake_perf_counter() -> float:
+        return fake_now[0]
+
+    def _slow_discover(*args: object, **kwargs: object) -> list[str]:
+        res = orig_discover(*args, **kwargs)
+        fake_now[0] += 0.50  # simulate 500ms slow git/disk discovery
+        return res
+
+    monkeypatch.setattr(headshot.time, "perf_counter", _fake_perf_counter)
+    monkeypatch.setattr(headshot, "discover_known_files_fast", _slow_discover)
+    padding = "Catatan konteks panjang untuk audit menyeluruh. " * 36
+    prompt = f"{padding}\nPeriksa bug di calc.py:4-8 dan test eksplisit tests/test_calc.py:3."
+    pack = headshot.build_headshot_pack(prompt, repo, auto_index_cbm=False, deadline_ms=300.0)
+    assert pack.has_content is True
+    assert pack.source == "ast"
+    assert pack.inferred_telemetry.get("tier2_action") == "read"
+    paths = [t["path"] for t in pack.targets]
+    assert "src/app/calc.py" in paths
+    assert "tests/test_calc.py" in paths

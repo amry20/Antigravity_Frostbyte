@@ -4226,7 +4226,7 @@ def _resolve_pre_invocation_headshot(
             explicit_workspace=explicit_cwd,
             auto_index_cbm=explicit_cwd,
             session_context=session_ctx,
-            deadline_ms=300.0,
+            deadline_ms=headshot._DEFAULT_DEADLINE_MS,
             mitm_dir=mitm_dir,
             tier2_cache_dir=data_dir,
         )
@@ -6124,6 +6124,8 @@ def handle_post_invocation(
                                 cwd=ws_v,
                                 capture_output=True,
                                 text=True,
+                                encoding="utf-8",
+                                errors="replace",
                                 timeout=4,
                             )
                             dirty_v = [ln for ln in (out_v.stdout or "").splitlines() if ln.strip()]

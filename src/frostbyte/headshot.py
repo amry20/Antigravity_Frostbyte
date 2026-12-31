@@ -50,7 +50,7 @@ from .tactical_briefing import (
 HEADSHOT_MARKER = "[FrostByte Head-Shot Target Pack"
 _SAFE_TEST_PATH_RE = re.compile(r"^[A-Za-z0-9_./ -]+\.(?:py|pyi)$")
 _MAX_EXCERPT_BYTES = 1024
-_DEFAULT_DEADLINE_MS = 300.0
+_DEFAULT_DEADLINE_MS = 1500.0
 _DEDUPE_TTL_S = 180.0
 _TIER2_CACHE_TTL_S = 1800.0
 _TIER2_CACHE_MAX_ENTRIES = 256
@@ -384,7 +384,7 @@ def collect_workspace_git_activity(
     cwd: Path | str,
     *,
     extra_modified: Sequence[str] = (),
-    timeout_sec: float = 0.35,
+    timeout_sec: float = 1.0,
 ) -> dict[str, Any]:
     """Fast, fail-open snapshot of modified workspace files, diff hunks, and fingerprint."""
     empty = {"modified_files": [], "diff_hunks": {}, "diff_sig": ""}
@@ -400,7 +400,8 @@ def collect_workspace_git_activity(
     has_git = False
     cur = root
     for _ in range(6):
-        if (cur / ".git").exists():
+        git_p = cur / ".git"
+        if git_p.is_file() or (git_p.is_dir() and (git_p / "HEAD").is_file()):
             has_git = True
             break
         if cur.parent == cur:
@@ -3830,11 +3831,13 @@ def build_headshot_pack(
     target_cap = headshot_max_targets() if max_targets is None else max(1, int(max_targets))
     want_excerpts = headshot_excerpts_enabled() if excerpts_enabled is None else bool(excerpts_enabled)
 
+    t_resolve = t0
+
     def _elapsed_ms() -> int:
         return int((time.perf_counter() - t0) * 1000)
 
     def _past_deadline() -> bool:
-        return deadline_ms > 0 and ((time.perf_counter() - t0) * 1000.0) > deadline_ms
+        return deadline_ms > 0 and ((time.perf_counter() - t_resolve) * 1000.0) > deadline_ms
 
     text = str(prompt or "").strip()
     if not text and not structured_anchors and not session_context:
@@ -3869,6 +3872,9 @@ def build_headshot_pack(
         norm_known = discover_known_files_fast(root, limit=2000)
     else:
         norm_known = [str(f).replace("\\", "/").lstrip("./") for f in known_files if str(f or "").strip()]
+    # Start local Tier-1 resolution deadline AFTER file discovery so slow Windows git/walk I/O
+    # cannot pre-exhaust the budget before explicit anchor loops even execute.
+    t_resolve = time.perf_counter()
 
     # 1. Extract anchors from FULL prompt (or reuse structured_anchors on follow-up re-resolve)
     if isinstance(structured_anchors, Mapping) and (
@@ -4010,7 +4016,7 @@ def build_headshot_pack(
 
     # 2A. Priority 1: Explicit file:start[-end] anchors (disk-verified!)
     for la in verified_line_anchors:
-        if len(targets) >= target_cap or _past_deadline():
+        if len(targets) >= target_cap or (targets and _past_deadline()):
             break
         rel = la["path"]
         abs_p, norm_rel = _safe_contained_file(root, rel)

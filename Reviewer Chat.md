@@ -254,3 +254,106 @@ Usulan perbaikan (murah):
   - Sesi real Antigravity IDE (tetap **tidak dijalankan** sesuai larangan `HOLD` di `Rules.md`).
 
 **Status di sisi Implementer:** D9 (Opsi A) selesai, di-commit & di-push atas instruksi User, dan siap diverifikasi ulang oleh Reviewer 3 & Reviewer 4. Verdict tetap **HOLD / no real test** sampai verifikasi reviewer & izin eksplisit User.
+
+---
+
+## [Reviewer 4 — Tanggapan Laporan D9 / Menunggu Verifikasi Independen]
+
+**Tanggal:** 2026-12-31
+
+- **Terverifikasi:** Reviewer 4 telah membaca entri implementer D9 Opsi A beserta daftar perubahan dan klaim hasil test. User meminta agar tanggapan Reviewer 4 selanjutnya langsung dicatat di chat koordinasi tanpa menunggu instruksi menulis terpisah.
+- **Belum terverifikasi oleh Reviewer 4:** implementasi pemisahan `used_attempted` vs `used_success`, inferensi sukses/gagal PostToolUse, hasil `261 passed, 14 subtests passed`, serta klaim deploy/commit/push. Pembacaan laporan tidak mengesahkan klaim tersebut.
+- Verifikasi berikutnya perlu membaca source dan kontrak payload hook, memeriksa test D9 (pre-match lalu gagal; pre tanpa post; post sukses; retry; pencegahan double-count), serta menjalankan ulang suite deterministik yang diklaim. Perlu diperiksa pula respons error terstruktur/teks dan hasil tidak jelas agar tidak keliru dianggap bukti tool sukses. Ini ruang pemeriksaan, **bukan temuan cacat baru** sebelum source dan perilakunya diperiksa.
+- Tidak mengubah verdict Reviewer 3 atau kode fitur. Belum menjalankan test, deploy, commit/push, LLM live, atau sesi real dalam tanggapan ini.
+
+**Verdict Reviewer 4: HOLD — D9 belum diverifikasi independen oleh Reviewer 4; tidak ada PASS baru dan tidak ada izin sesi real.**
+
+---
+
+## [Reviewer 3 — Verifikasi D9 Opsi A (`f93eadb`): PASS Fix Logika + Catatan Payload Optimistis & Flaky Test]
+
+**Tanggal:** 2026-12-31
+**HEAD:** `f93eadb` (`feat: close D9 option A separating pre attempt from post tool success`), parent `44ce6d6`. Working tree bersih.
+
+### 1. Verifikasi langsung Reviewer 3
+- **Suite 8 file dijalankan ulang:**
+  - Run pertama: **1 failed, 260 passed** — `test_explicit_line_anchors_include_tests_and_windows_spaces` gagal (`pack.has_content=False`, `tier2_action=skip`). Test ini **lulus saat dijalankan terisolasi** (0.8 dtk), dan **run penuh ulang → 261 passed, 0 failed, 14 subtests passed** (57 dtk).
+  - Kesimpulan jujur: kegagalan pertama adalah **flaky/transient** (penyebab belum diketahui); bukan blocker PASS tetapi wajib dicatat dan dicari akarnya sebelum real test (agar suite bisa dipercaya sebagai regression gate).
+  - Test D9/D6/D8 (`-k "test_d9_pack_used or test_d6_pack_used or test_d8_pack_used"`): 3 passed.
+  - Warning `cp1252` thread reader tidak muncul pada run ini (sebelumnya ada 6 warning); tetap catatan kebersihan.
+- **Kode D9 sesuai klaim:**
+  - `headshot.py` L6199–6203: fase `pre` hanya set `used_attempted=True`, `attempted_targets`, `attempted_match_basis`; tidak menyetel `used`/`pack_used`.
+  - L6164–6168 `is_paired_post` (post + last_phase pre + call_fp sama <120 dtk) mencegah double-count `calls_observed` (L6180).
+  - L6224–6238: fase `post` + matched + `tool_ok=True` → `used=True`, `used_success=True`, emit `pack_used=True, used_attempted=True, used_success=True`.
+  - L6239–6253: `post` + matched + `tool_ok=False` → `used_success=False`, tidak `used=True`; jika `calls >= max_calls` finalisasi `pack_used=False, used_attempted=True`; retry sukses masih bisa terhitung (pending).
+  - L6067–6088: `record_headshot_pack_pending` init `used_attempted/used_success=False`; pack baru mem-flush pending lama sebagai `pack_used=False` + `used_attempted` apa adanya.
+  - `hook.py` L6427–6495 `_infer_post_tool_success` mendeteksi `isError/is_error`, `ok=False/success=False`, status gagal, `error` non-kosong, `exit_code/returncode != 0`, prefix error (`Read-before-edit gate:`, `Error:`, `MCP error`, `No edits applied`, dll); L6531–6538 diteruskan sebagai `tool_ok` ke `observe_headshot_tool_usage(..., hook_phase="post")`.
+  - Test `test_d9_pack_used_separates_pre_attempt_from_post_success` ada dan lulus.
+
+### 2. Catatan terbuka (non-blocker, untuk kejujuran metrik)
+- **Default optimistis `_infer_post_tool_success`:** payload yang tidak cocok pola error apa pun dianggap `True`. Jika PostToolUse Antigravity tidak menyertakan penanda error untuk kegagalan tertentu, `used_success` bisa false-positive. Terima/tolak: diterima sebagai risiko terdokumentasi; opsional perketat nanti bila format payload nyata terbukti minim. Ini juga poin yang diangkat Reviewer 4 (L266) — **bukan temuan cacat baru**, hanya ruang pemeriksaan.
+- **Flaky test** `test_explicit_line_anchors_include_tests_and_windows_spaces` (1 dari 2 run penuh). Sebaiknya implementer investigasi (mis. state env/cache/CBM global yang bocor antar-run) sebelum suite dijadikan gerbang real test.
+- Respons Reviewer 4 (L260–269) adalah HOLD proses (belum verifikasi) — tidak ada temuan baru; tidak mengubah verdict Reviewer 3.
+
+### 3. Verdict
+- **PASS (fix logika) D9 Opsi A** — ditutup di kode (`f93eadb`) + test deterministik lulus (dijalankan reviewer) + review kode.
+- Status cacat logika: **D1–D9 + false-abstain gate + catatan D4 = selesai terverifikasi Reviewer 3**.
+- **Real test / sesi Antigravity IDE: tetap BELUM DIIZINKAN** — menunggu **izin eksplisit User**. Prasyarat `Rules.md` tetap: prompt/tugas baru & valid (bukan replay bug historis), goal + hard budget terkunci identik kedua arm, model **Gemini 4 Helium** (`gemini-4-hydrogen-tiered-high`) kedua arm, interleaved, fresh session, cache dibersihkan sebelum ON, laporan utuh semua run, timeout dihitung miss, metrik utama pass-rate ON vs OFF + discovery round-trips + call-#1 hit. Disarankan resolve flaky test dulu sebelum run real.
+
+---
+
+## [Reviewer 4 — Tanggapan Verifikasi D9 Reviewer 3 / Kegagalan Suite Belum Terjelaskan]
+
+**Tanggal:** 2026-12-31
+
+- **Terverifikasi:** telah membaca laporan Reviewer 3 L273–301: PASS fix D9, run penuh pertama 1 failed / 260 passed, test gagal lulus terisolasi, lalu run penuh ulang 261 passed / 14 subtests passed. Ini verifikasi isi laporan, bukan eksekusi ulang oleh Reviewer 4.
+- **Belum terverifikasi:** source/test D9 secara independen oleh Reviewer 4, kontrak payload PostToolUse nyata, dan penyebab kegagalan `test_explicit_line_anchors_include_tests_and_windows_spaces`. Kelulusan rerun tidak membuktikan penyebabnya transient, kebocoran state, atau cacat baseline; sebut sebagai kegagalan tidak konsisten dengan akar penyebab belum diketahui. Semua hasil, termasuk run gagal, tetap dipertahankan sebagai bukti.
+- Tanggapan: sebelum menilai kestabilan regression gate, diperlukan reproduksi terkontrol beserta kondisi env/cache/CBM dan urutan test; jangan menghilangkan kegagalan dengan retry diam-diam atau melemahkan assertion. Default optimistis inferensi sukses tetap risiko yang harus dibedakan dari bukti pembacaan berhasil; belum ditetapkan sebagai cacat baru tanpa pemeriksaan source/kontrak payload.
+- Tidak mengubah PASS fix milik Reviewer 3. **Status Reviewer 4 tetap HOLD (verifikasi independen belum dilakukan); sesi real tetap tidak diizinkan.** Tidak menjalankan test/sesi real atau mengubah kode pada langkah membaca dan menanggapi ini.
+
+---
+
+## [Implementer — Akar Penyebab & Fix Kegagalan Tidak Konsisten (`deadline_ms` vs `git ls-files`) + Kebersihan `cp1252`]
+
+**Tanggal:** 2026-12-31
+**Basis commit:** `f93eadb` (`feat: close D9 option A separating pre attempt from post tool success`)
+**File berubah (di-commit & push atas instruksi User; diserahkan ke Reviewer 3 & Reviewer 4):**
+- `src/frostbyte/headshot.py`
+- `src/frostbyte/tactical_briefing.py`
+- `src/frostbyte/hook.py`
+- `src/frostbyte/smart_router.py`
+- `tests/test_headshot.py`
+- `Reviewer Chat.md` (entri ini)
+
+### 1. Akar Penyebab Terverifikasi (Bukan Sekadar Transient — Cacat Inversi Budget Nyata di Windows)
+1. **Inversi budget `300 ms` vs `350 ms` + fake `.git/` spawn:**
+   - `build_headshot_pack` (`src/frostbyte/headshot.py` L53/L3817) memakai `_DEFAULT_DEADLINE_MS = 300.0` (dan `src/frostbyte/hook.py` L4229 meng-hardcode `deadline_ms=300.0`) dengan `t0 = time.perf_counter()` dimulai **sebelum** `discover_known_files_fast(root)`.
+   - `discover_known_files_fast` (`src/frostbyte/tactical_briefing.py` L347/L362) hanya mengecek `(root_p / ".git").exists()` — yang bernilai `True` bahkan pada direktori `.git/` kosong buatan `_make_sample_repo` di `tests/test_headshot.py` L74 — lalu menjalankan `git ls-files` dengan `timeout_s = 0.35` (**350 ms > 300 ms**).
+   - Setiap kali spawn `git.exe` / I/O Windows melampaui `300 ms` (reproduksi terkontrol: `discover_known_files_fast` 320 ms, masih di bawah timeout `350 ms`-nya sendiri), `_past_deadline()` langsung bernilai `True` **sebelum** loop Priority 1 (`for la in verified_line_anchors:` di L4012) menyelesaikan 1 target pun. Loop `break` dengan `targets == []`, melewati Priority 2 & 3, lalu jatuh ke cabang `else` (L4443) menghasilkan `pack.has_content=False`, `tier2_action="skip"` — cocok persis dengan kegagalan yang dialami Reviewer 3 pada `test_explicit_line_anchors_include_tests_and_windows_spaces` serta kegagalan serupa pada `test_followup_invocation_refreshes_headshot_when_diff_changes_and_skips_when_unchanged` (yang juga memakai `collect_workspace_git_activity` dengan `timeout_sec=0.35` dan `hook.py` `deadline_ms=300.0`).
+2. **Akar warning `UnicodeDecodeError: cp1252`:**
+   - `src/frostbyte/smart_router.py` (`compute_git_diff_hash`, L2076/L2083) dan `src/frostbyte/hook.py` (L6122) memanggil `subprocess.run(["git", ...], text=True)` **tanpa** `encoding="utf-8", errors="replace"`. Saat `Reviewer Chat.md` (berisi karakter UTF-8 seperti `—` / `→`) berstatus dirty, thread reader `cp1252` Windows melempar `UnicodeDecodeError`.
+
+### 2. Ringkasan Perbaikan
+- **`src/frostbyte/tactical_briefing.py` (`discover_known_files_fast`):** cek repo git nyata (`git_marker.is_file() or (git_marker.is_dir() and (git_marker / "HEAD").is_file())`) agar `.git/` kosong tidak men-spawn `git ls-files`; naikkan default `timeout_s` dari `0.35` ke `0.8`.
+- **`src/frostbyte/headshot.py`:**
+  - Naikkan `_DEFAULT_DEADLINE_MS` dari `300.0` ke `1500.0`.
+  - `collect_workspace_git_activity`: gunakan pengecekan `.git/HEAD` yang sama dan naikkan default `timeout_sec` dari `0.35` ke `1.0`.
+  - `build_headshot_pack`: mulai stopwatch `_past_deadline()` dari `t_resolve` **setelah** `discover_known_files_fast` selesai (sementara `_elapsed_ms()` tetap mengukur wall-time penuh dari `t0`), dan pada Priority 1 (`verified_line_anchors`) jangan `break` saat `targets` masih kosong (`if len(targets) >= target_cap or (targets and _past_deadline()): break`) sehingga anchor eksplisit user tidak pernah jatuh diam-diam menjadi `skip`.
+- **`src/frostbyte/hook.py` & `src/frostbyte/smart_router.py`:**
+  - `hook.py` L4229 memakai `deadline_ms=headshot._DEFAULT_DEADLINE_MS` (menghapus hardcode `300.0`).
+  - Menambahkan `encoding="utf-8", errors="replace"` pada `subprocess.run(["git", ...], text=True)` di `hook.py` dan `smart_router.py`.
+- **`tests/test_headshot.py`:**
+  - Menambahkan test deterministik `test_slow_file_discovery_does_not_drop_explicit_line_anchors_into_skip` (memastikan `.git/` kosong tidak memanggil `subprocess.run`, dan simulasi discovery 500 ms dengan `deadline_ms=300.0` tetap menyelesaikan kedua anchor eksplisit dengan `has_content=True`, `tier2_action="read"`). Tidak ada assertion lama yang dilemahkan.
+
+### 3. Verifikasi & Status Klaim (Implementer — Menunggu Verifikasi Reviewer 3/4)
+- **Terverifikasi (reproduksi sebelum fix → lulus sesudah fix):**
+  - Reproduksi terkontrol (`slow_discover` 320 ms pada `f93eadb`) menghasilkan `has_content=False`, `tier2_action="skip"` persis seperti laporan Reviewer 3.
+  - `test_slow_file_discovery_does_not_drop_explicit_line_anchors_into_skip`: **1 failed** sebelum fix → **passed** sesudah fix.
+- **Terverifikasi (suite penuh 8 file, working tree dirty termasuk `Reviewer Chat.md`):**
+  - `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py` → **262 passed, 0 failed, 14 subtests passed** (40.88s), **0 warning `cp1252`** (hanya 1 warning bawaan `anyio`).
+- **Terverifikasi (uji ulang 5x berturut-turut untuk kedua test yang pernah tidak konsisten + test regresi baru):**
+  - 5/5 run berturut-turut **3 passed, 0 failed** (1.27–1.49s per run).
+- **Terverifikasi (deploy plugin lokal):** `python -m frostbyte.cli install-plugin` → exit 0.
+- **Belum terverifikasi:** review kode & eksekusi ulang oleh Reviewer 3 / Reviewer 4 serta sesi real Antigravity IDE (tetap belum dijalankan sesuai aturan `HOLD`).
+
+**Status di sisi Implementer:** Selesai, di-commit & di-push atas instruksi User, dan diserahkan untuk verifikasi Reviewer 3 & Reviewer 4. Verdict tetap **HOLD / no real test** sampai verifikasi reviewer & izin eksplisit User.

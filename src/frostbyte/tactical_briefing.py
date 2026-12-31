@@ -344,7 +344,7 @@ def discover_known_files_fast(
     root: Path | str,
     *,
     limit: int = 2000,
-    timeout_s: float = 0.35,
+    timeout_s: float = 0.8,
 ) -> list[str]:
     """Fast, bounded workspace file list (CBM SQLite -> git ls-files -> shallow fallback)."""
     root_p = Path(root).expanduser().resolve()
@@ -359,7 +359,9 @@ def discover_known_files_fast(
     except Exception:
         pass
 
-    if (root_p / ".git").exists():
+    git_marker = root_p / ".git"
+    has_real_git = git_marker.is_file() or (git_marker.is_dir() and (git_marker / "HEAD").is_file())
+    if has_real_git:
         try:
             kw: dict[str, Any] = {
                 "cwd": str(root_p),

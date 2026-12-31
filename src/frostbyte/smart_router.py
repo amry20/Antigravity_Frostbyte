@@ -2077,6 +2077,8 @@ def compute_git_diff_hash(cwd: Path | None = None) -> str:
             ["git", "-C", str(root), "diff", "HEAD", "-U0"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=0.8,
         )
         if df.returncode != 0:
@@ -2084,6 +2086,8 @@ def compute_git_diff_hash(cwd: Path | None = None) -> str:
                 ["git", "-C", str(root), "diff", "-U0"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=0.8,
             )
         txt = (df.stdout or "").strip()
