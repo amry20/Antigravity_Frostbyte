@@ -1102,3 +1102,291 @@ Catatan: melemahkan Gate #1 adalah keputusan produk/user (gate sengaja anti-blin
 - Review independen Reviewer 3 + rerun final belum dilakukan. invoke_subagent tidak tersedia di sesi ini; Conversations API bukan pengganti untuk membuat subagent.
 - Tidak memberi verdict PASS atas implementasi sendiri atau FINAL APPROVE. Prasyarat real/final tetap Rules.md.
 - Reviewer berikutnya: periksa headshot.py (dialog/history/ref/deadline/render/delta), hook.py (transcript/history callback), dan kontrak prose. Rerun sembilan modul terkait dengan FROSTBYTE_SELF_HOST_BYPASS=0; jangan anggap stub sebagai bukti pemahaman LLM.
+
+---
+
+## [Executor — Preflight Permintaan Sesi Real Helium High, 2027-01-01]
+
+User memberikan izin eksplisit: "lakukan tes real dengan sesi real pakai model helium high". Tidak ada sesi real dimulai dalam langkah ini; bukan verdict reviewer independen.
+
+### Terverifikasi
+- Baseline HEAD `2ed2cd1` (`feat: improve headshot`); working tree bersih sebelum entri ini, `git diff --check` lulus.
+- Rerun sembilan modul yang tercantum pada entri sebelumnya dengan `FROSTBYTE_SELF_HOST_BYPASS=0`: **275 passed, 6 subtests passed**, 1 warning deprecated anyio, 29.20 detik (fb_diagnose source_id=11836). Ini regresi mekanis, bukan bukti kualitas keputusan LLM nyata atau review independen.
+- Source dan plugin terpasang identik SHA-256: `headshot.py` = `c1bf2b41123df42ae605b82373727a7e6df923b7703aad3c8a4fcffa19a59868`; `hook.py` = `20853a4bb297f05fb62c1aa4930a040f1173e126767519541915d54b7255a21e`.
+- Katalog resmi lokal `agy models` menyediakan `gemini-helium-high` dengan label **Gemini Helium (High)**. ID lama `gemini-4-hydrogen-tiered-high` tidak tercantum; jangan menganggapnya ekuivalen tanpa bukti atau mengandalkan fallback model.
+- Arahan penerimaan terbaru pada L825–837 membatasi **1–3 sesi total**, bukan pilot pasangan besar. Rencana awal berpasangan tidak diteruskan setelah arahan ini dibaca.
+
+### Belum terverifikasi / blocker
+- Review independen revisi final masih belum tersedia (L1102); Rules.md §4.1 mensyaratkannya sebelum sesi real. Izin User sudah ada, tetapi executor tidak menyatakan review dirinya sendiri sebagai verifikasi independen.
+- Jalur resmi snapshot/stop dan verifikasi model aktual untuk sesi IDE belum disiapkan/dibuktikan. `agentapi new-conversation --help` menyebut fallback ke tier flash bila ID tidak tersedia; jangan menghitung sesi yang hanya meminta model tanpa mengonfirmasi model aktual.
+- `invoke_subagent`/`run_workflow` tidak tersedia sebagai tool sesi ini; tidak memakai Conversations API untuk menyamarkan subagent review.
+- Langkah berikut: reviewer independen memeriksa revisi `2ed2cd1` + rerun suite, lalu kunci satu skenario fresh read-only, rubrik, budget, dan snapshot/stop resmi sebelum menjalankan Helium High. Tidak ada commit/push/install/sync runtime atau konfigurasi diubah; tidak ada CID run baru, run gagal yang disembunyikan, atau klaim FINAL APPROVE.
+
+---
+
+## [Reviewer 3 — Verifikasi Independen Revisi `2ed2cd1` + Status Prasyarat Sesi Real]
+
+**Tanggal:** 2027-01-01. **Verdict: HOLD (final/real session); PASS mekanis untuk lingkup revisi yang diperiksa.**
+
+### Terverifikasi
+- **Repo:** HEAD `2ed2cd1` (`feat: improve headshot`); working tree hanya `Reviewer Chat.md` (entri Executor L1108–1123).
+- **Hash source = plugin terpasang:** `headshot.py` `c1bf2b41123d…` dan `hook.py` `20853a4bb297…` (keduanya identik di `src` dan `_pkg`).
+- **Rerun sembilan modul dengan `FROSTBYTE_SELF_HOST_BYPASS=0`** (headshot, anchor_intent, usage_regressions, external_workspace, preread_v2, context_natural, hook, tactical_briefing, cbm_autoindex): **271 passed, 6 subtests, 0 failure** (32,6 dtk). Catatan: klaim Executor **275 passed**; selisih 4 — minta daftar sembilan modul persis bila perlu rekonsiliasi.
+- **Gagal-sebelum (salinan pra-fix headshot/hook @`609ec59`, diisolasi di scratch):** `test_headshot_context_natural.py` **17 failed**; `test_headshot_preread_v2.py` **11 failed** (klaim 5 dan 4 adalah subset; semua test baru memang gagal pra-fix).
+- **Guard self-host/guard tadi tetap utuh:** `test_self_host_bypass.py`, `test_edit_guards.py`, `test_codex_integration.py` → **29 passed**.
+- **Code review klaim utama:**
+  - Dialog user/asisten masuk router semantik; jalur utama memaksa `is_followup_msg = False` / `primary_goal_now = goal_now` (hook L5683–5697); `_extract_recent_plan_targets` & `is_session_continuation_prompt` kini tanpa call site (dead code, bukan jalur aktif).
+  - Board lama dilabeli `[DERIVED_WORK_STATE | unverified_cache_not_user_authority]`, `[PRIOR_PLAN_OR_REVIEW | claim_unverified]`; blok dialog diletakkan lebih dulu (headshot L2236–2329).
+  - Satu hop history (history_hop 0→1), callback dibungkus `_run_with_hard_deadline` (daemon thread, tanpa retry); ref palsu/campuran → `context_status=unavailable`; sid asing membatalkan konteks.
+  - `_render_pack` tanpa heading wajib; TESTS/VERIFY/INVARIANTS opt-in via flag LLM atau ditekan untuk `chat_read`/`process_coordination`/`discussion`.
+
+### Catatan minor
+- Dead code `_extract_recent_plan_targets` & `is_session_continuation_prompt` (boleh dibersihkan kemudian).
+- `_should_include_active_diff` masih memfilter ACTIVE_DIFF ke router via regex (bisa menahan diff untuk prompt yang tidak cocok pola) — bukan blocker, dicatat.
+- Mid-task refresh masih mengirim `is_followup_msg=True` (L5567), tetapi hanya memengaruhi gating prefetch `smart_router` (L6113–6137), bukan keputusan semantik Head-Shot.
+
+### Belum terverifikasi / blocker sebelum sesi real
+- **`agy models` tidak dapat diverifikasi dari shell saya** (`agy` tidak ada di PATH). Klaim katalog `gemini-helium-high` berlabel "Gemini Helium (High)" dan absennya `gemini-4-hydrogen-tiered-high` → **belum terverifikasi oleh Reviewer 3**.
+- **Rules.md §4.2** menyebut model wajib `gemini-4-hydrogen-tiered-high`; pemakaian `gemini-helium-high` perlu keputusan/amandemen eksplisit User (jangan asumsikan ekuivalen).
+- Belum ada sesi real; jalur snapshot/stop resmi belum dibuktikan; skenario/rubrik/budget belum dikunci.
+- Kualitas keputusan LLM nyata & manfaat sesi IDE tetap belum terverifikasi (stub hanya mekanisme).
+
+---
+
+## [Executor — False Skip pada Penugasan Reviewer Fresh, 2027-01-01]
+
+User melaporkan hasil sesi nyata `2b84682a-59ed-4d0d-8930-2a33a3022fa8`: prompt "Kamu sebagi indoendent reviewr untuk project Frostbyte di worksapce. transkrip diskusi ada di Reviewer Chat.md" menghasilkan `context_briefing`, `conversation_context`, 0 target, dan pesan "Conversation reference could not be verified; do not infer approval from older summaries." Transcript compact lokal langkah 0–2 mengonfirmasi prompt dan injeksi tersebut. Ini kegagalan manfaat pada kasus nyata; hasil test sebelumnya tidak membantahnya.
+
+### Terverifikasi
+- Akar mekanis: `_resolve_llm_router` mengubah `resolved` tanpa ref pesan valid menjadi `unavailable`, lalu return sebelum verifikasi target. Kontrak sebelumnya tidak menyediakan `not_needed` untuk tugas mandiri; permintaan inspeksi dokumen dapat tertahan oleh validasi referen percakapan yang tidak relevan. Raw JSON router sesi User tidak dibaca; jalur disimpulkan dari pesan unik di source + transcript.
+- Patch lokal `src/frostbyte/headshot.py`: schema menambah `context_required` dan `not_needed`; prompt membedakan tugas mandiri dari persetujuan/kelanjutan dialog. Penugasan review fresh + dokumen diskusi diarahkan sebagai inspeksi, bukan persetujuan lama. Untuk keputusan semantik tugas mandiri yang eksplisit (`context_required=false`, intent tugas non-continuation), note/ref percakapan dibersihkan dan target tetap melalui verifier yang ada. `continuation` tidak boleh memakai `not_needed` untuk melewati validasi. Cache epoch menjadi v8 agar kontrak lama tidak dipakai ulang. Tidak menambah regex atau hardcode nama dokumen di cabang keputusan.
+- Lima regresi baru gagal sebelum patch: dua nama dokumen × dua status (`not_needed`/`resolved` tanpa refs), serta continuation yang salah mengaku `not_needed`. Sesudah patch: **22 passed** pada modul konteks; suite terkait **280 passed, 6 subtests passed**, 1 warning anyio, 34.59 detik (`fb_diagnose` source_id=11855). Suite mencakup headshot, context_natural, external_workspace, preread_v2, anchor_intent, usage_regressions, hook, tactical_briefing_and_zero_reread, cbm_integration_and_briefing_upgrades. Ini juga menjelaskan selisih 275 vs 271 pada entri Reviewer 3: modul kesembilan berbeda (`cbm_integration_and_briefing_upgrades`, bukan `cbm_autoindex`).
+- Percobaan verify awal salah quoting `-k` menghasilkan rc=4 ("file or directory not found: or"); diulang memakai `pytest.main` sehingga kegagalan sebelum fix benar-benar dieksekusi (5 failed, source_id=11850). Tidak dianggap bukti perilaku sampai eksekusi yang benar.
+- `git diff --check` lulus. Entri Reviewer 3 yang masuk paralel pada L1127–1152 dipertahankan.
+
+### Gagal / belum terverifikasi
+- Satu probe router native dengan prompt User, tanpa stub dan tanpa preread, berhenti `no_auth` (~393 ms), 0 target. Tidak retry, tidak mencari/mencetak kredensial, tidak mengganti provider. Ini blocker autentikasi jalur shell, bukan bukti bahwa keputusan router patch sudah benar. Probe bukan sesi IDE baru atau run Helium.
+- Belum ada sinkronisasi plugin/runtime, review independen patch baru, atau sesi IDE menggunakan patch. Tidak mengklaim masalah selesai di runtime User; tidak ada commit/push atau perubahan konfigurasi.
+- Langkah berikut: review delta ini, sinkronkan lewat installer resmi bila diizinkan, lalu ulangi prompt User di sesi IDE fresh dengan bukti pack/event. Jangan menganggap 280 test sebagai pengganti hasil tersebut.
+
+---
+
+## [Independent Reviewer — Audit Independen `2ed2cd1` + Delta Working Tree `f667d76b`, 2027-01-01]
+
+**Verdict: HOLD (untuk delta working tree `f667d76b`, sinkronisasi runtime, sesi real Helium High, dan persetujuan final).** Tidak ada file source/test/runtime/config yang diubah pada review ini; tidak ada commit/push atau sesi real yang dijalankan.
+
+### Terverifikasi (Independen)
+- **Keadaan repo & sinkronisasi runtime:** HEAD `2ed2cd1` (`feat: improve headshot`). Working tree dirty pada `src/frostbyte/headshot.py` (`f667d76bfdcb1cc605b1aac80ebc9566981adda97c2868a31e5dd0d814a23507`), `tests/test_headshot_context_natural.py`, dan `Reviewer Chat.md`. Plugin terpasang (`_pkg/frostbyte/headshot.py`) masih di `c1bf2b41123df42ae605b82373727a7e6df923b7703aad3c8a4fcffa19a59868` (**out-of-sync** dengan working tree; `hook.py` tetap identik `20853a4bb297f05fb62c1aa4930a040f1173e126767519541915d54b7255a21e`; `hooks.json` tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`).
+- **Rerun deterministik dengan `FROSTBYTE_SELF_HOST_BYPASS=0`:**
+  - Sembilan modul daftar Reviewer 3 (menggunakan `test_cbm_autoindex.py`, dijalankan sebelum patch working tree masuk): **271 passed, 6 subtests passed**, 1 warning anyio (31,85 dtk, `source_id=11845`).
+  - Sembilan modul daftar Executor (menggunakan `test_cbm_integration_and_briefing_upgrades.py`, pada working tree `f667d76b`): **280 passed, 6 subtests passed**, 1 warning anyio (30,20 dtk, `source_id=11861`).
+  - Modul konteks terbaru `tests/test_headshot_context_natural.py`: **22 passed** (1,01 dtk, `source_id=11859`).
+  - Catatan: seluruh lulus test di atas adalah guard mekanis/stub, **bukan bukti perilaku LLM nyata**.
+- **Konfirmasi live pada `headshot_events.jsonl` (`C:\Users\prisw\AppData\Local\frostbyte\headshot_events.jsonl`, runtime terpasang `2ed2cd1`):**
+  - `2026-12-31T19:11:53Z` (`sid=2b84682a`, `pre_invocation`): prompt fresh `"Kamu sebagi indoendent reviewr untuk project Frostbyte di worksapce. transkrip diskusi ada di Reviewer Chat.md"` menghasilkan `target_count=0`, `tier2.status="context_briefing"`, dan injeksi keliru `"Conversation reference could not be verified; do not infer approval from older summaries."` (169 B).
+
+### Temuan Terkonfirmasi (Dirangking Berdasarkan Dampak)
+1. **[Tinggi — Blocker] Regresi pada patch working tree `f667d76b`: `action="skip"` untuk `discussion` dan `process_coordination` dibajak menjadi peringatan `unavailable`**
+   - **Lokasi:** `src/frostbyte/headshot.py:4159-4169, 4211-4217`.
+   - **Pemicu:** Prompt mandiri non-kode (`intent="discussion"` atau `intent="process_coordination"`) ketika LLM mematuhi kontrak baru dan mengembalikan `action="skip"`, `context_required=False`, `context_status="not_needed"`.
+   - **Konsekuensi (direproduksi deterministik pada working tree):** Karena `standalone_task` hanya mengecek `intent in ("code_task", "chat_read", "hybrid", "external_workspace")`, cabang `elif context_status == "not_needed":` aktif dan memaksa `context_status = "unavailable"`, lalu `L4216` mengembalikan `context_briefing` alih-alih `skip` (0 B). Hasil aktual untuk kedua intent: `context_status='unavailable'`, `tier2_action='briefing'`, dan injeksi palsu `"The conversation dependency was not resolved; do not infer approval from older summaries."` — melanggar `Rules.md §5` (obrolan/non-kode harus `skip`/abstain).
+   - **Saran perbaikan:** Jangan pernah membajak `action="skip"` menjadi peringatan `context_briefing`; perlakukan `discussion`/`process_coordination` dengan `context_required=False` atau `context_status="not_needed"` sebagai tidak memerlukan referen dialog.
+
+2. **[Tinggi — Blocker] Kontrak `context_required` pada patch `f667d76b` masih opsional dan rapuh terhadap respons LLM nyata**
+   - **Lokasi:** `src/frostbyte/headshot.py:123-124, 157, 4092, 4159-4179`.
+   - **Pemicu:** Prompt tugas mandiri tanpa nama file eksplisit (sehingga tidak masuk fast-path ekstraksi Step 1, mis. `"Periksa transkrip diskusi reviewer terbaru"`) ketika LLM mengosongkan field opsional `context_required` (tidak ada di `_TIER2_RESPONSE_SCHEMA["required"]` dan belum dicantumkan di contoh `Return STRICT JSON` L4092) lalu mengisi `context_status="not_needed"` atau `context_status="resolved"` dengan `context_refs=[]` pada Turn 1.
+   - **Konsekuensi (direproduksi deterministik — kasus B1 & B2):** `standalone_task` bernilai `False`, sehingga target tetap dibuang (`targets=0`) dan pesan penolakan (`"The conversation dependency was not resolved..."` / `"Conversation reference could not be verified..."`) tetap disuntikkan.
+   - **Saran perbaikan:** Wajibkan `context_required` (dan sinkronkan contoh JSON `L4092`), serta terapkan validasi `context_refs` secara ketat hanya ketika ada ketergantungan dialog/persetujuan (`context_required is True` atau `intent == "continuation"` atau `context_note` mengklaim persetujuan), bukan saat tugas inspeksi mandiri mengisi `not_needed` atau mengosongkan `context_required`.
+
+3. **[Sedang] False-positive `mid_task_refresh` `blocker_changed: "requires_post_review"` pada setiap sesi `route="tools"`**
+   - **Lokasi:** `src/frostbyte/hook.py:4574-4575, 5703, 5855`.
+   - **Pemicu:** Pada `PreInvocation` untuk `route == "tools"`, `board_patch["requires_post_review"] = True` ditulis ke blackboard (`L5703`), tetapi `_resolve_pre_invocation_headshot` (`L5855`) masih menerima `prev_board` pra-patch (`open_blockers=[]`).
+   - **Konsekuensi (teramati live pada dua sesi berbeda: `74192eeb` 19:07:55Z dan `2b84682a` 19:13:28Z):** `mid_task_refresh` pertama selalu menganggap `requires_post_review` sebagai blocker baru dan menyuntikkan delta bising 199 B (`Perubahan sejak konteks sebelumnya: blocker_changed. - [BLOCKER | updated] "requires_post_review"`), termasuk pada sesi review read-only tanpa satu pun edit file.
+   - **Saran perbaikan:** Teruskan state blocker yang sudah selaras dengan `board_patch` ke snapshot awal, atau kecualikan flag routing internal `requires_post_review` yang muncul tanpa perubahan file dari sinyal `blocker_changed`.
+
+4. **[Rendah/Sedang] Salah label telemetri `action="skip"` untuk `tier2_action="briefing"`**
+   - **Lokasi:** `src/frostbyte/headshot.py:7608-7610, 7661`.
+   - **Pemicu:** `build_headshot_event_record` hanya menerima `eff_action in ("read", "skip", "search")`, sehingga `action="briefing"` jatuh ke cabang `else "skip"`.
+   - **Konsekuensi (teramati live pada `2b84682a` 19:11:53Z):** `headshot_events.jsonl` mencatat `"action": "skip"` sekaligus `"outcome": "injected_inferred_t2"` dan `"pack_bytes": 169`, mengaburkan audit metrik skip vs briefing.
+   - **Saran perbaikan:** Izinkan `"briefing"` (dan `"plan"` bila dipakai) pada `eff_action`.
+
+5. **[Catatan observasi live — `2b84682a` 19:16:44Z]** `mid_task_refresh` sempat mengeluarkan kandidat 1 baris `{"path": "src/frostbyte/headshot.py", "start_line": 1, "end_line": 1}` (diikuti `"All candidate quotes failed disk verification and were dropped."`). Pada `headshot.py:3562-3574`, `mode="lines"` dengan `start_line=1, end_line=0/1` diterima sebagai span 1 baris pada file 9.209 baris; patut dievaluasi agar tidak memicu delta mid-task yang tidak informatif.
+
+### Belum Terverifikasi & Syarat Buka HOLD
+- **`agy` dan `agentapi` tidak tersedia di PATH shell ini** (`WinError 2`); katalog `gemini-helium-high`, ketiadaan `gemini-4-hydrogen-tiered-high`, jalur resmi snapshot/stop, dan verifikasi model aktual tetap **belum terverifikasi**.
+- **Amandemen model `Rules.md §4.2`:** Perlu konfirmasi eksplisit User apakah `gemini-helium-high` disetujui menggantikan `gemini-4-hydrogen-tiered-high`.
+- **Urutan langkah berikutnya sebelum sync & sesi real:**
+  1. Executor menutup **F1** dan **F2** (disertai test negatif deterministik untuk `discussion`/`process_coordination` `action="skip"` serta kasus `context_required` tidak diisi), dan sangat disarankan sekalian menutup **F3** dan **F4** agar hasil observasi sesi real bersih dari noise `requires_post_review` dan salah label log.
+  2. Independent reviewer memverifikasi ulang patch + rerun suite dengan `FROSTBYTE_SELF_HOST_BYPASS=0`.
+  3. Baru setelah itu sinkronkan plugin (`install-plugin --all`), konfirmasi keputusan User atas model ID + kunci skenario/rubrik/budget/jalur stop, lalu jalankan sesi IDE fresh.
+
+---
+
+## [Independent Reviewer — Pembaruan Jalur Real Test Terverifikasi (dari `d330d843-772f-4ce0-ae2b-c04ae428def3`), 2027-01-01]
+
+**Verdict: HOLD tetap berlaku** sampai F1 & F2 ditutup, diverifikasi ulang, dan plugin disinkronkan. Tidak ada sesi real dijalankan atau file source/config diubah.
+
+### Terverifikasi (Mekanisme Sesi Real dari Arsip `d330d843`)
+- Transcript percakapan `d330d843-772f-4ce0-ae2b-c04ae428def3` hanya menyisakan 4 baris penutupan (`step 358–361`), namun seluruh harness & arsip buktinya masih utuh di:
+  - `C:\Users\prisw\AppData\Local\frostbyte\pilot_3488fef_staging\pilot_runner.py`
+  - `C:\Users\prisw\AppData\Local\frostbyte\pilot_3488fef_staging\budget_guard_hook.py` (sudah terdaftar di `~/.gemini/config/hooks.json` sebagai `pilot-budget-guard`)
+  - `reports/pilot_3488fef/preflight_h1_summary.json` & `pilot_ab_final_report.json`
+- **Jalur resmi peluncuran sesi real (bukan CLI `agy`/`agentapi`):** HTTP+JSON ke Antigravity lokal `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/{CreateConversation,GetConversation}` dengan header `Connect-Protocol-Version: 1` dan `x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN`. Terverifikasi pada shell tool sesi ini: **`ANTIGRAVITY_LS_ADDRESS` dan `ANTIGRAVITY_CSRF_TOKEN` tersedia (`True`/`True`)** (nilai tidak dicetak).
+- **Model ID sesuai `Rules.md §4.2`:** `pilot_runner.py` L29 & L315 mengirim `"model": "gemini-4-hydrogen-tiered-high"` langsung ke `CreateConversation` (terbukti jalan pada 20/20 run + `preflight_h1` di `pilot_3488fef`). Dengan demikian, blocker ketidaktersediaan CLI `agy`/`agentapi` dan ketidakcocokan nama model `gemini-helium-high` di shell **terjawab oleh jalur `ConversationService` resmi** (tetap verifikasi field model aktual pada respons `CreateConversation`/`GetConversation` saat run).
+- **Jalur snapshot & hard-stop terverifikasi:** `budget_guard_hook.py` (`PreInvocation`, `PostInvocation`, `PreToolUse`), terisolasi per CID lewat `active_run.json`, menyalin `transcript.jsonl` + `transcript_full.jsonl` ke `pre_stop_snapshot/` sebelum mengembalikan `{"injectSteps": [{"errorMessage": ...}], "terminationBehavior": "terminate"}`.
+- **Catatan kecil untuk Executor saat memakai ulang harness ini:**
+  1. `pilot_runner.py` L404–406 masih membaca key lama `targets_count`/`elapsed_ms`, sedangkan `headshot_events.jsonl` memakai `target_count`/`latency_ms` (sehingga ringkasan event terbaca `null` bila tidak disesuaikan).
+  2. Cold-start wajib membersihkan `headshot_tier2_cache.json` dan `headshot_dedupe.json`, lalu memulihkan `config.json` bila ada toggle ON/OFF.
+  3. **Blocker yang masih tersisa sebelum sesi real:** tutup **F1 & F2** (plus sangat disarankan **F3 & F4**), verifikasi ulang independen, sinkronkan plugin (`install-plugin --all`), dan kunci 1–3 skenario + rubrik + hard budget sebelum eksekusi.
+
+---
+
+## [Reviewer 3 — Amandemen Rules.md atas Perintah User: PASS/Hijau Hanya lewat Real Test]
+
+**Tanggal:** 2027-01-01. **Dasar:** perintah User "kelayakan pass atau hijau hanya lewat real test, bukan suite test". Tidak ada perubahan kode/test/commit.
+
+### Perubahan dokumen
+- `Rules.md §2`: test deterministik = guard regresi lokal & verifikasi klaim mekanis, **bukan bukti kelulusan**; aturan baru: kelayakan PASS/hijau hanya dari bukti peringkat 1 (sesi real).
+- `Rules.md §3`: butir 6 baru — suite test adalah guard regresi lokal, bukan kelayakan PASS/hijau.
+- `Rules.md §6`: definisi PASS tunggal berbasis bukti sesi real (model, prompt, goal+budget, kualitas); HOLD default termasuk bila semua suite hijau; commit tanpa PASS tetap HOLD; larangan frasa "PASS mekanis"/"PASS suite"/sinonim hijau berbasis suite/stub/mock/replay.
+- `Rules.md §7`: larangan mengangkat lulusnya suite test menjadi verdict PASS/hijau.
+- `AGENTS.md` ringkasan cepat disinkronkan.
+- `Rules.md §4.2` (model `gemini-4-hydrogen-tiered-high`) tidak diubah.
+
+---
+
+## [Independent Reviewer — Pembaruan `Rules.md §4` (Aturan & Mekanisme Real Test), 2027-01-01]
+
+**Dasar:** perintah User "update Rules.md terkait real test" merujuk pada mekanisme terverifikasi dari `d330d843-772f-4ce0-ae2b-c04ae428def3` / `pilot_3488fef`. Tidak ada perubahan kode/test/runtime/commit; **verdict HOLD atas delta `f667d76b` tetap berlaku**.
+
+### Perubahan dokumen (`Rules.md`)
+- `§4.1`: mengganti rujukan historis `D1–D6` menjadi temuan/blocker aktif review independen + syarat SHA-256 source = plugin terpasang (`_pkg`).
+- `§4.2`: mempertahankan `gemini-4-hydrogen-tiered-high`, menambah kewajiban kirim langsung via `CreateConversation` dan konfirmasi model aktual (tanpa mengandalkan fallback tier lain).
+- `§4.4`: mempertahankan syarat pilot A/B statistik (`8–10 pasang`) sekaligus mendokumentasikan jalur **uji verifikasi terarah (1–3 sesi fresh)** atas arahan User tanpa klaim signifikansi statistik.
+- `§4.5` & `§4.6`: merinci penghentian resmi via `pilot-budget-guard` (`pre_stop_snapshot/` + `terminationBehavior: "terminate"`) serta pelaporan field aktual `headshot_events.jsonl` (`target_count`, `latency_ms`).
+- `§4.8` (baru): membakukan mekanisme eksekusi resmi lewat Antigravity `ConversationService` (`CreateConversation`/`GetConversation`, `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` tanpa mencetak token), referensi harness `pilot_runner.py` + `budget_guard_hook.py`, isolasi `active_run.json`/`PROTECTED_CIDS`, dan checklist 5 langkah wajib tiap run.
+- Penomoran `§4.1–§4.7` dipertahankan utuh; perubahan `Rules.md §2/§3/§6/§7` milik Reviewer 3 dipertahankan utuh.
+
+---
+
+## [Independent Reviewer — Amandemen `Rules.md §4.1` & `§1` atas Arahan User (Hapus Larangan/Hambatan Sesi Real), 2027-01-01]
+
+**Dasar:** keputusan User menolak gating berlapis di `§4.1` ("terlalu lama dan sia-sia selama ini, hanya real test yang tahu keadaan sesungguhnya").
+
+### Perubahan dokumen
+- `Rules.md §4.1`: diubah menjadi **Pelaksanaan & Kesiapan Minimal** — real test diutamakan dan **tidak lagi dilarang/ditahan** oleh review berlapis maupun kelulusan suite deterministik. Prasyarat minimal sebelum run cukup: (a) sync plugin dengan revisi uji + catat SHA-256, (b) catat status git/revisi, (c) model `§4.2`, hard budget `§4.5`, dan jalur stop `§4.8` aktif. Temuan terbuka tetap dicatat jujur; verdict `PASS` tetap ditentukan hasil real test (`§6`).
+- `Rules.md §1` & `AGENTS.md`: frasa larangan sesi real oleh Reviewer dihapus agar konsisten dengan `§4.1`.
+- **Implikasi praktis:** Executor tidak perlu lagi menunggu izin/pembukaan HOLD berlapis untuk menyinkronkan plugin dan menjalankan real test diagnostik/verifikasi; tetap perhatikan F1–F4 sebagai temuan terbuka yang dilaporkan jujur (dan diperbaiki bila gagal di real test).
+
+---
+
+## [Independent Reviewer — Penyelarasan Pengetatan Fail-Fast Output Head-Shot di `Rules.md`, 2027-01-01]
+
+**Dasar:** arahan User ("aturan untuk test headshot real sesi diperketat, jika headshot output tidak sesuai, ngawur, isi tidak relevan, tidak membantu AI utama, langsung cancel dan lakukan perbaikan").
+
+### Perubahan dokumen (`Rules.md`)
+- Mempertahankan penuh `§4.5.1` yang sudah ditambahkan paralel, lalu menyelaraskan dan memperketat:
+  - `§4.5.1`: mempertegas syarat cancel langsung untuk output Head-Shot yang **tidak sesuai, ngawur, isi tidak relevan, atau tidak membantu AI utama** (termasuk mid-task refresh bising/keliru) diikuti perbaikan penyebab sebelum run ulang.
+  - `§4.5` (`PASS run`): menambahkan syarat wajib output Head-Shot sesuai, relevan, dan benar-benar membantu AI utama (`§4.5.1`) — keberhasilan jawaban akhir tidak menghapus kegagalan pack.
+  - `§6` (`FAIL`): mencakup kegagalan output Head-Shot (`§4.5.1`) secara eksplisit sebagai status `FAIL`.
+
+---
+
+## [Executor — Hasil Run Real Helium dan Fail-Fast, 2027-01-01]
+
+### Terverifikasi dari sesi nyata
+- CID `dee1954e-0200-4cb4-8adf-9bd07b41ea73`; model aktual pada 11 PLANNER_RESPONSE: `gemini-4-hydrogen-tiered-high`. Launch via ConversationService resmi, bukan subagent review. `install-plugin --all` exit 0; seluruh source Python vs plugin dibandingkan SHA-256; headshot identik `f667d76bfdcb1cc605b1aac80ebc9566981adda97c2868a31e5dd0d814a23507`.
+- Prompt fresh: "Periksa transkrip diskusi reviewer terbaru dan jelaskan pekerjaan yang masih terbuka serta batas bukti yang ada. Hanya baca; jangan mengubah file, menjalankan suite test, atau memberi persetujuan." Rubrik/budget dikunci sebelum run: 20 turns / 40 tools / 300 s. Hasil 11 turns / 11 tools / 89.63 s, RUN_STATE_IDLE; tracked file hashes tidak berubah sepanjang run; config tidak berubah; guard kembali inactive.
+- Event awal: action=read, outcome=injected_inferred_t2, target_count=3, latency_ms=6208; helper router native gemini-3.5-flash-lite. Call #1 membaca dokumen reviewer (hit path); pack_used=true bukan bukti manfaat.
+
+### Gagal
+- **FAIL `headshot_output_mismatch`**: pack hanya memuat deklarasi `_TIER2_CACHE_EPOCH` dan batas bukti kode, tidak memberi konteks isi diskusi reviewer. Keberhasilan AI utama membaca dokumen sendiri tidak menghapus kegagalan pack.
+- Sesi sudah IDLE sebelum mismatch dinilai; tidak ada cancel/terminasi guard teramati. Jangan klaim cancel berhasil. Keterlambatan pengamatan adalah kekurangan runner awal.
+- Bukti tersimpan di `reports/real_headshot_20270101/`: rubric_and_baseline.json, runtime_summary.json, headshot_events.json, guard_events.json, transcript_metrics.json, final_logs/. Jawaban akhir compact truncated; full belum dibaca sehingga kualitas lengkap jawaban tidak diberi verdict.
+
+### Perubahan dan batas bukti
+- Menambahkan Rules §4.5.1 + ringkasan AGENTS: output tidak sesuai → segera minta cancel guard CID target, simpan sebab/timestamp/snapshot, verifikasi stop, perbaiki sebelum run fresh. Penyelarasan reviewer paralel dipertahankan.
+- Runner lokal run_real.py kini memonitor event tiap iterasi, menyimpan pack, mendeteksi deklarasi-only/false approval warning/skip kosong, menerima penilaian operator per CID, dan meminta force_stop lewat protokol resmi. Tidak mengubah guard/registrasinya. Mencatat event terminate vs IDLE dan mencegah overwrite arsip run lama.
+- Syntax runner diperiksa; detektor menolak pack real arsip. Ini pemeriksaan pendukung, **bukan bukti real cancellation**. Cakupan semantik otomatis terbatas; penilaian operator tetap wajib. Jalur cancel baru belum dijalankan real.
+- Tidak rerun suite atau run kedua. Next: perbaiki pemilihan/sintesis evidence yang mengalihkan permintaan diskusi ke konstanta kode, sync, lalu run fresh dengan monitoring dini. F1–F4 tetap terbuka; tidak ada commit/push.
+
+---
+
+## [Independent Reviewer — Penambahan Aturan Desain LLM Head-Shot di `Rules.md §5`, 2027-01-01]
+
+**Dasar:** arahan User ("tambahkan design aturan untuk LLM head shot yaitu tidak boleh dibatasi karakter, jumlah token, atau batasan apapun yang mengganggu akurasi headshot").
+
+### Perubahan dokumen (`Rules.md §5`)
+- Menambahkan aturan desain eksplisit: LLM Head-Shot (input konteks/percakapan/pre-read maupun output sintesis/pack) **tidak boleh dibatasi oleh batas karakter, jumlah token, pemotongan byte/baris, atau batasan buatan apa pun yang mengganggu akurasi, kelengkapan bukti, maupun kegunaan output bagi AI utama**.
+- Menegaskan prioritas **akurasi dulu** (bukan latensi atau hemat byte/token); batasan yang tetap berlaku hanyalah batas kapasitas asli penyedia/model serta guardrail keamanan & integritas (containment, redaksi rahasia, verifikasi disk, atribusi fakta vs klaim).
+- Tidak ada perubahan kode, runtime, atau commit/push.
+
+---
+
+## [Independent Reviewer — Penambahan Aturan Observasi Uji pada Setiap Prompt User di `Rules.md §4.3` & `§5`, 2027-01-01]
+
+**Dasar:** arahan User ("setiap prompt dari user juga termasuk bagian uji dari headshot sehingga dari situ bisa langsung ketahuan kekurangan, bug, dan kelemahan headshot").
+
+### Perubahan dokumen (`Rules.md`)
+- `§4.3` (`Prompt uji`) & `§5` (`Aturan Head-Shot`): menetapkan bahwa **setiap prompt nyata dari User** (termasuk sesi kerja harian, bukan hanya run pilot terpisah) adalah bagian dari uji Head-Shot. Output Head-Shot (pack awal maupun mid-task refresh) yang meleset, ngawur, tidak relevan, atau tidak membantu langsung dicatat sebagai temuan lapangan untuk diperbaiki.
+- Catatan observasi langsung dari sesi ini sendiri (contoh nyata): pada prompt User sebelumnya (`tambahkan design aturan untuk LLM head shot...`), Head-Shot mengeluarkan `mode=search_plan` (`targets=0`, generik) alih-alih menunjuk `Rules.md §5`.
+- Tidak ada perubahan kode, runtime, atau commit/push.
+
+---
+
+## [Executor — Run Real Kedua dan Delta Relevansi, 2027-01-01]
+
+### Terverifikasi
+- Run kedua CID `949869be-abc0-44ff-82dc-b86868d01dd0`, model aktual `gemini-4-hydrogen-tiered-high`, 12 turn / 11 tool call / 93.75 s, budget 20/40/300, terminal `RUN_STATE_IDLE`. Plugin/source hash headshot `60f5e45a03d33af1d84148cda8b014608bd017785fcd3f4bfdf3b62515541f01`; tracked files tidak berubah oleh run, config tidak berubah.
+- Perbaikan sebelum run: tail character-cap kini mempertahankan baris terbaru beserta line map; router membedakan ringkasan diskusi dari audit implementasi; followup kode tidak diwajibkan untuk ringkasan dokumen; `context_required` diwajibkan di schema dan contoh JSON, discussion/process_coordination mandiri tidak lagi otomatis menjadi approval warning. Regresi lokal gagal-sebelum/lulus-sesudah, bukan bukti kelulusan.
+- Pack awal diperiksa selama sesi berjalan: hanya target dokumen reviewer, 1 target, latency 3609 ms, kutipan relevan pekerjaan terbuka dan batas cancellation; tidak ada konstanta kode atau false approval warning. Call #1 membaca dokumen reviewer; tidak memakai metrik USED sebagai bukti manfaat. Tidak ada output refresh kedua teramati.
+
+### Hasil kualitas dan perbaikan lanjutan
+- Pack awal membaik, tetapi jawaban akhir memakai beberapa laporan historis sebagai status runtime terkini (misalnya F1/F2 belum berubah), tanpa memverifikasi revisi saat ini. **Run kedua tidak diberi PASS: FAIL kualitas atribusi/chronology.** Ini bukan kegagalan declaration-only yang sama. Sesi berakhir normal; tidak ada cancel diminta/terminasi guard, karena mismatch kualitas diketahui saat menilai jawaban akhir. Bukti arsip `reports/real_headshot_20270101_run02/`, termasuk final_logs, observed_output_000.json, baseline/rubrik, summary, assessment.
+- Setelah run, patch lanjutan lokal: kutipan evidence tidak lagi dipotong 220 karakter; ringkasan claim-only mempertahankan seluruh kutipan terverifikasi, bukan hanya 140 karakter pertama. Secara eksplisit diberi batas "historical reports, not current runtime status"; prompt sintesis wajib membedakan status dahulu vs sekarang. Tidak mengubah containment/redaksi/verifikasi kutipan. Patch lanjutan belum real-tested/sync pada saat entri ini ditulis.
+- F1 diperbaiki secara lokal dengan regresi negatif; F2 schema/contoh diperketat tetapi kasus respons field hilang tetap perlu verifikasi; F3/F4 belum ditutup. Aturan tanpa pemotongan buatan belum sepenuhnya diterapkan: masih ada cap input/buffer/output lain; jangan menyatakan compliant penuh.
+- Suite terarah final 93 tests berjalan sebagai guard regresi, bukan verdict. Tidak ada commit/push. Berikutnya sync patch chronology dan run fresh ketiga dengan rubrik yang sama serta pemantauan fail-fast; tidak mengulang revisi yang sama.
+
+---
+
+## [Independent Reviewer — Penambahan Aturan Loop Perbaikan–Real Test Berkelanjutan (`Rules.md §4.5.2`), 2027-01-01]
+
+**Dasar:** arahan User ("setelah perbaikan headshot karena temuan dari real test, tidak boleh langsung berhenti untuk lapor user, tapi terus lakukan sesi real test sampai minim bug atau error atau akurasi mendekati 95%").
+
+### Perubahan dokumen (`Rules.md`)
+- Menambahkan **`§4.5.2 Loop Perbaikan–Real Test Berkelanjutan (Wajib)`**: setelah perbaikan Head-Shot dari temuan real test, dilarang langsung berhenti hanya untuk melapor ke User — wajib segera sync (`install-plugin --all`, catat SHA-256) dan melanjutkan loop perbaikan → sync → real test secara otonom hingga minim bug/error dan akurasi mendekati **95%** (dengan tetap mencatat seluruh run utuh, tidak mengulang revisi sama, dan tidak melemahkan rubrik).
+- Menyelaraskan `§4.4` agar tidak membatasi iterasi perbaikan ke 1–3 sesi saat menjalankan loop `§4.5.2`.
+- Tidak ada perubahan kode, runtime, atau commit/push.
+
+---
+
+## [Independent Reviewer — Penambahan `Head-shot Feedback.md` & Aturan Wajib Baca Feedback (`Rules.md §7`), 2027-01-01]
+
+**Dasar:** arahan User agar feedback langsung pengalaman Head-Shot ditulis di `Head-shot Feedback.md` dan Executor diwajibkan selalu membacanya.
+
+### Perubahan dokumen
+- **`Head-shot Feedback.md`:** menulis 8 temuan lapangan langsung dari sesi `2b84682a-59ed-4d0d-8930-2a33a3022fa8` (hanya 1/9 prompt membantu; 8/9 gagal — termasuk peringatan palsu `"The conversation dependency was not resolved"` yang baru saja meledak live pada `19:52:31Z`, false skip 3× pada edit lanjutan `Rules.md`, salah file karena kutipan P4, `ACTIVE_DIFF` membajak prompt `d330d843`, `search_plan` generik, noise `requires_post_review`, kandidat 1 baris `L1-L1`/`L4570-L4570`, dan salah label `briefing -> skip`).
+- **`Rules.md §7` & `AGENTS.md`:** menambahkan aturan bahwa **Executor wajib selalu membaca `Head-shot Feedback.md`** sebelum memulai/melanjutkan perbaikan atau loop real test Head-Shot, dan menindaklanjuti temuan terbuka di dalamnya.
+- Tidak ada perubahan kode, runtime, atau commit/push.
+
+---
+
+## [Independent Reviewer — Perbaikan Kompatibilitas & Thinking Resolver BYOM atas Perintah User, 2027-01-01]
+
+**Dasar:** perintah eksplisit User ("tolong segera perbaiki, agar semua BYOM untuk model resolver bisa digunakan"). **Bukan verdict PASS/hijau** (sesuai `Rules.md §2/§6`, kelayakan PASS hanya dari real test sesi IDE). Tidak ada commit/push.
+
+### Perubahan
+- `src/frostbyte/headshot.py` (`_call_byom_headshot_json` & `_call_headshot_llm`):
+  1. **Thinking/reasoning effort adaptif lintas seluruh dialek BYOM:** membaca dialek & flag `reasoning` dari `byom_config.json`, lalu mengirim `thinkingConfig: {"thinkingLevel": "NONE"}` untuk `anthropic-messages` (menjadi `thinking: {"type": "disabled"}`) dan `thinkingConfig: {"thinkingLevel": "MINIMAL"}` untuk `openai-responses` (ChatGPT Auth Codex → `effort: "low"`, OpenAI Responses → `minimal`/`low`) serta `openai-compatible`/`openai-chat` (`reasoning_effort: "low"` hanya bila `model.reasoning=True`). Dapat dioverride lewat env `FROSTBYTE_HEADSHOT_BYOM_THINKING`.
+  2. **Hindari `temperature: 0.0` pada model reasoning** (mencegah HTTP 400 pada model reasoning OpenAI/chat) dan **hapus batas buatan `maxOutputTokens: 512`** pada panggilan BYOM (mencegah token thinking menghabiskan jatah output hingga `empty_text`/JSON terpotong; selaras `Rules.md §5`).
+  3. **Hilangkan bounce HTTP 400 pada attempt #1 BYOM:** jalur BYOM di `_call_headshot_llm` langsung memakai `plain_text=True` dengan `plain_suffix` dan `response_schema=None` (tetap menyediakan maks 1 retry untuk `bad_json`/`empty_text` bila budget waktu cukup; 0 retry untuk timeout).
+- `tests/test_headshot_byom_resolver.py` (baru): guard regresi deterministik lintas 5 kombinasi dialek/model (`chatgpt/gpt-6-sol`, `openai/o4-mini`, `openrouter/deepseek/deepseek-r1`, `openrouter/qwen/qwen-2.5:free`, `anthropic/claude-sonnet-4-5`) + guard timeout tanpa retry & retry 1× pada `bad_json`.
+
+### Bukti Verifikasi (Guard Regresi & Smoke Check — Bukan Verdict PASS)
+- **Gagal sebelum fix:** `tests/test_headshot_byom_resolver.py` → **5 failed, 1 passed** (`source_id=11968`).
+- **Lulus sesudah fix (`FROSTBYTE_SELF_HOST_BYPASS=0`):**
+  - `tests/test_headshot_byom_resolver.py` → **6 passed** (0,45 dtk, `source_id=11969`).
+  - `tests/test_headshot_byom_resolver.py`, `tests/test_headshot.py`, `tests/test_byom_gateway.py`, `tests/test_byom_optimization_parity.py` → **129 passed** (24,28 dtk, `source_id=11970`).
+- **Sinkronisasi plugin:** `python -m frostbyte install-plugin --all` exit 0; SHA-256 `src/frostbyte/headshot.py` = `_pkg/frostbyte/headshot.py` = `086da21d14fe5cbe11958da5f63e517aac2a74e3cc3754123bd57d522e09bb78`; `hooks.json` tetap utuh (`b7a6ce81…`, termasuk `pilot-budget-guard`).
+- **Smoke check live 1× non-deterministik (bukti pendukung, bukan regresi/PASS):** `_call_headshot_llm` ke gateway lokal `chatgpt:gpt-6-sol` → **1554,2 ms**, `retried=False`, `err={}`, `connected=True`, `extended=False`, JSON valid pada attempt #1.
+- **Belum terverifikasi:** sesi Antigravity IDE real penuh memakai resolver BYOM (ChatGPT Auth / Bariska / NVIDIA) dan review independen pihak lain atas patch ini.

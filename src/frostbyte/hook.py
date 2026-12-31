@@ -4571,8 +4571,8 @@ def _collect_headshot_session_context(
         pj = _clean_short(board.get("pending_collab_job"), 120)
         if pj and f"pending_job:{pj}" not in open_blockers:
             open_blockers.append(f"pending_job:{pj}")
-    if board.get("requires_post_review"):
-        open_blockers.append("requires_post_review")
+    # requires_post_review is internal routing state, not a newly discovered
+    # user/task blocker. Keep its enforcement elsewhere; do not inject it as evidence.
     open_blockers = open_blockers[:4]
 
     recent_tool_outcomes = _extract_recent_tool_outcomes(transcript_path, max_items=5)

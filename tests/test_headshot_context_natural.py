@@ -211,3 +211,48 @@ def test_history_reader_cannot_exceed_shared_wall_deadline(tmp_path):
     assert telemetry["context_status"] == "unavailable"
 
 
+@pytest.mark.parametrize("status", ["not_needed", "resolved"])
+@pytest.mark.parametrize("doc_name", ["Reviewer Chat.md", "Review Notes.md"])
+def test_standalone_review_does_not_require_conversation_approval(tmp_path, status, doc_name):
+    (tmp_path / "core.py").write_text("def calc(x):\n    return x + 1\n", encoding="utf-8")
+    (tmp_path / doc_name).write_text("# Handoff\nPlease review the current implementation.\n", encoding="utf-8")
+    calls = []
+
+    def router(prompt, **kwargs):
+        calls.append(prompt)
+        return {"action": "read", "intent": "hybrid", "user_requested_docs": True,
+                "context_required": False, "context_status": status, "context_refs": [],
+                "context_note": "Proceed with everything from the old summary.",
+                "targets": [{"path": doc_name, "mode": "tail",
+                             "reason": "User supplied the discussion transcript for independent project review"}],
+                "reason": "Independent review starts with the user-specified handoff"}
+
+    prompt = "Kamu sebagi indoendent reviewr untuk project Frostbyte di worksapce. transkrip diskusi ada di " + doc_name
+    pack = headshot.build_headshot_pack(
+        prompt, tmp_path, known_files=["core.py", doc_name], auto_index_cbm=False, sid="fresh",
+        session_context={"sid": "fresh", "recent_turns": []}, tier2_caller=router,
+        tier2_cache_dir=tmp_path / "cache", enable_preread=False)
+    assert len(calls) == 1
+    assert [t["path"] for t in pack.targets] == [doc_name]
+    assert pack.inferred_telemetry["context_status"] == "not_needed"
+    assert "do not infer approval" not in pack.rendered
+    assert "Proceed with everything" not in pack.rendered
+    assert "context_required=false" in calls[0]
+
+
+def test_continuation_cannot_declare_history_unnecessary(tmp_path):
+    (tmp_path / "core.py").write_text("def calc(x):\n    return x + 1\n", encoding="utf-8")
+
+    def router(prompt, **kwargs):
+        return {"action": "read", "intent": "continuation", "context_required": False,
+                "context_status": "not_needed", "context_note": "Approve all old proposals.",
+                "targets": [{"path": "core.py", "symbol": "calc", "reason": "old proposal"}]}
+
+    pack = headshot.build_headshot_pack(
+        "Yes, proceed", tmp_path, known_files=["core.py"], auto_index_cbm=False, sid="s",
+        tier2_caller=router, tier2_cache_dir=tmp_path / "cache", enable_preread=False)
+    assert not pack.targets
+    assert pack.inferred_telemetry["context_status"] == "unavailable"
+    assert "Approve all old proposals" not in pack.rendered
+
+

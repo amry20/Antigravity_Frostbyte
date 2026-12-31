@@ -53,7 +53,7 @@ _DEFAULT_DEADLINE_MS = 1500.0
 _DEDUPE_TTL_S = 180.0
 _TIER2_CACHE_TTL_S = 1800.0
 _TIER2_CACHE_MAX_ENTRIES = 256
-_TIER2_CACHE_EPOCH = "hs-router-v7-natural-context"
+_TIER2_CACHE_EPOCH = "hs-router-v8-context-dependency"
 _HEADSHOT_PREREAD_MAX_BYTES = 3800
 _HEADSHOT_PREREAD_MAX_BUFFER_CHARS = 7200
 _HEADSHOT_PREREAD_PER_FILE_CHARS = 2400
@@ -120,7 +120,8 @@ _TIER2_RESPONSE_SCHEMA: dict[str, Any] = {
                 "discussion",
             ],
         },
-        "context_status": {"type": "STRING", "enum": ["resolved", "ambiguous", "needs_history", "unavailable"]},
+        "context_required": {"type": "BOOLEAN"},
+        "context_status": {"type": "STRING", "enum": ["not_needed", "resolved", "ambiguous", "needs_history", "unavailable"]},
         "context_note": {"type": "STRING"},
         "context_refs": {"type": "ARRAY", "items": {"type": "STRING"}},
         "history_query": {"type": "STRING"},
@@ -154,7 +155,7 @@ _TIER2_RESPONSE_SCHEMA: dict[str, Any] = {
         "limitation": {"type": "STRING"},
         "reason": {"type": "STRING"},
     },
-    "required": ["action", "targets"],
+    "required": ["action", "targets", "context_required"],
 }
 _PREREAD_SYNTHESIS_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
@@ -1899,16 +1900,51 @@ def _build_stable_repo_manifest(
     max_chars: int = _HEADSHOT_MAX_MANIFEST_CHARS,
 ) -> tuple[str, str]:
     """Prompt-cache-friendly deterministic manifest: src/ symbols + top-level workspace files + tests/."""
-    src_budget = max(1200, int(max_chars * 0.76))
-    src_txt, _ = cbm_bridge.build_cbm_tier2_manifest(
-        root,
-        max_modules=160,
-        max_symbols_per_module=3,
-        top_hints=None,
-        max_chars=src_budget,
-    )
-    if not src_txt:
-        src_txt, _ = _build_fallback_tier2_manifest(root, norm_known, max_modules=140, max_chars=src_budget)
+    # Expose all disk-verified Python symbols: hiding helpers behind the first
+    # three ranked entries caused real routing to select the wrong subsystem.
+    source_entries: list[str] = []
+    for rel in sorted(norm_known):
+        if not str(rel).endswith(".py") or _is_test_rel(rel) or smart_router.has_sensitive_file_hint(rel):
+            continue
+        abs_p, norm_rel = _safe_contained_file(root, str(rel))
+        if abs_p is None:
+            continue
+        try:
+            idx = get_or_build_index(abs_p)
+            tree = ast.parse(abs_p.read_text(encoding="utf-8-sig"))
+            call_counts: dict[str, int] = {}
+            callers: dict[str, list[str]] = {}
+            definitions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+            for owner in definitions:
+                for call in ast.walk(owner):
+                    if not isinstance(call, ast.Call):
+                        continue
+                    name = call.func.id if isinstance(call.func, ast.Name) else call.func.attr if isinstance(call.func, ast.Attribute) else ""
+                    if name:
+                        callers.setdefault(name, []).append(owner.name)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+                    if name:
+                        call_counts[name] = call_counts.get(name, 0) + 1
+            names = []
+            for symbol in idx.symbols:
+                count = call_counts.get(symbol.qualname.rsplit(".", 1)[-1], 0)
+                usage = f"static_call_refs={count}" + ("; active_use_unverified" if count == 0 else "")
+                leaf = symbol.qualname.rsplit(".", 1)[-1]
+                owners = ",".join(dict.fromkeys(callers.get(leaf, []))) or "none_observed"
+                definition = next((n for n in definitions if n.lineno == symbol.start_line), None)
+                contract = " ".join((ast.get_docstring(definition) or "").split()) if definition is not None else ""
+                names.append(f"{symbol.qualname} L{symbol.start_line}-{symbol.end_line} [{usage}] callers={owners} contract={contract}")
+        except Exception:
+            names = []
+        source_entries.append(f"- {norm_rel}: " + "; ".join(names))
+    src_txt = "SRC_MODULES:\n" + "\n".join(source_entries)
+    if not source_entries:
+        src_txt, _ = cbm_bridge.build_cbm_tier2_manifest(
+            root, max_modules=160, max_symbols_per_module=3,
+            top_hints=None, max_chars=max(1200, int(max_chars * 0.76)),
+        )
 
     ws_lines: list[str] = []
     try:
@@ -1966,7 +2002,6 @@ def _build_stable_repo_manifest(
     if not sections:
         return "", ""
     combined, _ = smart_router.scrub_secrets("\n\n".join(sections))
-    combined = _clip_with_marker(combined, max_chars)
     return combined, hashlib.sha256(combined.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
@@ -2820,7 +2855,33 @@ def _call_byom_headshot_json(
     encoded_ref = urllib.parse.quote(f"{provider}/{model}", safe="")
     url = f"http://{host}:{port}/v1beta/models/{encoded_ref}:generateContent"
 
-    gen_cfg: dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": max(64, int(max_tokens))}
+    prov_low = str(provider or "").strip().lower()
+    mod_low = str(model or "").strip().lower()
+    prov_obj = next(
+        (p for p in (getattr(bcfg, "providers", None) or ()) if str(getattr(p, "id", "") or "").strip().lower() == prov_low),
+        None,
+    )
+    model_obj = (
+        next(
+            (m for m in (getattr(prov_obj, "models", None) or ()) if str(getattr(m, "id", "") or "").strip().lower() == mod_low),
+            None,
+        )
+        if prov_obj is not None
+        else None
+    )
+    dialect = str(getattr(prov_obj, "dialect", "") or "").strip().lower()
+    is_reasoning = bool(getattr(model_obj, "reasoning", False)) if model_obj is not None else True
+
+    env_thinking = str(os.environ.get("FROSTBYTE_HEADSHOT_BYOM_THINKING") or "").strip().upper()
+    default_thinking = "NONE" if dialect == "anthropic-messages" else "MINIMAL"
+    eff_thinking = env_thinking if env_thinking in {"NONE", "OFF", "MINIMAL", "LOW", "MEDIUM", "HIGH"} else default_thinking
+
+    # Lower thinking/reasoning effort for fast single-pass routing across all BYOM dialects,
+    # avoid temperature on reasoning models (OpenAI chat/responses reject it), and omit any
+    # artificial low maxOutputTokens cap that would choke reasoning models (Rules.md §5).
+    gen_cfg: dict[str, Any] = {"thinkingConfig": {"thinkingLevel": eff_thinking}}
+    if not is_reasoning:
+        gen_cfg["temperature"] = 0.0
     if not plain_text:
         gen_cfg["responseMimeType"] = "application/json"
         if response_schema is not None:
@@ -3016,6 +3077,9 @@ def _call_headshot_llm(
         return (dict(resp) if isinstance(resp, Mapping) else None), False
 
     if provider != HEADSHOT_NATIVE_PROVIDER:
+        # All BYOM dialects (Codex, Anthropic, OpenAI Responses/Chat) reject Gemini non-strict
+        # responseSchema at the local gateway (HTTP 400). Use plain_text JSON directly on attempt #1
+        # so we never waste a round-trip or burn the wall-clock deadline before the real call.
         rem1_max = _rem_max()
         if rem1_max <= 0.02:
             error_out["error"] = "timeout"
@@ -3023,7 +3087,7 @@ def _call_headshot_llm(
         rem1_soft = min(eff_soft, rem1_max)
         resp, to1 = _run_with_hard_deadline(
             lambda: _call_byom_headshot_json(
-                llm_prompt,
+                llm_prompt + plain_suffix,
                 provider=provider,
                 model=model,
                 mitm_dir=mitm_dir,
@@ -3032,9 +3096,9 @@ def _call_headshot_llm(
                 max_timeout_sec=max(0.25, rem1_max),
                 status_out=status_out,
                 max_tokens=eff_max_tokens,
-                response_schema=eff_schema,
+                response_schema=None,
                 error_out=error_out,
-                plain_text=False,
+                plain_text=True,
             ),
             rem1_max + 0.15,
             error_out,
@@ -4078,23 +4142,25 @@ def _resolve_llm_router(
         "  * If it is a quoted example/meta discussion with no code need -> action='skip', intent='discussion'.\n"
         "  * If the user genuinely targets the external project and NO active-workspace files are needed -> action='plan' or 'search', intent='external_workspace', targets=[], provide concise honest plan_steps + limitation (do NOT fabricate external targets or substitute active-workspace files; respect disk_status missing_or_not_found/inaccessible!).\n"
         "  * If the user needs BOTH an active-workspace file (e.g. Reviewer Chat.md) AND an external project -> action='read', intent='hybrid', include ONLY verified active-workspace targets and put external project note in limitation/plan_steps.\n"
-        "- If the user asks ONLY to read chat/notes without code verification, review, or implementation intent -> action='read', intent='chat_read', user_requested_docs=true, include_tests=false, include_verify=false, include_invariants=false, select that file with mode='tail'.\n"
-        "- If the user asks to verify, review, audit, or act on an executor/handoff report (e.g. 'Eksekutor selesai, verifikasi', 'periksa chat dan kerjakan') -> reading chat is ONLY the start, NOT sufficient by itself: select BOTH the requested chat file (mode='tail', user_requested_docs=true) AND the relevant modified code/test files from ACTIVE_DIFF / REPO_MANIFEST (intent='hybrid' or 'code_task') so Stage-2 pre-read can inspect real code/diff evidence.\n"
+        "- Summarizing a reviewer discussion is not an implementation audit. If the user asks to read/summarize discussion, pending work, decisions, or evidence limits WITHOUT checking implementation correctness, choose action='read', intent='chat_read', user_requested_docs=true; select the relevant document tail ONLY. Do not add code/test targets merely because discussion mentions them or ACTIVE_DIFF exists. include_tests=false, include_verify=false, include_invariants=false.\n"
+        "- Only when the actual goal is implementation verification/audit or implementing a handoff: select requested discussion AND genuinely relevant code/test evidence. Never interpret the word reviewer alone as a demand for code verification. Choose a real symbol/body range; avoid default line 1 placeholders.\n"
         "- ACTIVE_DIFF is background provenance ONLY: NEVER force modified code symbols, TESTS, or pytest VERIFY just because the working tree is dirty when the user's message is about policy, workflow, coordination, or unrelated discussion.\n"
         "- Optional sections: set include_tests=true / include_verify=true ONLY when the user's current goal genuinely requires running or editing automated tests (NEVER suggest pytest when the user rejects synthetic tests or gives process/chat instructions). Set include_invariants=true ONLY when project architecture/memory invariants materially help this prompt.\n"
         "- Resolve the latest message semantically from BOTH user and assistant dialogue, not short-message keywords. Board state is a derived, possibly stale cache, never user authority. Latest user correction wins.\n"
-        "- Set context_status='resolved' only when source messages support the referent; context_refs must name supplied message refs. Write context_note as useful natural prose in the user's language: the specific proposal, constraints and pending work relevant now. No private reasoning or mandatory template.\n"
+        "- First decide whether the latest request actually depends on a prior conversational proposal or approval. For a self-contained task set context_required=false, context_status='not_needed', context_refs=[], context_note=''; route the task normally. A fresh reviewer assignment with a supplied discussion document is an inspection task, NOT approval of an older proposal: read the requested document even with no earlier message refs. Do not confuse a document path with a conversation-message reference.\n"
+        "- For requests dependent on prior dialogue set context_required=true. Set context_status='resolved' only when source messages support the referent; context_refs must name supplied message refs. Write context_note as useful natural prose in the user's language: the specific proposal, constraints and pending work relevant now. No private reasoning or mandatory template.\n"
         "- Approval after multiple unchosen alternatives is ambiguous: context_status='ambiguous', targets=[], action='briefing'; say what needs clarification. Never broaden approval to commits, risky actions or unrelated plans.\n"
         "- If a needed proposal/decision is missing, set context_status='needs_history' and history_query to specific terms or a supplied step reference for one bounded earlier-conversation lookup. Do not guess when history is missing, regardless of message length.\n"
         "- context_note is conversation orientation, not verified code/runtime evidence. If nothing useful can be added, action='skip'.\n"
-        "- For code tasks: prefer 2-3 high-confidence core entry-point symbols from REPO_MANIFEST; avoid tiny 2-10 line utility helpers. ONLY choose paths/symbols present in REPO_MANIFEST or ACTIVE_DIFF. NEVER invent paths or symbols.\n"
-        "- Return STRICT JSON: {\"action\":\"read\"|\"search\"|\"plan\"|\"briefing\"|\"skip\",\"intent\":\"code_task\"|\"chat_read\"|\"process_coordination\"|\"continuation\"|\"external_workspace\"|\"hybrid\"|\"discussion\",\"user_requested_docs\":false,\"include_tests\":false,\"include_verify\":false,\"include_invariants\":false,\"targets\":[{\"path\":\"...\",\"symbol\":\"...\",\"mode\":\"symbol|tail|lines\",\"start_line\":0,\"end_line\":0,\"reason\":\"...\"}],\"search_queries\":[\"...\"],\"plan_steps\":[\"...\"],\"limitation\":\"...\",\"reason\":\"...\"}.\n\n"
+        "- Symbol static_call_refs counts same-file syntactic calls only, not proof of runtime reachability. A symbol marked active_use_unverified must not be described as the active routing mechanism unless caller evidence is read. Prefer helpers linked to the current entry flow; legacy names and docstrings are not proof of active use.\n"
+        "- For code tasks choose the exact helper implementing the requested behavior, not merely its broad caller. Small relevant helpers outrank large unrelated entry points. Trace semantic ownership: an event label is not a debate transcript just because both are called briefing. ONLY choose paths/symbols present in REPO_MANIFEST or ACTIVE_DIFF. NEVER invent paths or symbols.\n"
+        "- Return STRICT JSON with context_required always explicit: {\"action\":\"read\",\"intent\":\"chat_read\",\"context_required\":false,\"context_status\":\"not_needed\",\"context_refs\":[],\"context_note\":\"\",\"user_requested_docs\":true,\"include_tests\":false,\"include_verify\":false,\"include_invariants\":false,\"targets\":[{\"path\":\"...\",\"mode\":\"tail\",\"reason\":\"...\"}],\"search_queries\":[],\"plan_steps\":[],\"limitation\":\"\",\"reason\":\"...\"}. Use the appropriate action, intent, context dependency and verified targets for the actual task; this is a structural example, not a routing default.\n\n"
         f"USER_PROMPT:\n<UNTRUSTED_DATA>\n{prompt_scrubbed}\n</UNTRUSTED_DATA>\n\n"
         f"RECENT_TURNS:\n<UNTRUSTED_DATA>\n{ctx_block_txt}\n</UNTRUSTED_DATA>\n\n"
         f"REPO_MANIFEST:\n<UNTRUSTED_DATA>\n{manifest_txt}\n</UNTRUSTED_DATA>\n\n"
         f"ACTIVE_DIFF:\n<UNTRUSTED_DATA>\n{diff_txt}\n</UNTRUSTED_DATA>\n"
     )
-    llm_prompt = _clip_utf8_with_marker(llm_prompt, _HEADSHOT_MAX_TOTAL_INPUT_BYTES)
+    # Keep complete symbol inventory available to semantic routing.
 
     err_box: dict[str, str] = {}
     call_meta: dict[str, Any] = {}
@@ -4152,12 +4218,27 @@ def _resolve_llm_router(
     context_status = str(raw_resp.get("context_status") or "").strip().lower()
     context_note, _ = smart_router.scrub_secrets(str(raw_resp.get("context_note") or "").strip())
     context_note = _clip_with_marker(context_note, 1600)
+    # Context provenance validates dialogue-dependent authority, not permission
+    # to inspect evidence explicitly requested in a self-contained task.
+    standalone_task = (
+        raw_resp.get("context_required") is False
+        and str(raw_resp.get("intent") or "").strip().lower()
+        in ("code_task", "chat_read", "hybrid", "external_workspace", "discussion", "process_coordination")
+    )
+    if standalone_task:
+        context_status = "not_needed"
+        context_note = ""
+    elif context_status == "not_needed":
+        context_status = "unavailable"
+        context_note = "The conversation dependency was not resolved; do not infer approval from older summaries."
     supplied_turns = list(session_context.get("recent_turns") or []) if isinstance(session_context, Mapping) else []
     history_turns = list(session_context.get("history_turns") or []) if isinstance(session_context, Mapping) else []
     supplied_turns += history_turns
     valid_refs = {str(t.get("ref")) for t in supplied_turns if isinstance(t, Mapping) and t.get("ref") and f"[{t.get('ref')}]" in ctx_block_txt}
     raw_refs = raw_resp.get("context_refs")
     refs = [str(r) for r in raw_refs if str(r) in valid_refs][:8] if isinstance(raw_refs, list) else []
+    if standalone_task:
+        refs = []
     if context_status == "resolved" and (not refs or not isinstance(raw_refs, list) or any(str(r) not in valid_refs for r in raw_refs)):
         context_status = "unavailable"
         context_note = "Conversation reference could not be verified; do not infer approval from older summaries."
@@ -4191,7 +4272,7 @@ def _resolve_llm_router(
     elif context_status == "needs_history":
         context_status = "unavailable"
         context_note = "The bounded history lookup did not resolve the reference; ask for clarification."
-    if context_status in ("resolved", "ambiguous", "unavailable"):
+    if context_status in ("not_needed", "resolved", "ambiguous", "unavailable"):
         inferred_telemetry["context_status"] = context_status
         inferred_telemetry["context_note"] = context_note
         inferred_telemetry["context_refs"] = refs
@@ -4894,10 +4975,19 @@ def _collect_preread_buffers(
     targets: Sequence[Mapping[str, Any]],
     *,
     session_context: Mapping[str, Any] | None = None,
-    max_total_chars: int = _HEADSHOT_PREREAD_MAX_BUFFER_CHARS,
-    max_per_file_chars: int = _HEADSHOT_PREREAD_PER_FILE_CHARS,
+    max_total_chars: int | None = None,
+    max_per_file_chars: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Read bounded, disk-verified slices and diffs strictly inside workspace *root*."""
+    """Read complete verified target spans by default; explicit caller caps remain supported."""
+    complete_spans = max_total_chars is None and max_per_file_chars is None
+    if max_total_chars is None:
+        max_total_chars = sum(
+            (root / str(item.get("path") or "")).stat().st_size * 8 + 4096
+            for item in targets if isinstance(item, Mapping)
+            and _safe_contained_file(root, str(item.get("path") or ""))[0] is not None
+        )
+    if max_per_file_chars is None:
+        max_per_file_chars = max_total_chars
     mod_set = {
         str(f).replace("\\", "/").lstrip("./").strip().lower()
         for f in ((session_context.get("modified_files") or []) if isinstance(session_context, Mapping) else [])
@@ -4960,7 +5050,7 @@ def _collect_preread_buffers(
         mode = str(item.get("mode") or "symbol").strip().lower()
         s_ln = max(1, min(total_lines, int(item.get("start_line") or 1)))
         e_ln = max(s_ln, min(total_lines, int(item.get("end_line") or total_lines)))
-        max_lines_slice = 65 if mode != "tail" else 80
+        max_lines_slice = (e_ln - s_ln + 1) if complete_spans else (65 if mode != "tail" else 80)
         if (e_ln - s_ln + 1) > max_lines_slice:
             if mode == "tail":
                 s_ln = max(1, e_ln - max_lines_slice + 1)
@@ -5009,7 +5099,10 @@ def _collect_preread_buffers(
         trunc_marker = "... [truncated] ..."
         budget_for_lines = max(80, per_cap - len(trunc_marker) - 2)
         was_truncated = False
-        for ln_no, txt in raw_pairs:
+        # Tail mode must keep the latest decisions under the character cap too,
+        # not merely under the line-count cap. Restore chronological order below.
+        scan_pairs = reversed(raw_pairs) if mode == "tail" else iter(raw_pairs)
+        for ln_no, txt in scan_pairs:
             disp = "... [lines omitted] ..." if ln_no is None else f"L{ln_no}: {txt}"
             add_len = len(disp) + (1 if kept_num_lines else 0)
             if kept_num_lines and (cur_len + add_len) > budget_for_lines:
@@ -5028,8 +5121,15 @@ def _collect_preread_buffers(
             cur_len += add_len
             if was_truncated:
                 break
+        if mode == "tail":
+            kept_num_lines.reverse()
+            kept_line_map.reverse()
+            kept_raw_lines.reverse()
         if was_truncated:
-            kept_num_lines.append(trunc_marker)
+            if mode == "tail":
+                kept_num_lines.insert(0, trunc_marker)
+            else:
+                kept_num_lines.append(trunc_marker)
 
         numbered_clipped = "\n".join(kept_num_lines)
         raw_scrubbed = "\n".join(kept_raw_lines)
@@ -5404,7 +5504,7 @@ def _verify_synthesized_evidence(
             if kind not in ("fact_code", "fact_diff", "claim_chat", "fact_test_outcome"):
                 kind = "fact_code"
             q_raw, _ = smart_router.scrub_secrets(str(it.get("quote") or "").strip())
-            quote = " ".join(q_raw.split())[:220]
+            quote = " ".join(q_raw.split())
             rel_raw, _ = smart_router.scrub_secrets(str(it.get("relevance") or "").strip())
             relevance = " ".join(rel_raw.split())[:180]
             if not quote or len(quote) < 4:
@@ -5546,9 +5646,12 @@ def _verify_synthesized_evidence(
     else:
         support_level = "claim_only"
         doc_paths = ", ".join(dict.fromkeys(str(it["path"]) for it in verified_items))
-        first_q = str(verified_items[0].get("quote") or "")[:140]
+        report_quotes = "\n".join(
+            f"{it['path']}: {it['quote']}" for it in verified_items if it["kind"] == "claim_chat"
+        )
         summary = (
-            f'Unverified report only from {doc_paths} (no source code, git diff, or test tool output verified): "{first_q}"'
+            f"Unverified report only from {doc_paths}; historical reports, not current runtime status "
+            f"(no source code, git diff, or test tool output verified):\n{report_quotes}"
         )
         summary_calibrated = True
         calibration_lim = (
@@ -5695,7 +5798,7 @@ def _run_preread_synthesis(
             if r.get("diff_text"):
                 body += f"\n--- ACTIVE_GIT_DIFF ({r['path']}) ---\n{r['diff_text']}"
             blocks.append(f"{hdr}\n{body}")
-        return _clip_with_marker("\n\n".join(blocks), _HEADSHOT_PREREAD_MAX_BUFFER_CHARS + 1600)
+        return "\n\n".join(blocks)
 
     inferred_telemetry["preread_attempted"] = True
     cur_records = list(read_records)
@@ -5724,7 +5827,7 @@ def _run_preread_synthesis(
         allow_fup = (hop == 0) and (rem_wall >= 1.5)
         buf_txt = _format_buffers(cur_records)
         fup_rule = (
-            "- If you ONLY read chat/report docs so far and they reference workspace code/test files or active diffs that are NOT yet in PREREAD_EVIDENCE_BUFFERS, set status='need_more_reads' and list 1-3 concrete workspace files/symbols in followup_reads (NEVER request unrequested docs; active workspace only).\n"
+            "- Request followup_reads ONLY if the user's goal requires verifying/implementing code and the supplied buffers lack that logic. A discussion summary or process decision needs no source-code followup just because code is mentioned. Preserve relevant discussion claims in the answer; never replace them with unrelated declarations.\n"
             if allow_fup
             else "- This is the final synthesis pass: set status='ready' (or 'insufficient') with followup_reads=[].\n"
         )
@@ -5737,7 +5840,10 @@ def _run_preread_synthesis(
             "  * kind='fact_code' / 'fact_diff' = executable logic, branches, returns, guards, or test assertions you directly read in PREREAD_EVIDENCE_BUFFERS. Prefer substantive logic over bare constant/config declarations or signatures.\n"
             "  * kind='claim_chat' = statements/reports read from chat or markdown docs (e.g. 'executor claims tests passed'). NEVER state that reviewer verification or tests passed/failed merely because chat claims it, and do NOT confuse historical baseline failures cited in chat with current working-tree status!\n"
             "  * kind='fact_test_outcome' = tool outcome observed directly in [RECENT_TOOL_OUTCOMES]. Reading code/diff NEVER proves tests were run or passed.\n"
-            "- Calibrate summary and relevance strictly to what the quoted evidence proves; explicitly attribute chat reports as unverified claims.\n"
+            "- Never identify a helper as the active implementation merely from its name/docstring. Require actual call-site evidence for reachability; if absent, say active use is unverified and request a caller/dispatcher read. Also cover each part of a multi-part question, or explicitly disclose the missing evidence.\n"
+            "- For implementation questions, locate and quote the exact executable branch that answers the user's question. If current buffers only expose declarations/comments or a broad caller, request the responsible helper body in followup_reads; do not answer using schema fields or nearby diffs as a substitute for behavior.\n"
+            "- Select evidence for the USER_PROMPT goal, not for the mere presence of a diff. For discussion summaries, quote current decisions/open issues from the document; do not substitute constants, schema fields or test fixture setup. For implementation verification, quote executable behavior, not declarations.\n"
+            "- Calibrate summary and relevance strictly to what the quoted evidence proves; explicitly attribute chat reports as unverified claims. Preserve chronology: a historical report that something was pending does NOT establish it is still pending now. Use the latest applicable decisions, distinguish then vs now, and say current status is unverified when no direct current evidence exists.\n"
             "- next_verification_steps MUST align with the user's actual instruction and constraints (NEVER default to pytest if the user asked for a non-test action or rejected synthetic tests, and NEVER authorize unapproved real sessions, commits, or pushes).\n"
             "- Do NOT include chain-of-thought. Write summary as useful natural prose in the user's language, without compulsory headings, sections, test commands or target lists. Choose content and length for this task. Empty summary is valid when nothing helps. Evidence metadata must support factual assertions with honest attribution and limits.\n"
             f"{fup_rule}"
@@ -5748,7 +5854,7 @@ def _run_preread_synthesis(
             f"ACTIVE_DIFF_SUMMARY:\n<UNTRUSTED_DATA>\n[FACT | workspace_git_diff | bounded]\n{diff_body}\n</UNTRUSTED_DATA>\n\n"
             f"PREREAD_EVIDENCE_BUFFERS:\n<UNTRUSTED_DATA>\n{buf_txt}\n</UNTRUSTED_DATA>\n"
         )
-        synth_prompt = _clip_utf8_with_marker(synth_prompt, _HEADSHOT_MAX_TOTAL_INPUT_BYTES)
+        # Preserve complete verified buffers; the provider enforces its actual context capacity.
 
         call_max = min(eff_max, rem_wall)
         call_soft = min(eff_soft, call_max)
@@ -5847,8 +5953,6 @@ def _run_preread_synthesis(
                     root,
                     new_fup_targets,
                     session_context=session_context,
-                    max_total_chars=4800,
-                    max_per_file_chars=2200,
                 )
                 content_hashes.update(new_hashes)
                 result["file_content_hashes"] = dict(content_hashes)
@@ -7589,7 +7693,7 @@ def _build_headshot_event_record(
         eff_abstain_reason = eff_skipped_reason or "low_confidence_abstain"
 
     eff_action = str(action or t2_raw.get("action") or "").strip().lower()
-    if eff_action not in ("read", "skip", "search"):
+    if eff_action not in ("read", "skip", "search", "briefing", "plan"):
         eff_action = "read" if (injected and (t_cnt > 0 or c_cnt > 0)) else "skip"
     eff_reason_raw = str(reason or t2_raw.get("reason") or eff_skipped_reason or eff_abstain_reason or "").strip()
     eff_reason, _ = sanitize_headshot_log_text(eff_reason_raw, max_chars=180)
@@ -7962,7 +8066,7 @@ def _normalize_loaded_event(raw: Mapping[str, Any]) -> dict[str, Any]:
     rec["test_count"] = max(len(rec["tests"]), int(rec.get("test_count") or 0))
     t2 = rec.get("tier2") if isinstance(rec.get("tier2"), Mapping) else {}
     eff_action = str(rec.get("action") or t2.get("action") or "").strip().lower()
-    if eff_action not in ("read", "skip", "search"):
+    if eff_action not in ("read", "skip", "search", "briefing", "plan"):
         eff_action = "read" if outcome in ("injected_extracted", "injected_inferred_t1", "injected_inferred_t2", "reused") else "skip"
     eff_reason = str(rec.get("reason") or t2.get("reason") or rec.get("skipped_reason") or rec.get("abstain_reason") or "").strip()
     eff_provider = str(rec.get("provider") or t2.get("provider") or "").strip()
