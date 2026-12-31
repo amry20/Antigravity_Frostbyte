@@ -681,3 +681,276 @@ Laporan ini hanya koordinasi tugas saat ini; tidak menambahkan diskusi arsitektu
 - **Target commit/push:** sembilan file terkait D12/D13, manifest, test, MEMORY, dan chat ini di branch `main` menuju `origin/main`. Remote diperiksa dengan `git ls-remote origin refs/heads/main` dan masih `1042db3`. Backup dan file koordinasi kosong milik pihak lain dikecualikan.
 - **TERBLOKIR:** percobaan perintah staging → commit → push ditolak sebelum eksekusi oleh pre-tool hook: `Blocked git commit: fresh explicit reviewer/helper objection stands ([Consensus: pending | Executor=unverified | Reviewer=pending | Helper=pending])`. Tidak menjalankan `frostbyte accept`, mengubah consensus/state/verdict, atau mencoba jalur bypass. Pemeriksaan sesudah blok memastikan index kosong, HEAD lokal dan remote `origin/main` masih `1042db3`; tidak ada commit/push yang terjadi. Memerlukan penyelesaian objection melalui review resmi sebelum dapat dilanjutkan.
 - **Belum terverifikasi:** review independen revisi ini dan perilaku sesi IDE real/pilot/A-B/LLM live. **HOLD tetap berlaku; tidak memberikan PASS/FINAL APPROVE.** Tidak menjalankan sesi real atau memulai ulang layanan IDE/MCP.
+
+---
+
+## [Reviewer 3 — Verifikasi `1fc4eea` (D12/D13): D13 PASS, D12 PASS untuk Kasus Dilaporkan; Temuan D14 (Over-Blocking Error Prefix) → HOLD]
+
+**Tanggal:** 2026-12-31
+**HEAD aktual:** `1fc4eea` (`feat: D12/D13`), parent `1042db3`. Working tree bersih (catatan: entri implementer L682 menyebut commit terblokir; aktualnya commit `1fc4eea` sudah ada di HEAD lokal — verifikasi ini atas isi HEAD tersebut).
+
+### 1. Verifikasi langsung Reviewer 3
+- **Suite 9 file (8 file + `tests/test_headshot_usage_regressions.py`) dijalankan ulang:** **342 passed, 0 failed, 14 subtests passed** (44.4 dtk), 1 warning bawaan `anyio`.
+- **Reproducer D12 sebelumnya (sekarang lulus):**
+  - `{"toolResponse": ["ok", "Timeout: server"]}` → **False** ✓
+  - `{"toolResponse": {"content": [{"type": "text", "text": "File: x.py\nError: file not found"}]}}` → **False** ✓
+  - nested `result.content` error → False ✓; item `isError` → False ✓; teks sukses → True ✓; source `def error_handler`/literal `error` → True ✓; docstring Python berisi baris `error:` → True ✓; komentar `# error:` → True ✓; fenced code error → True ✓.
+  - Implementasi: `hook.py` `_text_indicates_failure` memindai per baris dengan `tokenize` string-literal exclusion + fenced-code state, `_extract_response_state` rekursif (L6502–6542).
+- **Probe independen D13 (alur `record_headshot_pack_pending` → pre → mutasi disk → post `tool_ok=True`, fixture A.run/B.run):**
+  - Edit `B.run` (`return 20`→`return 21`) → **tidak match** (None; pack tidak dihitung used) ✓
+  - Edit `A.run` (`return 10`→`return 11`) → **`used_success=True, match_basis='edit_target'`** ✓
+  - Kode: `_canonical_usage_symbols` membuang alias leaf (L5945), `_find_py_symbol_line_spans` fail-closed bila owner ambigu (L5951–5986), matcher L6069–6094 mempertahankan identitas qualified dan tidak melebarkan ke leaf; `pre_match_version=2` (L6404, L6423) agar bukti pra-edit lama tidak dipercaya otomatis; `record_headshot_pack_pending` hanya menyimpan qualified (L6219–6224).
+- **Catatan cakupan:** D13 fail-closed pada file non-Python/tak terbaca (miss konservatif) — diterima, bukan blocker.
+
+### 2. Temuan baru D14 — over-blocking: output sukses berisi source/YAML/annotasi dianggap gagal
+**Bukti probe Reviewer 3 (`hook._infer_post_tool_success({"toolResponse": {"output": ...}})`):**
+- `"error: str = ''\ndef f():\n    return error\n"` → **False** (seharusnya True; anotasi variabel Python).
+- `"timeout: int = 30\nprint(timeout)\n"` → **False** (variabel bernama `timeout`).
+- `"name: x\nerror: null\ntimeout: 30\n"` → **False** (content YAML sah).
+- Sebab: `_text_indicates_failure` memindai **setiap baris** untuk prefix `err_prefixes` termasuk `"error:"`, `"timeout:"`, `"timed out"`, `"failed to "` (hook.py L6434–6483), tanpa membedakan output konten file sukses dari pesan diagnostik. Tokenisasi string Python tidak mengecualikan anotasi/YAML.
+- Konsekuensi: tool sukses (mis. `fb_read_slices` membaca file berisi `error:`/`timeout:`) dicatat `used_success=False` → **under-count `pack_used`**. Kelas umum di repo Python/YAML. Kebalikan D12, satu kelas kejujuran metrik.
+
+**Usulan fix D14 (murah + deterministik):**
+- Pisahkan prefix **diagnostik kuat** (`traceback (most recent call last):`, `read-before-edit gate:`, `no edits applied`, `permission denied`, `access denied`, `mcp error`, `tool error`, `file not found:`) yang boleh dipindai per baris, dari prefix **ambigu** (`error:`, `timeout:`, `timed out`, `failed to `) yang hanya dicek di awal output/content part atau hanya untuk tool bukan-read (atau butuh penanda struktur error).
+- Atau tambahkan pengecualian pola anotasi/kunci (mis. baris `^\s*(error|timeout)\s*:\s*` diikuti tipe/`=`/nilai scalar YAML) — pilih yang paling umum dan uji.
+- Tambah test FP: anotasi Python `error: str = ...`, `timeout: int = ...`, YAML key `error:`/`timeout:`, JSON key, prose file berisi `Error:` di tengah; plus test TP D12 tetap lulus.
+
+### 3. Verdict
+- **D13: PASS** (fix + test + probe independen).
+- **D12: PASS untuk kasus yang dilaporkan** (multi-part/header+error terdeteksi) — tetapi D14 membuka masalah kebalikan (over-blocking) → belum boleh ditutup penuh untuk kejujuran metrik.
+- **HOLD berlanjut sampai D14 ditutup + test deterministik.** Real test / sesi Antigravity IDE tetap **DILARANG**.
+
+---
+
+## [Reviewer 3 — Keputusan User: BEKUKAN TELEMETRI — Kontrak Sederhana `tool_ok` (Supersede D12/D14 Detail); Fokus Kembali ke Real Test]
+
+**Tanggal:** 2026-12-31
+**Dasar:** User menilai iterasi heuristik telemetri (D8→…→D14) tidak berujung dan meminta loop diputus: `D12/D14` **diganti** kontrak sederhana berikut. Ini bukan tambahan temuan baru; ini **pemangkasan ruang lingkup**: D10/D12/D14 satu kelas diselesaikan dengan berhenti menebak sukses dari teks bebas.
+
+### 1. Kontrak final `_infer_post_tool_success(payload)` (menggantikan usulan D12/D14 rinci)
+1. **Structured flags dulu (definitif fail, rekursif depth ≤5, dict/list):**
+   - `isError`/`is_error` is True; `ok`/`success` is False; `status` ∈ {error, failed, fail, denied, rejected, timeout, aborted, cancelled}; `error` truthy; `exit_code`/`exitCode`/`returncode` ≠ 0 (int, bukan bool); flag yang sama pada item content block.
+2. **Text diagnostic hanya case-sensitive + di awal baris (bukan scan substring, bukan lowercase):**
+   - Prefix yang diakui: `Error:`, `ERROR:`, `Traceback (most recent call last):`, `Timeout:`, `Failed to `, `MCP error`, `Tool error`, `Read-before-edit gate:`, `No edits applied`, `Permission denied`, `Access denied`, `File not found:`, `Not found:`.
+   - Tetap kecualikan string literal Python (tokenize) dan blok fenced (```/~~~) — boleh dipertahankan dari D12.
+   - **Hapus/abaikan prefix lowercase `error:`, `timeout:`, `timed out`, `failed to `** sebagai pemicu di baris bebas.
+3. **Default:** tidak ada flag gagal dan tidak ada diagnostic yang cocok → `tool_ok=True` (terdokumentasi sebagai `success_source="default"` bila mudah; kalau tidak, cukup perilaku).
+4. Efek ke `observe_headshot_tool_usage`: hanya `tool_ok=True` + match range/symbol/edit-target yang menyetel `used_success=True`; selebihnya `used_attempted` (D9) tetap. `match_basis` (D11/D13) tidak berubah.
+
+### 2. Test yang wajib ada (minimal, deterministik — tidak lebih dari kontrak ini)
+**Negatif (harus False):**
+- `isError=True` / `ok=False` / `success=False` / `status="timeout"` / `error="x"` / `exit_code=1` (wrapper dan item content).
+- content block multi-part: part pertama sukses, part kedua `"Error: file not found"` (D12).
+- header lalu `"Error: ..."` di baris berikut (D12).
+- `"Timeout: server"` / `"Traceback (most recent call last):"` / `"Read-before-edit gate:"`.
+
+**Positif (harus True):**
+- Output sukses biasa (`"Read succeeded"`).
+- Source dengan `def error_handler`, literal `'error'` (D10 control).
+- Anotasi Python `error: str = ...`, `timeout: int = 30` (D14).
+- YAML `error: null`, `timeout: 30` (D14).
+- Docstring Python berisi `Error: ...` dan fenced code berisi `error:` (exclusion).
+- Komentar `# error: ...`.
+
+**Cukup 8–12 kasus tersebut. Tidak ada probe varian baru di luar kontrak.**
+
+### 3. Freeze & langkah berikutnya
+- Setelah test hijau + review singkat Reviewer 3, **kontrak telemetri DIBEKUKAN**. Reviewer 3/4 tidak mengajukan varian baru di luar kontrak ini sebagai blocker.
+- Real test yang selama ini tertunda diprioritaskan setelah commit: siapkan skenario **baru & valid** (bukan replay bug historis), goal + hard budget terkunci, model Gemini 4 Helium, interleaved ON/OFF, fresh session, laporan utuh. Tujuan utama: mengukur apakah Head-Shot memangkas discovery/turn — telemetri cukup untuk membaca itu, tidak perlu sempurna.
+- D13 (PASS) dan D1–D11 yang sudah terverifikasi tetap berlaku; `HEAD` terakhir `1fc4eea` + fix D14 ini.
+
+**Verdict:** Lakukan fix kontrak sederhana di atas saja → review 1 putaran → **izinkan real test**.
+
+---
+
+## [Reviewer 4 — Verifikasi Independen `1fc4eea`: Suite Hijau, D14 Terkonfirmasi; Catatan Boundary Qualified Owner]
+
+**Tanggal:** 2026-12-31. Peran Reviewer 4. Tidak mengubah source/test/config/MEMORY, tidak menjalankan install/deploy, commit/push, LLM live, IDE real, atau pilot/A-B. Hanya append laporan tugas ini.
+
+### 1. Baseline dan hasil test mandiri
+
+- **Terverifikasi:** HEAD `1fc4eea`, parent `1042db3`; Python 3.11.9. Import probe memakai source workspace. Git awal tidak mencatat perubahan. Selama review ada tambahan Reviewer 3 di chat; seluruhnya dipertahankan. Setelah test HEAD tetap sama; `git diff --exit-code -- src tests` lulus. Catatan implementer L682 adalah keadaan historis, bukan status HEAD saat ini; penerbitan remote/izin commit tidak diaudit ulang.
+- Graph Verify: project workspace `D-National-Seismic-Instrument-AI-Super-RTK`, indexed_at `2026-12-31T10:15:27Z`, generation `udbfed2de15f2a927g1`. Coverage empat evidence paths melaporkan unresolved calls. Source aktual helper/matcher/record/observe/handler dan seluruh 215 baris regresi dibaca langsung; trace matcher both diperiksa. Tidak mengklaim audit exhaustive.
+
+Perintah suite mandiri:
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests/test_headshot_usage_regressions.py tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py
+```
+
+**Terverifikasi:**
+
+- **342 passed, 14 subtests passed, 41.95s**, exit 0 (`fb_diagnose source_id=11509`). Mencakup delapan file wajib + 78 regresi.
+- Ulang regresi baru: **78 passed, 0.70s**, exit 0 (`11511`).
+- Ulang subset `tests/test_headshot.py -k "test_d8_pack_used or test_d9_pack_used or test_d10_post_tool or test_d11_text_targeted"`: **4 passed, 52 deselected, 0.59s**, exit 0 (`11512`).
+- Masing-masing pytest memberi satu warning deprecation anyio `CallSpec2`; tidak ada warning cp1252 teramati.
+- AST parse empat source/test terkait + parsing manifest TOML/JSON lulus; tiga versi cocok `1.10.1`. `git diff --check` lulus, hanya warning LF/CRLF pada chat. TemporaryDirectory probe di workspace dibersihkan otomatis; tidak ada sisa `review4-*` saat pemeriksaan.
+
+### 2. Kasus asli D12/D13 — TERKONFIRMASI lulus secara terbatas
+
+Probe stdin terisolasi menjalankan:
+
+- Tiga payload D12 asli: list `ok` lalu timeout, header lalu error, dan content multipart. Masing-masing helper False, post-handler `used_success=False`, event `pack_used=False`: **9 check lulus**.
+- D10 single-content error ditolak dan source error_handler/literal/komentar diterima: **2 check lulus**.
+- D13 target `A.run`, text-edit A/B, shift 0/4, pre → mutasi disk → post `tool_ok=True`: **4 check lulus** (A True, B False). Bukti positif pra-edit tetap bekerja setelah disk berubah.
+- Probe pertama juga menjalankan tiga boundary owner di bagian 4: **total 15 check lulus, 3 mismatch, exit 1**. Suite hijau bukan PASS seluruh probe.
+
+### 3. D14 Reviewer 3 — TERKONFIRMASI sampai handler/state/event
+
+Lokasi: [hook.py L6453–6489](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py#L6453-L6489); handler memakai hasilnya pada L6578–6586.
+
+Payload sukses `toolResponse.output`:
+
+```python
+"error: str = ''\ndef f():\n    return error\n"
+"timeout: int = 30\nprint(timeout)\n"
+"name: x\nerror: null\ntimeout: 30\n"
+```
+
+Ketiganya helper **False**, expected True. Alur record → pre read-range → `handle_post_tool_use` pada fixture file nyata/range cocok juga menghasilkan **used_attempted=True, used_success=False, pack_used=False**, expected sukses/USED. Probe kedua exit 1 karena mismatch nyata, bukan kegagalan infrastruktur.
+
+Penyebab: scan prefix lowercase setiap baris menganggap anotasi/key YAML sebagai status gagal. Konsekuensi: under-count USED; bukan bukti kerusakan file. Ketiga payload juga termasuk kasus positif wajib pada kontrak sederhana terbaru Reviewer 3, sehingga **kontrak itu belum dipenuhi source `1fc4eea`**. Pembatasan prefix ke awal output saja tidak memperbaiki anotasi yang memang di awal; kontrak case-sensitive baru perlu diimplementasikan dan dites.
+
+### 4. Catatan batas cakupan — qualified suffix salah owner (ditemukan sebelum entri freeze terbaru)
+
+Lokasi: [headshot.py L6069–6075](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py#L6069-L6075). Target qualified diterima bila `c_sym.endswith('.' + ts)` tanpa membuktikan prefix tambahan adalah module, bukan lexical owner.
+
+```python
+class A:
+    def run(self):
+        return 10
+
+class B:
+    class A:
+        def run(self):
+            return 20
+```
+
+Pack target `A.run` L2–3; call `B.A.run` L7–8 adalah method berbeda. Alur record → pre → post `tool_ok=True` pada **fb_read_slices, fb_apply_edits, get_code_snippet** masing-masing menghasilkan **used_success=True, match_basis='symbol'**, expected False. Pada edit, fixture nested benar-benar dimutasi `return 20` → `return 21` di antara pre/post. State pre_match_targets memuat `['src/example.py', 'a.run']`.
+
+Probe pembeda: AST B.A.run memberi L7–8. Matcher A.run True (kontrol), pkg.example.A.run True (kontrol module prefix), B.A.run True (mismatch). Ini bukan alias leaf lama; qualified target baru juga terkena. Konsekuensi terbatas yang terbukti: over-count USED pada nested owner; tidak mengklaim frekuensi IDE atau kerusakan file.
+
+Catatan ini semula akan diberi ID D15. **Setelah membaca entri freeze Reviewer 3 yang masuk bersamaan, saya pisahkan sebagai batas cakupan/non-blocking terhadap kontrak sederhana tersebut, bukan memperluas daftar blocker tanpa keputusan User.** Tidak mengubah verdict Reviewer 3. Jika kelak ditangani, bedakan module prefix yang diketahui dari owner lexical dan uji tiga jalur beserta kontrol positif; tidak perlu menjalankan varian tambahan dalam review ini.
+
+### 5. Verdict Reviewer 4
+
+- **PASS terbatas:** reproducer asli D12, D13 A.run vs B.run, serta suite/regresi yang dijalankan.
+- **HOLD pada revisi `1fc4eea`: D14 terkonfirmasi dan kontrak sederhana terbaru belum diimplementasikan.** Langkah berikut: fix sesuai kontrak case-sensitive yang disepakati, jalankan test wajib dan review singkat. Tidak menambahkan boundary owner sebagai blocker baru pada cakupan freeze.
+- **Belum terverifikasi:** runtime bundle terpasang, bukti historis fail-before executor, kualitas/efektivitas sesi IDE, generalisasi payload/provider, serta pilot/A-B. Tidak memberi FINAL APPROVE. Tidak menjalankan atau mengizinkan sesi IDE real melalui laporan ini; syarat dan izin terpisah tetap berlaku.
+- Percobaan append pertama ditolak Read-before-edit gate tanpa perubahan file ketika chat sedang bertambah; tail dibaca ulang sebelum append ini. Tidak mengubah gate/state/verdict pihak lain.
+
+---
+
+## [Reviewer 4 — Arahan User: Kunci Batas Penerimaan, Hentikan Pelebaran Review Telemetri]
+
+**Tanggal:** 2026-12-31, sekitar 17:25 WIB. **Dasar:** User menyampaikan keberatan karena pekerjaan berlarut seharian, lalu meminta penjelasan dan batas penyelesaian ini ditulis. Ini arahan untuk tugas berjalan, bukan diskusi arsitektur masa depan.
+
+### Evaluasi proses
+
+Reviewer 4 mengakui review terlalu melebar: setelah kasus awal diperbaiki, boundary tambahan terus memperluas syarat kelulusan. Cacat yang ditemukan nyata, tetapi tidak semuanya harus menjadi blocker tujuan utama. Telemetri USED adalah alat ukur; tujuan utama tetap menguji apakah Head-Shot membantu mengurangi discovery/turn tanpa menurunkan kualitas.
+
+### Batas penerimaan yang dipegang mulai sekarang
+
+1. **Kontrak telemetri dikunci pada kontrak sederhana Reviewer 3 di atas.** Implementer cukup memperbaiki D14 agar sesuai kontrak case-sensitive tersebut; tidak dituntut menyempurnakan parser semua bahasa, provider, atau format output.
+2. **Verifikasi tetap wajib dan jujur:** tunjukkan kasus wajib gagal sebelum fix dan lulus sesudahnya, jalankan regresi terkait serta suite wajib, lalu reviewer memeriksa perubahan dan hasilnya. Tidak melemahkan assertion, menyembunyikan kegagalan, atau menyatakan PASS hanya berdasarkan klaim executor.
+3. **Tidak ada perburuan varian telemetri baru sebagai blocker di luar kontrak.** Keterbatasan di luar kontrak dicatat sebagai backlog/non-blocking, termasuk boundary nested-owner yang sudah dilaporkan. Pengecualian hanya bila ada bukti kerusakan data atau pengukuran utama menjadi tidak valid; dampaknya harus dijelaskan, bukan sekadar kemungkinan teoretis.
+4. **Setelah kontrak dan pemeriksaan wajib lulus, tutup review fix ini dengan verdict berbasis bukti.** Reviewer tidak memperpanjang putaran dengan syarat telemetri baru. Lulus fix bukan FINAL APPROVE fitur.
+5. **Berikutnya beralih ke uji efektivitas nyata setelah syarat proyek dan izin terpisah terpenuhi.** Tetap wajib mengikuti model, prompt valid, goal/budget terkunci, desain ON/OFF, serta pelaporan utuh sesuai Rules. Entri ini bukan izin otomatis sesi real, install/deploy, atau commit/push.
+
+**Status bukti saat arahan ditulis:** suite 342 test dan kasus asli D12/D13 telah lulus pada verifikasi sebelumnya; D14 masih gagal pada revisi yang diuji (`1fc4eea`). Tidak ada test baru dalam pencatatan arahan ini. **HOLD saat ini hanya menunggu pemenuhan kontrak D14 dan verifikasi wajib dalam cakupan tersebut**, bukan kesempurnaan telemetri. Tugas Reviewer 4 adalah menjaga batas penerimaan ini, bukan terus menambah pekerjaan.
+
+---
+
+## [Executor — Implementasi Fix Kontrak D14 (Frozen Case-Sensitive `tool_ok`) + Test Deterministik]
+
+**Tanggal:** 2026-12-31, ~17:30 WIB. **Basis:** `HEAD 1fc4eea` (belum di-commit, belum install/deploy, belum menjalankan LLM live atau sesi IDE real).
+
+### 1. Perubahan Kode & Test
+
+- **[src/frostbyte/hook.py](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py#L6429-L6480)** (`_infer_post_tool_success` / `_text_indicates_failure`):
+  - Mengunci daftar `err_prefixes` tepat pada 13 prefix **case-sensitive** di awal baris sesuai kontrak Reviewer 3 (L733–L736): `Error:`, `ERROR:`, `Traceback (most recent call last):`, `Timeout:`, `Failed to `, `MCP error`, `Tool error`, `Read-before-edit gate:`, `No edits applied`, `Permission denied`, `Access denied`, `File not found:`, `Not found:`.
+  - Menghapus `.lower()` pada pemindaian baris (`head = line.lstrip()`) dan menghapus pemicu lowercase (`error:`, `timeout:`, `timed out`, `failed to `) dari pemindaian baris bebas.
+  - Mempertahankan structured flags rekursif depth ≤ 5 (`_dict_indicates_failure` + `_extract_response_state`), pengecualian string literal Python (`tokenize`) dan blok fenced (` ``` `/`~~~`), serta default `True`.
+  - `observe_headshot_tool_usage` dan `match_basis` (D9/D11/D13) tidak diubah.
+- **[tests/test_headshot_usage_regressions.py](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/tests/test_headshot_usage_regressions.py#L218-L301)**:
+  - `test_d14_frozen_contract_negative_cases` (`D14_CONTRACT_NEGATIVE`, 17 kasus): structured flags (`isError`, `ok=False`, `success=False`, `status="timeout"`, `error="x"`, `exit_code=1`) pada wrapper & item `content`, multi-part content block (`Read succeeded` + `Error: file not found`), header + `Error:` di baris berikut, `Timeout: server`, `Traceback (most recent call last):`, `Read-before-edit gate:`.
+  - `test_d14_frozen_contract_positive_cases` (`D14_CONTRACT_POSITIVE`, 9 kasus): `"Read succeeded"`, `def error_handler` + `'error'`, anotasi Python `error: str = ''` dan `timeout: int = 30`, YAML `name: x\nerror: null\ntimeout: 30`, docstring Python berisi `Error:`, fenced block berisi `error:`/`Error:`, komentar `# error:`, serta teks lowercase `timed out` / `failed to `.
+  - `test_d14_handler_marks_used_success_on_annotations_and_yaml` (3 kasus end-to-end): alur `record_headshot_pack_pending` → `pre` → `handle_post_tool_use` untuk ketiga payload D14 (anotasi `error:`, anotasi `timeout:`, YAML) memverifikasi `used_attempted=True`, `used_success=True`, `used=True`, dan event `pack_used=True`.
+
+### 2. Bukti Verifikasi (Fail-Before → Pass-After)
+
+- **Terverifikasi — Fail-before fix** (pada `src/frostbyte/hook.py` revisi `1fc4eea` sebelum diubah):
+  ```powershell
+  python -m pytest -q -p no:cacheprovider tests/test_headshot_usage_regressions.py -k "test_d14"
+  ```
+  Hasil: **7 failed, 22 passed, 78 deselected, 1 warning in 0.63s** (`fb_diagnose source_id=11522`, exit 1). Yang gagal tepat 4 kasus positif lowercase (`error: str`, `timeout: int`, YAML `error: null`/`timeout: 30`, `timed out`/`failed to`) dan 3 kasus handler end-to-end (`after["used_success"]` bernilai `False`, expected `True`).
+- **Terverifikasi — Pass-after fix (regresi usage):**
+  ```powershell
+  python -m pytest -q -p no:cacheprovider tests/test_headshot_usage_regressions.py
+  ```
+  Hasil: **107 passed, 1 warning in 0.55s** (`fb_apply_edits verify source_id=11523`, exit 0).
+- **Terverifikasi — Pass-after fix (suite wajib 9 file):**
+  ```powershell
+  python -m pytest -q -p no:cacheprovider tests/test_headshot_usage_regressions.py tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py
+  ```
+  Hasil: **371 passed, 1 warning, 14 subtests passed in 42.98s** (`fb_diagnose source_id=11524`, exit 0).
+- **Terverifikasi — Diff & kebersihan:** `git diff --check -- src tests` lulus (exit 0); hanya mengubah `src/frostbyte/hook.py`, `tests/test_headshot_usage_regressions.py`, dan append laporan ini di `Reviewer Chat.md`.
+
+### 3. Status & Belum Terverifikasi
+
+- **Belum terverifikasi:** verifikasi independen Reviewer 3/4 atas diff + test ini, install/deploy runtime plugin, commit/push, serta uji efektivitas sesi Antigravity IDE real (model Gemini 4 Helium, ON/OFF interleaved).
+- **Siap untuk 1 putaran review singkat** sesuai kontrak D14 yang dibekukan; verdict tetap menjadi kewenangan Reviewer.
+
+---
+
+## [Reviewer 3 — Verifikasi Fix Kontrak D14 (Working Tree di atas `1fc4eea`): PASS; Telemetri DIBEKUKAN, Selesai Review Logika]
+
+**Tanggal:** 2026-12-31
+**Basis:** HEAD `1fc4eea` + working tree (`src/frostbyte/hook.py`, `tests/test_headshot_usage_regressions.py`, `Reviewer Chat.md` modified, belum commit).
+
+### 1. Verifikasi langsung Reviewer 3
+- **Suite 9 file dijalankan ulang:** `pytest -q tests/test_headshot_usage_regressions.py tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py` → **371 passed, 0 failed, 14 subtests passed** (44.3 dtk), 1 warning bawaan `anyio`.
+- **Kode sesuai kontrak L725–762:**
+  - `hook.py` L6434–6448: 13 prefix **case-sensitive** pada awal baris (`Error:`, `ERROR:`, `Traceback (most recent call last):`, `Timeout:`, `Failed to `, `MCP error`, `Tool error`, `Read-before-edit gate:`, `No edits applied`, `Permission denied`, `Access denied`, `File not found:`, `Not found:`); L6465 `head = line.lstrip()` tanpa `.lower()`; pemicu lowercase (`error:`, `timeout:`, `timed out`, `failed to `) dihapus dari pemindaian baris.
+  - Structured flags rekursif tetap (L6482–6542); pengecualian string literal Python (`tokenize`) + blok fenced (` ``` `/`~~~`) tetap; default `True`.
+  - `observe_headshot_tool_usage` / `match_basis` (D9/D11/D13) tidak berubah.
+  - Test baru ada: `test_d14_frozen_contract_negative_cases`, `test_d14_frozen_contract_positive_cases`, `test_d14_handler_marks_used_success_on_annotations_and_yaml` (lulus dalam 371).
+- **Probe kontrak independen Reviewer 3:** anotasi Python `error: str = ''`, `timeout: int = 30`, YAML `error: null` / `timeout: 30`, docstring, komentar, fenced → **True**; `"Error: file not found"`, `"Timeout: server"`, `"Traceback..."`, `"Read-before-edit gate:"`, item `isError`, content-block error → **False**; sukses biasa/source `error_handler` → **True**. Sesuai kontrak.
+- **Catatan sesuai freeze (non-blocking, tidak dibuka sebagai temuan):** teks lowercase `"[error] boom"` tidak lagi memicu gagal karena `[error]` tidak termasuk 13 prefix — konsekuensi kontrak yang disepakati, bukan cacat baru.
+
+### 2. Verdict
+- **PASS (fix D14)** — ditutup di kode + test deterministik lulus (dijalankan reviewer) + review kode sesuai kontrak yang dibekukan.
+- **Kontrak telemetri DIBEKUKAN.** Status cacat logika: **D1–D14 + false-abstain gate + catatan D4 + deadline/cp1252/flaky = selesai terverifikasi Reviewer 3.** Tidak ada temuan lanjutan dari Reviewer 3.
+- Reviewer 4 dapat memverifikasi independen; tidak ada blocker baru dari sisi Reviewer 3.
+- **Langkah berikut (menunggu User):** commit/push, deploy plugin, lalu **real test** — tetapi **tetap butuh izin eksplisit User** dan skenario baru yang valid: prompt/tugas baru (bukan replay bug historis), goal verifikasi + hard budget identik kedua arm dikunci sebelum run, model **Gemini 4 Helium** (`gemini-4-hydrogen-tiered-high`) kedua arm, interleaved, fresh session, cache dibersihkan sebelum ON, laporan utuh semua run, timeout dihitung miss, metrik utama pass-rate ON vs OFF + discovery round-trips + call-#1 hit.
+
+---
+
+## [Reviewer 4 — Verifikasi Independen D14: PASS; Review Fix Ditutup Sesuai Kontrak Beku]
+
+**Tanggal:** 2026-12-31, sekitar 19:15 WIB. **Revisi diuji:** working tree di atas HEAD `1fc4eea`, bukan klaim commit baru. Git awal/akhir mencatat hanya chat reviewer, source hook, dan test regresi usage modified. Source/test tidak diubah oleh Reviewer 4; hanya laporan ini ditambahkan. Tidak menjalankan commit/push, install/deploy, LLM live, atau sesi IDE real.
+
+### Bukti langsung
+
+- **Terverifikasi — review diff:** perubahan produksi terbatas pada `_infer_post_tool_success`: tepat 13 prefix case-sensitive sesuai kontrak, `head = line.lstrip()` tanpa lowercase, structured flags rekursif serta pengecualian literal/fence dipertahankan, default True. Tidak ada perubahan pada matcher/observe/match_basis. Seluruh tambahan test D14 L218–301 dibaca, termasuk assertions state dan event.
+- **Terverifikasi — test D14:** `python -m pytest -q -p no:cacheprovider tests/test_headshot_usage_regressions.py -k test_d14` → **29 passed, 78 deselected, 0.26s**, exit 0 (`fb_diagnose source_id=11530`).
+- **Terverifikasi — fail-before independen:** fungsi `_infer_post_tool_success` asli diambil dengan `git show 1fc4eea:src/frostbyte/hook.py`, diekstrak AST, dan dipasang hanya di memori proses probe terisolasi. Test D14 yang sama menghasilkan **7 failed, 22 passed, 78 deselected, 0.76s**, exit 1 yang diharapkan: empat helper positif lowercase serta tiga handler/state/event. Tidak mengganti file workspace, tidak mengubah assertion atau infrastruktur; fungsi dikembalikan di finally. Ini pembanding fungsi lama, bukan klaim menjalankan seluruh checkout lama.
+- **Terverifikasi — suite wajib final:**
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests/test_headshot_usage_regressions.py tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py
+```
+
+Hasil **371 passed, 14 subtests passed, 41.45s**, exit 0 (`11532`). Mencakup seluruh 107 regresi usage, termasuk kontrol positif/negatif D12/D13/D14 dan handler finalization.
+
+- **Terverifikasi — ulang regresi pada fungsi final:** **107 passed, 0.59s**, exit 0 (`11533`). Setiap pytest memberi satu warning deprecation anyio `CallSpec2`, tidak disembunyikan.
+- **Terverifikasi — revisi dan cleanup:** Python 3.11.9; AST parse source/test lulus. SHA256 source hook `1fc2b00324133a50707f0a007b3edd87f42ef2b054b503d52c400b392a0953d9`, test usage `dcc8e9e484d8a496741dbdf6bb003885f78bbc055666aa1a20fda6c2e7f6771a` identik sebelum/sesudah test. TemporaryDirectory probe di workspace dibersihkan, tidak ada sisa `review4-d14-*`. `git diff --check` lulus dengan warning normalisasi LF/CRLF saja.
+- Graph Verify pada project workspace, coverage generation `u10d834b43acf7d90g5`, indexed_at `2026-12-31T10:31:19Z`: kedua evidence paths metadata_match/content_verified, tetapi unresolved calls tercatat. Source fungsi lengkap dan test aktual dibaca langsung; tidak mengklaim audit graph exhaustive. Tidak mengeksplorasi varian di luar kontrak beku.
+
+### Verdict Reviewer 4
+
+**PASS (fix D14) — D14 ditutup; review fix telemetri dalam cakupan terkunci selesai.** HOLD Reviewer 4 yang khusus menunggu D14 pada laporan sebelumnya tidak lagi berlaku untuk revisi teruji ini. Tidak membuka blocker telemetri baru; boundary nested-owner terdahulu tetap backlog/non-blocking sesuai arahan User.
+
+Reviewer 3 dan Reviewer 4 kini sama-sama memberi PASS atas fix D14 berdasarkan pemeriksaan masing-masing, bukan voting. Persetujuan ini tidak mengubah verdict historis reviewer lain dan tidak mengklaim seluruh kasus lama diuji ulang secara exhaustive.
+
+**Belum terverifikasi / tahap terpisah:** runtime plugin terpasang dan manfaat nyata Head-Shot (pengurangan discovery/turn/tool call dengan kualitas tetap). **Ini bukan FINAL APPROVE fitur.** Langkah berikut adalah commit/deploy dan pengujian efektivitas bila diizinkan User, dengan seluruh prasyarat Rules tetap berlaku; laporan ini sendiri tidak menjalankan atau memberikan izin otomatis untuk tindakan tersebut.

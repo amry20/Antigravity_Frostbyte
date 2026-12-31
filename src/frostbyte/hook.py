@@ -6427,33 +6427,29 @@ _POST_TOOL_SKIP_REPLACE = frozenset({
 
 
 def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
-    """Infer PostToolUse success from structured flags and explicit diagnostic lines (D9/D10/D12)."""
+    """Infer PostToolUse success via the frozen D14 contract (structured flags + case-sensitive line diagnostics; default True)."""
     if not isinstance(payload, dict):
         return True
     fail_statuses = {"error", "failed", "fail", "denied", "rejected", "timeout", "aborted", "cancelled"}
     err_prefixes = (
-        "error:",
-        "[error]",
-        "mcp error",
-        "tool error",
-        "encountered error in tool execution",
-        "syntax validation failed",
-        "scope/control-flow validation failed",
-        "permission denied",
-        "access denied",
-        "file not found:",
-        "not found:",
-        "failed to ",
-        "timeout:",
-        "timed out",
-        "traceback (most recent call last):",
-        "read-before-edit gate:",
-        "no edits applied",
+        "Error:",
+        "ERROR:",
+        "Traceback (most recent call last):",
+        "Timeout:",
+        "Failed to ",
+        "MCP error",
+        "Tool error",
+        "Read-before-edit gate:",
+        "No edits applied",
+        "Permission denied",
+        "Access denied",
+        "File not found:",
+        "Not found:",
     )
 
     def _text_indicates_failure(text: str) -> bool:
-        # Diagnostics are line prefixes, not occurrences of "error" inside source.
-        # Exclude quoted source literals and fenced examples before scanning lines.
+        # Diagnostics are case-sensitive line prefixes, never lowercase free-text scans.
+        # Exclude quoted Python string literals and fenced blocks before scanning lines.
         import io
         import tokenize
 
@@ -6466,8 +6462,8 @@ def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
             pass  # Tool prose need not be valid Python; keep any proven literal spans.
         fence = ""
         for number, line in enumerate(text.splitlines(), 1):
-            head = line.lstrip().lower()
-            position = (number, len(line) - len(line.lstrip()))
+            head = line.lstrip()
+            position = (number, len(line) - len(head))
             if any(start <= position < end for start, end in literal_ranges):
                 continue
             if head.startswith(("```", "~~~")):

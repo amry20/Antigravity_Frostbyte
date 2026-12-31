@@ -213,3 +213,89 @@ def test_d13_unique_leaf_requires_matching_owner(tmp_path: Path, call: str, expe
     assert headshot._match_usage_spec_to_target(specs[0], {
         "path": headshot._norm_usage_path(str(source)), "symbols": ["run"],
     })[0] is expected
+
+
+D14_CONTRACT_NEGATIVE = [
+    {"isError": True, "toolResponse": {"output": "ok"}},
+    {"toolResponse": {"ok": False}},
+    {"toolResponse": {"success": False}},
+    {"toolResponse": {"status": "timeout"}},
+    {"toolResponse": {"error": "x"}},
+    {"toolResponse": {"exit_code": 1}},
+    {"toolResponse": {"content": [{"type": "text", "text": "ok"}, {"isError": True}]}},
+    {"toolResponse": {"content": [{"type": "text", "text": "ok"}, {"ok": False}]}},
+    {"toolResponse": {"content": [{"type": "text", "text": "ok"}, {"success": False}]}},
+    {"toolResponse": {"content": [{"type": "text", "text": "ok"}, {"status": "timeout"}]}},
+    {"toolResponse": {"content": [{"type": "text", "text": "ok"}, {"error": "x"}]}},
+    {"toolResponse": {"content": [{"type": "text", "text": "ok"}, {"exit_code": 1}]}},
+    {"toolResponse": {"content": [
+        {"type": "text", "text": "Read succeeded"},
+        {"type": "text", "text": "Error: file not found"},
+    ]}},
+    {"toolResponse": {"output": "Header\nError: file not found"}},
+    {"toolResponse": {"output": "Timeout: server"}},
+    {"toolResponse": {"output": "Traceback (most recent call last):\n  File 'x.py', line 1"}},
+    {"toolResponse": {"output": "Read-before-edit gate: lines 1-5 not read"}},
+]
+
+D14_CONTRACT_POSITIVE = [
+    {"toolResponse": {"output": "Read succeeded"}},
+    {"toolResponse": {"output": "def error_handler():\n    return 'error'\n"}},
+    {"toolResponse": {"output": "error: str = ''\ndef f():\n    return error\n"}},
+    {"toolResponse": {"output": "timeout: int = 30\nprint(timeout)\n"}},
+    {"toolResponse": {"output": "name: x\nerror: null\ntimeout: 30\n"}},
+    {"toolResponse": {"output": 'def f():\n    """Docstring\n    Error: sample\n    """\n    return 1\n'}},
+    {"toolResponse": {"output": "Notes:\n```yaml\nerror: null\nError: sample\n```\n"}},
+    {"toolResponse": {"output": "# error: not a tool failure\nx = 1\n"}},
+    {"toolResponse": {"output": "timed out note\nfailed to match prose\n"}},
+]
+
+
+@pytest.mark.parametrize("payload", D14_CONTRACT_NEGATIVE)
+def test_d14_frozen_contract_negative_cases(payload: dict) -> None:
+    assert hook._infer_post_tool_success(payload) is False
+
+
+@pytest.mark.parametrize("payload", D14_CONTRACT_POSITIVE)
+def test_d14_frozen_contract_positive_cases(payload: dict) -> None:
+    assert hook._infer_post_tool_success(payload) is True
+
+
+@pytest.mark.parametrize("output", [
+    "error: str = ''\ndef f():\n    return error\n",
+    "timeout: int = 30\nprint(timeout)\n",
+    "name: x\nerror: null\ntimeout: 30\n",
+])
+def test_d14_handler_marks_used_success_on_annotations_and_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str,
+) -> None:
+    ddir = tmp_path / "data"
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    cfg = Config.from_env()
+    args = {"requests": [{"path": "src/example.py", "start_line": 1, "end_line": 3}]}
+    headshot.record_headshot_pack_pending(
+        sid="d14", pack_hash="d14", targets=[{"path": "src/example.py", "start_line": 1,
+        "end_line": 3, "mode": "lines"}], workspace=ws, max_calls=1, data_dir=ddir,
+    )
+    headshot.observe_headshot_tool_usage(
+        sid="d14", tool_name="fb_read_slices", args=args,
+        workspace=ws, hook_phase="pre", data_dir=ddir,
+    )
+    hook.handle_post_tool_use({
+        "conversationId": "d14",
+        "workspacePath": str(ws),
+        "toolName": "call_mcp_tool",
+        "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": args},
+        "toolResponse": {"output": output},
+    }, config=cfg)
+    after = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))["d14"]
+    assert after["used_attempted"] is True
+    assert after["used_success"] is True
+    assert after["used"] is True
+    events = [json.loads(line) for line in (ddir / "headshot_events.jsonl").read_text(
+        encoding="utf-8").splitlines() if line.strip()]
+    assert len(events) == 1
+    assert events[0]["pack_used"] is True
+    assert events[0]["used_success"] is True
