@@ -6424,6 +6424,77 @@ _POST_TOOL_SKIP_REPLACE = frozenset({
 })
 
 
+def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
+    """Infer whether a PostToolUse payload represents a successful tool call (D9 Option A)."""
+    if not isinstance(payload, dict):
+        return True
+    fail_statuses = {"error", "failed", "fail", "denied", "rejected", "timeout", "aborted", "cancelled"}
+    err_prefixes = (
+        "error:",
+        "mcp error",
+        "tool error",
+        "permission denied",
+        "access denied",
+        "file not found:",
+        "not found:",
+        "failed to ",
+        "timeout:",
+        "timed out",
+        "traceback (most recent call last):",
+        "read-before-edit gate:",
+        "no edits applied",
+    )
+
+    def _dict_indicates_failure(d: dict[str, Any]) -> bool:
+        if d.get("isError") is True or d.get("is_error") is True:
+            return True
+        if d.get("ok") is False or d.get("success") is False:
+            return True
+        if str(d.get("status") or "").strip().lower() in fail_statuses:
+            return True
+        err_val = d.get("error")
+        if err_val:
+            return True
+        for rc_key in ("exit_code", "exitCode", "returncode"):
+            rc_val = d.get(rc_key)
+            if isinstance(rc_val, int) and not isinstance(rc_val, bool) and rc_val != 0:
+                return True
+        return False
+
+    if _dict_indicates_failure(payload):
+        return False
+
+    raw_resp = payload.get("tool_response")
+    if raw_resp is None:
+        raw_resp = payload.get("toolResponse")
+    resp_text = ""
+    if isinstance(raw_resp, dict):
+        if _dict_indicates_failure(raw_resp):
+            return False
+        resp_text = str(
+            raw_resp.get("output")
+            or raw_resp.get("stdout")
+            or raw_resp.get("text")
+            or raw_resp.get("content")
+            or raw_resp.get("result")
+            or ""
+        )
+    elif isinstance(raw_resp, list):
+        parts_txt = [
+            str(item.get("text") or item.get("content") or "")
+            for item in raw_resp
+            if isinstance(item, dict)
+        ]
+        resp_text = "\n".join(p for p in parts_txt if p)
+    elif isinstance(raw_resp, str):
+        resp_text = raw_resp
+
+    head = resp_text.lstrip()[:120].lower()
+    if head and any(head.startswith(pref) for pref in err_prefixes):
+        return False
+    return True
+
+
 def handle_post_tool_use(
     payload: dict[str, Any] | None = None,
     *,
@@ -6457,12 +6528,14 @@ def handle_post_tool_use(
                 if not _post_sid:
                     _post_sid = str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
                 _ws_post = _extract_workspace_cwd(payload)
+                _post_tool_ok = _infer_post_tool_success(payload)
                 _hs_post_usage.observe_headshot_tool_usage(
                     sid=_post_sid,
                     tool_name=short_tool,
                     args=eff_tool_input,
                     workspace=_ws_post,
                     hook_phase="post",
+                    tool_ok=_post_tool_ok,
                     data_dir=cfg.data_dir,
                 )
             except Exception:

@@ -4240,7 +4240,7 @@ def test_d6_pack_used_counts_fb_apply_edits_and_edit_tools(
         workspace=ws,
         data_dir=ddir,
     )
-    obs = headshot.observe_headshot_tool_usage(
+    obs_pre_d6 = headshot.observe_headshot_tool_usage(
         sid="sid-d6-apply",
         tool_name="mcp__frostbyte__fb_apply_edits",
         args={
@@ -4254,6 +4254,24 @@ def test_d6_pack_used_counts_fb_apply_edits_and_edit_tools(
         },
         workspace=ws,
         hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_pre_d6 is None
+    obs = headshot.observe_headshot_tool_usage(
+        sid="sid-d6-apply",
+        tool_name="mcp__frostbyte__fb_apply_edits",
+        args={
+            "edits": [
+                {
+                    "path": "src/frostbyte/supervisor.py",
+                    "symbol": "run_supervisor",
+                    "replacement": "def run_supervisor():\n    return True\n",
+                }
+            ]
+        },
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
         data_dir=ddir,
     )
     assert obs is not None
@@ -4473,7 +4491,8 @@ def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
         tool_name="fb_read_slices",
         args={"requests": [{"path": "Reviewer Chat.md", "start_line": 32, "end_line": 61}]},
         workspace=ws,
-        hook_phase="pre",
+        hook_phase="post",
+        tool_ok=True,
         data_dir=ddir,
     )
     assert obs_hit_tail is not None and obs_hit_tail["pack_used"] is True
@@ -4500,7 +4519,8 @@ def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
         tool_name="fb_apply_edits",
         args={"edits": [{"path": "src/frostbyte/headshot.py", "start_line": 3284, "end_line": 3294, "replacement": "# ok\n"}]},
         workspace=ws,
-        hook_phase="pre",
+        hook_phase="post",
+        tool_ok=True,
         data_dir=ddir,
     )
     assert obs_edit_range is not None and obs_edit_range["pack_used"] is True
@@ -4527,7 +4547,8 @@ def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
         tool_name="get_code_snippet",
         args={"qualified_name": "frostbyte.headshot._resolve_search_queries_to_targets"},
         workspace=ws,
-        hook_phase="pre",
+        hook_phase="post",
+        tool_ok=True,
         data_dir=ddir,
     )
     assert obs_sym is not None and obs_sym["pack_used"] is True
@@ -4554,7 +4575,8 @@ def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
         tool_name="fb_apply_edits",
         args={"edits": [{"path": "src/frostbyte/headshot.py", "target": "ranked.sort()", "replacement": "ranked.sort()\n"}]},
         workspace=ws,
-        hook_phase="pre",
+        hook_phase="post",
+        tool_ok=True,
         data_dir=ddir,
     )
     assert obs_edit_target is not None and obs_edit_target["pack_used"] is True
@@ -4670,3 +4692,200 @@ def test_d4_trivial_helper_force_include_when_explicitly_named(tmp_path: Path) -
     )
     assert v_neg == []
     assert any(r.startswith("low_value_helper:") for r in rel_rej)
+
+
+def test_d9_pack_used_separates_pre_attempt_from_post_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D9 (Option A): PreToolUse arg-match records used_attempted only; USED requires PostToolUse tool success."""
+    from frostbyte import hook
+    from frostbyte.config import Config
+
+    ddir = tmp_path / "usage_d9"
+    ddir.mkdir(parents=True)
+    ws = tmp_path / "ws_d9"
+    ws.mkdir(parents=True)
+    target = {
+        "path": "src/frostbyte/headshot.py",
+        "qualname": "_resolve_search_queries_to_targets",
+        "start_line": 3240,
+        "end_line": 3377,
+        "mode": "symbol",
+    }
+    matching_args = {"requests": [{"path": "src/frostbyte/headshot.py", "start_line": 3260, "end_line": 3310}]}
+
+    # 1) PreToolUse match -> attempted only (NOT used=True yet); PostToolUse failure -> pack_used=False
+    headshot.record_headshot_pack_pending(
+        sid="sid-d9-fail",
+        pack_hash="hash-d9-fail",
+        targets=[target],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    obs_pre = headshot.observe_headshot_tool_usage(
+        sid="sid-d9-fail",
+        tool_name="fb_read_slices",
+        args=matching_args,
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_pre is None, "PreToolUse must NOT finalize pack_used=True before tool execution succeeds"
+    st_pre = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st_pre["sid-d9-fail"]["used"] is None
+    assert st_pre["sid-d9-fail"]["used_attempted"] is True
+
+    obs_post_fail = headshot.observe_headshot_tool_usage(
+        sid="sid-d9-fail",
+        tool_name="fb_read_slices",
+        args=matching_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=False,
+        data_dir=ddir,
+    )
+    assert obs_post_fail is not None
+    assert obs_post_fail["pack_used"] is False
+    assert obs_post_fail["used_attempted"] is True
+    assert obs_post_fail["used_success"] is False
+    assert obs_post_fail["calls_checked"] == 1
+
+    # 2) PreToolUse match -> PostToolUse success -> pack_used=True, used_attempted=True, used_success=True, calls_checked=1
+    headshot.record_headshot_pack_pending(
+        sid="sid-d9-ok",
+        pack_hash="hash-d9-ok",
+        targets=[target],
+        workspace=ws,
+        max_calls=4,
+        data_dir=ddir,
+    )
+    assert (
+        headshot.observe_headshot_tool_usage(
+            sid="sid-d9-ok",
+            tool_name="fb_read_slices",
+            args=matching_args,
+            workspace=ws,
+            hook_phase="pre",
+            data_dir=ddir,
+        )
+        is None
+    )
+    obs_post_ok = headshot.observe_headshot_tool_usage(
+        sid="sid-d9-ok",
+        tool_name="fb_read_slices",
+        args=matching_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=ddir,
+    )
+    assert obs_post_ok is not None
+    assert obs_post_ok["pack_used"] is True
+    assert obs_post_ok["used_attempted"] is True
+    assert obs_post_ok["used_success"] is True
+    assert obs_post_ok["calls_checked"] == 1
+    assert obs_post_ok["match_basis"] == "range"
+
+    # 3) PreToolUse match without PostToolUse (e.g. denied/hung tool) flushed on next pack -> pack_used=False, used_attempted=True
+    headshot.record_headshot_pack_pending(
+        sid="sid-d9-denied",
+        pack_hash="hash-d9-denied-1",
+        targets=[target],
+        workspace=ws,
+        max_calls=4,
+        data_dir=ddir,
+    )
+    assert (
+        headshot.observe_headshot_tool_usage(
+            sid="sid-d9-denied",
+            tool_name="fb_read_slices",
+            args=matching_args,
+            workspace=ws,
+            hook_phase="pre",
+            data_dir=ddir,
+        )
+        is None
+    )
+    headshot.record_headshot_pack_pending(
+        sid="sid-d9-denied",
+        pack_hash="hash-d9-denied-2",
+        targets=[target],
+        workspace=ws,
+        max_calls=4,
+        data_dir=ddir,
+    )
+    events_raw = [
+        json.loads(line)
+        for line in (ddir / "headshot_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    denied_ev = [e for e in events_raw if e.get("pack_hash") == "hash-d9-denied-1"]
+    assert len(denied_ev) == 1
+    assert denied_ev[0]["pack_used"] is False
+    assert denied_ev[0]["used_attempted"] is True
+    assert denied_ev[0]["used_success"] is False
+
+    # 4) End-to-end hook.process_hook_payload (PreToolUse) + hook.handle_post_tool_use with isError=True vs normal output
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    cfg = Config.from_env()
+    headshot.record_headshot_pack_pending(
+        sid="sid-d9-hook",
+        pack_hash="hash-d9-hook",
+        targets=[target],
+        workspace=ws,
+        max_calls=2,
+        data_dir=ddir,
+    )
+    hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "sid-d9-hook",
+            "workspacePath": str(ws),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": matching_args},
+            },
+        },
+        config=cfg,
+    )
+    st_h1 = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st_h1["sid-d9-hook"]["used"] is None
+    assert st_h1["sid-d9-hook"]["used_attempted"] is True
+
+    # Failed PostToolUse (isError=True) -> MUST NOT mark used=True; stays pending for retry (<max_calls)
+    hook.handle_post_tool_use(
+        {
+            "conversationId": "sid-d9-hook",
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": matching_args},
+            "toolResponse": {"isError": True, "output": "Error: file not found"},
+        },
+        config=cfg,
+    )
+    st_h2 = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st_h2["sid-d9-hook"]["used"] is None
+    assert st_h2["sid-d9-hook"]["used_attempted"] is True
+    assert st_h2["sid-d9-hook"]["used_success"] is False
+
+    # Retry succeeds -> marks used=True, used_success=True
+    hook.handle_post_tool_use(
+        {
+            "conversationId": "sid-d9-hook",
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": matching_args},
+            "toolResponse": {"output": "### src/frostbyte/headshot.py:3260-3310\n3260:     raw_picked = []"},
+        },
+        config=cfg,
+    )
+    st_h3 = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st_h3["sid-d9-hook"]["used"] is True
+    assert st_h3["sid-d9-hook"]["used_attempted"] is True
+    assert st_h3["sid-d9-hook"]["used_success"] is True
+
+    # 5) _infer_post_tool_success rejects explicit tool errors but never false-positives on code containing 'error'
+    assert hook._infer_post_tool_success({"toolResponse": "Read-before-edit gate: lines 1-10 not read"}) is False
+    assert hook._infer_post_tool_success({"toolResponse": {"exit_code": 1, "output": "boom"}}) is False
+    assert hook._infer_post_tool_success({"toolResponse": "### src/foo.py:1-10\n1: def handle_error():\n2:     return 'error'"}) is True

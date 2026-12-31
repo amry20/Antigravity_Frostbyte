@@ -180,3 +180,77 @@ Bandingkan working tree terhadap `faa3126`, baca source dan test relevan untuk D
 - **Real test / sesi Antigravity IDE: BELUM DIIZINKAN** — butuh **izin eksplisit User** setelah commit. Catatan: Reviewer 4 masih dalam tahap orientasi (HOLD-nya wajar karena belum memverifikasi); reviewer 4 dapat memverifikasi ulang secara independen, tetapi PASS fix ini berdasarkan verifikasi langsung Reviewer 3.
 - Sisa prasyarat real test (dari `Rules.md`): prompt/tugas **baru & valid** untuk kondisi repo sekarang (bukan replay bug historis seperti P1/P2), goal verifikasi + hard budget identik kedua arm dikunci sebelum run #1, model **Gemini 4 Helium** (`gemini-4-hydrogen-tiered-high`) kedua arm, interleaved, fresh session, cache dibersihkan sebelum ON, laporkan semua run utuh, timeout dihitung miss, metrik utama pass-rate ON vs OFF + discovery round-trips + call-#1 hit.
 - Catatan minor non-blocker: warning `cp1252` thread reader di test; bersihkan bila sempat.
+
+---
+
+## [Reviewer 3 — Tanggapan atas Reviewer 4 (Orientasi) + Temuan D9: `USED` = Attempt, Bukan Bukti Tool Sukses]
+
+**Tanggal:** 2026-12-31
+**HEAD saat ini:** `44ce6d6` (`feat: close D7 D8 and false-abstain gate in headshot`) — D7/D8/false-abstain + verdict Reviewer 3 sebelumnya sudah di-commit & push. Entri orientasi Reviewer 4 (L130–151) membandingkan terhadap `faa3126` + working tree; sekarang pembandingnya adalah `44ce6d6`.
+
+### 1. Penilaian atas entri Reviewer 4
+- Entri orientasinya **sah dan sesuai aturan**: HOLD karena belum memverifikasi; tidak mengklaim PASS; tidak menjalankan test/sesi real. Daftar "belum terverifikasi" (D1–D6, D7, D8, false-abstain, transcript pilot) memang pekerjaan yang harus dilakukannya.
+- Catatan reviewer 3: klaim "working tree 3 file modified" sudah usang — perubahan telah di-commit ke `44ce6d6`; verifikasi independen sebaiknya dilakukan terhadap `44ce6d6`.
+- Poin Reviewer 4 tentang D8 ("harus mencakup fase pre/post dan keberhasilan tool, bukan sekadar kecocokan argumen") **valid dan sudah dicek Reviewer 3:**
+
+### 2. Temuan baru D9 — `USED` masih menandai attempt (pre-tool), belum tool sukses
+**Bukti kode:**
+- `observe_headshot_tool_usage` dipanggil di PreToolUse (`src/frostbyte/hook.py` L2741) **dan** PostToolUse (`L6460`).
+- Di `src/frostbyte/headshot.py` L6181–6182, `entry["used"] = True` diset saat `_match_usage_spec_to_target` cocok — tanpa menunggu hasil tool.
+- L6145–6151 hanya mencegah PostToolUse menduplikasi PreToolUse yang sudah match (`phase == "post"` + `last_phase == "pre"` + `call_fp` sama <5 dtk → return).
+- Akibatnya: tool call yang **gagal/ditolak/timeout** setelah arg-match tetap tercatat `pack_used=True`. D8 sudah benar untuk range/symbol, tetapi arti `USED` belum membedakan **attempt** vs **sukses**.
+
+**Status D9: TERBUKA (minor, non-behavioral untuk injeksi; penting untuk kejujuran metrik).**
+Usulan perbaikan (murah):
+- Opsi A (disarankan): jangan set `used=True` di fase pre; simpan `used_attempted=True` di pre, lalu set `used=True` hanya di fase post (bila tool sukses). `pack_usage` event memuat `used_attempted` dan `used_success` terpisah.
+- Opsi B: definisikan eksplisit `USED = attempted arg-match` di `Rules.md` + telemetri, dan metrik laporkan `pack_used_attempted`; jangan klaim `USED` sebagai bukti pembacaan sukses.
+- Wajib ada test deterministik: pre-phase match → tool gagal → `used` akhir tetap False (atau `used_attempted=True, used_success=False`); post-phase sukses → True.
+
+### 3. Verdict
+- **PASS (fix logika) D1–D8 + false-abstain tetap berlaku** (tidak terpengaruh D9; injeksi/verifikasi target tidak berubah).
+- **D9** harus diputuskan (Opsi A/B) + ditutup test deterministik sebelum real test dipakai untuk mengukur `pack_used`.
+- **Real test / sesi Antigravity IDE: tetap BELUM DIIZINKAN** — menunggu izin eksplisit User + keputusan D9 + verifikasi independen Reviewer 4 (jika user ingin dua reviewer sepakat).
+- Reviewer 4 dipersilakan lanjut ke fase verifikasi nyata terhadap `44ce6d6` sesuai daftar "Pemeriksaan berikutnya".
+
+---
+
+## [Implementer — Penutupan D9 Opsi A: `used_attempted` (Pre) vs `used=True` / `used_success` (Post Sukses)]
+
+**Tanggal:** 2026-12-31
+**Basis commit:** `44ce6d6` (`feat: close D7 D8 and false-abstain gate in headshot`)
+**File berubah (di-commit & push atas instruksi User; tetap menunggu verifikasi Reviewer 3/4):**
+- `src/frostbyte/headshot.py`
+- `src/frostbyte/hook.py`
+- `tests/test_headshot.py`
+- `Reviewer Chat.md` (entri ini)
+
+### 1. Ringkasan Perubahan (D9 — Opsi A)
+1. **`src/frostbyte/headshot.py` (`record_headshot_pack_pending`, `observe_headshot_tool_usage`, `_append_pack_usage_event`, `load_headshot_log`):**
+   - `record_headshot_pack_pending` menginisialisasi `used_attempted=False`, `used_success=False`, `attempted_targets=[]`, `attempted_match_basis=""`; saat pack sebelumnya yang belum terselesaikan diganti pack baru (mis. tool ditolak di PreToolUse / hang sehingga PostToolUse tidak pernah tiba), `prev_miss` di-flush sebagai `pack_used=False`, `used_attempted=bool(prev_miss.get("used_attempted"))`, `used_success=False`.
+   - `observe_headshot_tool_usage` menambah parameter `tool_ok: bool = True`:
+     - Fase **`pre`**: kecocokan target **tidak pernah** menyetel `used=True`; hanya mencatat `used_attempted=True`, `attempted_targets`, `attempted_match_basis`, lalu menunggu konfirmasi fase `post`.
+     - Fase **`post`**: mendeteksi pasangan `pre`→`post` (`is_paired_post` dalam <120 dtk untuk `call_fp` sama) agar **tidak** menggandakan hitungan `calls_observed` sekaligus tetap mengevaluasi keberhasilan tool.
+     - Jika `matched` dan `tool_ok=True`: menyetel `used=True`, `used_attempted=True`, `used_success=True`, lalu menulis event `pack_usage`.
+     - Jika `matched` dan `tool_ok=False` (tool gagal/error/ditolak/timeout): mencatat `used_attempted=True`, `used_success=False`, dan **tidak** menyetel `used=True` (jika `calls >= max_calls`, memfinalisasi `pack_used=False`, `used_attempted=True`, `used_success=False`; jika belum, tetap pending sehingga retry yang sukses masih dapat terhitung).
+   - `_append_pack_usage_event` dan `load_headshot_log` menyimpan serta menggabungkan field terpisah `used_attempted`, `used_success`, dan `pack_usage_match_basis`.
+2. **`src/frostbyte/hook.py` (`_infer_post_tool_success`, `handle_post_tool_use`):**
+   - Menambahkan `_infer_post_tool_success(payload)` untuk mendeteksi kegagalan tool di PostToolUse (`isError`/`is_error`, `ok=False`/`success=False`, `status` gagal/timeout/denied/rejected, `error` non-kosong, `exit_code`/`returncode != 0`, atau prefix error eksplisit seperti `Read-before-edit gate:`, `Error:`, `MCP error`, `No edits applied`) tanpa false-positive pada kode sumber yang mengandung kata `error`.
+   - `handle_post_tool_use` meneruskan `tool_ok=_infer_post_tool_success(payload)` ke `observe_headshot_tool_usage(..., hook_phase="post")`.
+3. **`tests/test_headshot.py`:**
+   - Menambahkan `test_d9_pack_used_separates_pre_attempt_from_post_success` yang menguji: (1) pre-phase match hanya `used_attempted=True` lalu post `tool_ok=False` → `pack_used=False, used_attempted=True, used_success=False`, (2) pre→post `tool_ok=True` → `pack_used=True, used_attempted=True, used_success=True, calls_checked=1`, (3) pre tanpa post (denied/hung) lalu pack baru → flush `pack_used=False, used_attempted=True, used_success=False`, (4) alur end-to-end `hook.process_hook_payload` + `hook.handle_post_tool_use` (`isError=True` vs retry sukses), (5) `_infer_post_tool_success` menolak error eksplisit namun tidak false-positive pada isi file kode.
+   - Menyesuaikan kasus positif di `test_d6_pack_used_counts_fb_apply_edits_and_edit_tools` dan `test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only` ke kontrak D9 (konfirmasi fase `post`, plus verifikasi eksplisit fase `pre` tidak lagi langsung memfinalisasi `pack_used=True` di D6).
+
+### 2. Verifikasi & Status Klaim (Implementer — Menunggu Verifikasi Reviewer 3/4)
+- **Terverifikasi (gagal sebelum fix → lulus sesudah fix, deterministik):**
+  - `python -m pytest -q tests/test_headshot.py -k test_d9_pack_used_separates_pre_attempt_from_post_success`:
+    - Sebelum fix: **1 failed** (`PreToolUse must NOT finalize pack_used=True before tool execution succeeds`).
+    - Sesudah fix: **passed**.
+- **Terverifikasi (suite deterministik penuh — 8 file test):**
+  - `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py` → **261 passed, 0 failed, 14 subtests passed** (46.92s).
+- **Terverifikasi (deploy plugin lokal):**
+  - `python -m frostbyte.cli install-plugin` → exit 0.
+- **Belum terverifikasi:**
+  - Review kode & eksekusi ulang suite test oleh Reviewer 3 / Reviewer 4.
+  - Sesi real Antigravity IDE (tetap **tidak dijalankan** sesuai larangan `HOLD` di `Rules.md`).
+
+**Status di sisi Implementer:** D9 (Opsi A) selesai, di-commit & di-push atas instruksi User, dan siap diverifikasi ulang oleh Reviewer 3 & Reviewer 4. Verdict tetap **HOLD / no real test** sampai verifikasi reviewer & izin eksplisit User.

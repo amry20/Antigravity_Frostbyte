@@ -5949,6 +5949,8 @@ def _append_pack_usage_event(
     used_targets: Sequence[str],
     calls_checked: int,
     match_basis: str = "",
+    used_attempted: bool | None = None,
+    used_success: bool | None = None,
     workspace: Path | str | None = None,
     data_dir: Path | str | None = None,
 ) -> None:
@@ -5958,6 +5960,8 @@ def _append_pack_usage_event(
         events_path, lock_path = resolve_headshot_events_paths(ddir)
         events_path.parent.mkdir(parents=True, exist_ok=True)
         ws_name, ws_disp = sanitize_headshot_workspace(workspace)
+        eff_success = bool(pack_used) if used_success is None else bool(used_success)
+        eff_attempted = eff_success if used_attempted is None else bool(used_attempted)
         rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "sid": str(sid or "")[:80],
@@ -5966,6 +5970,8 @@ def _append_pack_usage_event(
             "workspace": ws_name[:80],
             "workspace_path": ws_disp[:240],
             "pack_used": bool(pack_used),
+            "used_attempted": eff_attempted,
+            "used_success": eff_success,
             "pack_usage_status": "used" if pack_used else "miss",
             "pack_usage_match_basis": str(match_basis or "")[:32],
             "pack_used_targets": [str(x)[:160] for x in list(used_targets or ())[:5]],
@@ -6058,7 +6064,11 @@ def record_headshot_pack_pending(
                 "calls_observed": 0,
                 "max_calls": max(1, min(10, int(max_calls or _USAGE_DEFAULT_MAX_CALLS))),
                 "used": None,
+                "used_attempted": False,
+                "used_success": False,
                 "used_targets": [],
+                "attempted_targets": [],
+                "attempted_match_basis": "",
                 "ts": time.time(),
             }
             if len(data) > 64:
@@ -6066,12 +6076,16 @@ def record_headshot_pack_pending(
                 data = dict(ordered[:64])
             state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         if prev_miss is not None:
+            prev_att = bool(prev_miss.get("used_attempted"))
             _append_pack_usage_event(
                 sid=sid_s,
                 pack_hash=str(prev_miss.get("pack_hash") or ""),
                 pack_used=False,
                 used_targets=[],
                 calls_checked=int(prev_miss.get("calls_observed") or 0),
+                match_basis=str(prev_miss.get("attempted_match_basis") or "") if prev_att else "",
+                used_attempted=prev_att,
+                used_success=False,
                 workspace=prev_miss.get("workspace"),
                 data_dir=ddir,
             )
@@ -6086,9 +6100,14 @@ def observe_headshot_tool_usage(
     args: Mapping[str, Any] | None = None,
     workspace: Path | str | None = None,
     hook_phase: str = "",
+    tool_ok: bool = True,
     data_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Observe a PreToolUse/PostToolUse call and determine whether the pending Head-Shot pack was USED or MISS."""
+    """Observe a PreToolUse/PostToolUse call and determine whether the pending Head-Shot pack was USED or MISS.
+
+    D9 (Option A): PreToolUse arg-matches record ``used_attempted=True`` only;
+    ``pack_used=True`` (``used_success=True``) is finalized only after PostToolUse confirms tool success.
+    """
     sid_s = str(sid or "").strip()
     t_low = str(tool_name or "").rsplit("__", 1)[-1].rsplit(":", 1)[-1].strip().lower()
     if not t_low or t_low in _USAGE_IGNORED_TOOLS:
@@ -6142,13 +6161,12 @@ def observe_headshot_tool_usage(
                     _, resolved_sid, entry = candidates_any[0]
             if not resolved_sid or not isinstance(entry, dict) or entry.get("used") is not None:
                 return None
-            if (
+            is_paired_post = (
                 phase == "post"
                 and str(entry.get("last_phase") or "") == "pre"
                 and str(entry.get("last_call_fp") or "") == call_fp
-                and (now_ts - float(entry.get("last_call_ts") or 0.0)) < 5.0
-            ):
-                return None
+                and (now_ts - float(entry.get("last_call_ts") or 0.0)) < 120.0
+            )
             raw_specs = entry.get("target_specs")
             if isinstance(raw_specs, list) and raw_specs:
                 t_specs = [sp for sp in raw_specs if isinstance(sp, Mapping) and str(sp.get("path") or "").strip()]
@@ -6159,7 +6177,7 @@ def observe_headshot_tool_usage(
                     {"path": tp, "symbols": t_syms if len(t_paths) == 1 else [], "start_line": 0, "end_line": 0, "mode": ""}
                     for tp in t_paths
                 ]
-            calls = int(entry.get("calls_observed") or 0) + 1
+            calls = int(entry.get("calls_observed") or 0) if is_paired_post else (int(entry.get("calls_observed") or 0) + 1)
             entry["calls_observed"] = calls
             entry["last_phase"] = phase
             entry["last_call_fp"] = call_fp
@@ -6178,28 +6196,76 @@ def observe_headshot_tool_usage(
                             if lbl and lbl not in matched:
                                 matched.append(lbl)
 
-            if matched:
-                entry["used"] = True
-                entry["used_targets"] = matched[:5]
-                entry["match_basis"] = match_basis
-                emit_rec = {
-                    "pack_hash": str(entry.get("pack_hash") or ""),
-                    "pack_used": True,
-                    "used_targets": matched[:5],
-                    "match_basis": match_basis,
-                    "calls_checked": calls,
-                    "workspace": entry.get("workspace"),
-                }
-            elif calls >= max_calls:
-                entry["used"] = False
-                entry["used_targets"] = []
-                emit_rec = {
-                    "pack_hash": str(entry.get("pack_hash") or ""),
-                    "pack_used": False,
-                    "used_targets": [],
-                    "calls_checked": calls,
-                    "workspace": entry.get("workspace"),
-                }
+            if phase == "pre":
+                if matched:
+                    entry["used_attempted"] = True
+                    entry["attempted_targets"] = matched[:5]
+                    entry["attempted_match_basis"] = match_basis
+                elif calls >= max_calls:
+                    used_att = bool(entry.get("used_attempted"))
+                    entry["used"] = False
+                    entry["used_success"] = False
+                    entry["used_targets"] = []
+                    emit_rec = {
+                        "pack_hash": str(entry.get("pack_hash") or ""),
+                        "pack_used": False,
+                        "used_attempted": used_att,
+                        "used_success": False,
+                        "used_targets": [],
+                        "match_basis": str(entry.get("attempted_match_basis") or "") if used_att else "",
+                        "calls_checked": calls,
+                        "workspace": entry.get("workspace"),
+                    }
+            else:
+                if matched:
+                    entry["used_attempted"] = True
+                    entry["attempted_targets"] = matched[:5]
+                    entry["attempted_match_basis"] = match_basis
+                    if tool_ok:
+                        entry["used"] = True
+                        entry["used_success"] = True
+                        entry["used_targets"] = matched[:5]
+                        entry["match_basis"] = match_basis
+                        emit_rec = {
+                            "pack_hash": str(entry.get("pack_hash") or ""),
+                            "pack_used": True,
+                            "used_attempted": True,
+                            "used_success": True,
+                            "used_targets": matched[:5],
+                            "match_basis": match_basis,
+                            "calls_checked": calls,
+                            "workspace": entry.get("workspace"),
+                        }
+                    else:
+                        entry["used_success"] = False
+                        if calls >= max_calls:
+                            entry["used"] = False
+                            entry["used_targets"] = []
+                            emit_rec = {
+                                "pack_hash": str(entry.get("pack_hash") or ""),
+                                "pack_used": False,
+                                "used_attempted": True,
+                                "used_success": False,
+                                "used_targets": [],
+                                "match_basis": match_basis,
+                                "calls_checked": calls,
+                                "workspace": entry.get("workspace"),
+                            }
+                elif calls >= max_calls:
+                    used_att = bool(entry.get("used_attempted"))
+                    entry["used"] = False
+                    entry["used_success"] = False
+                    entry["used_targets"] = []
+                    emit_rec = {
+                        "pack_hash": str(entry.get("pack_hash") or ""),
+                        "pack_used": False,
+                        "used_attempted": used_att,
+                        "used_success": False,
+                        "used_targets": [],
+                        "match_basis": str(entry.get("attempted_match_basis") or "") if used_att else "",
+                        "calls_checked": calls,
+                        "workspace": entry.get("workspace"),
+                    }
             data[resolved_sid] = entry
             state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
@@ -6211,6 +6277,8 @@ def observe_headshot_tool_usage(
                 used_targets=emit_rec["used_targets"],
                 calls_checked=emit_rec["calls_checked"],
                 match_basis=str(emit_rec.get("match_basis") or ""),
+                used_attempted=bool(emit_rec.get("used_attempted")),
+                used_success=bool(emit_rec.get("used_success")),
                 workspace=emit_rec["workspace"],
                 data_dir=ddir,
             )
@@ -6244,9 +6312,13 @@ def load_headshot_log(
                 key = (u_sid, u_ph)
                 prev_u = usage_by_key.get(key)
                 if prev_u is None or (prev_u.get("pack_used") is not True):
+                    p_used = bool(r.get("pack_used"))
                     usage_by_key[key] = {
-                        "pack_used": bool(r.get("pack_used")),
-                        "pack_usage_status": "used" if r.get("pack_used") else "miss",
+                        "pack_used": p_used,
+                        "used_attempted": bool(r.get("used_attempted")) if "used_attempted" in r else p_used,
+                        "used_success": bool(r.get("used_success")) if "used_success" in r else p_used,
+                        "pack_usage_status": "used" if p_used else "miss",
+                        "pack_usage_match_basis": str(r.get("pack_usage_match_basis") or "")[:32],
                         "pack_used_targets": list(r.get("pack_used_targets") or [])[:5],
                         "pack_calls_checked": int(r.get("pack_calls_checked") or 0),
                     }
