@@ -619,4 +619,37 @@ def test_mcp_fb_read_slices_applies_elastic_bounded_multi_slice_cap(tmp_path: Pa
         assert f"m_{idx}_50 = 50" in txt
 
 
+def test_read_tracker_persist_keeps_low_line_ranges_with_many_high_ranges(tmp_path: Path) -> None:
+    """Regression: persisted raw_ranges must not drop low-line credit when >32 high ranges exist."""
+    f = tmp_path / "big.py"
+    f.write_text("\n".join(f"x{i} = {i}" for i in range(1, 5001)) + "\n", encoding="utf-8")
+    persist = tmp_path / "read_tracker_state.json"
+
+    tracker = ReadTracker(persist_path=persist)
+    for i in range(32):
+        start = 1000 + i * 100
+        tracker.record_raw(f, start, start + 9)
+    tracker.record_raw(f, 54, 76)
+
+    assert tracker.check_edit(
+        f, display_path="big.py", target_start=54, target_end=76, require_raw_read=True
+    ) is None
+
+    reloaded = ReadTracker(persist_path=persist)
+    assert reloaded.check_edit(
+        f, display_path="big.py", target_start=54, target_end=76, require_raw_read=True
+    ) is None
+    assert reloaded.check_edit(
+        f, display_path="big.py", target_start=1000, target_end=1009, require_raw_read=True
+    ) is None
+    assert reloaded.check_edit(
+        f, display_path="big.py", target_start=90, target_end=95, require_raw_read=True
+    ) is not None
+
+    ReadTracker(persist_path=persist).clear()
+    assert reloaded.check_edit(
+        f, display_path="big.py", target_start=54, target_end=76, require_raw_read=True
+    ) is not None
+
+
 

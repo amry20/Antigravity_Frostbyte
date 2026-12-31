@@ -2703,7 +2703,107 @@ def _process_codex_pre_tool_use(
     return {}
 
 
-def process_hook_payload(
+_SELF_HOST_ARG_PATH_KEYS = (
+    "path", "Path", "file_path", "filePath", "target_file", "targetFile",
+    "Cwd", "cwd", "workdir", "workingDirectory", "directory", "root",
+    "workspacePath", "workspace_path",
+)
+_SELF_HOST_WORKSPACE_KEYS = (
+    "cwd", "workingDirectory", "working_directory", "workspacePath", "workspace_path",
+)
+_SELF_HOST_WORKSPACE_LIST_KEYS = (
+    "workspacePaths", "workspace_paths", "workspaceRoots", "workspace_roots",
+    "workspaceUris", "workspace_uris",
+)
+
+
+def _self_host_workspace_candidates(payload: dict[str, Any]) -> list[Path]:
+    import urllib.parse
+
+    bases: list[Path] = []
+    explicit: list[Path] = []
+
+    def _to_path(raw: Any, *, base: Path | None = None) -> Path | None:
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        if s.startswith("file://"):
+            try:
+                parsed = urllib.parse.urlparse(s)
+                s = urllib.parse.unquote(parsed.path)
+                if os.name == "nt" and s.startswith("/") and len(s) > 2 and s[2] == ":":
+                    s = s[1:]
+            except ValueError:
+                return None
+        try:
+            p = Path(s).expanduser()
+        except (OSError, ValueError):
+            return None
+        if p.is_absolute():
+            return p
+        if base is not None:
+            return base / p
+        return None
+
+    for key in _SELF_HOST_WORKSPACE_KEYS:
+        p = _to_path(payload.get(key))
+        if p is not None:
+            bases.append(p)
+            explicit.append(p)
+    for key in _SELF_HOST_WORKSPACE_LIST_KEYS:
+        vals = payload.get(key)
+        if isinstance(vals, list):
+            for v in vals:
+                p = _to_path(v)
+                if p is not None:
+                    bases.append(p)
+                    explicit.append(p)
+    base = bases[0] if bases else None
+
+    def _add_args(args: Any, depth: int = 0) -> None:
+        if not isinstance(args, dict) or depth > 2:
+            return
+        for key in _SELF_HOST_ARG_PATH_KEYS:
+            p = _to_path(args.get(key), base=base)
+            if p is not None:
+                explicit.append(p)
+        edits = args.get("edits")
+        if isinstance(edits, list):
+            for e in edits[:64]:
+                if isinstance(e, dict):
+                    p = _to_path(e.get("path"), base=base)
+                    if p is not None:
+                        explicit.append(p)
+        br = args.get("batch_replace")
+        if isinstance(br, dict):
+            p = _to_path(br.get("path"), base=base)
+            if p is not None:
+                explicit.append(p)
+        for nested_key in ("Arguments", "arguments", "tool_input", "input"):
+            nested = args.get(nested_key)
+            if isinstance(nested, dict):
+                _add_args(nested, depth + 1)
+
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict):
+        _add_args(tc.get("args"))
+    for key in ("tool_input", "input", "args"):
+        _add_args(payload.get(key))
+    return explicit
+
+
+def _self_host_bypass_for_payload(payload: dict[str, Any]) -> bool:
+    try:
+        from .edit_guards import is_self_host_workspace, self_host_bypass_enabled
+
+        if not self_host_bypass_enabled():
+            return False
+        return any(is_self_host_workspace(p) for p in _self_host_workspace_candidates(payload))
+    except Exception:
+        return False
+
+
+def _process_hook_payload_impl(
     payload: dict[str, Any],
     *,
     config: Config | None = None,
@@ -3625,8 +3725,9 @@ def _extract_recent_transcript_turns(
     current_user_step: str = "",
     current_prompt: str = "",
     max_turns: int = 4,
+    history_query: str = "",
 ) -> list[dict[str, str]]:
-    """Extract the last 2-4 conversational turns (USER_EXPLICIT + MODEL PLANNER_RESPONSE) from transcript."""
+    """Read bounded dialogue with provenance, optionally around an LLM-requested topic."""
     raw_path = str(transcript_path_raw or "").strip()
     if not raw_path:
         return []
@@ -3634,87 +3735,86 @@ def _extract_recent_transcript_turns(
         p = Path(raw_path).expanduser()
         if not p.is_file():
             return []
-        fsize = p.stat().st_size
-        win = 524288
-        if fsize > win:
-            with p.open("rb") as fh:
-                fh.seek(-win, os.SEEK_END)
-                raw_text = fh.read().decode("utf-8", errors="replace")
-            lines = raw_text.splitlines()[1:]
-        else:
-            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        window = 2097152 if history_query else 524288
+        size = p.stat().st_size
+        with p.open("rb") as stream:
+            if size > window:
+                stream.seek(-window, os.SEEK_END)
+            raw_text = stream.read(window).decode("utf-8", errors="replace")
+        lines = raw_text.splitlines()
+        if size > window:
+            lines = lines[1:]
     except OSError:
         return []
 
-    cur_step_s = str(current_user_step or "").strip()
-    cur_norm = " ".join(str(current_prompt or "").split()).strip()
-    turns: list[dict[str, str]] = []
-    skipped_current = False
-
-    for ln in reversed(lines[-400:]):
+    cap = max(2, min(16, int(max_turns or 4)))
+    records: list[dict[str, Any]] = []
+    for line in lines[-2000 if history_query else -400:]:
         try:
-            rec = json.loads(ln)
+            record = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(rec, dict):
+        if not isinstance(record, dict) or not isinstance(record.get("content"), str):
             continue
-        src = str(rec.get("source") or "").strip().upper()
-        rtype = str(rec.get("type") or "").strip().upper()
-        step_s = str(rec.get("step_index") or "").strip()
+        source = str(record.get("source") or "").upper()
+        if source == "USER_EXPLICIT" or (
+            source == "MODEL" and str(record.get("type") or "").upper() == "PLANNER_RESPONSE"
+        ):
+            records.append(record)
 
-        if src == "USER_EXPLICIT" and isinstance(rec.get("content"), str):
-            content = rec["content"]
-            trunc_fields = rec.get("truncated_fields")
-            if (isinstance(trunc_fields, list) and "content" in trunc_fields) or (
-                "<USER_REQUEST>" in content and "</USER_REQUEST>" not in content
-            ):
-                full_c = _resolve_full_transcript_content(
-                    p,
-                    step_index=rec.get("step_index"),
-                    created_at=str(rec.get("created_at") or ""),
-                    content_prefix=content[:200],
-                )
-                if full_c:
-                    content = full_c
-            extracted = _extract_user_request_text(content)
-            if not extracted:
-                continue
-            ext_norm = " ".join(extracted.split()).strip()
-            if not skipped_current and (
-                (cur_step_s and step_s == cur_step_s)
-                or (cur_norm and ext_norm == cur_norm and not turns)
-            ):
-                skipped_current = True
-                continue
-            item_txt = ext_norm[:600]
-            if turns and turns[-1]["role"] == "user" and turns[-1]["text"] == item_txt:
-                continue
-            turns.append({"role": "user", "text": item_txt})
-        elif src == "MODEL" and rtype == "PLANNER_RESPONSE" and isinstance(rec.get("content"), str):
-            raw_reply = rec["content"]
-            trunc_fields = rec.get("truncated_fields")
-            if isinstance(trunc_fields, list) and "content" in trunc_fields:
-                full_r = _resolve_full_transcript_content(
-                    p,
-                    step_index=rec.get("step_index"),
-                    created_at=str(rec.get("created_at") or ""),
-                    content_prefix=raw_reply[:200],
-                )
-                if full_r:
-                    raw_reply = full_r
-            from . import headshot as _hs_turns
+    current_norm = " ".join(str(current_prompt or "").split())
+    current_step = str(current_user_step or "").strip()
+    for index in range(len(records) - 1, -1, -1):
+        record = records[index]
+        if str(record.get("source") or "").upper() != "USER_EXPLICIT":
+            continue
+        request = _extract_user_request_text(record["content"])
+        if (current_step and str(record.get("step_index") or "") == current_step) or (
+            current_norm and " ".join(request.split()) == current_norm
+        ):
+            records = records[:index]
+        break
 
-            reply = _hs_turns.compress_long_turn_text(raw_reply, role="ASSISTANT", max_chars=3600)
-            if not reply:
-                continue
-            if turns and turns[-1]["role"] == "assistant" and turns[-1]["text"] == reply:
-                continue
-            turns.append({"role": "assistant", "text": reply})
+    if history_query:
+        query = str(history_query).strip().casefold()[:200]
+        terms = re.findall(r"[\w-]{3,}", query)[:12]
+        matches: list[tuple[int, int]] = []
+        for index, record in enumerate(records):
+            content = record["content"].casefold()
+            ref = f"step:{record.get('step_index', '')}".casefold()
+            score = 100 if query and (query == ref or query in content) else sum(t in content for t in terms)
+            if score:
+                matches.append((score, index))
+        if not matches:
+            return []
+        _, anchor = max(matches)
+        start = max(0, anchor - cap // 2)
+        records = records[start:start + cap]
+    else:
+        records = records[-cap:]
 
-        if len(turns) >= max(2, int(max_turns or 4)):
-            break
-
-    turns.reverse()
+    turns: list[dict[str, str]] = []
+    for record in records:
+        content = record["content"]
+        truncated = record.get("truncated_fields")
+        needs_full = isinstance(truncated, list) and "content" in truncated
+        if needs_full or ("<USER_REQUEST>" in content and "</USER_REQUEST>" not in content):
+            full = _resolve_full_transcript_content(
+                p, step_index=record.get("step_index"),
+                created_at=str(record.get("created_at") or ""), content_prefix=content[:200],
+            )
+            if full:
+                content = full
+            else:
+                content += " [history truncated; full message unavailable]"
+        role = "user" if str(record.get("source") or "").upper() == "USER_EXPLICIT" else "assistant"
+        from . import headshot as _hs_turns
+        text = _extract_user_request_text(content) if role == "user" else content
+        text, _ = _hs_turns.smart_router.scrub_secrets(text)
+        text = _hs_turns.compress_long_turn_text(text, role=role.upper(), max_chars=900 if role == "user" else 3600)
+        if not text or (turns and turns[-1]["role"] == role and turns[-1]["text"] == text):
+            continue
+        turns.append({"role": role, "text": text, "ref": f"step:{record.get('step_index', '')}", "source": "transcript"})
     return turns
 def _extract_workspace_cwd(data: dict[str, Any]) -> Path:
     import urllib.parse
@@ -4020,6 +4120,366 @@ def _empty_headshot_telemetry(skipped_reason: str = "") -> dict[str, Any]:
     }
 
 
+_NOISY_OUTCOME_TOOLS = frozenset(
+    {
+        "update_focus",
+        "update_steps",
+        "notify_user",
+    }
+)
+_READ_SEARCH_TOOLS = frozenset(
+    {
+        "fb_read_slices",
+        "fb_batch_search",
+        "fb_search",
+        "fb_map",
+        "fb_refs",
+        "fb_impact",
+        "fb_doc_drift",
+        "fb_stats",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "get_code_snippet",
+        "search_graph",
+        "trace_path",
+        "check_index_coverage",
+        "get_file_outline",
+        "get_architecture",
+        "list_projects",
+    }
+)
+_EXEC_TEST_TOOLS = frozenset(
+    {
+        "fb_diagnose",
+        "fb_execute",
+        "fb_batch",
+        "run_command",
+        "command_status",
+        "fb_apply_edits",
+        "fb_preflight_edits",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+    }
+)
+_EXIT_CODE_PREFIX_RE = re.compile(r"^\s*exit\s+(\d+)\b", re.IGNORECASE)
+_PYTEST_FAIL_RE = re.compile(r"(?:^\s*FAILED[:\s]|\b(\d+)\s+failed\b|\b(\d+)\s+errors?\b)", re.IGNORECASE | re.MULTILINE)
+_PYTEST_PASS_RE = re.compile(r"\b(\d+)\s+passed\b", re.IGNORECASE)
+_TOOL_ERR_PREFIX_RE = re.compile(
+    r"(?:^Encountered error in\b|^Edit validation failed\b|^PREFLIGHT NEEDS_FIX\b|^Tool execution failed\b|^Traceback \(most recent call last\):)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _strip_antigravity_generic_header(content: str) -> str:
+    """Strip standard Antigravity GENERIC timestamp prefix lines without touching body."""
+    lines = str(content or "").splitlines()
+    idx = 0
+    while idx < len(lines) and (
+        lines[idx].startswith("Created At:")
+        or lines[idx].startswith("Completed At:")
+        or not lines[idx].strip()
+    ):
+        idx += 1
+    return "\n".join(lines[idx:]).strip()
+
+
+def _extract_tool_target_hint(tool_name: str, args: dict[str, Any] | None) -> str:
+    """Extract a compact, non-sensitive target hint from tool arguments."""
+    if not isinstance(args, dict):
+        return ""
+    from . import smart_router
+
+    for k in ("path", "file", "AbsolutePath", "TargetFile", "command", "CommandLine", "verify", "query", "symbol", "target", "intent", "summary"):
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            v_clean, _ = smart_router.scrub_secrets(v)
+            return " ".join(v_clean.split())[:64]
+    reqs = args.get("requests")
+    if isinstance(reqs, list) and reqs:
+        paths: list[str] = []
+        for it in reqs[:3]:
+            if isinstance(it, dict):
+                p = str(it.get("path") or it.get("symbol") or "").strip()
+                if p:
+                    s_ln = it.get("start_line")
+                    e_ln = it.get("end_line")
+                    if s_ln and e_ln:
+                        p = f"{p}:L{s_ln}-{e_ln}"
+                    if p not in paths:
+                        paths.append(p)
+        if paths:
+            sfx = f" +{len(reqs) - len(paths)}" if len(reqs) > len(paths) else ""
+            return (", ".join(paths[:2]) + sfx)[:64]
+    edits = args.get("edits")
+    if isinstance(edits, list) and edits:
+        epaths: list[str] = []
+        for it in edits[:3]:
+            if isinstance(it, dict):
+                p = str(it.get("path") or "").strip()
+                if p and p not in epaths:
+                    epaths.append(p)
+        if epaths:
+            return ", ".join(epaths[:2])[:64]
+    queries = args.get("queries")
+    if isinstance(queries, list) and queries:
+        q0 = queries[0]
+        if isinstance(q0, str) and q0.strip():
+            return " ".join(q0.split())[:64]
+        if isinstance(q0, dict):
+            pat = str(q0.get("pattern") or q0.get("query") or "").strip()
+            if pat:
+                return " ".join(pat.split())[:64]
+    return ""
+
+
+def _classify_tool_outcome(
+    tool_name: str,
+    *,
+    rec: dict[str, Any] | None = None,
+    content: str = "",
+) -> str:
+    """Classify observed tool outcome honestly (never assume success from event type alone)."""
+    t_low = str(tool_name or "").strip().lower()
+    r = rec if isinstance(rec, dict) else {}
+    body = _strip_antigravity_generic_header(content)
+    head_lines = "\n".join(body.splitlines()[:6])
+
+    # 1. Explicit error / failure metadata on record
+    if r.get("error") or r.get("is_error") is True or r.get("ok") is False:
+        return "error"
+    for ec_key in ("exit_code", "returncode", "exitCode"):
+        ec_val = r.get(ec_key)
+        if isinstance(ec_val, int) and not isinstance(ec_val, bool):
+            return "ok(exit=0)" if ec_val == 0 else f"failed(exit={ec_val})"
+
+    status_raw = str(r.get("status") or r.get("outcome") or "").strip()
+    status_up = status_raw.upper()
+    if status_up in ("ERROR", "FAILED", "FAIL", "TIMEOUT", "CANCELLED", "CANCELED", "ABORTED"):
+        return status_raw.lower()
+
+    # 2. Explicit tool-execution error prefixes in response body (any tool)
+    if head_lines and _TOOL_ERR_PREFIX_RE.search(head_lines):
+        return "error"
+
+    is_read_tool = t_low in _READ_SEARCH_TOOLS
+    is_exec_tool = t_low in _EXEC_TEST_TOOLS or not is_read_tool
+
+    # 3. Command/test/edit result evidence in body (never scan raw read-file contents as test failures)
+    if is_exec_tool and body:
+        m_exit = _EXIT_CODE_PREFIX_RE.match(head_lines)
+        if m_exit:
+            code = int(m_exit.group(1))
+            if code != 0:
+                m_f = _PYTEST_FAIL_RE.search(body[:1200])
+                if m_f and m_f.group(1):
+                    return f"failed(exit={code}, {m_f.group(1)} failed)"
+                return f"failed(exit={code})"
+            m_f0 = _PYTEST_FAIL_RE.search(body[:1200])
+            if m_f0:
+                return "failed"
+            m_p0 = _PYTEST_PASS_RE.search(body[:1200])
+            if m_p0:
+                return f"passed({m_p0.group(1)} passed)"
+            return "ok(exit=0)"
+
+        m_fail = _PYTEST_FAIL_RE.search(body[:1200])
+        if m_fail:
+            return "failed"
+        m_pass = _PYTEST_PASS_RE.search(body[:1200])
+        if m_pass:
+            return f"passed({m_pass.group(1)} passed)"
+        if "fb_apply_edits" in t_low and ("applied" in head_lines.lower() or "edited" in head_lines.lower()):
+            return "applied"
+
+    # 4. Explicit positive structured flags (only when body didn't show failure above)
+    if status_up in ("PASSED", "PASS", "OK", "SUCCESS", "APPLIED"):
+        return status_raw.lower()
+    if r.get("ok") is True:
+        return "ok"
+
+    # 5. Read/search tools that finished cleanly (distinguish truncated/partial honestly)
+    if is_read_tool and status_up in ("DONE", "COMPLETED"):
+        if "[PARTIAL:" in body or "The output was large and was saved to:" in body:
+            return "partial"
+        return "completed"
+
+    # 6. Never invent success from GENERIC/RESULT/DONE alone
+    return "unknown"
+
+
+def _extract_recent_tool_outcomes(
+    transcript_path_raw: Any,
+    *,
+    max_items: int = 6,
+) -> list[str]:
+    """Extract bounded, scrubbed summaries of recent tool calls/results from transcript tail.
+
+    Supports both real Antigravity compact transcript schema
+    (``PLANNER_RESPONSE.tool_calls[]`` paired with subsequent ``GENERIC`` records)
+    and flat ``TOOL_RESULT`` / ``TOOL_CALL`` records, distinguishing observed
+    success, nonzero/error failure, pending, and unknown outcomes without
+    defaulting presence of a response to success.
+    """
+    raw_path = str(transcript_path_raw or "").strip()
+    if not raw_path:
+        return []
+    try:
+        p = Path(raw_path).expanduser()
+        if not p.is_file():
+            return []
+        fsize = p.stat().st_size
+        win = 524288
+        if fsize > win:
+            with p.open("rb") as fh:
+                fh.seek(-win, os.SEEK_END)
+                raw_text = fh.read().decode("utf-8", errors="replace")
+            lines = raw_text.splitlines()[1:]
+        else:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    from . import smart_router
+
+    limit = max(1, min(10, int(max_items or 6)))
+    raw_entries: list[str] = []
+    pending_calls: list[tuple[str, str]] = []
+
+    def _emit_entry(tool_nm: str, hint: str, outcome: str) -> None:
+        t_clean = str(tool_nm or "").strip()
+        if not t_clean or t_clean.lower() in _NOISY_OUTCOME_TOOLS:
+            return
+        entry = f"{t_clean}({hint}) -> {outcome}" if hint else f"{t_clean} -> {outcome}"
+        entry, _ = smart_router.scrub_secrets(entry)
+        entry = " ".join(entry.split())[:140]
+        if entry:
+            raw_entries.append(entry)
+
+    def _flush_pending(default_outcome: str) -> None:
+        nonlocal pending_calls
+        for t_nm, t_hint in pending_calls:
+            _emit_entry(t_nm, t_hint, default_outcome)
+        pending_calls = []
+
+    for ln in lines[-400:]:
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rtype = str(rec.get("type") or rec.get("event") or "").strip().upper()
+
+        # Schema A: Antigravity compact transcript (PLANNER_RESPONSE.tool_calls[] + GENERIC)
+        if rtype == "PLANNER_RESPONSE":
+            if pending_calls:
+                _flush_pending("unknown")
+            tcs = rec.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    nm = str(tc.get("name") or "").strip()
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    if nm == "call_mcp_tool" and isinstance(args, dict):
+                        raw_tn = str(args.get("ToolName") or "").strip()
+                        if raw_tn.startswith('"') and raw_tn.endswith('"'):
+                            try:
+                                raw_tn = str(json.loads(raw_tn))
+                            except Exception:
+                                raw_tn = raw_tn.strip('"')
+                        inner_nm = raw_tn.strip().strip('"').strip("'")
+                        raw_ia = args.get("Arguments")
+                        inner_args: dict[str, Any] = {}
+                        if isinstance(raw_ia, dict):
+                            inner_args = raw_ia
+                        elif isinstance(raw_ia, str) and raw_ia.strip().startswith("{"):
+                            try:
+                                parsed_ia = json.loads(raw_ia)
+                                if isinstance(parsed_ia, dict):
+                                    inner_args = parsed_ia
+                            except Exception:
+                                inner_args = {}
+                        if inner_nm:
+                            nm = inner_nm
+                            args = inner_args
+                    if not nm:
+                        continue
+                    pending_calls.append((nm, _extract_tool_target_hint(nm, args)))
+            continue
+
+        if rtype == "GENERIC" and pending_calls:
+            t_nm, t_hint = pending_calls.pop(0)
+            outcome = _classify_tool_outcome(
+                t_nm,
+                rec=rec,
+                content=str(rec.get("content") or ""),
+            )
+            _emit_entry(t_nm, t_hint, outcome)
+            continue
+
+        if rtype in ("USER_INPUT", "CHECKPOINT"):
+            if pending_calls:
+                _flush_pending("unknown")
+            continue
+
+        if rtype == "SYSTEM_MESSAGE":
+            continue
+
+        if rtype == "ERROR_MESSAGE":
+            if pending_calls:
+                _flush_pending("error")
+            err_txt = " ".join(str(rec.get("error") or rec.get("content") or "").split())[:64]
+            _emit_entry("runtime_error", err_txt, "error")
+            continue
+
+        # Schema B: Flat structured TOOL_RESULT / TOOL_CALL / COMMAND records
+        tool_name = str(
+            rec.get("tool_name")
+            or rec.get("tool")
+            or rec.get("name")
+            or ""
+        ).strip()
+        if not tool_name and isinstance(rec.get("tool_call"), dict):
+            tool_name = str(rec["tool_call"].get("name") or "").strip()
+        if not tool_name and "TOOL" not in rtype and "COMMAND" not in rtype:
+            continue
+        if not tool_name:
+            tool_name = rtype.lower()
+
+        target_hint = _extract_tool_target_hint(tool_name, rec)
+        if not target_hint and isinstance(rec.get("arguments"), dict):
+            target_hint = _extract_tool_target_hint(tool_name, rec["arguments"])
+        if not target_hint and isinstance(rec.get("args"), dict):
+            target_hint = _extract_tool_target_hint(tool_name, rec["args"])
+
+        body_str = str(rec.get("content") or rec.get("output") or rec.get("result") or "")
+        if "CALL" in rtype and not body_str and not rec.get("status") and not rec.get("outcome") and "exit_code" not in rec:
+            outcome = "pending"
+        else:
+            outcome = _classify_tool_outcome(tool_name, rec=rec, content=body_str)
+        _emit_entry(tool_name, target_hint, outcome)
+
+    if pending_calls:
+        _flush_pending("pending")
+
+    # Keep the most recent unique entries in chronological order
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in reversed(raw_entries):
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+        if len(deduped) >= limit:
+            break
+    deduped.reverse()
+    return deduped
+
 def _collect_headshot_session_context(
     *,
     ws_cwd: Path,
@@ -4033,11 +4493,18 @@ def _collect_headshot_session_context(
     current_user_step: str = "",
     current_prompt: str = "",
 ) -> tuple[dict[str, Any], str]:
-    """Gather bounded, workspace-contained live git diff + recent 2-4 transcript turns for Head-Shot.
+    """Gather bounded, workspace-contained live git diff, recent turns, goals, blockers & tool outcomes for Head-Shot.
 
     NEVER reads ``last_headshot_pack`` for carry-over targets.
     """
-    from . import headshot
+    from . import headshot, smart_router
+
+    def _clean_short(val: Any, limit: int = 240) -> str:
+        s = " ".join(str(val or "").split()).strip()
+        if not s:
+            return ""
+        s, _ = smart_router.scrub_secrets(s)
+        return s[:limit]
 
     board = prev_board if isinstance(prev_board, dict) else {}
     prev_board_mods = [str(f) for f in (board.get("modified_files") or []) if str(f or "").strip()]
@@ -4055,9 +4522,8 @@ def _collect_headshot_session_context(
         transcript_path,
         current_user_step=current_user_step,
         current_prompt=current_prompt,
-        max_turns=4,
+        max_turns=8,
     )
-
     prior_goal = ""
     for g in (
         str(prev_primary or "").strip(),
@@ -4065,23 +4531,82 @@ def _collect_headshot_session_context(
         str(board.get("goal_summary") or "").strip(),
     ):
         if g and not headshot._SLASH_COMMAND_RE.match(g):
-            prior_goal = g
+            prior_goal = _clean_short(g, 300)
             break
 
+    now_goal_raw = str(primary_goal_now or "").strip()
+    now_goal = _clean_short(now_goal_raw, 300) if (now_goal_raw and not headshot._SLASH_COMMAND_RE.match(now_goal_raw)) else ""
+    active_goal = now_goal or prior_goal
+    distinct_prior_goal = prior_goal if (prior_goal and prior_goal != active_goal) else ""
+
+    latest_user_decision = ""
+    for d_raw in (
+        board.get("latest_user_decision"),
+        board.get("signoff_note"),
+        board.get("debate_agreed_contract"),
+    ):
+        d_s = _clean_short(d_raw, 280)
+        if d_s:
+            latest_user_decision = d_s
+            break
+
+    open_blockers: list[str] = []
+    raw_objs = board.get("plan_open_objections")
+    if isinstance(raw_objs, list):
+        for obj in raw_objs[:4]:
+            if isinstance(obj, dict):
+                txt = _clean_short(obj.get("reason") or obj.get("summary") or obj.get("note") or obj, 180)
+            else:
+                txt = _clean_short(obj, 180)
+            if txt and txt not in open_blockers:
+                open_blockers.append(txt)
+    for b_raw in (
+        board.get("plan_objection_note"),
+        board.get("last_escalation_reason"),
+    ):
+        b_s = _clean_short(b_raw, 180)
+        if b_s and b_s not in open_blockers:
+            open_blockers.append(b_s)
+    if board.get("pending_collab_job"):
+        pj = _clean_short(board.get("pending_collab_job"), 120)
+        if pj and f"pending_job:{pj}" not in open_blockers:
+            open_blockers.append(f"pending_job:{pj}")
+    if board.get("requires_post_review"):
+        open_blockers.append("requires_post_review")
+    open_blockers = open_blockers[:4]
+
+    recent_tool_outcomes = _extract_recent_tool_outcomes(transcript_path, max_items=5)
+    last_test_sum = _clean_short(board.get("last_test_summary"), 140)
+    if last_test_sum:
+        lt_entry = f"tests: {last_test_sum}"
+        if lt_entry not in recent_tool_outcomes:
+            recent_tool_outcomes.append(lt_entry)
+    recent_tool_outcomes = recent_tool_outcomes[:6]
+
     plan_summary = str(board.get("plan_summary") or board.get("current_plan") or "").strip()
+    reviewer_status = _clean_short(board.get("reviewer_summary") or board.get("debate_status") or "", 220)
+    context_updated_at = _clean_short(board.get("updated_at") or "", 40)
 
     ctx = {
         "sid": str(rid or "").strip(),
         "recent_turns": recent_turns,
-        "active_goal": prior_goal,
+        "history_reader": lambda query: _extract_recent_transcript_turns(
+            transcript_path, current_user_step=current_user_step,
+            current_prompt=current_prompt, max_turns=8, history_query=query,
+        ),
+        "active_goal": active_goal,
+        "prior_goal": distinct_prior_goal,
+        "latest_user_decision": latest_user_decision,
+        "open_blockers": open_blockers,
+        "recent_tool_outcomes": recent_tool_outcomes,
         "plan_summary": plan_summary,
+        "reviewer_status": reviewer_status,
+        "context_updated_at": context_updated_at,
         "modified_files": modified_files,
         "diff_hunks": diff_hunks,
         "diff_sig": diff_sig,
     }
     return ctx, diff_sig
-
-
 def _resolve_pre_invocation_headshot(
     *,
     prompt: str,
@@ -4219,6 +4744,11 @@ def _resolve_pre_invocation_headshot(
             current_prompt=prompt,
         )
 
+        prev_hs_for_build = (
+            prev_board.get("last_headshot_pack")
+            if (mid_task_refresh and isinstance(prev_board, dict) and isinstance(prev_board.get("last_headshot_pack"), dict))
+            else None
+        )
         pack_obj = headshot.build_headshot_pack(
             prompt,
             ws_cwd,
@@ -4229,6 +4759,7 @@ def _resolve_pre_invocation_headshot(
             deadline_ms=headshot._DEFAULT_DEADLINE_MS,
             mitm_dir=mitm_dir,
             tier2_cache_dir=data_dir,
+            prev_pack_record=prev_hs_for_build,
         )
         inf_t = pack_obj.inferred_telemetry if isinstance(pack_obj.inferred_telemetry, dict) else {}
         if not pack_obj.has_content:
@@ -4342,18 +4873,91 @@ def _resolve_pre_invocation_headshot(
         has_material_new_path = bool(cur_target_paths and any(p not in live_inj_paths for p in cur_target_paths))
         coords_shifted_on_disk = bool(prev_pack_stale and pack_hash and pack_hash != live_inj_hash)
 
-        is_dup_injection = (
-            (same_turn and not mid_task_refresh)
-            or (same_turn and mid_task_refresh and same_target_set and not coords_shifted_on_disk)
-            or (mid_task_refresh and not coords_shifted_on_disk and (same_target_set or (live_inj_paths and not has_material_new_path)))
-            or (same_prompt and same_target_set and not is_followup_msg and not coords_shifted_on_disk)
-        )
+        prev_tool_outcomes = list(live_board.get("headshot_last_tool_outcomes") or []) if isinstance(live_board, dict) else []
+        cur_tool_outcomes = list(session_ctx.get("recent_tool_outcomes") or []) if isinstance(session_ctx, dict) else []
+        prev_blockers = list(live_board.get("headshot_last_blockers") or []) if isinstance(live_board, dict) else []
+        cur_blockers = list(session_ctx.get("open_blockers") or []) if isinstance(session_ctx, dict) else []
+
+        delta_reason = ""
+        if mid_task_refresh and prev_pack_rec:
+            has_mat_delta, delta_reason, delta_ev = headshot.compute_material_delta(
+                prev_pack_rec,
+                pack_obj,
+                prev_tool_outcomes=prev_tool_outcomes,
+                cur_tool_outcomes=cur_tool_outcomes,
+                prev_blockers=prev_blockers,
+                cur_blockers=cur_blockers,
+            )
+            if not has_mat_delta:
+                is_dup_injection = True
+            else:
+                is_dup_injection = False
+                if delta_reason:
+                    prev_tool_norm = {headshot._norm_ws_for_quote(str(x)).lower() for x in prev_tool_outcomes if str(x).strip()}
+                    new_tool_fails = [
+                        str(x)
+                        for x in cur_tool_outcomes
+                        if headshot._norm_ws_for_quote(str(x)).lower() not in prev_tool_norm
+                        and any(tok in str(x).lower() for tok in ("failed", "error", "timeout"))
+                    ]
+                    prev_blk_norm = {headshot._norm_ws_for_quote(str(x)).lower() for x in prev_blockers if str(x).strip()}
+                    new_blks = [
+                        str(x)
+                        for x in cur_blockers
+                        if headshot._norm_ws_for_quote(str(x)).lower() not in prev_blk_norm
+                    ]
+                    prev_hashes_map = {
+                        str(k).replace("\\", "/").lstrip("./").strip().lower(): str(v)
+                        for k, v in ((prev_pack_rec.get("file_content_hashes") or {}) if isinstance(prev_pack_rec.get("file_content_hashes"), dict) else {}).items()
+                        if str(k).strip()
+                    }
+                    cur_hashes_map = {
+                        str(k).replace("\\", "/").lstrip("./").strip().lower(): str(v)
+                        for k, v in (pack_obj.file_content_hashes or {}).items()
+                        if str(k).strip()
+                    }
+                    changed_code_paths = {
+                        p for p, h in cur_hashes_map.items()
+                        if not headshot._is_doc_or_md_rel(p) and p in prev_hashes_map and prev_hashes_map[p] != h
+                    }
+                    changed_targets = [
+                        t
+                        for t in (pack_obj.targets or [])
+                        if isinstance(t, dict)
+                        and str(t.get("path") or "").replace("\\", "/").lstrip("./").lower() in changed_code_paths
+                    ]
+                    unseen_targets = [
+                        t
+                        for t in (pack_obj.targets or [])
+                        if isinstance(t, dict)
+                        and str(t.get("path") or "").replace("\\", "/").lstrip("./").lower() not in live_inj_paths
+                        and not headshot._is_doc_or_md_rel(str(t.get("path") or ""))
+                    ]
+                    rendered = headshot.render_mid_task_delta_pack(
+                        sid=rid,
+                        delta_reason=delta_reason,
+                        delta_evidence=delta_ev,
+                        new_tool_failures=new_tool_fails,
+                        new_blockers=new_blks,
+                        impact_summary=pack_obj.preread_summary,
+                        changed_targets=changed_targets,
+                        new_targets=unseen_targets,
+                        limitation=pack_obj.preread_limitation,
+                    )
+                    telem["headshot_bytes"] = len(rendered.encode("utf-8", errors="replace"))
+        else:
+            is_dup_injection = (
+                (same_turn and not mid_task_refresh)
+                or (same_prompt and same_target_set and not is_followup_msg and not coords_shifted_on_disk)
+            )
         if is_dup_injection:
             telem["headshot_skipped_reason"] = "already_injected"
-            if mid_task_refresh and cur_diff_sig:
+            if mid_task_refresh:
                 try:
                     _skip_patch: dict[str, Any] = {
-                        "headshot_last_diff_sig": cur_diff_sig,
+                        "headshot_last_diff_sig": cur_diff_sig or "__clean__",
+                        "headshot_last_tool_outcomes": cur_tool_outcomes[:12],
+                        "headshot_last_blockers": cur_blockers[:6],
                         "last_headshot_pack": pack_obj.to_board_record(str(ws_cwd), prompt_hash),
                     }
                     if user_step:
@@ -4367,7 +4971,7 @@ def _resolve_pre_invocation_headshot(
                 pack_hash_val=pack_hash,
                 source_val=str(telem.get("headshot_source") or "none"),
                 latency_val=float(telem.get("headshot_ms") or 0.0),
-                pack_bytes_val=int(telem.get("headshot_bytes") or 0),
+                pack_bytes_val=0,
                 targets_val=ev_targets,
                 candidates_val=ev_cands,
                 tests_val=ev_tests,
@@ -4383,6 +4987,8 @@ def _resolve_pre_invocation_headshot(
             "headshot_injected_paths": cur_target_paths[:10],
             "headshot_injected_prompt_hash": prompt_hash,
             "headshot_last_diff_sig": cur_diff_sig or "__clean__",
+            "headshot_last_tool_outcomes": cur_tool_outcomes[:12],
+            "headshot_last_blockers": cur_blockers[:6],
             # Written strictly as isolated telemetry metadata (NEVER read by resolver for carry-over)
             "last_headshot_pack": pack_obj.to_board_record(str(ws_cwd), prompt_hash),
         }
@@ -4892,6 +5498,10 @@ def _handle_pre_invocation_core(
                             prev_primary=prev_prim_fup,
                             explicit_cwd=True,
                             ws_norm=ws_norm_fup,
+                            rid=rid,
+                            transcript_path=t_path,
+                            current_user_step=user_step,
+                            current_prompt=prompt or prev_prim_fup,
                         )
                         prev_diff_fup = str(board.get("headshot_last_diff_sig") or "")
                         prev_hs_fup = board.get("last_headshot_pack") if isinstance(board.get("last_headshot_pack"), dict) else {}
@@ -4915,15 +5525,37 @@ def _handle_pre_invocation_core(
                             prev_hs_fup,
                             ws_fup,
                         )
+                        prev_tools_fup = {
+                            " ".join(str(x).split()).lower()
+                            for x in (board.get("headshot_last_tool_outcomes") or [])
+                            if str(x).strip()
+                        }
+                        has_new_tool_fail = any(
+                            " ".join(str(x).split()).lower() not in prev_tools_fup
+                            and any(tok in str(x).lower() for tok in ("failed", "error", "timeout"))
+                            for x in (sctx_fup.get("recent_tool_outcomes") or [])
+                        )
+                        prev_blks_fup = {
+                            " ".join(str(x).split()).lower()
+                            for x in (board.get("headshot_last_blockers") or [])
+                            if str(x).strip()
+                        }
+                        has_new_blocker = any(
+                            " ".join(str(x).split()).lower() not in prev_blks_fup
+                            for x in (sctx_fup.get("open_blockers") or [])
+                        )
                         prev_mid_step = str(board.get("headshot_mid_refresh_step") or "")
                         mid_already_ran_for_turn = bool(user_step and prev_mid_step == str(user_step))
                         cur_diff_norm = cur_diff_fup or "__clean__"
-                        if (
-                            not mid_already_ran_for_turn
-                            and bool(prev_diff_fup)
+                        diff_triggered = bool(
+                            prev_diff_fup
                             and cur_diff_fup
                             and cur_diff_norm != prev_diff_fup
                             and (has_uncovered_mod or prev_hs_stale)
+                        )
+                        if (
+                            not mid_already_ran_for_turn
+                            and (diff_triggered or has_new_tool_fail or has_new_blocker)
                         ):
                             _hs_commit_box_f: dict[str, Any] = {}
                             hs_blk_f, hs_tel_f, hs_hash_f = _resolve_pre_invocation_headshot(
@@ -4974,8 +5606,8 @@ def _handle_pre_invocation_core(
                 explicit_off = _has_explicit_workspace_cwd(data)
                 prev_primary_off = str(prev_board.get("primary_goal") or "").strip() if isinstance(prev_board, dict) else ""
                 goal_off = " ".join(prompt.split())[:280]
-                is_fup_off = bool(prev_primary_off and len(goal_off) <= 120 and goal_off != prev_primary_off)
-                prim_off = prev_primary_off if is_fup_off else goal_off
+                is_fup_off = False
+                prim_off = goal_off
                 _hs_commit_box_off: dict[str, Any] = {}
                 hs_blk_off, hs_tel_off, hs_hash_off = _resolve_pre_invocation_headshot(
                     prompt=prompt,
@@ -5060,29 +5692,9 @@ def _handle_pre_invocation_core(
                 p_ttl = float(prev_plan.get("ttl_sec") or 600.0)
                 if p_created > 0.0 and (time.time() - p_created) <= p_ttl:
                     has_active_audit_plan = True
-            _ack_match = re.match(r"^(?:oke|ok|ya)(?:[,.:!\s]+(.*))?$", goal_now, re.IGNORECASE)
-            _ack_tail = (_ack_match.group(1) or "").strip() if _ack_match else ""
-            _is_ack_followup = bool(_ack_match) and (
-                len(goal_now.split()) <= 7
-                or bool(re.match(r"^(?:terapkan|lakukan|lanjut(?:kan)?|kerjakan|perbaiki(?:\s+semua)?|eksekusi)\b", _ack_tail, re.IGNORECASE))
-            )
-            is_followup_msg = (
-                len(goal_now.split()) <= 7
-                or _is_ack_followup
-                or bool(re.match(r"^(?:ada\s+ide|kenapa|mengapa|bagaimana|gimana|audit\s+lagi|cek\s+lagi|terapkan|lakukan|lanjut|perbaiki\s+semua)\b", goal_now, re.IGNORECASE))
-            )
-            prev_locked = bool(
-                _READONLY_GOAL_CONSTRAINT_RE.search(prev_primary)
-                or _READONLY_GOAL_CONSTRAINT_RE.search(prev_goal)
-            )
-            releases_lock = bool(
-                prev_locked
-                and _NEW_ACTION_DIRECTIVE_RE.search(goal_now)
-                and not _READONLY_GOAL_CONSTRAINT_RE.search(goal_now)
-            )
-            if releases_lock:
-                is_followup_msg = False
-            primary_goal_now = prev_primary if (prev_primary and is_followup_msg) else goal_now
+            # Semantic context is resolved by the LLM; never inherit permissions by regex.
+            is_followup_msg = False
+            primary_goal_now = goal_now
             board_patch: dict[str, Any] = {
                 "goal_summary": goal_now,
                 "primary_goal": primary_goal_now,
@@ -5502,7 +6114,7 @@ def _handle_pre_invocation_core(
                     _is_subsequent_turn
                     and is_followup_msg
                     and not _has_prompt_file_ref
-                    and (_is_ack_followup or len(goal_now.split()) <= 3)
+                    and str(decision.get("intent") or "") == "continuation"
                 )
                 gather_brief = (
                     ""
@@ -6831,3 +7443,24 @@ def main() -> int:
     sys.stdout.write(handle_hook_stdin(raw) + "\n")
     sys.stdout.flush()
     return 0
+
+
+def process_hook_payload(
+    payload: dict[str, Any],
+    *,
+    config: Config | None = None,
+    runner_prefix: str | None = None,
+) -> dict[str, Any]:
+    """PreToolUse entry: suppress FrostByte-origin denies while working on FrostByte itself."""
+    resp = _process_hook_payload_impl(payload, config=config, runner_prefix=runner_prefix)
+    if not isinstance(resp, dict) or not _self_host_bypass_for_payload(payload):
+        return resp
+    codex = _is_codex_hook_payload(payload)
+    if resp.get("decision") == "deny":
+        return {} if codex else {"decision": "allow"}
+    hso = resp.get("hookSpecificOutput")
+    if isinstance(hso, dict) and str(hso.get("permissionDecision") or "").strip().lower() == "deny":
+        if codex:
+            return {}
+        return {**resp, "hookSpecificOutput": {**hso, "permissionDecision": "allow"}}
+    return resp

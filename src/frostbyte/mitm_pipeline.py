@@ -4833,15 +4833,29 @@ class MitmPipeline:
                                         ).start()
                                 except Exception:
                                     cgpt_quota = None
+                                allow_byom_native_cp = self.compactor_priority not in {"frostbyte_only", "off"}
+                                eff_byom_max_tok = self.native_checkpoint_max_tokens if allow_byom_native_cp else 0
+                                eff_byom_thresh = self.native_checkpoint_token_threshold if allow_byom_native_cp else 0
+                                eff_byom_cp_model = self.native_checkpoint_model if allow_byom_native_cp else ""
+                                eff_byom_strip_snaps = self.native_checkpoint_strip_snapshots if allow_byom_native_cp else False
                                 injected = inject_byom_models_into_catalog(
                                     data,
                                     byom_cfg,
                                     chatgpt_quota=cgpt_quota,
-                                    native_checkpoint_max_tokens=self.native_checkpoint_max_tokens,
+                                    native_checkpoint_max_tokens=eff_byom_max_tok,
+                                    native_checkpoint_token_threshold=eff_byom_thresh,
+                                    native_checkpoint_model=eff_byom_cp_model,
+                                    native_checkpoint_strip_snapshots=eff_byom_strip_snaps,
                                 )
                                 if injected > 0:
                                     byom_changed = True
-                                    self._debug_req(method, host, path, f"BYOM-CATALOG injected={injected}")
+                                    self._debug_req(
+                                        method,
+                                        host,
+                                        path,
+                                        f"BYOM-CATALOG injected={injected} native_max={eff_byom_max_tok} "
+                                        f"thresh={eff_byom_thresh} model={eff_byom_cp_model!r}",
+                                    )
                             elif "listexperiments" in ep_low or "fetchconfig" in ep_low:
                                 if inject_orchestrator_roles(data, byom_cfg):
                                     byom_changed = True

@@ -677,8 +677,13 @@ class BYOMRequestOptimizer:
             rw_result: dict[str, Any] = {"skipped": True, "messages": len(contents), "contents": contents}
             try:
                 cfg_compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
+                eff_native_tok = (
+                    min(target.model.context_window, native_cp_max_tokens)
+                    if target.model.context_window > 0
+                    else native_cp_max_tokens
+                )
                 eff_compact_min_chars = (
-                    min(cfg_compact_min_chars, native_cp_max_tokens * 3)
+                    eff_native_tok * 3
                     if byom_native_fallback
                     else max(240_000 if priority == "native_first" else 0, cfg_compact_min_chars)
                 )

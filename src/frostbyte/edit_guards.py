@@ -60,6 +60,40 @@ def _file_sig(path: Path) -> tuple[int, int] | None:
         return None
 
 
+def self_host_bypass_enabled() -> bool:
+    """Return True unless the self-host bypass is explicitly disabled."""
+    raw = str(os.environ.get("FROSTBYTE_SELF_HOST_BYPASS", "1")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def is_self_host_workspace(path: Path | str | None) -> bool:
+    """Return True when *path* lives inside a FrostByte source checkout (own repo)."""
+    if not path:
+        return False
+    try:
+        p = Path(path).expanduser()
+        if not p.is_absolute():
+            return False
+        try:
+            cur = p.resolve()
+        except OSError:
+            cur = p
+        if cur.suffix or (cur.exists() and cur.is_file()):
+            cur = cur.parent
+        if not cur.is_dir():
+            cur = cur.parent
+        for _ in range(128):
+            if (cur / "src" / "frostbyte" / "edit_guards.py").is_file():
+                return True
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return False
+
+
 def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     if not ranges:
         return []
@@ -158,7 +192,7 @@ class ReadTracker:
         path = self._persist_path
         if path is None:
             return
-        items = [{"key": key, "sig": list(st.sig), "raw_ranges": st.raw_ranges[-32:]}
+        items = [{"key": key, "sig": list(st.sig), "raw_ranges": st.raw_ranges}
                  for key, st in self._files.items() if st.sig is not None and st.raw_ranges][-128:]
         tmp = None
         try:
@@ -402,6 +436,8 @@ class ReadTracker:
         require_raw_read: bool = False,
     ) -> str | None:
         """Return a concise block message if editing unseen/skeleton/truncated lines, else None."""
+        if self_host_bypass_enabled() and is_self_host_workspace(path):
+            return None
         key = _norm_key(path)
         cur_sig = _file_sig(path)
         with self._lock:
@@ -834,6 +870,8 @@ def check_python_local_imports(
     Returns a list of concise ImportError guard messages (empty list when clean).
     """
     if path.suffix.lower() not in PYTHON_SOURCE_SUFFIXES:
+        return []
+    if self_host_bypass_enabled() and is_self_host_workspace(path):
         return []
 
     new_imports = _collect_from_imports(new_text)

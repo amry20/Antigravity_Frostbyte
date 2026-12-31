@@ -149,7 +149,7 @@ def test_explicit_line_anchors_include_tests_and_windows_spaces(tmp_path: Path, 
     assert any(t["path"] == "src/app/calc.py" and t["start_line"] == 4 and t["end_line"] == 8 for t in pack.targets)
     assert pack.verify_cmd == "python -m pytest -q tests/test_calc.py"
     assert pack.read_next_requests
-    assert "READ_NEXT" in pack.rendered
+    assert "fb_read_slices(requests=" in pack.rendered
     assert "BELUM mengkredit Gate #1" in pack.rendered
     assert "ready to edit" not in pack.rendered.lower()
     # Excerpts are OFF by default
@@ -241,8 +241,8 @@ def test_inferred_candidates_strictly_separated_from_extracted(tmp_path: Path, m
     assert pack.targets[0]["qualname"] == "charge_invoice"
     assert pack.targets[0]["confidence"] == "LLM_VERIFIED"
     assert pack.read_next_requests == [{"path": "src/app/billing.py", "symbol": "charge_invoice"}]
-    assert "TARGETS [VERIFIED]:" in pack.rendered
-    assert "READ_NEXT" in pack.rendered
+    assert "eksistensi terverifikasi" in pack.rendered
+    assert "fb_read_slices(requests=" in pack.rendered
 
 
 def test_inferred_uses_full_prompt_not_first_16_and_ignores_git_meta_noise(
@@ -315,7 +315,7 @@ def test_inferred_uses_full_prompt_not_first_16_and_ignores_git_meta_noise(
     assert "src/frostbyte/cie_wake.py" in t_paths
     assert "src/frostbyte/cost_governor.py" not in t_paths
     assert all("commit" not in str(t.get("qualname") or "").lower() for t in pack.targets)
-    assert "READ_NEXT" in pack.rendered
+    assert "fb_read_slices(requests=" in pack.rendered
 
 def test_sensitive_and_traversal_blocked_and_optin_excerpts_scrubbed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _make_sample_repo(tmp_path)
@@ -360,8 +360,8 @@ def test_per_section_budget_keeps_read_next_and_gate_disclaimer_intact(tmp_path:
         auto_index_cbm=False,
     )
     assert len(pack.rendered.encode("utf-8")) <= 680
-    assert "READ_NEXT" in pack.rendered
-    assert "VERIFY: python -m pytest -q tests/test_calc.py" in pack.rendered
+    assert "fb_read_slices(requests=" in pack.rendered
+    assert "Suggested verification, not executed: python -m pytest -q tests/test_calc.py" in pack.rendered
     assert "BELUM mengkredit Gate #1" in pack.rendered
     # Optional excerpts dropped first to preserve locked sections
     assert "EXCERPTS" not in pack.rendered
@@ -683,7 +683,7 @@ def test_baseline_replay_on_live_repo() -> None:
     assert "src/frostbyte/ledger.py" not in rn_paths
     assert pack.tests
     assert pack.verify_cmd.startswith("python -m pytest -q ")
-    assert "READ_NEXT" in pack.rendered
+    assert "fb_read_slices(requests=" in pack.rendered
     assert "BELUM mengkredit Gate #1" in pack.rendered
 
 
@@ -837,9 +837,9 @@ def test_render_pack_overflow_preserves_locked_sections_and_valid_json() -> None
     assert rendered.rstrip().endswith(
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — panggil `fb_read_slices` di atas sebelum edit."
     )
-    assert f"VERIFY: {verify_cmd}" in rendered
+    assert f"Suggested verification, not executed: {verify_cmd}" in rendered
     for ln in rendered.splitlines():
-        if ln.startswith("READ_NEXT"):
+        if "fb_read_slices(requests=" in ln:
             prefix = "fb_read_slices(requests="
             idx = ln.find(prefix)
             assert idx > 0 and ln.endswith(")")
@@ -977,7 +977,7 @@ def test_session_active_goal_and_diff_next_apa_returns_code_targets(
     assert headshot.HEADSHOT_MARKER in msg
     assert "src/frostbyte/headshot.py::build_headshot_pack" in msg
     assert "src/frostbyte/cbm_bridge.py::query_cbm_inferred_candidates" in msg
-    assert "READ_NEXT" in msg
+    assert "fb_read_slices(requests=" in msg
 def test_clean_session_without_goal_or_diff_next_apa_injects_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1719,8 +1719,8 @@ def test_tier2_flash_lite_conceptual_select_cache_and_hallucination_rejection(
     assert pack1.targets[0]["qualname"] == "charge_invoice"
     assert pack1.targets[0]["confidence"] == "LLM_VERIFIED"
     assert pack1.read_next_requests == [{"path": "src/app/billing.py", "symbol": "charge_invoice"}]
-    assert "TARGETS [VERIFIED]:" in pack1.rendered
-    assert "READ_NEXT" in pack1.rendered
+    assert "eksistensi terverifikasi" in pack1.rendered
+    assert "fb_read_slices(requests=" in pack1.rendered
     assert pack1.inferred_telemetry.get("mode") == "llm_router"
     assert pack1.inferred_telemetry.get("tier2_status") == "accepted"
     assert pack1.inferred_telemetry.get("tier2_accepted") == 1
@@ -2534,9 +2534,10 @@ def test_headshot_3step_continuation_plan_vs_opinion_and_cek_chat_tail_and_absen
     assert "src/app/router.py::route_request" in msg_k
     assert "stale_old.py" not in msg_k
     assert "NOTES.md" not in msg_k
-    assert "READ_NEXT" in msg_k
-    # Step 1b resolves concrete recent-plan anchors deterministically with 0 LLM calls!
-    assert not captured_prompts
+    assert "fb_read_slices(requests=" in msg_k
+    # Even concrete historical proposals require semantic routing, not implicit approval.
+    assert captured_prompts
+    assert "route_request" in captured_prompts[0]
 
     # Conceptual plan (no explicit path/symbol in recent turns) -> falls through to Step 2 LLM Router
     tr_concept = tmp_path / "transcript_concept.jsonl"
@@ -2570,8 +2571,8 @@ def test_headshot_3step_continuation_plan_vs_opinion_and_cek_chat_tail_and_absen
     assert "src/app/router.py::route_request" in msg_c
     assert "NOTES.md" not in msg_c
     assert captured_prompts
-    p0 = captured_prompts[0]
-    assert p0.index("REPO_MANIFEST:") < p0.index("ACTIVE_DIFF:") < p0.index("RECENT_TURNS:") < p0.index("USER_PROMPT:")
+    p0 = next(p for p in captured_prompts if "validasi input ketat pada jalur routing utama" in p)
+    assert p0.index("USER_PROMPT:") < p0.index("RECENT_TURNS:") < p0.index("REPO_MANIFEST:") < p0.index("ACTIVE_DIFF:")
     assert "HUGE TOOL DUMP" not in p0
     assert "validasi input ketat pada jalur routing utama" in p0
     tr_opinion = tmp_path / "transcript_opinion.jsonl"
@@ -2943,7 +2944,7 @@ def test_long_plan_middle_preservation_and_deterministic_recent_plan_anchor(
     assert len(turns) == 2
     assert "src/byom/translators/_protocol.py:4-7" in turns[1]["text"]
 
-    # 3. build_headshot_pack resolves those middle targets deterministically with 0 LLM calls!
+    # 3. Historical targets reach the semantic router; its abstention must win.
     llm_called = False
 
     def _fail_if_called(*_a: object, **_kw: object) -> dict[str, object]:
@@ -2962,11 +2963,10 @@ def test_long_plan_middle_preservation_and_deterministic_recent_plan_anchor(
         tier2_caller=_fail_if_called,
         tier2_cache_dir=tmp_path / "cache_long",
     )
-    assert llm_called is False
-    assert pack.inferred_telemetry.get("mode") == "recent_plan_fast_path"
-    paths = [t["path"] for t in pack.targets]
-    assert "src/byom/translators/_protocol.py" in paths
-    assert "src/byom/gateway.py" in paths
+    assert llm_called is True
+    assert pack.inferred_telemetry.get("mode") == "llm_router"
+    assert not pack.targets
+    assert pack.inferred_telemetry.get("tier2_status") == "skipped_by_llm"
 
     # 4. Different sid MUST NOT leak targets from sid-long-1
     pack_other = headshot.build_headshot_pack(
@@ -3046,13 +3046,16 @@ def test_router_search_first_and_hard_wall_clock_deadline(tmp_path: Path) -> Non
         tier2_caller=_search_caller,
         tier2_cache_dir=tmp_path / "cache_search",
     )
-    assert not pack_s.has_content
+    assert pack_s.has_content is True
+    assert pack_s.targets == []
+    assert "No verified targets yet" in pack_s.rendered
+    assert "byom optimizer" in pack_s.rendered
     assert pack_s.inferred_telemetry.get("tier2_action") == "search"
     assert pack_s.inferred_telemetry.get("tier2_status") == "search_first"
     assert pack_s.inferred_telemetry.get("tier2_search_queries") == ["byom optimizer", "prompt polish"]
     assert calls == 1
 
-    # Cache hit on same prompt preserves search_first without calling LLM again
+    # Cache hit on same prompt preserves search_first and search plan without calling LLM again
     pack_s2 = headshot.build_headshot_pack(
         "usahakan semua modul mendapatkan arsitektur plugin lintas subsistem",
         repo,
@@ -3063,9 +3066,11 @@ def test_router_search_first_and_hard_wall_clock_deadline(tmp_path: Path) -> Non
         tier2_cache_dir=tmp_path / "cache_search",
     )
     assert calls == 1
+    assert pack_s2.has_content is True
+    assert pack_s2.targets == []
+    assert "No verified targets yet" in pack_s2.rendered
     assert pack_s2.inferred_telemetry.get("tier2_status") == "cache_hit_search"
     assert pack_s2.inferred_telemetry.get("tier2_action") == "search"
-
     # 2. Hard wall-clock deadline aborts a blocked/hung caller within budget (never waiting 5s!)
     import threading as _threading
 
@@ -3982,27 +3987,45 @@ def test_d3_p3_p4_abstain_and_structural_active_diff_suppression(
         tier2_cache_dir=tmp_path / "cache_p3",
     )
     assert len(seen_p3) == 1
-    assert "(suppressed: non-edit/meta prompt)" in seen_p3[0]
+    assert "[FACT | workspace_git_diff | bounded]" in seen_p3[0]
+    assert "(suppressed: non-edit/meta prompt)" not in seen_p3[0]
     active_diff_sec = seen_p3[0].split("ACTIVE_DIFF:", 1)[1].split("RECENT_TURNS:", 1)[0]
     assert "Reviewer Chat.md" not in active_diff_sec
-    assert pk_p3.targets == []
-    assert pk_p3.has_content is False
-    assert pk_p3.inferred_telemetry.get("tier2_diff_suppressed") is True
-    assert pk_p3.inferred_telemetry.get("abstained") is True
-    assert pk_p3.inferred_telemetry.get("abstain_reason") == "meta_log_behavior_question"
+    assert pk_p3.inferred_telemetry.get("tier2_diff_suppressed") is False
+    # Deterministic verifier STILL rejects unsolicited Reviewer Chat.md even if router misbehaves,
+    # while no longer suppressing ACTIVE_DIFF via regex or overriding LLM semantics.
+    assert all(t["path"] != "Reviewer Chat.md" for t in pk_p3.targets)
+    assert any(
+        str(r).startswith("irrelevant_doc:Reviewer Chat.md")
+        for r in (pk_p3.inferred_telemetry.get("tier2_relevance_rejected") or [])
+    )
+
+    # 1b) LLM semantic skip on P3 abstains cleanly with 0B even when bounded ACTIVE_DIFF is visible
+    pk_p3_skip = headshot.build_headshot_pack(
+        "tunggu, di log head shot kok tidaka ada log terkait correctionya ? misal prompt ini, jelas jeals typo",
+        repo,
+        session_context=dirty_ctx,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_k: {"action": "skip", "intent": "discussion", "targets": [], "reason": "meta log question"},
+        tier2_cache_dir=tmp_path / "cache_p3_skip",
+    )
+    assert pk_p3_skip.targets == []
+    assert pk_p3_skip.has_content is False
+    assert pk_p3_skip.inferred_telemetry.get("tier2_diff_suppressed") is False
 
     # 2) P4 verbatim: second opinion quoting supervisor.py::run_supervisor & cie_wake.py::scan_and_wake
+    # Quoted examples must NOT trigger deterministic_fast_path; they go to LLM with bounded ACTIVE_DIFF,
+    # and LLM decides skip cleanly.
     seen_p4: list[str] = []
 
-    def _misbehaving_p4_router(prompt_text: str, **kwargs: object) -> dict[str, object]:
+    def _p4_skip_router(prompt_text: str, **kwargs: object) -> dict[str, object]:
         seen_p4.append(prompt_text)
         return {
-            "action": "read",
-            "targets": [
-                {"path": "Reviewer Chat.md", "mode": "tail", "reason": "chat"},
-                {"path": "src/frostbyte/supervisor.py", "symbol": "run_supervisor", "mode": "symbol", "reason": "quoted"},
-            ],
-            "reason": "misbehaving p4",
+            "action": "skip",
+            "intent": "discussion",
+            "user_requested_docs": False,
+            "targets": [],
+            "reason": "second opinion methodology discussion with quoted example",
         }
 
     pk_p4 = headshot.build_headshot_pack(
@@ -4010,16 +4033,14 @@ def test_d3_p3_p4_abstain_and_structural_active_diff_suppression(
         repo,
         session_context=dirty_ctx,
         auto_index_cbm=False,
-        tier2_caller=_misbehaving_p4_router,
+        tier2_caller=_p4_skip_router,
         tier2_cache_dir=tmp_path / "cache_p4",
     )
     assert len(seen_p4) == 1
     assert pk_p4.inferred_telemetry.get("mode") != "deterministic_fast_path"
-    assert pk_p4.inferred_telemetry.get("tier2_diff_suppressed") is True
+    assert pk_p4.inferred_telemetry.get("tier2_diff_suppressed") is False
     assert pk_p4.targets == []
-    assert pk_p4.inferred_telemetry.get("abstained") is True
-    assert pk_p4.inferred_telemetry.get("abstain_reason") == "meta_second_opinion"
-
+    assert pk_p4.has_content is False
     # 3) Positive control: real code bug keeps code diff in ACTIVE_DIFF but strips dirty Reviewer Chat.md
     seen_bug: list[str] = []
 
@@ -4116,9 +4137,9 @@ def test_d4_existence_vs_relevance_separation_and_candidate_framing(
     assert any(r.startswith("irrelevant_doc:") for r in rel_rej)
     assert any(r.startswith("low_value_helper:") for r in rel_rej)
     assert any(r.startswith("domain_mismatch:") for r in rel_rej)
-    assert "kandidat titik awal" in pk.rendered
+    assert "kandidat titik awal" in pk.rendered.lower()
     assert "BUKAN jaminan relevansi" in pk.rendered
-    assert "READ_NEXT (opsional, kandidat baca awal jika relevan)" in pk.rendered
+    assert "Jika relevan, kandidat baca awal: fb_read_slices(" in pk.rendered
     assert "Panggil persis" not in pk.rendered
 
 

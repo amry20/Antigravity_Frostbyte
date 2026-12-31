@@ -160,10 +160,15 @@ def test_catalog_aicode_nested_experiment_config_icons_and_checkpointer() -> Non
     assert injected >= 3
     ds_entry = cat_doc["models"]["byom/ds-r1"]
     assert ds_entry["iconDetails"]["uri"].startswith("data:image/svg+xml;base64,")
-    cp_json = ds_entry["modelExperiments"]["experiments"][CASCADE_CHECKPOINTER_KEY]["jsonValue"]
+    assert ds_entry["maxTokens"] == 140000 + 40000
+    cp_json = ds_entry["modelExperiments"]["experiments"][CASCADE_CHECKPOINTER_KEY]["stringValue"]
     cp_cfg = json.loads(cp_json)
-    assert cp_cfg["maxTokenLimit"] == 140000
-    assert cp_cfg["tokenThreshold"] == 70000
+    assert cp_cfg["enabled"] is True
+    assert cp_cfg["strategy"] == "CHECKPOINT_STRATEGY_SAME_MODEL"
+    assert cp_cfg["is_sync"] is True
+    assert cp_cfg["max_token_limit"] == "140000"
+    assert cp_cfg["token_threshold"] == "105000"
+    assert cp_cfg["use_model_reported_token_count"] is True
 
     # AICode /v1alpha:fetchConfig nests flags under experimentConfig.experimentFlags.
     aicode_doc: dict[str, Any] = {"experimentConfig": {"experimentFlags": []}}
@@ -173,6 +178,103 @@ def test_catalog_aicode_nested_experiment_config_icons_and_checkpointer() -> Non
     roles = json.loads(role_flag["stringValue"])
     assert "byom/ds-r1" in roles["orchestrators"]
     assert "byom/claude-45" in roles["executors"]
+
+
+def test_catalog_byom_native_max_token_limit_override_and_schema_parity() -> None:
+    cfg = BYOMConfig(
+        enabled=True,
+        providers=[
+            BYOMProviderConfig(
+                id="chatgpt",
+                name="ChatGPT",
+                dialect="openai-responses",
+                base_url="https://chatgpt.com/backend-api/codex",
+                auth_mode="chatgpt-codex",
+                models=[
+                    BYOMModelConfig(id="gpt-6.2-sol", alias="sol", context_window=500000, max_tokens=65536),
+                    BYOMModelConfig(id="small-128k", alias="small", context_window=131072, max_tokens=16384),
+                ],
+            )
+        ],
+    )
+
+    # 1. Active Native Max Token Limit (< context_window) + threshold + model + strip_snapshots
+    doc_override: dict[str, Any] = {
+        "models": {
+            "gemini-4-neon": {
+                "model": "MODEL_PLACEHOLDER_M1",
+                "modelExperiments": {
+                    "experiments": {
+                        CASCADE_CHECKPOINTER_KEY: {
+                            "stringValue": json.dumps({"enabled": True, "max_token_limit": "256000"})
+                        }
+                    }
+                },
+            }
+        }
+    }
+    inject_byom_models_into_catalog(
+        doc_override,
+        cfg,
+        native_checkpoint_max_tokens=120000,
+        native_checkpoint_token_threshold=80000,
+        native_checkpoint_model="MODEL_GOOGLE_GEMINI_3_5_FLASH_LITE",
+        native_checkpoint_strip_snapshots=True,
+    )
+    sol_entry = doc_override["models"]["byom/sol"]
+    assert sol_entry["maxTokens"] == 120000 + 65536
+    sol_cp = json.loads(
+        sol_entry["modelExperiments"]["experiments"][CASCADE_CHECKPOINTER_KEY]["stringValue"]
+    )
+    assert sol_cp["enabled"] is True
+    assert sol_cp["max_token_limit"] == "120000"
+    assert sol_cp["token_threshold"] == "80000"
+    assert sol_cp["strategy"] == "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL"
+    assert sol_cp["checkpoint_model"] == "MODEL_GOOGLE_GEMINI_3_5_FLASH_LITE"
+    assert sol_cp["use_last_planner_model"] is False
+    assert sol_cp["max_output_tokens"] == "8192"
+    assert sol_cp["include_artifact_snapshots"] is False
+    assert sol_cp["include_running_task_snapshots"] is False
+    assert sol_cp["include_subagent_snapshots"] is False
+
+    # 2. Native Max Token Limit = 0 (IDE default) preserves full model context_window
+    doc_default: dict[str, Any] = {"models": {}}
+    inject_byom_models_into_catalog(doc_default, cfg, native_checkpoint_max_tokens=0)
+    assert doc_default["models"]["byom/sol"]["maxTokens"] == 500000 + 65536
+    sol_def_cp = json.loads(
+        doc_default["models"]["byom/sol"]["modelExperiments"]["experiments"][CASCADE_CHECKPOINTER_KEY]["stringValue"]
+    )
+    assert sol_def_cp["max_token_limit"] == "500000"
+    assert sol_def_cp["strategy"] == "CHECKPOINT_STRATEGY_SAME_MODEL"
+    assert sol_def_cp["use_last_planner_model"] is True
+
+    # 3. Native Max Token Limit > model.context_window never exceeds model's real context_window
+    doc_high: dict[str, Any] = {"models": {}}
+    inject_byom_models_into_catalog(doc_high, cfg, native_checkpoint_max_tokens=512000)
+    small_entry = doc_high["models"]["byom/small"]
+    assert small_entry["maxTokens"] == 131072 + 40000
+    small_cp = json.loads(
+        small_entry["modelExperiments"]["experiments"][CASCADE_CHECKPOINTER_KEY]["stringValue"]
+    )
+    assert small_cp["max_token_limit"] == "131072"
+
+    # 4. Wrapper field mirrors live native server format if server ever switches to jsonValue
+    doc_jsonval: dict[str, Any] = {
+        "models": {
+            "native-x": {
+                "model": "MODEL_PLACEHOLDER_M2",
+                "modelExperiments": {
+                    "experiments": {
+                        CASCADE_CHECKPOINTER_KEY: {
+                            "jsonValue": json.dumps({"enabled": True, "max_token_limit": "256000"})
+                        }
+                    }
+                },
+            }
+        }
+    }
+    inject_byom_models_into_catalog(doc_jsonval, cfg, native_checkpoint_max_tokens=120000)
+    assert "jsonValue" in doc_jsonval["models"]["byom/sol"]["modelExperiments"]["experiments"][CASCADE_CHECKPOINTER_KEY]
 
 
 def test_subagent_detection_tier_routing_compaction_effort_and_orchestrator_placeholder() -> None:

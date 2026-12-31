@@ -132,34 +132,104 @@ def model_icon_details(provider: BYOMProviderConfig, model: BYOMModelConfig) -> 
     return {"uri": _MODEL_ICON_URIS.get(slug, _MODEL_ICON_URIS["byom"])}
 
 
+def effective_byom_context_window(
+    model: BYOMModelConfig,
+    native_checkpoint_max_tokens: int = 0,
+) -> int:
+    """Resolve effective BYOM context window, applying Native Max Token Limit cap when active."""
+    has_explicit_ctx = isinstance(model.context_window, int) and model.context_window > 0
+    ctx = model.context_window if has_explicit_ctx else 200000
+    if native_checkpoint_max_tokens > 0:
+        cap = max(8192, int(native_checkpoint_max_tokens))
+        return min(ctx, cap) if has_explicit_ctx else cap
+    return ctx
+
+
+def _detect_checkpointer_value_field(doc: dict[str, Any]) -> str:
+    """Detect the protobuf ExperimentValue wrapper field used by live native models in ``doc``."""
+    models_map = doc.get("models")
+    if isinstance(models_map, dict):
+        for entry in models_map.values():
+            if not isinstance(entry, dict):
+                continue
+            me = entry.get("modelExperiments")
+            if not isinstance(me, dict):
+                continue
+            exps = me.get("experiments")
+            if not isinstance(exps, dict):
+                continue
+            cp = exps.get(CASCADE_CHECKPOINTER_KEY)
+            if isinstance(cp, dict):
+                for field in ("stringValue", "jsonValue", "value"):
+                    if field in cp:
+                        return field
+    return "stringValue"
+
+
 def _build_model_experiments(
     *,
     slot: str,
     max_tok: int,
     max_out: int,
     native_checkpoint_max_tokens: int = 0,
+    native_checkpoint_token_threshold: int = 0,
+    native_checkpoint_model: str = "",
+    native_checkpoint_strip_snapshots: bool = False,
+    value_field: str = "stringValue",
 ) -> dict[str, Any]:
-    """Build cache-safe checkpointer experiment config aligned with FrostByte's threshold."""
-    # Never trigger premature IDE compaction below FrostByte's configured threshold
-    # when the model's context window accommodates it.
+    """Build native-compatible Antigravity checkpointer experiment config for BYOM models.
+
+    Matches Antigravity's live CloudCode ``CASCADE_USE_EXPERIMENT_CHECKPOINTER`` protobuf
+    schema (``stringValue`` wrapper, ``enabled: true``, ``strategy``, and snake_case
+    stringified int64 limits) so ``Native Max Token Limit`` overrides BYOM context windows
+    identically to native models.
+    """
     if native_checkpoint_max_tokens > 0:
         token_limit = min(max_tok, max(8192, native_checkpoint_max_tokens))
     else:
         token_limit = max_tok
-    token_threshold = min(token_limit - 1, max(4096, token_limit // 2)) if token_limit > 1 else 1
-    cp_max_out = min(32768, max_out, max(256, max_tok // 2))
+    if native_checkpoint_token_threshold > 0:
+        token_threshold = (
+            min(token_limit - 1, max(4096, native_checkpoint_token_threshold))
+            if token_limit > 1
+            else 1
+        )
+    else:
+        auto_thresh = max(8000, int(token_limit * 0.75)) if token_limit > 8000 else max(4096, token_limit // 2)
+        token_threshold = min(token_limit - 1, auto_thresh) if token_limit > 1 else 1
+    cp_max_out = min(32768, max_out, max(256, token_limit // 2))
+    eff_cp_model = (native_checkpoint_model or "").strip()
+    if eff_cp_model:
+        strategy = "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL"
+        checkpoint_model = eff_cp_model
+        use_last_planner = False
+        cp_max_out = min(cp_max_out, 8192)
+    else:
+        strategy = "CHECKPOINT_STRATEGY_SAME_MODEL"
+        checkpoint_model = slot
+        use_last_planner = True
+    include_snaps = not bool(native_checkpoint_strip_snapshots)
     cfg = {
-        "maxTokenLimit": token_limit,
-        "tokenThreshold": token_threshold,
-        "maxOutputTokens": cp_max_out,
-        "checkpointModel": slot,
-        "useLastPlannerModel": True,
-        "useModelReportedTokenCount": True,
+        "strategy": strategy,
+        "max_token_limit": str(token_limit),
+        "token_threshold": str(token_threshold),
+        "max_overhead_ratio": "0.15",
+        "enabled": True,
+        "max_output_tokens": str(cp_max_out),
+        "checkpoint_model": checkpoint_model,
+        "use_last_planner_model": use_last_planner,
+        "is_sync": True,
+        "include_last_user_message": True,
+        "include_conversation_log": False,
+        "include_running_task_snapshots": include_snaps,
+        "include_subagent_snapshots": include_snaps,
+        "include_artifact_snapshots": include_snaps,
+        "use_model_reported_token_count": True,
     }
     return {
         "experiments": {
             CASCADE_CHECKPOINTER_KEY: {
-                "jsonValue": json.dumps(cfg, ensure_ascii=False, separators=(",", ":")),
+                value_field: json.dumps(cfg, ensure_ascii=False, separators=(",", ":")),
             }
         }
     }
@@ -229,6 +299,10 @@ def _build_catalog_entry(
     thinking_level: int,
     quota_info: dict[str, Any] | None = None,
     native_checkpoint_max_tokens: int = 0,
+    native_checkpoint_token_threshold: int = 0,
+    native_checkpoint_model: str = "",
+    native_checkpoint_strip_snapshots: bool = False,
+    checkpointer_value_field: str = "stringValue",
 ) -> dict[str, Any]:
     supports_img = model.supports_images or cfg.routing.multimodal_auto_route
     supports_vid = model.supports_video or cfg.routing.multimodal_auto_route
@@ -243,10 +317,11 @@ def _build_catalog_entry(
     if supports_vid:
         mime_types["video/mp4"] = True
 
-    ctx = model.context_window if model.context_window > 0 else 200000
+    eff_ctx = effective_byom_context_window(model, native_checkpoint_max_tokens)
     max_out = model.max_tokens if model.max_tokens > 0 else 65536
-    # Pad maxTokens by host output reserve so Antigravity does not compact prematurely.
-    catalog_max_tok = ctx + max(max_out, HOST_OUTPUT_RESERVE)
+    # Pad maxTokens by host output reserve so Antigravity does not compact prematurely
+    # below the effective context window (whether model default or Native Max Token Limit).
+    catalog_max_tok = eff_ctx + max(max_out, HOST_OUTPUT_RESERVE)
 
     entry: dict[str, Any] = {
         "model": slot,
@@ -267,9 +342,13 @@ def _build_catalog_entry(
         "iconDetails": model_icon_details(provider, model),
         "modelExperiments": _build_model_experiments(
             slot=slot,
-            max_tok=ctx,
+            max_tok=eff_ctx,
             max_out=max_out,
             native_checkpoint_max_tokens=native_checkpoint_max_tokens,
+            native_checkpoint_token_threshold=native_checkpoint_token_threshold,
+            native_checkpoint_model=native_checkpoint_model,
+            native_checkpoint_strip_snapshots=native_checkpoint_strip_snapshots,
+            value_field=checkpointer_value_field,
         ),
         "quotaInfo": dict(quota_info) if quota_info else {"remainingFraction": 1.0},
     }
@@ -329,6 +408,9 @@ def inject_byom_models_into_catalog(
     *,
     chatgpt_quota: dict[str, Any] | None = None,
     native_checkpoint_max_tokens: int = 0,
+    native_checkpoint_token_threshold: int = 0,
+    native_checkpoint_model: str = "",
+    native_checkpoint_strip_snapshots: bool = False,
 ) -> int:
     """Inject enabled, non-hidden BYOM models into ``fetchAvailableModels`` JSON in place.
 
@@ -342,6 +424,7 @@ def inject_byom_models_into_catalog(
         models_map = {}
         doc["models"] = models_map
 
+    checkpointer_value_field = _detect_checkpointer_value_field(doc)
     grouped_map = doc.get("groupedModels")
     use_grouped = isinstance(grouped_map, dict) and len(grouped_map) > 0
 
@@ -405,6 +488,10 @@ def inject_byom_models_into_catalog(
                         thinking_level=lvl_num,
                         quota_info=prov_quota_info,
                         native_checkpoint_max_tokens=native_checkpoint_max_tokens,
+                        native_checkpoint_token_threshold=native_checkpoint_token_threshold,
+                        native_checkpoint_model=native_checkpoint_model,
+                        native_checkpoint_strip_snapshots=native_checkpoint_strip_snapshots,
+                        checkpointer_value_field=checkpointer_value_field,
                     )
                     if suffix == want_default:
                         default_idx = len(variant_keys)
@@ -439,6 +526,10 @@ def inject_byom_models_into_catalog(
                     thinking_level=_LEVEL_NUM_BY_SUFFIX.get(def_suffix, 3),
                     quota_info=prov_quota_info,
                     native_checkpoint_max_tokens=native_checkpoint_max_tokens,
+                    native_checkpoint_token_threshold=native_checkpoint_token_threshold,
+                    native_checkpoint_model=native_checkpoint_model,
+                    native_checkpoint_strip_snapshots=native_checkpoint_strip_snapshots,
+                    checkpointer_value_field=checkpointer_value_field,
                 )
                 added_keys.append(base_key)
 
@@ -456,6 +547,10 @@ def inject_byom_models_into_catalog(
                 display_name="Orchestrator",
                 thinking_level=_LEVEL_NUM_BY_SUFFIX.get(def_suffix, 3),
                 native_checkpoint_max_tokens=native_checkpoint_max_tokens,
+                native_checkpoint_token_threshold=native_checkpoint_token_threshold,
+                native_checkpoint_model=native_checkpoint_model,
+                native_checkpoint_strip_snapshots=native_checkpoint_strip_snapshots,
+                checkpointer_value_field=checkpointer_value_field,
             )
             entry["recommended"] = False
             models_map["gemini-pro-orchestrator"] = entry

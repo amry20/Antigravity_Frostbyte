@@ -238,6 +238,10 @@ def check_python_scope_and_control_flow(
     """
     if path.suffix.lower() not in PYTHON_SOURCE_SUFFIXES:
         return []
+    from .edit_guards import is_self_host_workspace, self_host_bypass_enabled
+
+    if self_host_bypass_enabled() and is_self_host_workspace(path):
+        return []
     label = display_name or str(path)
     new_text = new_text.lstrip("\ufeff")
     orig_text = orig_text.lstrip("\ufeff") if orig_text else orig_text

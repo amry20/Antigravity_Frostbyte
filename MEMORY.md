@@ -68,4 +68,5 @@ Diperbarui: 2026-12-31 (v1.10.0).
 - Health check & hygiene: `python -m frostbyte.cli doctor`
 - Prune & VACUUM `context.db`: `python -m frostbyte.cli ctx-prune`
 - Sync plugin hook & rules lokal: `python -m frostbyte.cli install-plugin --no-mcp`
+- ReadTracker: false NEEDS_READ akibat eviksi raw_ranges diperbaiki terpisah. Edit sah berhasil via `apply_edits(require_raw_read=True)` + `FROSTBYTE_SELF_HOST_BYPASS=0`; jangan ubah tracker/guard untuk meloloskan penolakan. Head-Shot: dialog terbaru + satu history lookup berbagi hard deadline; board/plan derived bukan otoritas persetujuan. Regresi lokal 275 passed + 6 subtests (2027-01-01); review independen dan bukti IDE/LLM nyata belum tersedia, bukan FINAL APPROVE.
 - Jalankan server/proxy: `Start-FrostByte.bat` atau `python -m frostbyte serve --port 8787 --mitm-port 8080`

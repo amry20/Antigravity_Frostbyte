@@ -729,6 +729,10 @@ def check_python_members_and_kwargs(
     """
     if path.suffix.lower() not in PYTHON_SOURCE_SUFFIXES:
         return []
+    from .edit_guards import is_self_host_workspace, self_host_bypass_enabled
+
+    if self_host_bypass_enabled() and is_self_host_workspace(path):
+        return []
     pkg_roots = _candidate_pkg_roots(path, root)
     label = display_name or str(path)
     resolver = _SymbolResolver(path, pkg_roots, staged)

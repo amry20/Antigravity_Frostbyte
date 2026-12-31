@@ -689,6 +689,54 @@ def test_dashboard_byom_p1_p2_endpoints_round_trip(tmp_path):
         )
         assert c_bad_p == 400 and d_bad_p["ok"] is False
 
+        # 2b. /api/byom/model/toggle round-trip for context_window & max_tokens
+        c_cw, d_cw = _req(
+            "POST",
+            "/api/byom/model/toggle",
+            {"provider_id": "chatgpt", "model_id": "gpt-5.4", "context_window": 512000, "max_tokens": 65536},
+        )
+        assert c_cw == 200 and d_cw["ok"] is True
+        m0_cw = d_cw["config"]["providers"][0]["models"][0]
+        assert m0_cw["context_window"] == 512000
+        assert m0_cw["max_tokens"] == 65536
+
+        # Invalid context_window / max_tokens rejected
+        c_bad_cw, d_bad_cw = _req(
+            "POST",
+            "/api/byom/model/toggle",
+            {"provider_id": "chatgpt", "model_id": "gpt-5.4", "context_window": 512},
+        )
+        assert c_bad_cw == 400 and d_bad_cw["ok"] is False
+        c_bad_cw_bool, d_bad_cw_bool = _req(
+            "POST",
+            "/api/byom/model/toggle",
+            {"provider_id": "chatgpt", "model_id": "gpt-5.4", "context_window": True},
+        )
+        assert c_bad_cw_bool == 400 and d_bad_cw_bool["ok"] is False
+
+        # Re-saving provider without context_window preserves customized context_window
+        c_psave, d_psave = _req(
+            "POST",
+            "/api/byom/provider",
+            {
+                "id": "chatgpt",
+                "name": "ChatGPT",
+                "dialect": "openai-responses",
+                "base_url": "https://chatgpt.com/backend-api/codex",
+                "auth_mode": "chatgpt-codex",
+                "models": [{"id": "gpt-5.4", "name": "gpt-5.4", "alias": "gpt-5.4", "enabled": True, "reasoning": True}],
+            },
+        )
+        assert c_psave == 200 and d_psave["ok"] is True
+        assert d_psave["config"]["providers"][0]["models"][0]["context_window"] == 512000
+        assert d_psave["config"]["providers"][0]["models"][0]["max_tokens"] == 65536
+
+        # Dashboard HTML exposes inline BYOM context_window editor
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp_html:
+            html_text = resp_html.read().decode("utf-8")
+        assert "byom-ctx-input" in html_text
+        assert "byomUpdateModelNumber" in html_text
+
         # 3. /api/byom/settings proxy_url socks5h round-trip + invalid scheme rejection
         c3, d3 = _req("POST", "/api/byom/settings", {"proxy_url": "socks5h://127.0.0.1:1080"})
         assert c3 == 200 and d3["config"]["proxy_url"] == "socks5h://127.0.0.1:1080"

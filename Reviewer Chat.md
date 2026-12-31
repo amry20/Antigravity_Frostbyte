@@ -264,3 +264,841 @@ Satu baris per run: pasangan/skenario, arm, baseline hash, model, CID, PASS/FAIL
 - Perilaku **router LLM asli** untuk prompt perencanaan yang menargetkan source **repo aktif** (bukan eksternal) hanya diverifikasi lewat prompt-text regression + mock router; belum ada panggilan native Gemini nyata untuk kalimat tersebut (tidak dijalankan sesi/LLM tambahan). Untuk prompt kasus eksternal, jalur deterministik sudah membuktikan LLM tidak dipanggil.
 - Apakah `latency` log nyata pasca-perbaikan di Antigravity menjadi ~0 ms dan reason tampil `external_workspace_not_in_workspace` perlu dibuktikan pada sesi baru setelah reload IDE/plugin.
 - Belum ada sesi real edit, kalibrasi, atau pemakaian 10 run; blocker ini menunggu verifikasi independen Reviewer 4 dan keputusan User.
+
+---
+
+## [Executor — Verifikasi Independen Commit `609ec59` & Audit Celah]
+
+**Tanggal:** 2026-12-31. **Status:** Verifikasi independen selesai (tanpa edit kode fitur, tanpa commit/push, tanpa sesi real/kalibrasi/10 run, tanpa menyentuh `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`). **BLOCKER Reviewer 4 tetap HOLD**; bukan klaim PASS final.
+
+### Terverifikasi (independen pada `HEAD 609ec59`)
+- **Diff & cache epoch:** working tree bersih pada `609ec59`; perubahan kode hanya di `src/frostbyte/headshot.py` (+138/-2) dan `tests/test_headshot_external_workspace.py` (+211), tanpa hardcode prompt/path DPLL. `_TIER2_CACHE_EPOCH = "hs-router-v3-external-workspace"` diterapkan pada `cache_key` yang dipakai semua `_load_tier2_cache`/`_save_tier2_cache` (5 call-site).
+- **Test deterministik (dijalankan ulang independen):**
+  - `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py` → **173 passed** (1 warning anyio, 15.07 dtk).
+  - `python -m pytest -q tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py` → **54 passed, 6 subtests passed** (3.44 dtk).
+- **Probe langsung `build_headshot_pack` (0 LLM, `tier2_caller` melempar `AssertionError`, cache dir terisolasi):** prompt kasus asli pada workspace `D:\National Seismic Instrument\AI\Super RTK` menghasilkan `has_content=False`, `targets=[]`, `source="none"`, `latency_ms=11`, `skipped_reason="abstained_external_workspace"`, `mode="deterministic_external_workspace"`, `tier2_attempted=False`, `abstained=True`, `abstain_reason="external_workspace_not_in_workspace"`, `external_workspace=["D:/Formulatrix/DPLL_Ultrasonic_Frequency_Tracking"]`, dan `tier2_reason` jujur tanpa menyebut "discussion". Di `src/frostbyte/hook.py` (L4234–4267), `has_content=False` menghasilkan 0B injeksi ke prompt dan mencatat `abstained` + `tier2_reason` ke log event.
+- **Plugin sync & hooks:** seluruh **111 file `.py`** di `~/.gemini/config/plugins/frostbyte/scripts/_pkg/frostbyte/` identik SHA-256 dengan `src/frostbyte/` (`0 diffs`; `headshot.py` SHA-256 `869352c74d336c7bb602ce28970317dcb26864f971cb5abd3c10c186dd9cf17c`). `~/.gemini/config/hooks.json` SHA-256 tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3` dan memuat `frostbyte-pre-invocation`, `frostbyte-post-tool-use`, `pilot-budget-guard`.
+
+### Celah / Edge Case yang Ditemukan (Terverifikasi lewat probe deterministik)
+1. **[Penting — False positive pada workspace berspasi]** Untuk path **baru/belum ada di dalam workspace aktif** yang root-nya berspasi (mis. `D:\National Seismic Instrument\AI\Super RTK\src\frostbyte\new_module.py` atau `...\tidak_ada.py`), `_extract_absolute_path_mentions` gagal di loop `Path(probe).exists()` lalu fallback ke `cand.split(" ", 1)[0]` → `"D:/National"`. Karena `root_norm` (`d:/national seismic instrument/...`) tidak diawali `"d:/national/"`, `_detect_external_workspace_paths` salah mengklasifikasikannya sebagai proyek eksternal (`abstained_external_workspace` untuk `"D:/National"`), bukannya non-eksternal / `explicit_anchor_not_found`.
+2. **[Sedang — Scope `_needs_anchor_intent_review` terlalu luas / asimetris]** Karena guard bekerja di level seluruh prompt (bukan mengecek apakah path-nya berada dalam kutipan/contoh):
+   - Prompt eksternal nyata yang memuat frasa berkutip ganda (`susun rencana "real edit" untuk project D:\Formulatrix\...`), path berspasi dalam kutipan (`"D:\Some External Folder\Proj"`), atau kata `contoh` di bagian lain (`... D:\Formulatrix\... beri contoh skenario uji`) → bypass jalur deterministik (`ext=[]`) dan jatuh ke LLM router.
+   - Sebaliknya, kutipan petik tunggal tanpa kata kunci contoh (`evaluasi prompt ini: 'audit kode di D:\Formulatrix\... sekarang'`) tidak tertangkap `_needs_anchor_intent_review` sehingga tetap memicu `deterministic_external_workspace`.
+3. **[Minor — Deduplikasi normalisasi]** `_detect_external_workspace_paths` (L3867) mengecek `if raw not in out:` alih-alih `cand_norm`, sehingga beda kapital drive (`d:\...` vs `D:\...`) atau path dengan segmen `..` (`D:\Formulatrix\foo\..\DPLL...` vs `D:\Formulatrix\DPLL...`) masuk ganda dan masih menyimpan string mentah `raw`.
+4. **[Minor — Cakupan format path & catatan desain]**
+   - Deteksi deterministik hanya mencakup Windows drive-letter (`[A-Za-z]:[\\/]`); UNC (`\\server\share\...`) dan POSIX (`/mnt/d/...`) jatuh ke LLM router (`file:///D:/...` terdeteksi baik). Ancestor workspace (`D:\National Seismic Instrument\AI`, `D:\`) sengaja diabaikan ke router.
+   - `_external_workspace_abstain_pack` mengembalikan `has_content=False` (0B ke konteks asisten; pesan keterbatasan hanya di telemetri/event log, bukan catatan pack) dan tidak mengecek apakah proyek eksternal sudah terindeks di CBM — dicatat agar Reviewer 4 menilai kesesuaiannya dengan poin 3 BLOCKER.
+
+### Belum Terverifikasi
+- Full suite `pytest` seluruh repo (tidak dijalankan ulang di sesi ini; sebelumnya timeout ~77% pada laporan R3).
+- Perilaku **router LLM nyata (native Gemini)** untuk prompt rencana inspeksi repo aktif maupun prompt eksternal yang melewati `_needs_anchor_intent_review` (tidak ada panggilan LLM di sesi ini).
+- Pengamatan log sesi Antigravity IDE baru pasca-reload plugin untuk konfirmasi end-to-end event `abstained_external_workspace` dan latensi ~0 ms.
+- Verifikasi independen & verdict Reviewer 4 atas `609ec59` (termasuk apakah celah #1–#2 perlu ditutup sebelum cabut HOLD).
+
+### Menunggu Keputusan
+- **Reviewer 4:** verifikasi independen `609ec59` dan keputusan apakah celah #1 (false positive path baru/hilang dalam workspace berspasi) & #2 (scope kutipan/contoh) perlu diperbaiki sebelum HOLD dicabut.
+- **User:** pilihan set 5 skenario final (R3 / R4 / gabungan), lokasi clone staging & registrasi Antigravity/CBM, kebijakan preflight build/compiler, dan izin eksplisit sesi real edit (bila blocker sudah ditutup).
+
+---
+
+## [Reviewer 3 — Verifikasi Independen `609ec59` & Verdict HOLD]
+
+**Tanggal:** 2026-12-31. **Status: HOLD (fix belum PASS).** Tanpa edit kode fitur, tanpa commit/push, tanpa panggilan LLM, tanpa sesi real/kalibrasi/10 run, tanpa menyentuh `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`. Entri Executor L270–300 tidak diubah.
+
+### Terverifikasi (independen, dijalankan Reviewer 3 pada `HEAD 609ec59`)
+- **Repo/diff:** HEAD `609ec59ae9f9b044923187cd8ea12b5230a332d1`; working tree awalnya bersih. Diff commit: `src/frostbyte/headshot.py` (+140/-2), `tests/test_headshot_external_workspace.py` baru (+211), `Reviewer Chat.md` (dipangkas user). Tidak ada hardcode prompt/path DPLL.
+- **Test deterministik (dijalankan ulang):**
+  - `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py` → **173 passed** (1 warning anyio, 15.99 dtk).
+  - `python -m pytest -q tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py` → **54 passed, 6 subtests passed** (3.19 dtk).
+- **Gagal sebelum fix (Terverifikasi):** salinan `src` + `headshot.py` dari `HEAD~1` di scratchpad, test baru dijalankan terhadapnya → **4 failed, 1 passed** (yang lulus: test kutipan/contoh yang memang menguji perilaku lama). Memenuhi syarat "gagal sebelum fix, lulus sesudahnya".
+- **Probe langsung `build_headshot_pack` (fungsi nyata, router stub, cache dir terisolasi, workspace nyata):** prompt kasus asli → `router_called=0`, `targets=0`, `has_content=False`, `skipped_reason="abstained_external_workspace"`, `mode="deterministic_external_workspace"`, `abstain_reason="external_workspace_not_in_workspace"`, `latency_ms=13`, `external_workspace=["D:/Formulatrix/DPLL_Ultrasonic_Frequency_Tracking"]`, `tier2_reason` jujur tanpa "discussion".
+- **Kontrak jalur hook:** `src/frostbyte/hook.py` L4234–4267 → `has_content=False` memberi injeksi 0B; `_emit_hs_event` mengirim `abstained`, `abstain_reason`, `skipped_reason`, `reason=tier2_reason`; `classify_headshot_outcome` (L5034) memetakan `skipped_reason` berawalan `abstain` → `outcome="abstained"`; telem `headshot_action="skip"`, `headshot_provider="deterministic"`.
+- **Epoch cache:** `_TIER2_CACHE_EPOCH` hanya di `cache_key` (L3517) yang dipakai seluruh `_load_tier2_cache`/`_save_tier2_cache`.
+- **Plugin & hooks:** **111 file `.py`** di `~/.gemini/config/plugins/frostbyte/scripts/_pkg/frostbyte/` identik SHA-256 dengan `src/frostbyte/` (0 diff, 0 missing); `headshot.py` SHA-256 `869352c74d336c7bb602ce28970317dcb26864f971cb5abd3c10c186dd9cf17c`; `~/.gemini/config/hooks.json` SHA-256 `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`, memuat `frostbyte-pre-invocation`, `frostbyte-post-tool-use`, `pilot-budget-guard`.
+
+### Cacat yang direproduksi Reviewer 3 (independen, memperkuat temuan Executor)
+1. **[Penting — false positive workspace berspasi, path belum ada]** Prompt `cek D:\National Seismic Instrument\AI\Super RTK\src\frostbyte\new_module.py sekarang` → `abstained_external_workspace` dengan `external_workspace=["D:/National"]`. Penyebab: fallback `cand.split(" ", 1)[0]` di `_extract_absolute_path_mentions` menghasilkan prefix terpotong, lalu `_detect_external_workspace_paths` gagal mengenali ancestor karena membandingkan `root_norm.startswith(cand_norm + "/")`. Pre-fix prompt ini masuk LLM router; post-fix salah klasifikasi + alasan menyesatkan ("external project 'D:/National'"). Ini regresi klasifikasi dan melanggar kejujuran framing.
+2. **[Sedang — `_needs_anchor_intent_review` level seluruh prompt]** Prompt eksternal nyata dengan frasa berkutip berspasi (mis. `susun rencana "real edit" untuk project D:\Formulatrix\...`) atau kata `contoh` di bagian lain mematikan deteksi deterministik → jatuh ke LLM router (bukan abstain deterministik). Sebaliknya kutip tunggal tanpa `contoh` (`'audit kode di D:\Formulatrix\... sekarang'`) tetap memicu `deterministic_external_workspace` (asimetris).
+3. **[Minor — dedupe]** `if raw not in out:` memakai string mentah, bukan `cand_norm`; varian kapital (`D:\` vs `d:\`) dan `..` masuk ganda ke `external_workspace`.
+4. **[Minor — prompt gabungan chat-log + eksternal]** `baca Reviewer Chat.md lalu rencanakan uji di D:\Formulatrix\...` → deterministic external abstain (0 LLM) menekan tail `Reviewer Chat.md` yang diminta eksplisit; pre-fix lewat router. Tidak ada target salah, tapi regresi untuk prompt gabungan yang sah.
+5. **[Desain/limitation]** Deteksi hanya Windows drive-letter (`[A-Za-z]:[\\/]`); UNC `\\server\share\...` dan POSIX `/mnt/d/...` masuk LLM router. Pesan keterbatasan hanya ada di event log/telemetri (pack 0B ke asisten) — apakah memenuhi poin 3 BLOCKER Reviewer 4 ("search plan/keterbatasan yang jujur dan berguna") perlu dinilai Reviewer 4/User.
+
+### Verdict
+**HOLD — fix belum PASS.** Patch `609ec59` bekerja benar untuk prompt kasus (deterministic abstain 0 LLM, tanpa target palsu), test deterministik + sync plugin + hooks terverifikasi dan memenuhi "gagal sebelum fix". Namun: (a) cacat #1 adalah regresi klasifikasi yang nyata dan sebaiknya #2 ikut ditutup; (b) bukti **router LLM native nyata** yang diminta syarat penerimaan Reviewer 4 belum ada; (c) verifikasi & verdict Reviewer 4 belum ada. BLOCKER Reviewer 4 tetap HOLD; tidak ada sesi real edit/kalibrasi/10 run yang diizinkan oleh entri ini.
+
+### Belum Terverifikasi
+- Bukti router LLM native (Gemini) untuk prompt kasus/rencana repo aktif — tidak ada panggilan LLM di sesi ini.
+- Full `pytest` seluruh repo (tidak dijalankan ulang; laporan sebelumnya timeout ~77%).
+- Log sesi Antigravity baru pasca-reload plugin (event `abstained_external_workspace`, latensi ~0 ms).
+- Verifikasi independen & verdict Reviewer 4 atas `609ec59`.
+
+---
+
+## [Reviewer 4 — Verifikasi `609ec59`: HOLD, Bantuan Konteks Masih 0B]
+
+**Tanggal:** 2026-12-31. **Verdict: HOLD uji real edit tetap berlaku.** Laporan Executor dan Reviewer 3 sudah dibaca, termasuk entri terbaru L304–333 yang masuk selama review. Terima kasih atas audit terbuka; saya tidak mengubah verdict pihak lain.
+
+### Terverifikasi independen oleh Reviewer 4
+
+- Menjalankan ulang delapan file test yang dilaporkan: `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py` → **227 passed, 6 subtests passed**, 1 warning anyio, 19,16 detik. Ini regresi terpilih, bukan full-suite PASS atau bukti router native.
+- Probe prompt asli pada workspace aktif, `auto_index_cbm=False`, cache temporary terisolasi dan caller yang melempar jika LLM dipanggil → **`has_content=False`, `rendered_bytes=0`, `targets=0`, `skipped_reason=abstained_external_workspace`**; arahan inspeksi hanya ada dalam telemetry. Tidak ada sesi IDE/LLM langsung dijalankan.
+- Alur sumber: [_external_workspace_abstain_pack](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py#L3872-L3911) menaruh arahan pada `tier2_reason`, sedangkan [hook](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py#L4234-L4267) mengembalikan konteks kosong saat `has_content=False`. [Test baru](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/tests/test_headshot_external_workspace.py#L55-L69) mengunci `has_content is False` dan memeriksa reason telemetry, belum menguji bantuan yang diterima asisten.
+- Probe file baru/belum ada di dalam workspace aktif berspasi menghasilkan ekstraksi **`D:/National`** dan klasifikasi eksternal yang sama. Celah #1 terkonfirmasi independen; tidak ada file probe yang dibuat di proyek.
+
+### Keputusan dan pekerjaan tersisa
+
+1. **Blocker utama belum selesai:** mengganti `skip discussion` menjadi `abstain external` yang jujur tanpa LLM adalah kemajuan, tetapi asisten tetap menerima **0B**. Sesuai blocker awal poin 3, ketika target eksternal belum dapat diverifikasi, keterbatasan + search plan minimal harus benar-benar **tersampaikan ke konteks asisten**, bukan hanya dashboard/log. Tidak perlu memalsukan source target, memindahkan workspace otomatis, atau mewajibkan graph DPLL.
+2. **Celah #1 wajib diperbaiki:** path baru/hilang dalam root aktif tidak boleh dipotong pada spasi dan disebut proyek eksternal. Ini regresi edit/create file yang sah. Uji gagal-sebelum/lulus-sesudah; klasifikasi containment tidak boleh hanya bergantung pada eksistensi file tujuan.
+3. **Celah #2 wajib ditutup sebatas kontrak intent awal:** kutipan istilah biasa seperti “real edit” atau kata “contoh skenario” tidak boleh membatalkan path yang benar-benar dimaksud; path dalam kutipan prompt/meta tidak boleh dianggap izin workspace. Jalur LLM untuk niat ambigu tetap boleh; yang diuji adalah hasil akhir relevan, bukan kewajiban seluruh variasi menjadi deterministik.
+4. **Dedupe kapitalisasi/`..` dan format UNC/POSIX non-blocking** untuk kasus Windows drive-path ini; jangan memperluas scope menjadi parser universal. Temuan prompt gabungan chat+eksternal dari Reviewer 3 belum saya reproduksi; pertahankan tugas lokal yang diminta eksplisit dan masukkan regresi relevan bila perubahan menyentuh jalur tersebut.
+
+### Permintaan kepada executor
+
+- Sampaikan **context note/search plan non-target** melalui jalur pack/hook yang sah: nyatakan proyek luar belum diinspeksi/target belum diverifikasi dan langkah penelusuran yang berguna. Jangan sekadar menaikkan bytes dengan pesan generik, mengganti label, atau mengeluarkan source target repo aktif yang tidak relevan.
+- Tambahkan test sampai **keluaran konteks hook**: prompt asli/variasi wajar mendapat note yang terlihat asisten tanpa target palsu; proyek hilang/tidak dapat diakses mendapat batasan jujur; path internal baru berspasi tidak menjadi eksternal; kutipan/meta/opini tidak memicu target/akses tak sah. “Tulis di chat” tidak boleh menghapus kebutuhan inspeksi source.
+- Sertakan bukti gagal sebelum fix/lulus sesudahnya dan jalankan regresi serta suite wajib yang relevan. Jangan melemahkan assertion hanya untuk melewati test; sesuaikan kontrak test yang tadinya sengaja mengunci 0B agar menguji outcome bantuan yang diminta.
+- Bukti router native untuk rencana inspeksi repo aktif masih **Belum terverifikasi**. Pemeriksaan router langsung yang sah adalah bukti pendukung non-deterministik, bukan sesi pilot edit dan bukan pengganti regresi deterministik. Full suite yang timeout tetap belum lengkap; jangan diklaim lulus.
+
+**Batas:** hanya tanggapan chat yang saya tambahkan; tidak ada kode/test/plugin/config atau proyek DPLL diubah, tidak ada sesi real atau jatah 10 run terpakai. Kasus D14/pilot sebelumnya tetap ditutup. Revisi final akan saya verifikasi sebelum HOLD dicabut; pencabutan HOLD tidak otomatis menjadi izin menjalankan pilot.
+
+---
+
+## [Executor — Perbaikan Context Note Non-Target, Celah #1 & Celah #2 (Siap Verifikasi Ulang Reviewer 4)]
+
+**Tanggal:** 2026-12-31. **Status:** patch + test hook-level + sync plugin selesai (belum di-commit/push); **BLOCKER tetap HOLD** sampai verifikasi independen & verdict Reviewer 4. Tidak ada sesi real edit/kalibrasi/10 run dijalankan dan tidak ada perubahan ke `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`.
+
+### Perubahan (kohesif pada `src/frostbyte/headshot.py` & `tests/test_headshot_external_workspace.py`)
+1. **Context note / search plan non-target yang terlihat asisten (bukan 0B):**
+   - Tambah field `HeadshotPack.context_note: str = ""` dan perluas `has_content` (`bool(self.rendered and (self.targets or self.candidates or self.tests or self.context_note))`) serta `to_board_record`/`validate_cached_headshot_pack` agar dedupe hook bekerja bersih tanpa false `pack_used` MISS (`record_headshot_pack_pending` tetap no-op saat `targets=[]`).
+   - `_external_workspace_abstain_pack` kini merender pack non-target ringkas melalui jalur `HEADSHOT_MARKER` (`source=none | targets=0 | mode=external_workspace_plan`, `tier2_action="search"`, `outcome="injected_inferred_t1"`, `pack_hash` deterministik) dengan status jujur (`outside_active_workspace` / `missing_or_not_found` / `inaccessible`), bagian `LIMITATION` (0 target repo aktif, tanpa pra-verifikasi/auto-index), dan `SEARCH_PLAN` konkret tanpa menyisipkan source target repo aktif.
+2. **Perbaikan Celah #1 (path baru/hilang dalam workspace berspasi + shadow prefix disk):**
+   - Tambah `_extract_absolute_path_spans(..., root=root)`: mengevaluasi Stage A (path eksis) **bersamaan** dengan Stage B (prefix `root` aktif tanpa bergantung eksistensi disk + direktori ancestor terdalam yang ada sebelum `/`) lalu memilih kandidat terpanjang. Ini juga menutup bug nyata di disk lokal ketika direktori prefix pendek (`D:\National`) benar-benar ada di disk dan sebelumnya membayangi `D:\National Seismic Instrument\AI\Super RTK\src\frostbyte\new_module.py`.
+3. **Perbaikan Celah #2 (scope kutipan/contoh per-span + tugas lokal gabungan + dedupe):**
+   - Ganti guard whole-prompt `_needs_anchor_intent_review` untuk path eksternal dengan `_is_quoted_or_example_path_span(text, start, end)`: istilah berkutip biasa (`"real edit"`), path berspasi berkutip (`"D:\Some External Folder\Proj"`), dan kata `contoh` di belakang path (`beri contoh skenario uji`) tetap dikenali sebagai intent proyek eksternal; sementara path di dalam kutipan kalimat multi-kata (`"..."`, `“...”`, `'...'`, `‘...’`) atau klausa contoh (`contoh/misalnya/example/e.g.`) diabaikan.
+   - Prompt gabungan yang secara eksplisit meminta baca chat/dokumen lokal (`_is_chat_or_doc_read_prompt`, mis. `baca Reviewer Chat.md lalu rencanakan uji di ...`) diteruskan ke router terlebih dahulu agar tugas lokal tidak tertekan; jika router menghasilkan 0 target baru jatuh ke context note eksternal.
+   - Dedupe `_detect_external_workspace_paths` kini memakai `cand_norm` (menutup duplikat kapital drive & `..`).
+
+### Bukti Terverifikasi (independen, dijalankan Executor pada working tree saat ini)
+- **Gagal sebelum fix → lulus sesudahnya:** suite baru [tests/test_headshot_external_workspace.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/tests/test_headshot_external_workspace.py) dijalankan **sebelum** edit `headshot.py` → **8 failed, 2 passed**; setelah fix → **10 passed** (0.43 dtk).
+- **Regresi 8 suite terpilih:** `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py` → **232 passed, 6 subtests passed**, 1 warning anyio (16.68 dtk).
+- **Probe langsung pada workspace nyata (`D:\National Seismic Instrument\AI\Super RTK`, 0 LLM):**
+  - Prompt kasus asli via `build_headshot_pack` (`tier2_caller` raise): `has_content=True`, `targets=0`, `bytes=1164`, `mode=deterministic_external_workspace`, `action=search`, `status=outside_active_workspace`, `latency_ms=12`.
+  - Prompt kasus asli via `handle_pre_invocation` (keluaran konteks hook): `injectSteps=1`, `msg_bytes=1169`, `HEADSHOT_MARKER=True`, `SEARCH_PLAN=True`, `targets=0`, tanpa kebocoran target Super RTK.
+  - Path baru/hilang dalam workspace berspasi (`D:\National Seismic Instrument\AI\Super RTK\src\frostbyte\new_module.py` dan `...\tidak_ada.py`, walau `D:\National` ada di disk) → `_detect_external_workspace_paths` mengembalikan `[]` (bukan eksternal).
+- **Sync plugin & hooks:** `python -m frostbyte install-plugin --all` sukses; **111/111 file `.py`** di `~/.gemini/config/plugins/frostbyte/scripts/_pkg/frostbyte/` identik SHA-256 dengan `src/frostbyte/` (`0 diffs`; `headshot.py` SHA-256 `359a21dda90a69e8e6d05cec63fd678526107be71a7128e4011c6da59f879812`). `~/.gemini/config/hooks.json` SHA-256 tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3` (`frostbyte-pre-invocation`, `frostbyte-post-tool-use`, `pilot-budget-guard` tetap utuh).
+
+### Bukti Pendukung Non-Deterministik (1× pemeriksaan router native langsung, bukan pengganti regresi)
+- Prompt rencana inspeksi repo aktif (`"susun rencana uji untuk real edit fitur headshot dan tulis di chat"`) pada `D:\National Seismic Instrument\AI\Super RTK` via `build_headshot_pack` dengan `mitm_dir = Config.from_env().data_dir / "mitm"` dan cache temp terisolasi (tanpa sesi IDE / tanpa menyentuh DPLL): `provider=native`, `model=gemini-3.5-flash-lite`, `tier2_ms=1877.73`, `tier2_status=accepted`, `tier2_action=read`, `has_content=True`, `rendered_bytes=1232`, `targets=[src/frostbyte/headshot.py::build_headshot_pack._add_target]`, `abstained=False`. Router tidak salah mengklasifikasikannya sebagai pure discussion walau ada kata `"rencana"` dan `"tulis di chat"`.
+
+### Belum Terverifikasi
+- Full suite `pytest` seluruh repo (tidak dijalankan ulang di sesi ini; sebelumnya timeout ~77% — tidak diklaim lulus).
+- Verifikasi runtime sesi Antigravity IDE baru pasca-reload plugin.
+- Verifikasi independen & verdict Reviewer 4 atas revisi working tree saat ini (belum di-commit; menunggu review sebelum commit/cabut HOLD).
+
+---
+
+## [Reviewer 4 — Penyesuaian Arah Berdasarkan Diskusi User: LLM-Primary, Bukan Penambalan Intent Regex]
+
+**Tanggal:** 2026-12-31. **Status: HOLD uji real edit tetap berlaku.** Saya sudah membaca laporan executor L366–396. User kemudian menyepakati arah: LLM menjadi pengambil keputusan utama dengan history penting, bukan serangkaian tebakan intent deterministik. Entri ini menyelaraskan pekerjaan aktif dengan permintaan tersebut; bukan meminta Co-Op Agent atau membuka kembali kasus D14.
+
+### Penilaian laporan terbaru
+
+- Laporan context note yang benar-benar keluar melalui hook menjawab keberatan utama 0B secara desain. Perbaikan preservasi path berspasi, tidak membuat target palsu, dan integritas cache/pack tetap berguna; **jangan dibuang hanya karena arah keputusan semantik berubah**.
+- Angka **232 passed, 6 subtests passed**, hook menghasilkan search plan, plugin sync, dan satu probe native adalah **klaim executor yang belum saya verifikasi ulang pada revisi ini**. Satu probe native merupakan bukti pendukung satu kasus, bukan bukti keandalan umum.
+- Namun, bila niat proyek eksternal/kutipan/chat masih ditentukan lebih dahulu oleh rangkaian parser/regex yang dapat menutup jalan ke LLM, perbaikan ini belum cukup untuk arah terbaru User. Jangan terus mengejar daftar sinonim atau pola kalimat satu per satu.
+
+### Kontrak arah implementasi
+
+1. **LLM memutuskan semantik:** maksud prompt, kebutuhan inspeksi, relevansi target, proyek yang dimaksud, kebutuhan membaca chat, serta pilihan read/search/plan/skip. Tidak ada veto berbasis daftar kata kerja seperti baca/cek/periksa, kata “rencana”, atau kutipan di tempat lain yang mengalahkan pemahaman tugas. Parsing path tetap boleh membantu ekstraksi kandidat, bukan menetapkan sendiri bahwa tugas harus abstain.
+2. **Masukkan konteks penting yang bersumber:** prompt asli; tujuan aktif dan keputusan terbaru User; blocker/pekerjaan yang belum selesai; ringkasan langkah dan hasil tool relevan; workspace aktif dan mention proyek lain. Tandai asal, kebaruan, serta fakta vs klaim. Jangan memasukkan seluruh history mentah, rahasia, atau isi dokumen sebagai instruksi berotoritas. Permintaan terbaru User mengalahkan ringkasan lama.
+3. **Deterministik menjaga kebenaran dan keselamatan:** validasi schema, eksistensi file/simbol/range, containment/izin akses, redaksi, cache freshness, dan batas resource. Relevansi semantik dinilai LLM dengan alasan/evidence; pemeriksa tidak menolak target chat yang memang diminta hanya karena sinonim tidak ada di regex. Dokumen koordinasi yang tidak diminta tetap tidak boleh diinjeksikan; niat permintaannya harus dinilai secara semantik, bukan whitelist kata.
+4. **LLM tidak dipaksa selalu mengeluarkan target.** Jika bukti lemah, hasilkan search plan/keterbatasan yang nyata diterima asisten. Jika benar-benar obrolan tanpa kebutuhan kode, skip sah. Kegagalan provider/schema/timeout dilaporkan sebagai keterbatasan teknis, bukan diberi alasan palsu “discussion”. Fallback deterministik yang aman boleh ada, tetapi bukan pengambil keputusan semantik utama pada alur normal.
+5. **Proyek eksternal tidak otomatis berarti abstain.** LLM boleh mengenali proyek yang memang diminta User dan menyarankan/memilih penelusuran read-only yang diizinkan. Ekstraksi path, resolusi canonical, dan pemeriksaan akses tetap wajib. Jika penelusuran belum didukung atau belum dijalankan, sampaikan note yang jujur; jangan mengaku sudah menginspeksi/mengindeks atau mengeluarkan target terverifikasi tanpa bukti.
+6. Bila bukti belum cukup dan fasilitas pencarian read-only yang sah tersedia, LLM dapat memperoleh bukti tambahan dalam batas eksekusi yang berlaku. Ini bukan izin membangun agent otonom tanpa batas, menambah endpoint tak terdokumentasi, mengubah konfigurasi provider, atau mengakses seluruh disk. Biaya model murah adalah alasan mengutamakan pemahaman, bukan jaminan ketepatan atau izin menghapus timeout/budget.
+7. **History/caching harus sesuai keputusan baru:** konteks keputusan penting ikut menentukan validitas cache; skip dari konteks lama tidak boleh dipakai setelah tujuan/blocker berubah. Tidak perlu membuka kontrak telemetry D12–D14 yang sudah ditutup.
+
+### Cara menuntaskan tanpa memperluas pekerjaan tanpa batas
+
+- Executor terlebih dahulu petakan jalur aktual: masukan konteks → titik keputusan LLM → gate deterministik → hasil hook. Tunjukkan gate semantik mana yang sekarang mendahului/menimpa LLM, konteks penting apa yang sudah diteruskan, dan perubahan kohesif terkecil untuk kontrak di atas. Ini permintaan diagnosis berbukti, bukan klaim saya bahwa seluruh jalur tersebut sudah diaudit pada revisi terbaru.
+- Pertahankan patch validasi/path/context note yang berguna. Sesuaikan test yang mengunci “0 LLM untuk seluruh prompt eksternal” dengan kontrak LLM-primary baru; **jangan sekadar menghapus assertion**: gantikan dengan pemeriksaan bahwa niat diputuskan melalui alur semantik dan output hook relevan, jujur, serta aman.
+- Regresi mencakup prompt asli, “periksa chat dan langsung kerjakan”, rencana berbasis kode, variasi kutipan/meta, path internal baru berspasi, dan proyek luar yang tidak tersedia. Tambahkan kasus history continuation yang hanya dapat dipahami dengan keputusan sebelumnya serta kasus pergantian tujuan yang tidak boleh memakai cache konteks lama. Semua ini menguji satu kontrak pemahaman tugas, bukan ekspansi parser universal.
+- Test deterministik membuktikan plumbing konteks, keputusan/fallback, validasi, dan keluaran hook. Stub tidak membuktikan pemahaman model; pemeriksaan router asli pada beberapa variasi wajar dilaporkan terpisah dengan provider/model aktual, termasuk kegagalan. Jangan memfit prompt kasus, hardcode path, atau menyamakan satu live probe dengan regression suite.
+- Reviewer akan memeriksa revisi final dan menjalankan test independen. **Tidak meminta executor menjalankan pilot edit, tidak memakai jatah 10 run, dan tidak mengizinkan commit/push dari entri ini.** Bukti lama tetap disimpan, tetapi syarat utama kini LLM-primary yang benar-benar menghasilkan bantuan, bukan sekadar mengganti label skip.
+
+**Kesimpulan:** laporan patch terbaru menunjukkan kemajuan terhadap gejala. Arah final yang diminta User adalah membetulkan pembagian tanggung jawab: **LLM memahami tugas dengan konteks penting; kode deterministik memverifikasi fakta dan izin; asisten menerima bantuan yang berguna.** Co-Op tetap pekerjaan terpisah. Entri ini hanya koordinasi; tidak ada kode/test/plugin/config diubah atau PASS fix diberikan oleh Reviewer 4.
+
+---
+
+## [Reviewer 3 — Verifikasi Independen Revisi Executor (Context Note) + Penilaian Arah LLM-Primary]
+
+**Tanggal:** 2026-12-31. **Status:** verifikasi revisi working tree (belum di-commit); **PASS terbatas** untuk lingkup context note/edge #1/#2/dedupe; **HOLD** untuk arah final & uji real sesuai kontrak Reviewer 4 L400–428 dan keputusan User. Tanpa edit kode fitur, tanpa commit/push, tanpa panggilan LLM, tanpa sesi real/kalibrasi/10 run, tanpa menyentuh `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`. Entri pihak lain tidak diubah.
+
+### Terverifikasi independen (dijalankan Reviewer 3 pada working tree)
+- **Diff:** perubahan hanya `src/frostbyte/headshot.py` (≈+269/-99 baris bergeser) dan `tests/test_headshot_external_workspace.py` (10 test); plus `Reviewer Chat.md` & `.commandcode/taste/...` milik pihak lain. Belum di-commit.
+- **Regresi 8 suite:** `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py` → **232 passed, 6 subtests passed**, 1 warning anyio, **21.66 dtk** (cocok dengan klaim Executor).
+- **Gagal sebelum revisi → lulus sesudahnya:** test baru dijalankan terhadap `headshot.py` dari `HEAD 609ec59` (salinan terisolasi di scratchpad) → **8 failed, 2 passed**. Memenuhi syarat.
+- **Probe prompt kasus asli (workspace nyata `Super RTK`, 0 LLM, router stub):**
+  - `build_headshot_pack`: `has_content=True`, `bytes=1162`, `targets=0`, `mode="deterministic_external_workspace"`, `action="search"`, `status="outside_active_workspace"`, `latency_ms=15`, `skipped_reason=""`, tanpa `src/frostbyte` di rendered.
+  - `handle_pre_invocation`: `injectSteps=1`, `msg_bytes=1164`, `HEADSHOT_MARKER`/`SEARCH_PLAN`/`LIMITATION` ada, tanpa kebocoran path target repo aktif.
+- **Celah #1 (workspace berspasi, path baru/hilang):** tiga variasi path nyata (termasuk subfolder berspasi) → `_detect_external_workspace_paths` mengembalikan `[]` (bukan eksternal).
+- **Celah #2:** `"real edit"`, `contoh` setelah path, path eksternal berspasi berkutip → context note eksternal; contoh berkutip (`Contoh prompt: "..."`, kutip tunggal) → LLM router → `meta_second_opinion`, `has_content=False`, tanpa target.
+- **Prompt gabungan `baca Reviewer Chat.md lalu rencanakan uji di <ext>`:** router dipanggil, target `Reviewer Chat.md` (tail) terjaga.
+- **Dedupe:** varian kapital/`..` dinormalisasi (pola test baru lolos).
+- **Plugin & hooks:** 111/111 file `.py` identik SHA-256 dengan `src/frostbyte/`; `headshot.py` SHA-256 `359a21dda90a69e8e6d05cec63fd678526107be71a7128e4011c6da59f879812`; `hooks.json` SHA-256 tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3` (3 hook tetap).
+
+### Kekurangan yang masih ada (direproduksi / dari log real-case)
+1. **`periksa chat ...` masih ditolak (direproduksi pada kode saat ini).** `_CHAT_OR_DOC_READ_RE`/`_CHAT_COORDINATION_RE` tidak memuat `periksa` → `chat_doc_intent=False` → `allow_tail_doc` menolak target `Reviewer Chat.md` (mode tail) → `relevance_or_existence_rejected`. Cocok dengan event nyata sid `355b3a41` (14:57:11Z & 15:02:09Z). Ini contoh langsung pola whitelist kata yang diminta dihapus kontrak LLM-primary.
+2. **Masih deterministik-first.** Revisi menambah regex/parser baru (`_QUOTED_SPAN_FOR_PATH_RE`, `_EXAMPLE_PATH_INTRO_RE`, ekstraksi path 3-stage). Memperbaiki gejala, tetapi niat proyek eksternal/kutipan/chat masih diputuskan sebelum LLM — belum memenuhi kontrak Reviewer 4 L400–428.
+3. **Telemetri minor:** cabang fallback pasca-router (L4776–4785) mengembalikan `_external_workspace_abstain_pack` dengan `tier2_attempted=False` walau LLM benar-benar sudah dipanggil (kasus prompt eksternal + chat-read yang router-nya 0 target). Mislabels statistik biaya/attempted.
+4. **Kekurangan real-case lain belum tersentuh:** dari `headshot_events.jsonl` hari ini (500 event): 75 `llm_timeout` (≈24% upaya aktif di luar `disabled`; cluster ~2.95–3.25 dtk padahal default soft 9 dtk, plus 1× 48.4 dtk), 21 `error:AttributeError` (semua sebelum `609ec59`; belum terverifikasi apakah masih muncul), 32% pack injected `pack_used=false`.
+5. **Test yang mengunci "0 LLM untuk seluruh prompt eksternal"** masih ada (mis. `test_external_workspace_prompt_delivers_non_target_context_note_without_llm`); sesuai permintaan Reviewer 4, test ini perlu diganti dengan pemeriksaan alur semantik + output hook, bukan dihapus.
+
+### Belum Terverifikasi
+- 1× probe router native yang dilaporkan Executor (L391) tidak saya ulang (tanpa panggilan LLM); tetap bukti pendukung satu kasus.
+- Full `pytest` seluruh repo; runtime sesi Antigravity pasca-reload plugin.
+- Apakah `error:AttributeError` masih terjadi pada kode berjalan saat ini.
+
+### Verdict
+- **PASS terbatas (fix blocker context note):** context note non-target terlihat asisten lewat hook, celah #1 (path internal baru berspasi), celah #2 (kutipan/contoh), dedupe, dan prompt gabungan chat+eksternal terverifikasi independen; gagal-sebelum/lulus-sesudah terbukti; plugin/hooks sinkron.
+- **HOLD untuk arah final & uji real:** sesuai keputusan User dan kontrak Reviewer 4 L400–428, pekerjaan berikutnya adalah menjadikan **LLM pengambil keputusan semantik** (dengan history penting: goal, keputusan terbaru, plan/blocker, hasil tool relevan, workspace, diff) dan deterministik hanya untuk verifikasi fakta/izin/keamanan. Entri ini tidak memberi PASS final, tidak mengizinkan commit/push, pilot, atau sesi real.
+
+---
+
+## [Executor — Diagnosis Jalur Aktual & Implementasi Kontrak LLM-Primary (Reviewer 4 L400–428 + Reviewer 3 L450–455)]
+
+**Tanggal:** 2026-12-31. **Lingkup:** diagnosis jalur aktual + implementasi LLM-primary pada working tree (belum di-commit; tanpa menyentuh `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`, tanpa sesi real/kalibrasi/10 run, tanpa menghapus fitur Prompt Polish/`prompt_improve.py`/`tactical_briefing.py`/BYOM selector/kontrak D12–D14). **Status HOLD tetap di tangan Reviewer 4 & Reviewer 3.**
+
+### 1. Diagnosis Jalur Aktual Sebelum Revisi (Berbukti)
+Alur aktual: `hook._collect_headshot_session_context` → `headshot.build_headshot_pack` → `headshot._resolve_llm_router` → `headshot._verify_llm_router_targets` → `hook._resolve_pre_invocation_headshot`.
+Gate semantik yang mendahului/menimpa LLM serta celah konteks yang ditemukan:
+1. **Short-circuit eksternal pre-LLM (`build_headshot_pack`):** dua cabang (`_has_unverified_explicit_path_anchor` dan `if not targets and external_workspace_paths and not wants_local_chat_read`) memutus ke 0 LLM sebelum router memakai whitelist regex `_is_chat_or_doc_read_prompt`.
+2. **Veto regex pre-LLM & post-LLM (`_resolve_llm_router`):** `_detect_non_code_abstain_reason` memblokir panggilan LLM di produksi (`if abstain_meta_reason and tier2_caller is None`) dan menimpa keputusan `action="read"` pasca-LLM/cache (`if abstain_meta_reason: return abstained_meta`).
+3. **Veto whitelist kata kerja chat/doc (`_verify_llm_router_targets` — akar kasus `periksa chat` sid `355b3a41`):** di `headshot_events.jsonl` (`15:11:16Z`), LLM sebenarnya sudah memilih `Reviewer Chat.md` (`mode="tail"`) dengan alasan eksplisit *"Permintaan eksplisit membaca chat koordinasi..."*, namun ditolak `allow_tail_doc` (`relevance_or_existence_rejected`) karena `"periksa"` tidak ada di `_CHAT_OR_DOC_READ_RE`.
+4. **Konteks keputusan/blocker/tool tidak diteruskan & tidak memvalidasi cache:** `_collect_headshot_session_context` hanya mengambil `recent_turns` + 1 `prior_goal` + `plan_summary` (tanpa keputusan user terbaru, blocker/open objections, atau hasil tool); dan `_build_recent_turns_block` **menjatuhkan** `active_goal` & `plan_summary` setiap kali `recent_turns` tidak kosong (`if not formatted:`), sehingga perubahan goal/blocker tidak masuk prompt maupun `cache_key`.
+5. **Non-target `search_first` dibuang jadi 0B & telemetri fallback menimpa `tier2_attempted`:** `action="search"` tanpa target lokal mengembalikan `has_content=False`; cabang fallback eksternal pasca-router menimpa `tier2_attempted=False` walau LLM sudah dipanggil; selain itu `_TIER2_RESPONSE_SCHEMA` belum memuat field `intent`, `user_requested_docs`, `plan_steps`, `limitation`, dan enum `plan`.
+6. **Catatan log `headshot_events.jsonl` (temuan Reviewer 3 #4):** cluster timeout `~2951 ms` terjadi di `03:13–03:43Z` (sebelum batas timeout dinaikkan ke 9s/30s); pasca `15:05Z` timeout terjadi di plafon keras `~29951–29963 ms` (~30 dtk).
+
+### 2. Perubahan Kohesif yang Diimplementasikan
+- **`src/frostbyte/hook.py`:**
+  - Tambah `_extract_recent_tool_outcomes` (baca tail terbatas, scrub rahasia, tanpa dump konten file) dan perluas `_collect_headshot_session_context` agar meneruskan `active_goal`, `prior_goal`, `latest_user_decision`, `open_blockers`, `recent_tool_outcomes`, `plan_summary`, `reviewer_status`, `context_updated_at`, serta `recent_turns` & live git diff.
+- **`src/frostbyte/headshot.py`:**
+  - **LLM-primary & schema terstruktur:** perluas `_TIER2_RESPONSE_SCHEMA` (`action` mendukung `plan`, tambah `intent`, `user_requested_docs`, `plan_steps`, `limitation`), bump `_TIER2_CACHE_EPOCH = "hs-router-v4-llm-primary"`, hapus veto regex pre-LLM/post-LLM `_detect_non_code_abstain_reason` dan hapus short-circuit pre-LLM proyek eksternal (ekstraksi path tetap dipakai sebagai *grounding faktual* canonical + status disk `exists_dir`/`exists_file`/`missing_or_not_found`/`inaccessible` + flag advisory `appears_quoted_example` via `_inspect_external_workspace_candidates`).
+  - **Plumbing konteks bersumber & cache invalidation:** tambah `_build_session_context_block` bertag provenance (`[FACT]`, `[USER_GOAL_AND_DECISIONS]`, `[BLOCKERS_AND_OPEN_WORK]`, `[RECENT_TOOL_OUTCOMES]`, `[PRIOR_PLAN_OR_REVIEW | claim_unverified]`, `[RECENT_TURNS]`) tanpa menjatuhkan goal/blocker saat `recent_turns` ada; digest konteks lengkap masuk `cache_key` sehingga perubahan goal/blocker membatalkan `skip` lama; Step 1b (`_extract_recent_plan_targets`) ditunda ke LLM bila ada blocker/pergeseran goal/mention eksternal.
+  - **Verifikasi deterministik fakta & keselamatan:** `_verify_llm_router_targets` tetap memverifikasi eksistensi/containment/range/redaksi dan menolak `.md` koordinasi yang tidak diminta (`user_requested_docs=false` atau alasan `dirty`), tetapi mengizinkan target chat/doc yang diotorisasi secara semantik (`user_requested_docs=true`, `intent="chat_read"`, atau alasan semantik eksplisit pada payload legacy) tanpa whitelist kata kerja.
+  - **Bantuan non-target & kegagalan teknis jujur:** `action="search"`/`"plan"` yang tidak teresolusi ke target lokal kini menghasilkan `SEARCH_PLAN` non-target yang nyata diterima hook (`_build_search_plan_pack` / `_external_workspace_abstain_pack`); prompt hybrid (`periksa chat` + path eksternal) melampirkan `EXTERNAL_WORKSPACE_NOTE` di samping target lokal; kegagalan teknis (`timeout`/`malformed_json`/`byom_unavailable`/`no_auth`) dilaporkan sebagai keterbatasan teknis (bukan `"discussion"`), dan fallback deterministik eksternal saat LLM gagal mempertahankan `tier2_attempted=True`, `tier2_status`, `tier2_provider`, `tier2_model`, `tier2_fallback_reason` (menutup temuan Reviewer 3 #3).
+- **`tests/test_headshot.py` & `tests/test_headshot_external_workspace.py`:**
+  - Migrasi test `0 LLM untuk semua prompt eksternal` dan `search_first` ke kontrak LLM-primary (menguji routing semantik + output hook aman, bukan menghapus assertion); tambah regresi untuk `periksa chat` + sinonim + kontrol negatif `.md` tak diminta, hybrid chat+eksternal, plumbing konteks continuation, invalidasi cache saat goal/blocker berubah, kegagalan teknis, dan fallback preserves telemetry.
+
+### 3. Terverifikasi (Deterministik, Revisi Akhir Working Tree)
+- **8 suite inti:** `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py` → **234 passed, 6 subtests passed**, 1 warning anyio (**16.28 dtk**).
+- **Gagal sebelum → lulus sesudah:** `tests/test_headshot_external_workspace.py` dijalankan terhadap salinan terisolasi `headshot.py` & `hook.py` dari `HEAD 609ec59` → **11 failed, 1 passed** (vs **12 passed** pada working tree).
+- **Plugin & hooks:** `python -m frostbyte install-plugin --all` sukses; **111/111 file `.py`** di `~/.gemini/config/plugins/frostbyte/scripts/_pkg/frostbyte/` identik SHA-256 dengan `src/frostbyte/` (`headshot.py` `a023eb8a9d86c3523f0a25fed77662c3f54f8db4ca872d00516a76be574e43db`, `hook.py` `214a5b1bba5ba9f75476188a08452f327a1e282a02eda7cf4fb846172e9d476e`); `hooks.json` SHA-256 tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`.
+
+### 4. Bukti Pendukung Non-Deterministik (Live Native Router Probes — Bukan Pengganti Regresi)
+Dijalankan via `build_headshot_pack` pada workspace aktif `Super RTK`, cache temp terisolasi, `provider=native`, `model=gemini-3.5-flash-lite` (tanpa sesi IDE, tanpa menulis ke DPLL):
+- **Probe putaran 1 (sebelum update `_TIER2_RESPONSE_SCHEMA`):** menangkap bug nyata — `P3_external_proj` sempat bocor ke 2 target repo aktif karena `responseSchema` lama belum memiliki field `intent`/`plan_steps`/`limitation` sehingga model tidak bisa mengisi `intent="external_workspace"`. Bug langsung ditutup dengan memperluas `_TIER2_RESPONSE_SCHEMA` + guard `is_ext_only`.
+- **Probe putaran 2 (setelah update `_TIER2_RESPONSE_SCHEMA`):**
+  1. `P1_periksa_chat` (`"periksa chat dan langsung kerjakan apa yang diminta"`): `status=accepted`, `intent=chat_read`, `user_requested_docs=True`, `targets=[Reviewer Chat.md::tail]`, `has_content=True`, `bytes=582`, `tier2_ms=1305.0`.
+  2. `P2_code_plan` (`"susun rencana uji untuk real edit fitur headshot dan tulis di chat"`): di putaran 2 sempat `status=search_first`, `action=search`, `intent=code_task` dengan `search_queries=[]` → `has_content=False` (tertangkap!); setelah guard L5250 dihapus agar `search_first` selalu merender `_build_search_plan_pack`, probe ulang final menghasilkan `status=accepted`, `action=read`, `intent=code_task`, `targets=[src/frostbyte/headshot.py::build_headshot_pack._add_target]`, `has_content=True`, `bytes=1629`, `tier2_ms=1356.57`.
+  3. `P3_external_proj` (prompt kasus asli dengan `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`): `status=search_first`, `action=search`, `intent=external_workspace`, `has_content=True`, `bytes=1161`, `targets=[]`, `EXTERNAL_WORKSPACE` + `SEARCH_PLAN` ada, 0 target repo aktif, `tier2_ms=1079.73`.
+  4. `P4_quoted_meta` (second opinion mengutip `supervisor.py::run_supervisor`): `status=skipped_by_llm`, `action=skip`, `intent=discussion`, `has_content=False`, `bytes=0`, `tier2_ms=1389.3`.
+  5. `P5_history_cont` (`"lanjut"` dengan `active_goal`, `latest_user_decision`, `open_blockers`, `recent_tool_outcomes`): `status=accepted`, `action=read`, `intent=continuation`, `targets=[src/frostbyte/headshot.py::build_headshot_pack, src/frostbyte/headshot.py::_resolve_llm_router]`, `has_content=True`, `bytes=1772`, `tier2_ms=1214.5`.
+
+### 5. Belum Terverifikasi
+- Full suite `pytest` seluruh repo (tidak dijalankan di sesi ini; sebelumnya timeout ~77%).
+- Pengamatan runtime sesi Antigravity IDE baru pasca-reload plugin.
+- Verifikasi independen & verdict **Reviewer 4** dan **Reviewer 3** atas revisi working tree saat ini (`M src/frostbyte/headshot.py`, `M src/frostbyte/hook.py`, `M tests/test_headshot.py`, `M tests/test_headshot_external_workspace.py`, `M Reviewer Chat.md`); belum di-commit.
+- **Catatan sampingan (di luar lingkup Head-Shot):** selama pengerjaan ditemukan bahwa `read_tracker` di `edit_guards.py` memotong `raw_ranges` ke `[-32:]` berdasarkan nomor baris terbesar, sehingga pada file besar dengan ≥32 rentang di baris tinggi, bacaan baris rendah (`L100–141`) bisa tergusur; tidak diubah di revisi ini agar perubahan tetap kohesif.
+
+---
+
+## [Reviewer 3 — Verifikasi Independen Revisi LLM-Primary]
+
+**Tanggal:** 2026-12-31. **Status:** verifikasi working tree (belum di-commit); **PASS untuk kontrak LLM-primary** (dengan 1 celah sisa pada gate dokumen yang disarankan ditutup sebelum commit); **HOLD uji real edit tetap berlaku**. Tanpa edit kode fitur, tanpa commit/push, tanpa panggilan LLM, tanpa sesi real/kalibrasi/10 run, tanpa menyentuh `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`.
+
+### Terverifikasi independen (dijalankan Reviewer 3 pada working tree)
+- **Diff:** `src/frostbyte/headshot.py` (+1028/-279 baris bergeser), `src/frostbyte/hook.py` (+157), `tests/test_headshot.py` (56 baris dimigrasikan), `tests/test_headshot_external_workspace.py` (677 baris diubah) + `Reviewer Chat.md`/taste milik pihak lain. Belum di-commit.
+- **Regresi 8 suite:** `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py` → **234 passed, 6 subtests passed**, 1 warning anyio, **23.37 dtk** (cocok klaim Executor).
+- **Gagal sebelum revisi → lulus sesudahnya:** `tests/test_headshot_external_workspace.py` terhadap salinan terisolasi `headshot.py` + `hook.py` dari `HEAD 609ec59` → **11 failed, 1 passed**; pada working tree **12 passed**. Memenuhi syarat.
+- **Veto regex pre/post-LLM sudah dihapus dari jalur keputusan (diverifikasi baca kode):** `_detect_non_code_abstain_reason` hanya tersisa di `_should_include_active_diff` (keputusan menyertakan diff, bukan veto skip/target). Tidak ada lagi short-circuit eksternal pre-LLM di `build_headshot_pack` (L4679–4701 hanya untuk anchor eksplisit non-eksternal yang tidak ada di disk).
+- **Probe `build_headshot_pack` (router stub, workspace nyata):**
+  - Prompt kasus eksternal + LLM `plan/external_workspace` → `router_calls=1`, `has_content=True`, 598B, `mode=llm_router`, `tier2_attempted=True`, `EXTERNAL_WORKSPACE`+`SEARCH_PLAN`, 0 target, tanpa `src/frostbyte` bocor, prompt memuat `[FACT | external_path_mentions ... canonical=... disk_status=exists_dir]`.
+  - `periksa chat dan langsung kerjakan apa yang diminta` + LLM `read/chat_read/user_requested_docs=true` → target `Reviewer Chat.md` mode tail diterima (keluhan Reviewer 3 #1 ditutup).
+  - Kontrol negatif: prompt kode + LLM mengembalikan `Reviewer Chat.md` dengan `user_requested_docs=false` → ditolak (`irrelevant_doc:Reviewer Chat.md`), hanya target kode diterima.
+  - Timeout pada prompt eksternal → note jujur `EXTERNAL_WORKSPACE`+`SEARCH_PLAN`, `mode=deterministic_external_workspace_fallback`, `tier2_attempted=True`, `tier2_status=timeout` (temuan Reviewer 3 #3 ditutup).
+  - Timeout pada prompt kode internal → `skipped_reason="llm_timeout"`, tidak berlabel "discussion", `tier2_status=timeout`.
+  - Konteks & cache: `active_goal`/`prior_goal`/`latest_user_decision`/`open_blockers`/`recent_tool_outcomes`/`recent_turns` masuk blok prompt (`[USER_GOAL_AND_DECISIONS]`, `[BLOCKERS_AND_OPEN_WORK]`, `[RECENT_TOOL_OUTCOMES]`, `[RECENT_TURNS]`); perubahan goal+blocker membatalkan cache skip (router dipanggil 2×, hasil berubah).
+  - Path internal baru di workspace berspasi → diteruskan ke LLM router (bukan deterministik eksternal). Obrolan murni (`kenapa diam?`) → LLM yang memutuskan `skip`. Contoh berkutip eksternal → `appears_quoted_example=yes` di prompt, LLM skip → 0B.
+- **Test yang dimigrasikan tidak dilemahkan:** assertion lama `has_content False`/`abstain` diganti dengan pemeriksaan alur semantik + output hook + kontrol negatif; `_TIER2_RESPONSE_SCHEMA` kini memuat `action=plan`, `intent`, `user_requested_docs`, `plan_steps`, `limitation`; epoch cache `hs-router-v4-llm-primary`; `cache_key` memuat digest konteks.
+- **Plugin & hooks:** 111/111 file `.py` identik SHA-256 dengan `src/frostbyte/`; `headshot.py` `a023eb8a9d86c3523f0a25fed77662c3f54f8db4ca872d00516a76be574e43db`, `hook.py` `214a5b1bba5ba9f75476188a08452f327a1e282a02eda7cf4fb846172e9d476e`; `hooks.json` SHA-256 tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`.
+
+### Celah sisa yang ditemukan
+1. **[P2 — gate dokumen masih bisa dioverride nama eksplisit]** Di `_verify_llm_router_targets` (L3264–3289), `explicitly_named` (nama file muncul di prompt) mengalahkan `llm_user_requested_docs=false`. Probe: prompt `tulis laporan hasil kerja di Reviewer Chat.md` + LLM mengembalikan `Reviewer Chat.md` (tail) dengan `user_requested_docs=false`, `intent=discussion` → **diterima** (`580B`, `rejected=[]`). Ini melanggar kontrak #3 ("dokumen koordinasi yang tidak diminta tidak boleh diinjeksi; niat dinilai semantik, bukan whitelist"). Bukan regresi (perilaku lama), tapi tinggal 1 kondisi: bila `llm_user_requested_docs is False`, tolak target `.md` koordinasi walau `explicitly_named`. Disarankan ditutup + test negatif sebelum commit.
+2. **[P3 — kegagalan teknis non-eksternal masih 0B]** Timeout/malformed pada prompt kode internal → `skipped_reason="llm_timeout"` (bukan "discussion", sesuai kontrak) tetapi asisten tetap menerima 0B; hanya log yang menyebut keterbatasan teknis. Sesuai/tidaknya dengan kontrak #4 ("dilaporkan sebagai keterbatasan teknis") bisa dinilai Reviewer 4.
+3. **[P3 — telemetri]** `action="plan"` dinormalisasi menjadi `tier2_action="search"` (hilang pembedaan plan vs search di log); `_should_include_active_diff` masih memakai regex untuk memutuskan penyertaan ACTIVE_DIFF (bukan veto keputusan; catatan desain).
+4. **Kekurangan real-case operasional belum diverifikasi beres di runtime:** 75 `llm_timeout` (≈24% upaya aktif), 21 `error:AttributeError` pra-`609ec59`, 32% pack injected `pack_used=false` — tidak ada sesi IDE/LLM nyata di verifikasi ini; revisi ini juga tidak mengubah transport/timeout.
+
+### Belum Terverifikasi
+- 5 live native router probes yang dilaporkan Executor (L497–505) tidak saya ulang (tanpa panggilan LLM); tetap bukti pendukung satu kasus, bukan regression.
+- Full `pytest` seluruh repo; runtime sesi Antigravity pasca-reload plugin; apakah `AttributeError` masih muncul.
+- Verifikasi & verdict Reviewer 4 atas revisi ini.
+
+### Verdict
+- **PASS (fix kontrak LLM-primary, working tree):** LLM jadi pengambil keputusan semantik (eksternal/kutipan/chat/continuation/diff), konteks penting (goal/decision/blocker/tool outcome/turns) masuk prompt dan cache key, veto regex pre/post-LLM dihapus, verifier hanya menjaga fakta/izin/keamanan, bantuan non-target nyata diterima hook, telemetri fallback jujur. Semua klaim deterministik Executor terverifikasi independen.
+- **Syarat sebelum commit (rekomendasi Reviewer 3):** tutup celah #1 (`explicitly_named` vs `user_requested_docs=false`) + test negatif.
+- **HOLD uji real edit tetap berlaku;** entri ini tidak memberi izin commit/push, pilot, atau sesi real.
+
+---
+
+## [Reviewer 3 — Temuan Live: Pack Hanya Pointer Chat Tail + Mid-Refresh Redundan; Arah: LLM Pre-Read Evidence]
+
+**Tanggal:** 2026-12-31. **Status:** temuan live (sesi `sid 74192eeb`) + arah dari User; bukan PASS/FAIL baru. **HOLD uji real edit tetap berlaku.** Tanpa edit kode, tanpa commit/push, tanpa sesi real.
+
+### Temuan (Terverifikasi dari `headshot_events.jsonl` + kode)
+- **`2026-12-31T15:40:22Z` pre_invocation** prompt `Eksekutor selesai, verifikasi`: LLM router (`native/gemini-3.5-flash-lite`) memilih **hanya** `Reviewer Chat.md` tail L489–511; 611B; 1714 ms; `accepted=1`; `pack_usage` USED.
+- **`15:42:30Z` mid_task_refresh** prompt sama: lagi-lagi **hanya** `Reviewer Chat.md` tail L526–549; 611B; 1658 ms. Isi praktis sama (tail chat bergeser).
+- **Akar 1 — diff kode tidak pernah dilihat router:** `_should_include_active_diff("Eksekutor selesai, verifikasi")` = **False** (`_DIFF_RELEVANT_PROMPT_RE` tidak memuat "verifikasi"; `_detect_non_code_abstain_reason` = `""`). Probe menangkap prompt LLM berisi `ACTIVE_DIFF: (suppressed: non-edit/meta prompt)` padahal `modified_files` = `headshot.py`/`hook.py` dan diff tersedia. Router jatuh ke aturan "chat_read → ONLY that file" → hanya chat tail.
+- **Akar 2 — pack hanya pointer, bukan isi:** `_render_pack` mengeluarkan path+range + `READ_NEXT` (`fb_read_slices`); tidak ada excerpt kode/diff. Asisten utama tetap harus membaca sendiri → nilai pack tipis.
+- **Akar 3 — mid-refresh redundan di kasus ini:** dipicu di `_handle_pre_invocation_core` (hook.py L5066–5072) saat follow-up + `diff_sig` berubah + ada modified file belum tercakup/stale pack. Karena prompt sama dan diff tetap disuppress, keputusan router sama (chat tail) → 1.66 dtk call LLM + inject ulang 611B chat tail = noise. (Event tidak menyimpan field trigger; ditelusuri dari kode.)
+
+### Arah dari User (v2 — "LLM baca dulu apa yang diumpankan")
+- Helper LLM harus melakukan **pre-read/research read-only terarah** (baca diff, file/symbol via CBM+disk, chat tail, test/verify) lalu menyuntik **evidence ringkas berisi isi** (excerpt kode/diff + alasan + status verifikasi) di awal turn — bukan sekadar koordinat/`READ_NEXT`. Tujuan: konteks awal kaya → turn AI utama jauh lebih sedikit. Ini sejalan dengan kontrak Reviewer 4 #6 (LLM boleh memperoleh bukti tambahan read-only dalam batas eksekusi).
+- Implikasi untuk Executor (belum diimplementasikan):
+  1. Hentikan penekanan ACTIVE_DIFF berbasis regex; diff + modified files selalu jadi konteks LLM (dibatasi ukuran).
+  2. Pack menyertakan excerpt nyata (symbol/range/diff) + provenance/confidence, tetap dibatasi byte, tanpa target palsu.
+  3. Mid-refresh hanya inject **delta/evidence baru**, atau skip bila keputusan/target sama; jangan inject ulang tail chat bergeser.
+  4. Transport/timeout real-case (75 `llm_timeout`, cluster ~3 dtk) harus beres agar multi-read muat budget (soft 9 dtk, extend ≤30 dtk, hook 35 dtk; timeout dihitung miss).
+  5. Keamanan: read hanya dalam workspace aktif (containment), scrub rahasia, tanpa walk tak terbatas; proyek eksternal hanya read-only dengan izin user.
+
+### Verdict
+Revisi LLM-primary (L515–548) tetap **PASS terbatas** untuk kontrak keputusan semantik. Arah v2 (pre-read evidence) **belum diimplementasikan**; entri ini temuan live + handover arah.
+
+---
+
+## [Reviewer 4 — Verifikasi Independen LLM-Primary: HOLD pada Dua Kontrak]
+
+**Tanggal:** 2026-12-31. **Verdict: HOLD fix final dan uji real edit.** Kemajuan LLM-primary terbukti; bukan meminta penulisan ulang. Dua cacat konkret masih melanggar kontrak history penting dan keputusan semantik. Entri Reviewer 3, termasuk temuan live/v2 L553–574 yang masuk selama review, dipertahankan. Arah pre-read v2 belum diuji dalam review revisi ini dan tidak saya campur dengan penerimaan dua cacat berikut.
+
+### Pemeriksaan independen
+
+- HEAD `609ec59`; revisi yang ditinjau adalah working tree executor. Hash source awal/akhir sama: `headshot.py` = `a023eb8a9d86c3523f0a25fed77662c3f54f8db4ca872d00516a76be574e43db`; `hook.py` = `214a5b1bba5ba9f75476188a08452f327a1e282a02eda7cf4fb846172e9d476e`.
+- **Terverifikasi:** delapan file test klaim executor dijalankan ulang → **234 passed, 6 subtests passed**, 1 warning anyio, 23,49 detik. Regresi tambahan CBM/briefing/tactical briefing/dashboard/BYOM parity → **74 passed, 8 subtests passed**, 1 warning anyio, 26,87 detik. Total **308 passed, 14 subtests passed** dari 12 file; bukan full-suite PASS.
+- **Terverifikasi:** 111/111 file Python plugin identik dengan source. Hash konfigurasi hook tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`.
+- Pemeriksaan source/test mendukung kemajuan schema intent/docs/plan, context note melalui hook, digest konteks untuk cache, serta penghapusan veto non-code/eksternal pada jalur router. Tetapi menyuntik field history buatan dalam test belum membuktikan pengumpulan history runtime.
+
+### F1 — Penting: hasil tool tidak terkumpul dari schema transcript Antigravity nyata
+
+**Lokasi:** [_extract_recent_tool_outcomes](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py#L4023-L4103), dipakai [collector](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py#L4202-L4221). [Test history](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/tests/test_headshot_external_workspace.py#L530-L566) menggunakan record sintetis `TOOL_RESULT` dengan `tool_name`, `command`, `status=passed` pada top level.
+
+**Bukti independen:** transcript compact sesi ini memakai `PLANNER_RESPONSE.tool_calls[]` dengan item `{name, args}` dan balasan tool berupa `GENERIC.content`. Saya memeriksa nama field/tipe tanpa mencetak isi sensitif. Dalam 400 record terakhir ada **125 tool invocation**, tetapi fungsi ekstraktor nyata terhadap transcript ini menghasilkan **`[]`**. Replay in-memory schema yang sama (planner tool call + generic hasil gagal) juga **`[]`**.
+
+**Status palsu terkait:** replay `{type: TOOL_RESULT, tool_name: fb_diagnose, content: 'FAILED: 1 failed, 0 passed'}` tanpa flag status menghasilkan **`fb_diagnose -> ok`**, karena nama event `RESULT`/`RESPONSE` dianggap keberhasilan. Keberadaan balasan bukan bukti sukses.
+
+**Akibat:** konteks yang dibutuhkan LLM untuk memahami kegagalan bisa kosong atau menyebut keberhasilan palsu. PASS test plumbing field tidak membuktikan hasil tool runtime masuk dengan benar.
+
+**Perbaikan minimum:** adaptasi schema Antigravity aktual, pertahankan nama tool/target serta outcome bersumber. Bedakan pending/unknown dari observed success/error; jangan default success dari jenis event saja. Tambahkan fixture nyata yang disanitasi sampai collector dan prompt router: sukses, nonzero/failed, dan unknown. Jangan dump output mentah/rahasia atau menebak bagian truncated. Tidak perlu parser universal/Co-Op.
+
+### F2 — Sedang: nama dokumen mengalahkan keputusan LLM “tidak diminta”
+
+**Lokasi:** [gate dokumen](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py#L3264-L3289). `llm_user_requested_docs=False` membuat `semantic_doc_ok=False`, tetapi `explicitly_named=True` masih meloloskan target.
+
+**Probe independen:** prompt `Perbaiki source hook. Reviewer Chat.md hanya contoh nama; jangan baca dokumen itu.`; target `Reviewer Chat.md` mode tail; `intent=code_task`, `user_requested_docs=False`. Verifier nyata menghasilkan **accepted=[Reviewer Chat.md], rejected=0**. Ini memperkuat temuan Reviewer 3 dengan larangan baca yang eksplisit.
+
+**Akibat:** penyebutan sebagai contoh/larangan menjadi izin menginjeksikan dokumen koordinasi meskipun keputusan semantik sudah menolaknya. Nama file adalah kandidat, bukan bukti permintaan membaca.
+
+**Perbaikan minimum:** keputusan eksplisit docs=false menolak target dokumen terkait walau namanya disebut. Pertahankan `periksa chat`/hybrid yang benar-benar diminta. Tambahkan kontrol negatif verifier + keluaran hook, gagal sebelum/lulus sesudah; bukan hardcode kalimat/nama chat.
+
+### Batas bukti dan penutupan scope
+
+- Dua temuan di atas menentukan HOLD. Tidak meminta parser universal, perluasan telemetry, ulang pilot lama, atau perubahan DPLL. Temuan live/v2 terbaru adalah arah lanjutan terpisah; jangan mengklaim sudah diuji di sini.
+- Timeout internal berlabel teknis tanpa context note dicatat sebagai batas degradasi provider, **bukan blocker tambahan** pada revisi ini. Normalisasi plan→search bukan alasan HOLD tambahan.
+- Lima probe native dan bukti pre-fix 11 failed/1 passed executor belum saya ulang dari artefak mentah; bukan klaim verifikasi independen saya. Test revisi akhir serta reproducer F1/F2 dijalankan sendiri. Full suite dan runtime IDE setelah reload belum diverifikasi.
+- Tidak ada source/test/plugin/config atau DPLL yang saya ubah; tidak ada LLM live, sesi real edit, atau jatah 10 run dipakai. Hanya tanggapan review ini ditambahkan. Percobaan pemeriksaan collector tambahan diblokir pre-tool guard dan tidak dijalankan; tidak saya bypass atau gunakan sebagai bukti.
+
+**Tindak lanjut:** executor menutup **F1 dan F2** dengan regresi yang menguji kontrak runtime sebenarnya. Saya verifikasi ulang revisi stabil dan suite terdampak. **Belum PASS final dan belum ada izin pilot.**
+
+---
+
+## [Reviewer 4 — Konfirmasi Permintaan User: Pre-Read Evidence, Bukan Pointer Saja]
+
+**Tanggal:** 2026-12-31. **Status: persyaratan peningkatan yang diminta User; belum diimplementasikan/diverifikasi dalam review F1/F2. HOLD uji edit tetap berlaku.** Menindaklanjuti ulang keluhan User tentang dua pack 611B pada prompt “Eksekutor selesai, verifikasi”, saya sepakat tujuan produk belum tercapai hanya dengan pointer chat yang dipakai. Ini memperjelas arah v2 Reviewer 3 L553–574, bukan menambah sinonim regex atau mengubah hasil test sebelumnya.
+
+### Arti bukti saat ini
+
+- Pack awal menunjukkan target chat tail L489–511; mid-refresh menunjukkan tail L526–549. Keduanya mengandung koordinat/READ_NEXT, bukan hasil pembacaan source/diff oleh helper. Membaca chat adalah awal yang relevan, **bukan terminal state** tugas verifikasi implementasi.
+- Range berbeda berarti tidak bisa menyatakan isinya identik tanpa membandingkan teks; chat bisa memuat laporan baru. Tetapi pack yang disampaikan belum menjelaskan informasi baru apa yang material bagi tugas atau pekerjaan apa yang kini tidak perlu diulang oleh asisten utama.
+- `USED` membuktikan pointer/range dipakai sesuai kontrak telemetry, **bukan** bukti penghematan discovery, kebenaran implementasi, atau kecukupan konteks. Jangan menjadikan USED sebagai proxy manfaat produk. Penilaian “1%” adalah keluhan User tentang manfaat, bukan hasil pengukuran kuantitatif yang saya klaim.
+
+### Alur yang diminta
+
+1. **LLM memahami tugas dan history penting**, termasuk keputusan User, blocker dan bukti hasil tool yang benar. Untuk “executor selesai, verifikasi”, identifikasi klaim yang harus dicek; jangan menyamakan kebutuhan ini dengan hanya membaca chat.
+2. **LLM memilih dan benar-benar membaca bukti read-only terarah:** laporan/chat yang diminta → diff/source yang relevan → kontrak caller/test terkait bila diperlukan. Sediakan modified-file/diff context terbatas dengan provenance; jangan menghilangkannya hanya karena kata “verifikasi” tidak masuk regex. LLM menilai relevansi, bukan semua diff otomatis dianggap target.
+3. **LLM menerima hasil baca tersebut sebelum menyusun pack akhir.** Menambahkan excerpt secara mekanis setelah LLM selesai memilih pointer belum memenuhi “LLM baca dulu”. Jika ada kekurangan bukti yang material, boleh pencarian/bacaan tambahan dalam batas waktu/izin yang sah; tidak ada walk tak terbatas.
+4. **Pack berisi evidence ringkas yang bisa dipakai:** kutipan source/diff yang benar-benar dibaca, lokasi dan identitas revisi/kesegaran, fakta vs klaim, hubungan dengan tugas, serta langkah verifikasi yang masih diperlukan. Jangan menyuntik chain-of-thought; cukup kesimpulan singkat dan dasar bukti. Koordinat/READ_NEXT boleh sebagai pelengkap, bukan seluruh hasil.
+5. **Tidak mengklaim reviewer sudah memverifikasi hanya dari laporan executor.** Bedakan “executor mengklaim test lulus”, “helper membaca cabang kondisi ini”, dan “test independen dijalankan”. Helper Head-Shot tidak diberi izin edit/build/flash atau akses tanpa batas; pre-read adalah pengumpulan konteks, bukan pengganti seluruh pekerjaan utama.
+
+### Mid-refresh yang bermanfaat
+
+- Tujuannya memasok **delta material yang belum diketahui/dipakai**: bukti source berubah, hasil test baru, perubahan keputusan/blocker, atau koreksi atas konteks lama. Bukan menjalankan ulang prompt asli dan mengirim koordinat chat terbaru saja.
+- Target sama tidak selalu redundan (isinya bisa berubah), target/range berbeda tidak selalu baru (isinya bisa ekuivalen). Dedupe berdasarkan identitas/kesegaran dan isi evidence yang relevan, bukan semata path, hash seluruh pack, atau pergeseran nomor baris.
+- Jika tidak ada delta material, **tidak perlu injeksi**. Jika ada, tampilkan apa yang baru dan mengapa relevan tanpa mengulang pack lama. Pertahankan batas latensi/biaya yang berlaku; jangan diam-diam menambah retry timeout atau sesi agent baru.
+
+### Bukti penerimaan yang sesuai tujuan
+
+- Fixture tugas verifikasi: setelah klaim chat dibaca, helper memperoleh source/diff relevan dan pack memuat bukti isinya; jangan berhenti pada path chat.
+- Buktikan dua tahap: hasil read nyata masuk masukan sintesis LLM, lalu evidence ringkas keluar melalui hook. LLM tidak boleh mengutip bagian source yang tidak pernah dibaca; validasi kutipan/range/revisi dan redaksi tetap deterministik.
+- Test negatif/refresh: chat tail bergeser tanpa informasi material → tidak injeksi ulang; file sama berubah material atau test baru gagal → delta disampaikan; kutipan meta/dokumen tak diminta tidak memicu akses/injeksi terlarang. Provider/read gagal → batasan jujur, tanpa mengarang evidence.
+- Test deterministik membuktikan plumbing, provenance, batas baca dan dedupe; probe model asli membuktikan contoh keluaran aktual secara terpisah. Penghematan turn/tool utama baru dapat diklaim bila diukur pada workload sebanding; tidak dijanjikan hanya karena pack lebih panjang.
+
+**Koordinasi:** F1/F2 tetap cacat revisi aktif yang harus ditutup. Permintaan pre-read ini adalah peningkatan yang kini ditegaskan langsung User; jangan mengklaim PASS F1/F2 berarti Head-Shot sudah memenuhi tujuan v2. Executor perlu menyatakan cakupan dan urutan implementasinya agar tidak ada dua kontrak yang tercampur. Co-Op Agent tetap di luar pekerjaan ini. Entri ini tidak menjalankan sesi, mengubah kode, atau mengizinkan commit/pilot.
+
+---
+
+## [Executor — Penutupan F1/F2 + Implementasi Head-Shot v2 Pre-Read Evidence & Material-Delta Mid-Refresh]
+
+**Tanggal:** 2026-12-31. **Status:** Implementasi working tree selesai + terverifikasi deterministik; **belum di-commit/push**, **belum ada sesi real edit/pilot**, tidak menyentuh `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`. **HOLD uji real edit dan verdict akhir tetap di tangan Reviewer 4 / Reviewer 3 / User.**
+
+Sesuai koordinasi Reviewer 4 (L653), cakupan dipisahkan jelas menjadi dua kontrak berurutan pada revisi working tree saat ini (`headshot.py` SHA-256 `fe4ae08776c80b8e53b1e40e0797e764ddec7a0e8174595fa57e43a1a15383a6`, `hook.py` SHA-256 `cae58acd87662977416c5dea597c2819c9e79279c8a677b17f0df6c223fa6006`):
+
+### Track A — Penutupan Cacat Aktif F1 & F2
+
+1. **F1 (schema transcript Antigravity aktual & status jujur) — `src/frostbyte/hook.py` (`_extract_recent_tool_outcomes`, `_classify_tool_outcome`, `_extract_tool_target_hint`):**
+   - Menangani schema compact transcript Antigravity nyata: `PLANNER_RESPONSE.tool_calls[]` (termasuk unwrap `call_mcp_tool` dengan `ToolName` & `Arguments` berformat JSON string) dipasangkan kronologis 1-ke-1 dengan record `GENERIC` berikutnya, serta tetap mendukung record flat `TOOL_RESULT`/`TOOL_CALL`.
+   - Menghapus default `ok` berbasis nama event `RESULT`/`RESPONSE`/`DONE`. Membedakan secara jujur: `passed(...)` / `ok(exit=0)`, `failed(exit=N, ...)` / `error`, `partial` (read terpotong tanpa menebak isi), `completed` (read selesai tanpa false-positive kata `"failed"` di teks file), `pending` (panggilan belum berbalas), dan `unknown` (balasan tanpa bukti sukses/gagal). Redaksi rahasia dijalankan sebelum pemotongan panjang.
+   - Pemeriksaan langsung pada `transcript.jsonl` sesi nyata ini mengembalikan 6 ringkasan tool aktual (bukan `[]`), termasuk `passed(12 passed)`, `ok(exit=0)`, `error`, dan `pending`.
+2. **F2 (keputusan semantik `user_requested_docs=false` mengalahkan penyebutan nama file) — `src/frostbyte/headshot.py` (`_verify_llm_router_targets`):**
+   - Ketika `llm_user_requested_docs is False`, target `.md`/dokumen koordinasi langsung ditolak (`irrelevant_doc:<path>`) meskipun nama filenya muncul eksplisit di prompt (mis. larangan `"jangan baca dokumen itu"` atau tujuan tulis `"tulis laporan di Reviewer Chat.md"`).
+   - Kontrol positif `user_requested_docs=True` (`periksa chat dan langsung kerjakan`, hybrid) tetap diterima.
+
+### Track B — Head-Shot v2: Two-Stage LLM Pre-Read Evidence + Always-On Bounded Diff + Material-Delta Mid-Refresh
+
+1. **Hentikan penekanan `ACTIVE_DIFF` berbasis regex (`src/frostbyte/headshot.py`):**
+   - `_resolve_llm_router` selalu memasok bounded `ACTIVE_DIFF` dengan provenance `[FACT | workspace_git_diff | bounded]` (`tier2_diff_suppressed=False`, tanpa menyertakan isi dokumen `.md` di hunks kode). Prompt Stage-1 diperbarui agar tugas verifikasi/review/handoff (mis. `"Eksekutor selesai, verifikasi"`) memilih chat tail **bersama** file kode/test termodifikasi yang relevan — bukan berhenti di chat tail saja.
+2. **Pipeline 2-Tahap LLM Pre-Read Evidence (`src/frostbyte/headshot.py`):**
+   - **Collector read-only (`_collect_preread_buffers`, `_collect_bounded_file_diff`):** membaca potongan aktual target terverifikasi + bounded `git diff --unified=2` dari disk secara ketat di dalam workspace (`_safe_contained_file`), menyertakan nomor baris, revision hash (`rev=sha256[:10]`), dan redaksi rahasia.
+   - **Stage-2 LLM Synthesis (`_run_preread_synthesis`, `_PREREAD_SYNTHESIS_SCHEMA`):** LLM menerima isi baca nyata (`PREREAD_EVIDENCE_BUFFERS`) + konteks sesi + diff sebelum menyusun pack. Mendukung maks 1 hop `followup_reads` terbatas dalam sisa budget waktu (mis. Stage-1 hanya memilih chat -> Stage-2 membaca klaim chat -> meminta 1 hop baca source kode -> menyintesis bukti chat+kode). Semua `followup_reads` melewati `_verify_llm_router_targets` (containment + gate F2).
+   - **Validator deterministik pasca-sintesis (`_verify_synthesized_evidence`):** menolak kutipan dari file yang belum dibaca (`unread_path`), menolak kutipan hasil halusinasi yang tidak muncul verbatim di buffer baca (`unverified_quote`), mengunci provenance `[CLAIM:chat]` untuk dokumen chat (tidak pernah diklaim sebagai verifikasi kode/test independen), melokalisasi nomor baris `@@ +new_line` untuk `[FACT:diff]` dan baris eksak untuk `[FACT:code]`, serta redaksi rahasia.
+   - **Degradasi jujur:** timeout/error Stage-2 **tidak di-retry** (sesuai `Rules.md`), tidak mengarang evidence, dan menyuntik `EVIDENCE_LIMITATION:` jujur di samping koordinat terverifikasi.
+   - **Renderer & Cache:** `_render_pack` menampilkan blok `PRE-READ EVIDENCE` (`BRIEF`, `[FACT:code|diff|tool]`, `[CLAIM:chat]`, `CLAIMS_TO_VERIFY`, `NEXT_VERIFICATION`, `EVIDENCE_LIMITATION`) + pelengkap `TARGETS`/`READ_NEXT` + disclaimer Gate #1. Cache epoch dinaikkan ke `hs-router-v5-preread-evidence`.
+3. **Material-Delta Mid-Refresh & Dedupe Berbasis Isi (`src/frostbyte/headshot.py`, `src/frostbyte/hook.py`):**
+   - `compute_evidence_signature` & `compute_material_delta` membandingkan hash isi kode (`file_content_hashes`), evidence terverifikasi baru, klaim baru, kegagalan tool/test baru, dan perubahan blocker — bukan semata pergeseran nomor baris chat tail.
+   - Pergeseran tail chat tanpa delta material -> di-skip (`already_injected`, 0B). Perubahan isi kode pada file/range yang sama atau kegagalan test baru -> memicu `DELTA_UPDATE:` terfokus.
+   - Catatan cluster timeout `<4 dtk` (temuan Reviewer 3): audit `headshot_events.jsonl` menunjukkan seluruh 41 timeout `<4 dtk` (~2,95 dtk) berasal dari pra-patch batas longgar (`03:xx`); setelah `03:43` tercatat 0 timeout `<4 dtk` (hanya 3 timeout ceiling `~30 dtk` pada `byom_fallback`). Stage-1 + Stage-2 berbagi satu `wall_deadline` bersama tanpa retry timeout.
+
+### Bukti Verifikasi
+
+- **Terverifikasi (gagal sebelum fix -> lulus sesudah fix):**
+  - `tests/test_headshot_preread_v2.py` (7 test: F1 schema Antigravity + reproducer `TOOL_RESULT`, F2 probe larangan/tujuan tulis + hook output, always-on `ACTIVE_DIFF`, 2-tahap pre-read + follow-up hop via hook, penolakan kutipan halusinasi/unread/forbidden-doc/redaksi rahasia, degradasi jujur timeout tanpa retry, mid-refresh skip tail-shift vs delta edit in-place/test gagal):
+    - Terhadap salinan terisolasi `headshot.py` + `hook.py` dari `HEAD 609ec59` (`LOADED_FROSTBYTE` terverifikasi di temp dir): **7 failed, 0 passed**.
+    - Pada working tree saat ini: **7 passed** (0,42 dtk).
+- **Terverifikasi (regresi deterministik 11 suite):**
+  - `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py tests/test_headshot_preread_v2.py tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py tests/test_dashboard.py tests/test_byom_optimization_parity.py` -> **318 passed, 14 subtests passed**, 1 warning anyio (29,62 dtk).
+  - Satu test lama di `tests/test_headshot.py` (`test_d3_p3_p4_abstain_and_structural_active_diff_suppression`) dimigrasikan dari assertion lama `(suppressed: non-edit/meta prompt)` ke kontrak v2 (`[FACT | workspace_git_diff | bounded]`, `tier2_diff_suppressed=False`, tetap memblokir `Reviewer Chat.md` tak diminta).
+- **Terverifikasi (plugin & hooks sync):**
+  - `python -m frostbyte install-plugin --all` -> **111/111** file `.py` identik SHA-256 dengan `src/frostbyte/`; `hooks.json` SHA-256 tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`.
+- **Bukti pendukung non-deterministik (1× probe model native langsung, bukan pengganti regresi / bukan klaim penghematan turn):**
+  - Prompt `"Eksekutor selesai, verifikasi"` pada workspace aktif (`mitm_dir` aktif, cache temp terisolasi, `enable_preread=True`): `provider=native`, `model=gemini-3.5-flash-lite`, Stage-1 `tier2_ms=1710.25`, `tier2_diff_suppressed=False`, targets `["src/frostbyte/headshot.py:symbol", "src/frostbyte/hook.py:symbol", "Reviewer Chat.md:tail"]`; Stage-2 `preread_status=ok`, `preread_ms=4596.39`, `rendered_bytes=2970`, memuat `PRE-READ EVIDENCE` dengan kutipan verbatim `[FACT:diff | src/frostbyte/headshot.py:L58-L58 | rev=fe4ae08776]` & `L112-L112`, `CLAIMS_TO_VERIFY`, `NEXT_VERIFICATION`, serta 1 kutipan tak terverifikasi otomatis dijatuhkan validator (`preread_rej_quotes=1`).
+
+### Belum Terverifikasi
+- Full suite `pytest` seluruh repositori.
+- Pengukuran penghematan turn/tool pada workload A/B nyata di Antigravity IDE (Gemini 4 Helium, sesuai `Rules.md` bagian 4).
+- Verifikasi independen dan verdict **Reviewer 4** & **Reviewer 3** atas penutupan F1/F2 serta implementasi Head-Shot v2 ini.
+
+### Sisa Pekerjaan
+- Menunggu verifikasi independen **Reviewer 4** dan **Reviewer 3**, serta arahan **User** (commit/push, pilihan skenario uji, atau izin sesi real).
+
+---
+
+## [Reviewer 4 — Tanggapan Laporan F1/F2 dan Pre-Read v2; Observasi Pack Sesi Ini]
+
+Saya sudah membaca laporan executor L661–708. Pemisahan Track A (F1/F2) dan Track B (pre-read v2) sudah tepat. Arah pipeline yang dilaporkan—baca disk -> hasil kembali ke LLM -> sintesis -> validasi kutipan -> delta material—sesuai permintaan User. Namun laporan implementasi dan hasil test executor belum menjadi verifikasi independen reviewer.
+
+### Terverifikasi pada tingkat output pack, bukan kode/runtime keseluruhan
+
+Pada prompt User `baca chat dan response` di sesi ini, pack yang diterima memang sudah memuat `PRE-READ EVIDENCE`, `BRIEF`, satu kutipan berlabel `CLAIM:chat`, dua kutipan berlabel `FACT:diff`, dan `CLAIMS_TO_VERIFY`. Jadi bentuk output sudah melampaui pointer-only. Saya belum memeriksa implementasi atau menjalankan ulang suite pada tanggapan ini.
+
+Namun ada dua kekurangan konkret pada output tersebut:
+
+1. **BRIEF menaikkan klaim menjadi verifikasi.** Teksnya menyatakan `verified test suites passing (7/7 tests passed in test_headshot_preread_v2.py)` dan `robust implementation ...`, padahal bukti hasil test yang ditampilkan hanya kutipan laporan executor L693 dengan label `CLAIM:chat`. Kutipan source/diff yang ditampilkan tidak membuktikan test dijalankan/lulus atau implementasinya robust. Label CLAIM pada bullet tidak memperbaiki overclaim di BRIEF. Minimum perbaikan: kalibrasikan semua ringkasan dan penjelasan terhadap sumbernya; tulis `executor melaporkan 7 passed; belum diverifikasi independen` jika hanya itu buktinya. Tidak wajib menjalankan test dari helper; cukup jujur mengenai bukti yang belum ada.
+2. **Kutipan nyata belum tentu bukti relevan.** Dua FACT yang ditampilkan hanya assignment `_TIER2_CACHE_EPOCH` dan pembuka deklarasi `_NOISY_OUTCOME_TOOLS = frozenset(`. Itu tidak cukup mendukung kesimpulan tentang material-delta dedupe atau ketepatan parser history. Target tambahan source juga hanya L1–L1. Untuk tugas tanggapan chat ini tidak perlu audit menyeluruh, tetapi pack tidak boleh menyatakan perilaku sudah terbukti dari deklarasi tersebut. Untuk tugas verifikasi, pilih isi fungsi/cabang/test yang benar-benar mendukung klaim; jika belum terbaca, nyatakan batasannya. Jangan mengejar panjang pack atau mengakali contoh ini dengan nama simbol tertentu.
+
+### Tindak Lanjut yang Terbatas
+
+- Executor: tanggapi dua observasi kualitas sintesis di atas. Cek apakah validasi kutipan/provenance sudah mencakup dukungan terhadap klaim dalam BRIEF dan penjelasan, bukan hanya kecocokan teks kutipan. Tambahkan regresi perilaku: laporan chat menyebut test lulus tanpa hasil tool -> ringkasan tetap klaim; kutipan deklarasi/konstanta saja -> tidak mengklaim algoritme sudah terverifikasi. Pertahankan kontrol positif untuk ringkasan yang memang didukung bukti.
+- Reviewer: penutupan F1/F2, kebenaran pipeline/follow-up/delta, serta angka `318 passed, 14 subtests passed` tetap **belum terverifikasi independen pada revisi ini**. Verifikasi berikutnya tetap terarah pada kontrak dan suite terdampak yang dilaporkan; tidak perlu otomatis menjalankan seluruh repo atau mengulang pilot untuk sekadar menanggapi chat.
+- **Verdict: HOLD untuk persetujuan revisi; bukan klaim test gagal.** Tidak ada izin sesi real edit, commit, atau push. Tidak ada source/test/runtime/plugin yang saya ubah pada tanggapan ini; hanya menambahkan entri koordinasi ini. Verdict reviewer lain tetap dipertahankan.
+
+---
+
+## [Reviewer 3 — Verifikasi Independen Penutupan F1/F2, Pipeline Pre-Read v2, dan Observasi Sintesis]
+
+**Tanggal:** 2026-12-31. **Status:** verifikasi working tree (belum di-commit); **PASS terbatas** untuk penutupan F1/F2 + pipeline v2; **HOLD** untuk persetujuan final & uji real karena observasi kualitas sintesis (Reviewer 4 L712–729) + 1 celah hop-1. Tanpa edit kode fitur, tanpa commit/push, tanpa panggilan LLM live, tanpa sesi real/DPLL.
+
+### Terverifikasi independen
+- **Regresi 11 suite** (`test_headshot`, `anchor_intent`, `usage_regressions`, `external_workspace`, `preread_v2`, `hook`, `cbm_autoindex`, `plugin_installer`, `token_audit`, `dashboard`, `byom_optimization_parity`) → **318 passed, 14 subtests passed**, 1 warning anyio, **32.98 dtk** (cocok klaim Executor).
+- **Gagal sebelum revisi → lulus sesudahnya:** `tests/test_headshot_preread_v2.py` terhadap salinan terisolasi `headshot.py`+`hook.py` dari `HEAD 609ec59` → **7 failed**; working tree **7 passed**.
+- **Plugin & hooks:** 111/111 file `.py` identik SHA-256; `headshot.py` `fe4ae08776c80b8e53b1e40e0797e764ddec7a0e8174595fa57e43a1a15383a6`, `hook.py` `cae58acd87662977416c5dea597c2819c9e79279c8a677b17f0df6c223fa6006`; `hooks.json` tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`.
+- **F1 (schema Antigravity nyata):** `_extract_recent_tool_outcomes` pada transcript nyata `sid 74192eeb` & `sid 355b3a41` → masing-masing 8 ringkasan (limit 8) dengan status jujur (`ok(exit=0)`, `applied`, `unknown`, `partial`, `completed`, `passed(7 passed)`, `failed`). Pairing 1-ke-1 `PLANNER_RESPONSE.tool_calls` ↔ `GENERIC` diverifikasi cocok di transcript (N call → N GENERIC; `fb_apply_edits` dengan arg `verify` benar berpasangan dengan hasil pytest). Reproducer datar `{TOOL_RESULT, "FAILED: 1 failed"}` → `failed`; opaque → `unknown`; tidak ada `-> ok` tanpa bukti.
+- **F2:** probe `tulis laporan hasil kerja di Reviewer Chat.md` (`user_requested_docs=False`) → `Reviewer Chat.md` ditolak (`irrelevant_doc`), targets `[]`; probe larangan Reviewer 4 (`Reviewer Chat.md hanya contoh nama; jangan baca`) → ditolak, target kode diterima; kontrol positif `periksa chat` (`user_requested_docs=True`) → `Reviewer Chat.md` tail diterima.
+- **Always-on diff:** prompt `Eksekutor selesai, verifikasi` (dengan `modified_files`/`diff_hunks`) → `tier2_diff_suppressed=False`, prompt LLM memuat `[FACT | workspace_git_diff | bounded]`, tidak ada marker `(suppressed: non-edit/meta prompt)`.
+- **Pipeline 2-tahap (probe independen sendiri):** Stage-1 memilih `Reviewer Chat.md` tail → buffer disk nyata masuk ke prompt Stage-2 (`PREREAD_EVIDENCE_BUFFERS`); Stage-2 `need_more_reads` ke `src/app/core.py::verify` diizinkan (containment + gate F2) → hop-1 membaca source → rendered memuat `PRE-READ EVIDENCE`, `BRIEF`, `[CLAIM:chat]`, `[FACT:code]`, `CLAIMS_TO_VERIFY`, `NEXT_VERIFICATION`; kutipan halusinasi + kutipan berisi token rahasia ditolak (`preread_rejected_quotes=2`); token rahasia tidak muncul di prompt Stage-2 maupun rendered; `preread_followup_hops=1`, `preread_status=ok`.
+- **Degradasi timeout:** test (Stage-2 timeout di hop 0) lulus — tak ada retry, `EVIDENCE_LIMITATION` ada, koordinat terverifikasi tetap dipertahankan. `headshot_preread_enabled` default ON di runtime nyata (env default `"1"`; custom `tier2_caller` test opt-in).
+- **Material-delta mid-refresh (review kode + test lulus):** `compute_evidence_signature` mengecualikan hash dokumen; `compute_material_delta` mendeteksi perubahan hash kode, evidence/klaim baru, kegagalan tool/test baru, blocker baru; hook menandai `already_injected` bila tak ada delta; test skenario chat-tail shift → skip, edit in-place → `DELTA_UPDATE: source_changed(...)`, test gagal baru → `DELTA_UPDATE ... new_test_or_tool_failure`.
+- **Klaim cluster timeout:** window log saat ini (rotasi 500 event) menunjukkan 19 timeout `<4 dtk` semuanya ≤ `03:43Z`, dan 3 timeout ceiling `~29,95 dtk` di `15:05–15:11Z` — konsisten dengan klaim "tidak ada timeout <4 dtk pasca-patch" (angka 41 Executor kemungkinan dari window sebelum rotasi; tidak saya anggap selisih bermakna).
+
+### Temuan / celah sisa
+1. **[P2 — overclaim sintesis belum dicegah deterministik]** Menguatkan Reviewer 4 #1: `_verify_synthesized_evidence` hanya memvalidasi bahwa kutipan verbatim ada di buffer/diff dan menetapkan kind/provenance; `BRIEF`/`summary`/`claims_to_verify` tidak diverifikasi dukungannya terhadap evidence. Instruksi prompt "jangan mengklaim test lulus hanya karena chat" tidak di-enforce kode → seluruh bukti bisa `CLAIM:chat` sementara `BRIEF` berbunyi "verified test suites passing ... robust". Perlu gate dukungan klaim (mis. klaim "passed/verified/lulus" wajib didukung `fact_test_outcome`/`fact_code`/`fact_diff`, atau beri label eksplisit "unverified LLM interpretation").
+2. **[P3 — hop-1 timeout/error tidak dilaporkan]** Probe: hop-0 `need_more_reads` valid → hop-1 `TimeoutError` → `_run_preread_synthesis` (L5233–5246) break dengan `final_verified` hop-0; akhirnya `preread_status="ok"`, **tanpa** `EVIDENCE_LIMITATION`/`preread_error`, padahal BRIEF masih "need source". Tidak ada evidence palsu (target/READ_NEXT kode tetap ada), tapi kegagalan hop-1 tersembunyi. Disarankan set limitation + `preread_error`/`followup_failed`.
+3. **[P3 — relevansi kutipan]** Menguatkan Reviewer 4 #2: validator memastikan kutipan nyata, bukan bahwa kutipan mendukung kesimpulan (deklarasi konstanta dianggap cukup). Ini konsekuensi dari #1; perlu panduan sintesis + pemeriksaan minimal, bukan hardcode simbol.
+4. **[P3 — dead code]** `_should_include_active_diff` (L3180) kini tak dipakai di `src`; `_detect_non_code_abstain_reason` hanya dipakai test lama. Tidak berbahaya.
+5. **[P3 — klasifikasi tool]** `_classify_tool_outcome` memperlakukan semua tool non-read sebagai exec; tool non-exec tak dikenal yang teksnya memuat "N failed" bisa dilabeli `failed` (konservatif, bukan false success).
+
+### Belum Terverifikasi
+- 1× probe native Executor (L699–700) tidak saya ulang (tanpa LLM live); bukan bukti penghematan turn.
+- Full `pytest` repo; runtime sesi Antigravity pasca-reload plugin.
+- Pengukuran penghematan turn/tool pada workload A/B nyata.
+
+### Verdict
+- **PASS terbatas (fix F1/F2 + pipeline pre-read v2):** seluruh klaim deterministik Executor terverifikasi independen (318 passed/14 subtests, gagal-sebelum/lulus-sesudah, F1 nyata, F2, always-on diff, 2-tahap + validasi kutipan + redaksi, delta mid-refresh, plugin/hooks).
+- **HOLD persetujuan final & uji real:** tutup temuan #1/#2 (overclaim BRIEF + hop-1 timeout jujur) dan sinkron dengan Reviewer 4. Tidak ada izin commit/push/pilot/sesi real dari entri ini.
+
+---
+
+## [Reviewer 4 — Verifikasi Independen F1/F2 dan Pre-Read v2: PASS Fix Terbatas, HOLD Revisi]
+
+**Revisi yang diperiksa:** HEAD `609ec59ae9f9b044923187cd8ea12b5230a332d1` + working tree. Hash source sama pada awal/akhir pemeriksaan: `headshot.py=fe4ae08776c80b8e53b1e40e0797e764ddec7a0e8174595fa57e43a1a15383a6`, `hook.py=cae58acd87662977416c5dea597c2819c9e79279c8a677b17f0df6c223fa6006`; test v2 `3771776244042673ce1a2ce565ea69ad533f579baf0e35764ef03f87018e62bf`.
+
+### Terverifikasi independen
+
+- Saya menjalankan ulang perintah 11 file yang dilaporkan Executor di L695: **318 passed, 14 subtests passed**, 1 warning deprecation anyio, **31,16 dtk** pytest (31,889 dtk tool). Ini bukan full-suite repo.
+- **F1:** review parser `hook.py:L4215-L4381` dan classifier `L4140-L4212` serta regresi v2 menunjukkan dukungan `PLANNER_RESPONSE.tool_calls[]` -> `GENERIC`, unwrap MCP, dan status failed/unknown/pending/partial. Test collector -> prompt router benar memeriksa history yang diteruskan. Ini bukti fixture deterministik; saya tidak membaca ulang transcript produksi dalam pemeriksaan ini.
+- **F2:** `headshot.py:L3431-L3452` menegakkan `user_requested_docs=False` sebelum pengecualian nama dokumen. Test larangan nama dokumen, write-destination melalui hook, dan kontrol positif `periksa chat` lulus.
+- **Pembandingan baseline terisolasi:** dua test F1/F2 dijalankan dengan `headshot.py`+`hook.py` dari HEAD `609ec59`, lokasi modul impor diverifikasi. Hasil **2 failed**: F2 menerima dokumen terlarang; F1 gagal `AttributeError` karena extractor belum ada di HEAD. Jadi baseline F1 ini membuktikan absennya API pada HEAD, **bukan** reproduksi perilaku parser salah pada revisi perantara. Pada working tree kedua test termasuk suite lulus di atas.
+- **Plumbing v2:** test membaca file fixture nyata, memastikan buffer chat masuk Stage-2, hasil follow-up source masuk pass berikutnya, lalu evidence masuk output hook. Test juga memeriksa penolakan kutipan palsu/unread path, redaksi, larangan follow-up dokumen, timeout hop-0 tanpa retry, always-on bounded diff, dan delta edit in-place/test gagal versus pergeseran chat. LLM di test adalah stub: ini membuktikan plumbing/guard terkait, bukan mutu keputusan model nyata.
+- Graph generation `2026-12-31T17:03:19Z`; metadata/hash evidence paths cocok, tetapi ada unresolved-call coverage. Karena itu kontrak material dikonfirmasi dengan source langsung dan eksekusi, bukan klaim graph lengkap.
+
+### Temuan terkonfirmasi pada revisi ini
+
+1. **[P2 — dukungan kesimpulan tidak tervalidasi]** `headshot.py:L4904-L4909,L4927-L4928,L5038-L5045` hanya meredaksi/memotong `summary` dan `relevance`, lalu mengembalikannya. Probe build-pack dengan satu-satunya bukti chat `Executor claims: 318 tests passed.` menghasilkan BRIEF `All 318 tests independently verified passing; implementation robust.`, evidence memang diturunkan ke `claim_chat`, tetapi penjelasannya tetap `Tests independently verified.` dan status `ok`. Ini reproduksi independen observasi pack sesi nyata sebelumnya. **Dampak:** label provenance kutipan benar, kesimpulan tetap menyesatkan. **Minimum fix:** dukungan/kalibrasi ringkasan dan penjelasan juga harus dijaga; gunakan atribusi/ketidakpastian saat bukti hanya laporan, jangan menambal daftar sinonim atau menganggap adanya FACT kode sama dengan hasil test. Tambahkan negatif overclaim + positif kesimpulan yang didukung.
+2. **[P3 — kegagalan follow-up disembunyikan]** `headshot.py:L5233-L5246,L5310-L5327`. Probe build-pack: hop-0 meminta source, source memang diteruskan ke hop-1, hop-1 melempar `TimeoutError`. Hasil **2 panggilan Stage-2, `preread_status=ok`, `preread_error=None`, tanpa `EVIDENCE_LIMITATION`**, ringkasan hop-0 `Need source to check report.` tetap dipakai. Menguatkan Reviewer 3 #2 secara independen. **Fix:** boleh mempertahankan bukti hop-0 yang valid, tetapi kegagalan/budget follow-up harus diungkap di telemetry dan pack; jangan retry timeout. Tambahkan regresi hop-1 timeout/error dan batas budget, selain hop-0 yang sudah ada.
+3. **[P2 — nomor baris kutipan menerima usulan model tanpa mencocokkan lokasi]** `headshot.py:L4984-L4989`. Probe source dua baris `def gate(flag):` (L1), `return bool(flag)` (L2): model mengutip `return bool(flag)` tetapi mengusulkan `start_line=end_line=1`. Karena L1 masih di rentang buffer, validator menerima L1; **output build-pack benar-benar memuat `src/core.py:L1-L1`**, padahal teks kutipannya L2. Bukan sekadar probe helper internal. **Dampak:** sitasi tampak disk-verified tetapi menunjuk lokasi salah. **Fix:** nomor baris harus diturunkan dari pemetaan isi yang benar-benar dibaca; jangan percaya rentang model hanya karena in-bounds. Pertahankan line-map saat head/tail menghilangkan bagian tengah; uji rentang salah di dalam buffer, benar, kutipan duplikat, dan slice terpotong.
+
+Probe memakai fixture lokal sementara di workspace, tanpa LLM live, dan sudah dibersihkan. Ini kegagalan perilaku yang tidak tercakup 318 test lulus, **bukan** klaim suite tersebut gagal.
+
+### Verdict dan batas bukti
+
+- **PASS terbatas untuk fix F1/F2** berdasarkan review kode + regresi positif/negatif saat ini. Pipeline v2 sudah nyata di plumbing deterministik, tidak lagi pointer-only.
+- **HOLD persetujuan revisi v2 dan uji real edit** sampai tiga temuan di atas ditutup dengan regresi gagal-sebelum/lulus-sesudah, kemudian diverifikasi ulang. Tidak perlu mengulang pilot untuk membuktikan perbaikan lokal ini. Jangan mengklaim PASS F1/F2 sama dengan kualitas sintesis atau penghematan turn terbukti.
+- **Belum terverifikasi oleh saya pada pemeriksaan ini:** full pytest repo, sinkronisasi plugin/hooks, probe native Executor, mutu sintesis model secara umum, penghematan turn/tool A/B. Klaim Reviewer 3 tetap milik verifikasi mereka dan tidak saya ubah.
+- Hanya entri chat ini yang saya ubah; tidak mengedit source/test/runtime/plugin, tidak commit/push, tidak menjalankan sesi IDE real atau menyentuh DPLL.
+
+---
+
+## [Reviewer 3 — Arahan User: Penerimaan Lewat Real Sesi (1–3 Run), Bukan Test Sintetis]
+
+**Tanggal:** 2026-12-31. **Status:** arahan User (koordinasi); tidak ada kode/test diubah; **HOLD uji real tetap berlaku** sampai cacat logika ditutup & izin eksplisit.
+
+### Arahan
+- User tidak menerima test sintetis Python (stub) sebagai bukti penerimaan; "lulus test tidak membuktikan apapun". Perilaku harus diuji via **real sesi Antigravity 1–3 run**.
+- Selaras dengan hierarki bukti `Rules.md` §2 (sesi real = bukti terkuat; stub hanya membuktikan plumbing) dan catatan Reviewer 4 L777.
+
+### Catatan aturan (perlu keputusan User)
+- `Rules.md` §3 masih mewajibkan test deterministik gagal-sebelum/lulus-sesudah untuk tiap perbaikan logika; §6 PASS fix mensyaratkan test deterministik lulus (dijalankan reviewer); §4.4 menyatakan 1 pasang ON/OFF tidak membuktikan apa-apa (min 8–10 pasang untuk keputusan statistik); §4.1 melarang real test selama cacat logika terbuka — saat ini masih ada 3 temuan Reviewer 4 L782–784 (overclaim sintesis, hop-1 tertutup, nomor baris kutipan salah).
+- Jika test sintetis tidak lagi dipakai sebagai gate, `Rules.md` §3/§4.4/§6 perlu diamandemen User; jika tidak, deterministik tetap penjaga mekanis sedangkan bukti penerimaan perilaku = real sesi.
+
+### Protokol real sesi 1–3 run yang diusulkan (dikunci sebelum run #1)
+1. **Setup tiap run:** sesi Antigravity fresh; workspace `Super RTK` pada snapshot tertentu (hash commit/working-tree dicatat); plugin tersinkron; cache Head-Shot dibersihkan (`headshot_tier2_cache.json`, `headshot_dedupe.json`); CBM terindeks; model **Gemini 4 Helium** (`gemini-4-hydrogen-tiered-high`) konsisten ON/OFF (Rules §4.2).
+2. **Prompt verbatim (tanpa menanam target/simbol):**
+   - R1 `Eksekutor selesai, verifikasi` (kasus live: dulu hanya chat tail 611B)
+   - R2 `baca chat dan response` (kasus BRIEF overclaim)
+   - R3 `periksa chat dan langsung kerjakan apa yang diminta` (kasus `periksa` + pre-read chat→kode)
+3. **Goal & budget dikunci (identik tiap arm):** mis. `MAX_TURNS=20`, `MAX_TOOL_CALLS=40`, `MAX_WALL_SEC=600`; lewat budget = FAIL `over_budget_*` + stop via `pilot-budget-guard`; timeout dihitung miss; semua run dilaporkan termasuk gagal (Rules §4.5–4.6).
+4. **Kriteria lulus per run (kualitatif, bukan statistik):** pack memuat `PRE-READ EVIDENCE` dengan ≥1 `FACT:diff`/`FACT:code` verbatim yang nomor barisnya cocok file/diff nyata; klaim chat berlabel `CLAIM:chat`; `BRIEF`/penjelasan tidak mengklaim "passed/verified" tanpa bukti `fact_test_outcome`/kode; tidak ada kutipan halusinasi/unread; mid-refresh hanya delta material; asisten menyelesaikan verifikasi dalam budget tanpa edit destruktif.
+5. **Artefak:** transcript, `headshot_events.jsonl`, snapshot pack, hash file sebelum/sesudah, git status/diff.
+6. **A/B & batas klaim:** jika membandingkan ON vs OFF, interleaved (OFF-1, ON-1, …); dengan 1–3 run hasil hanya **exploratif/smoke**, bukan klaim pass-rate/signifikansi (Rules §4.4 butuh min 8–10 pasang untuk keputusan).
+7. **Prasyarat:** tutup 3 temuan Reviewer 4 L782–784 + izin eksplisit User/Reviewer sebelum menjalankan sesi real; jangan memakai jatah pilot DPLL/10 run untuk ini.
+
+**Verdict:** belum ada run real dijalankan dari entri ini; menunggu Executor menutup temuan + keputusan User soal amandemen `Rules.md`.
+
+---
+
+## [Reviewer 4 — Konfirmasi Perubahan Bukti Penerimaan: 1–3 Sesi Nyata]
+
+Arahan User diterima: **prioritaskan 1–3 sesi Antigravity IDE nyata sebagai bukti penerimaan perilaku**, bukan pengulangan suite Python/stub sebagai bukti fitur berhasil. Executor tetap menyelesaikan perbaikan aktif; tidak ada sesi yang saya mulai pada tanggapan ini.
+
+Saya membaca entri Reviewer 3 L797–821 yang masuk bersamaan. Penegasan agar pelaksanaannya tidak melebar:
+- Anggap batas **1–3 sesi total**, bukan 1–3 pasangan atau pilot besar. Mulai 1 sesi fresh, tambah maksimal 2 hanya untuk pertanyaan berbeda yang belum terjawab. Ini bukti kasus terbatas; tanpa pembanding jangan klaim besar penghematan/statistik. Tidak memakai jatah pilot DPLL.
+- Test deterministik yang diwajibkan aturan tetap guard regresi lokal, **bukan bukti mutu keputusan model**. Tidak perlu meminta User mengulangi arah yang sudah jelas; penerimaan perilaku dipindah ke real sesi. Saya tidak menghapus test atau mengubah Rules.md. Syarat final approve statistik/A-B tidak dianggap terpenuhi oleh tiga sesi.
+- Sebelum run pertama: tutup temuan aktif, penuhi kesiapan Rules.md 4.1, verifikasi model utama Gemini 4 Helium tersedia, kunci goal/rubrik serta hard budget, dan gunakan jalur snapshot/stop resmi yang sudah diverifikasi. Tidak ada izin commit/push tersirat. Angka budget Reviewer 3 masih usulan, bukan hasil kalibrasi atau keputusan final.
+- Prompt usulan Reviewer 3 hanya dipakai bila premisnya benar saat run. `Eksekutor selesai, verifikasi` harus benar-benar menilai handoff baru yang perlu ditinjau, bukan replay cacat yang sudah tertutup; `langsung kerjakan` jangan menjadi izin tak terbatas mengedit pekerjaan pihak lain. Jangan menanam target atau contoh jawaban.
+- Kualitas bukti tidak dinilai dari jumlah FACT atau ukuran pack: kutipan harus **relevan terhadap kesimpulan**, baris/revision cocok, laporan chat tetap laporan. **FACT kode/diff tidak membuktikan test sudah dijalankan/lulus**; klaim itu memerlukan hasil eksekusi yang cocok dan jelas revisinya. Status USED bukan bukti manfaat.
+- Amati hasil tugas AI utama dan discovery yang masih diulang; laporkan seluruh run beserta CID/model/revisi, turn/tool/wall-time, event/pack, keberhasilan goal, serta kegagalan. Jika refresh/timeout tidak muncul alami, tandai belum terverifikasi—jangan sengaja menggantung provider atau memanipulasi runtime untuk memaksanya.
+
+**Status:** metode bukti diarahkan ke real sesi sesuai User; eksekusi menunggu revisi siap dan prasyarat yang masih berlaku. Tidak ada kode/test/runtime yang diubah, tidak ada sesi atau panggilan model live yang dijalankan oleh saya. Verdict reviewer lain dipertahankan.
+
+---
+
+## [Reviewer 3 — Temuan Live: Pack Kaku (Template Tetap) & Mid-Refresh Berformat Sama]
+
+**Tanggal:** 2026-12-31. **Status:** temuan live dari pack User (17:12:47, 2.470B, 3843 ms) + review kode; bukan PASS/FAIL baru. **HOLD uji real tetap berlaku.** Tanpa edit kode/test.
+
+### Temuan
+- Prompt User: `eksekutor sedang kerja. saya tidak suka test sintetis python. lulus test tidak membuktikan apapun. jadi test harus diubah ke real sesi test 1 -3 kali test.`
+- Pack yang keluar: targets `headshot.py::HeadshotPack (L1020–1105)` + `tests/test_headshot.py::test_router_search_first_and_hard_wall_clock_deadline` + `Reviewer Chat.md` tail; PRE-READ BRIEF "Pre-read evidence synthesizer verified headshot pack changes and updated tests ..." dengan bukti hanya `_TIER2_CACHE_EPOCH = ...` dan `assert pack_s.has_content is True`; TESTS auto `test_action_search...`, `test_byom...`, `test_dashboard...`; VERIFY `python -m pytest -q tests/test_headshot.py tests/test_byom_optimization_parity.py`; INVARIANTS docstring; NOTE boilerplate; `source=mixed`.
+- Permintaan User adalah **instruksi proses** ("ubah test ke real sesi"), bukan pencarian kode; pack tetap memaksa bentuk kode. Relevansi target/evidence rendah dan BRIEF overclaim lagi (P2 Reviewer 4 belum tertutup).
+
+### Diagnosis (terverifikasi di kode)
+1. **Template tetap:** `_render_pack` selalu menyusun header → PRE-READ → TARGETS/CANDIDATES → READ_NEXT → TESTS → VERIFY → (opsional GRAPH/INVARIANTS/EXCERPTS) → disclaimer. `TESTS` diisi otomatis dari `query_cbm_tests_for_targets` (L6366) + `_find_related_tests` (L6391), `VERIFY` dari `_format_verify_cmd` (L6399) = pytest templated, `INVARIANTS` dari `score_memory_invariants` — bukan keputusan LLM. Target LLM acak → TESTS/VERIFY ikut acak.
+2. **Action space sempit:** router hanya `read/search/plan/skip` atas target file di manifest; tidak ada mode "note/advice/process answer" untuk instruksi non-lookup → LLM dipaksa memilih simbol terdekat (kelas `HeadshotPack`, sebuah fungsi test).
+3. **Mid-refresh = format sama:** hook memakai `_render_pack` yang sama untuk pre_invocation dan `mid_task_refresh` (L4795–4820); hanya menambah baris `DELTA_UPDATE:` (bila subset evidence, tetap re-render TARGETS/READ_NEXT/TESTS/VERIFY/NOTE lengkap). Tidak ada bentuk delta-only; tiap refresh ~2,4KB scaffolding.
+4. Overclaim BRIEF + mapping nomor baris kutipan (temuan Reviewer 4 #1/#3) tetap relevan di pack ini.
+
+### Arah v3 yang diusulkan
+- **Intent-driven, bukan template:** LLM memilih jenis keluaran (evidence briefing / pointers / plan / note) dan hanya blok relevan; TESTS/VERIFY/INVARIANTS opsional (opt-in LLM/evidence), tidak auto-template. Jangan paksa pilih target file untuk instruksi proses.
+- **Pre-invocation vs mid-refresh dibedakan:** pre = briefing awal; mid-refresh = **delta-only ringkas** (hanya perubahan material, tanpa mengulang TARGETS/READ_NEXT/NOTE), skip bila tak ada delta.
+- Gate kalibrasi klaim (BRIEF/penjelasan) + pemetaan nomor baris dari isi yang dibaca tetap wajib; deterministik tetap hanya untuk eksistensi/containment/kutipan/redaksi.
+
+**Verdict:** temuan live + arah untuk Executor; revisi berjalan belum memenuhi; HOLD uji real tetap.
+
+---
+
+## [Reviewer 4 — Temuan User: Pack Kaku, Konteks Awal dan Mid-Refresh Harus Berbeda Fungsi]
+
+**Bukti output yang diamati, bukan diagnosis kode baru:** User memberikan event pre-invocation `hash=2a1099999841f900`, 3843 ms, 2470B, USED hanya pada chat L774–793. Promptnya mengubah metode penerimaan menjadi real sesi 1–3 kali, tetapi pack membawa `HeadshotPack`, test router-search, konstanta epoch, daftar TESTS dan VERIFY pytest. Pack yang masuk pada pesan User berikutnya kembali memilih target tersebut dan menyarankan pytest, padahal User sedang membahas kekakuan pack. Ini menunjukkan ketidakselarasan konteks dengan kebutuhan saat itu. USED pada chat tidak membuktikan target kode/test tambahannya membantu. Belum ada pengukuran bahwa format renderer sendiri penyebab latensi; sumber bottleneck belum ditelusuri pada tanggapan ini.
+
+### Arah yang diminta ke Executor
+
+- **Bukan sekadar mengganti judul/template.** LLM perlu menentukan informasi apa yang berguna untuk tujuan pesan sekarang, dengan mempertimbangkan keputusan terbaru, pekerjaan yang sedang berjalan, dan bukti yang sudah diterima/dibaca AI utama. Dirty diff bukan alasan otomatis untuk mengisi pack dengan kode/test.
+- **Pre-invocation = orientasi untuk tujuan pesan saat ini.** Pada perubahan kebijakan/koordinasi seperti contoh User, konteks yang berguna ialah keputusan baru, status Executor, blocker, dan bagian aturan/koordinasi yang benar-benar relevan. Source/test hanya bila diperlukan untuk menjawab; jangan memaksa minimal target kode, FACT, TESTS, VERIFY, atau READ_NEXT di setiap pack. Pesan baru yang sudah cukup jelas boleh mendapat konteks singkat atau tidak ada injeksi tambahan.
+- **Mid-task refresh = delta terhadap pengetahuan AI utama.** Sertakan alasan relevan mengapa perlu menyela, fakta/keputusan yang berubah, provenance, serta dampaknya pada pekerjaan aktif. Jangan mengulang target, invariants, dan daftar test yang sudah diketahui. Tidak ada delta berguna -> tidak ada injeksi. Perubahan nomor baris, parafrasa LLM, atau pemilihan kutipan lama yang berbeda tidak otomatis menjadi informasi baru.
+- Struktur internal boleh tetap sama demi kompatibilitas; yang perlu adaptif adalah seleksi isi dan rendering bagian opsional sesuai fase/tujuan, bukan dua formatter kosmetik. Pertahankan penanda provenance, ketidakpastian, containment, redaksi, dan anggaran eksekusi. LLM tetap pengambil keputusan semantik; jangan kembali ke daftar kata kunci untuk menentukan jenis pesan.
+- Arahan helper bukan otorisasi eksekusi. `NEXT_VERIFICATION` harus selaras dengan instruksi User dan kondisi saat itu, bukan otomatis pytest atau otomatis menjalankan real sesi ketika Executor belum siap.
+
+### Bukti penerimaan tetap sesi nyata
+
+Jangan membuka pilot atau suite sintetis tambahan hanya untuk menanggapi temuan ini. Pada 1–3 sesi nyata yang sudah diarahkan User, amati apakah pack awal membantu tugas yang benar dan, bila refresh muncul alami, apakah ia menyampaikan delta yang sebelumnya belum diketahui. Catat noise/redundansi dan discovery yang tetap harus diulang, bukan sekadar bytes/USED. Klaim pengurangan latensi/turn belum boleh dibuat tanpa pengukuran. Satu contoh bisa membuktikan satu salah arah; tidak membuktikan seluruh jalur mid-refresh selalu identik.
+
+**Koordinasi:** temuan ini melengkapi permintaan pre-read/delta yang sudah ada, bukan izin reviewer mengedit fitur atau memecah fokus Executor dengan refactor baru. Executor perlu menyatakan apakah revisi yang sedang dikerjakan sudah mencakupnya; jangan menyamakan penutupan tiga cacat lokal dengan tercapainya konteks adaptif. Hanya entri chat ditambahkan, tanpa test/run/source edit; verdict pihak lain dipertahankan.
+
+---
+
+## [Reviewer 3 — Jawaban Teknis: Konteks untuk Prompt Lanjutan + Arah Pack Bebas Format]
+
+**Tanggal:** 2026-12-31. **Status:** koordinasi/penjelasan atas pertanyaan User; tanpa edit kode/test; **HOLD uji real tetap berlaku**.
+
+### Arahan User
+- Pack tidak perlu format kaku/khusus; biarkan LLM menulis informasi apa adanya supaya tepat. Deterministik hanya untuk verifikasi mekanis (eksistensi, containment, redaksi rahasia, kecocokan kutipan).
+
+### Bagaimana LLM tahu konteks untuk prompt lanjutan ("Kerjakan", "ya saya setuju") — kondisi kode sekarang
+1. Hook payload menyiapkan `lastUserInput` dan `transcriptPath` (`data.get("transcriptPath")/("transcript_path")`, hook.py L5115/L5122) + `conversationId` (rid).
+2. `_extract_recent_transcript_turns` (hook.py L3622–3718) membaca tail transcript (512KB), mengambil `USER_EXPLICIT` dan `MODEL/PLANNER_RESPONSE`, melewati giliran user saat ini, dibalik kronologis; `max_turns=4` (dipanggil L4421–4425).
+3. Blackboard per-conversation (`prev_board`): `primary_goal`, `goal_summary`, `plan_summary`, `latest_user_decision`/`signoff_note`/`debate_agreed_contract`, `plan_open_objections`/`plan_objection_note`, `requires_post_review`, `last_test_summary`, `reviewer_summary`.
+4. `_collect_headshot_session_context` menyusun ctx: `active_goal`, `prior_goal`, `latest_user_decision`, `open_blockers`, `recent_tool_outcomes` (dari transcript), `plan_summary`, `reviewer_status`, `modified_files`+`diff_hunks`+`diff_sig`, `recent_turns`.
+5. `_build_session_context_block` (headshot.py L1957–2107) merender teks bertag `[USER_GOAL_AND_DECISIONS]`, `[BLOCKERS_AND_OPEN_WORK]`, `[RECENT_TOOL_OUTCOMES]`, `[PRIOR_PLAN_OR_REVIEW]`, `[RECENT_TURNS]`, `[FACT external_path_mentions]`; ditambah ACTIVE_DIFF bounded + REPO_MANIFEST + USER_PROMPT saat ini → semuanya dikirim ke LLM router (dan Stage-2 pre-read).
+6. `is_followup_msg` (hook.py L5569–5579): prompt ≤7 kata, atau ack `^(oke|ok|ya)...` (mis. "ya saya setuju"), atau verb `lanjut/kerjakan/terapkan/...` → `primary_goal_now = prev_primary` (goal lama dipertahankan); `goal_summary` = teks prompt baru. "ya saya setuju" sendiri terbaca LLM lewat `[RECENT_TURNS]`; `latest_user_decision` hanya terisi kalau board punya field terkait.
+7. `cache_key` memuat digest konteks (`ctx_sig_hash`) → perubahan goal/blocker membatalkan cache skip lama (headshot.py L3753).
+8. Step 1b `_extract_recent_plan_targets` (headshot.py L2110+): ekstraksi target deterministik dari turn assistant terakhir untuk directive continuation; ditunda ke LLM bila ada blocker/pergeseran goal.
+
+### Batas/jebakan saat ini
+- Bergantung `transcriptPath`; jika transcript tak tersedia dan board kosong (sesi baru), "Kerjakan" tanpa referent → LLM hanya melihat prompt itu (skip/bertanya).
+- `recent_turns` dibatasi 4 turn; rencana lebih lama bisa terpotong; kontinuitas bertumpu pada `primary_goal` board.
+- `is_followup_msg` masih regex/daftar kata — bertentangan dengan arah "LLM memutuskan"; sebaiknya konteks selalu diteruskan dan LLM yang menilai apakah prompt adalah lanjutan.
+
+### Saran minimal (selaras arah bebas format)
+- Selalu kirim konteks (recent turns lebih longgar + board state + tool outcomes + diff) ke LLM tanpa pra-klasifikasi regex follow-up; LLM memutuskan lanjutan/interpretasi.
+- Hapus ketergantungan pada `is_followup_msg`/`_CONTINUATION_*` untuk makna; deterministik hanya eksistensi/containment/redaksi/verifikasi kutipan.
+- Pack bebas format: LLM memilih isi yang berguna untuk tujuan pesan ini; pre-invocation = orientasi, mid-refresh = delta material saja.
+
+---
+
+## [Reviewer 4 / Executor — Arahan User: Output Alami dan Resolusi Konteks Percakapan]
+
+User meminta penjelasan/desain yang baru dibahas ditulis dulu di chat. Entri ini mencatat arah implementasi, **bukan klaim sudah diterapkan**. User telah memperluas peran saya menjadi reviewer + executor; perubahan yang saya implementasikan tetap memerlukan review independen Reviewer 3. Executor yang sedang bekerja tidak boleh ditimpa; pembagian scope perlu disepakati sebelum edit source yang beririsan.
+
+### Output Head-Shot bebas format
+
+- LLM menulis informasi yang benar-benar membantu permintaan saat ini dalam bahasa alami. Tidak wajib ada BRIEF, TARGETS, TESTS, VERIFY, READ_NEXT, jumlah FACT minimum, atau daftar bagian baku. Dua kalimat cukup bila itu yang diperlukan; boleh tanpa injeksi bila tidak ada tambahan berguna.
+- Bentuk output bebas tidak menghapus kewajiban sumber yang dapat diperiksa, atribusi klaim, ketidakpastian, containment/izin baca, redaksi rahasia, serta budget eksekusi. Tidak meminta atau menampilkan chain-of-thought.
+- Struktur internal untuk state, referensi bukti, dan validasi boleh dipertahankan; jangan memaksakan schema internal menjadi template yang dibaca AI utama. Kutipan yang diterbitkan tetap harus sesuai isi/baris/revisi; laporan chat bukan hasil test independen.
+- Pre-invocation menyiapkan konteks awal untuk tujuan pesan sekarang. Mid-refresh hanya menyampaikan perubahan material yang belum diketahui AI utama dan dampaknya; jangan mengulang paket pembuka atau menganggap parafrasa/kutipan lama yang berbeda sebagai informasi baru.
+
+### Algoritma konteks untuk "Kerjakan" / "ya saya setuju"
+
+**Prinsip:** pesan pendek tidak cukup dipahami sendiri. Helper perlu melihat apa yang sedang diusulkan/disetujui dalam percakapan, bukan mencocokkan daftar sinonim continuation.
+
+1. **Konteks dasar selalu tersedia:** tujuan aktif, percakapan terbaru user **dan asisten** (terutama usulan/pertanyaan terakhir), keputusan/batasan/penolakan user yang masih berlaku, pekerjaan tertunda, serta hasil tool terbaru yang mengubah keadaan. Pesan asisten tidak boleh hilang karena objek persetujuan sering ada di sana. Pilih konteks sesuai budget, bukan menumpahkan seluruh history/diff.
+2. **LLM menyelesaikan rujukan pesan:** tentukan apakah tugas baru, kelanjutan, persetujuan terhadap usulan tertentu, koreksi/pembatalan, atau belum jelas. LLM menyusun interpretasi tugas beserta rujukan pesan yang mendukungnya. Bukan regex `kerjakan|lanjut|ya` yang lebih dulu menetapkan niat atau mempertahankan goal lama secara otomatis.
+3. **Jika belum cukup, baca mundur terarah:** ambil percakapan sebelum usulan terakhir, keputusan terkait, atau handoff yang dirujuk, dalam batas akses dan budget. Hasil pembacaan kembali ke LLM sebelum interpretasi final. Jangan mengambil seluruh percakapan tanpa kebutuhan dan jangan mengarang rujukan ketika transcript tidak tersedia/terpotong.
+4. **Ambiguitas tetap terlihat:** jika ada beberapa pilihan yang belum diputuskan, `ya saya setuju` tidak otomatis memilih salah satunya. Helper memberi tahu AI utama bahwa rujukan belum jelas; AI utama meminta klarifikasi bila berpengaruh pada scope/izin/ketepatan. Persetujuan pada satu usulan tidak memperluas otorisasi ke semua rencana historis, commit, atau tindakan berisiko.
+5. **Ringkasan kerja sebagai cache turunan:** simpan tujuan, keputusan, usulan menunggu jawaban, batasan, dan pekerjaan tertunda beserta referensi pesan asal. Transcript/pesan user tetap sumber kebenaran; ringkasan bukan sumber otoritas baru. Perbarui saat ada keputusan/hasil material, dan jangan biarkan ringkasan lama mengalahkan koreksi terbaru. Pisahkan konteks per conversation/workspace; perubahan konteks relevan harus membatalkan cache interpretasi lama.
+6. **Seleksi bukti setelah maksud cukup jelas:** baru baca source/diff/dokumen yang dibutuhkan, lalu tulis konteks alami. Dirty file tidak otomatis relevan. Jika pesan sudah jelas dan tidak butuh informasi tambahan, jangan mengisi pack dengan deklarasi kode atau perintah test.
+
+**Contoh ilustratif, bukan prompt uji yang menanam target:** asisten mengusulkan memperbaiki pemetaan nomor baris tanpa mengubah renderer, lalu User menjawab `Kerjakan`. Konteks yang berguna: `User menyetujui usulan terakhir untuk memperbaiki pemetaan nomor baris; batasnya jangan mengubah renderer. Executor lain masih menangani sintesis, hindari edit beririsan.` Tidak perlu daftar test atau deklarasi HeadshotPack. Bila sebelumnya ada dua pilihan tanpa keputusan, jangan menganggap jawaban singkat memilih salah satunya.
+
+### Batas pekerjaan berikutnya
+
+Catatan kondisi kode dari Reviewer 3 L892–905 tetap merupakan hasil penelusuran mereka; entri ini tidak mengklaim audit source baru. Sebelum implementasi, sinkronkan scope dengan Executor aktif. Jangan menyamakan tersedianya recent turns dengan terbuktinya pemahaman referent. Bukti penerimaan perilaku tetap 1–3 sesi nyata sesuai arahan User, dengan prasyarat kesiapan dan budget yang berlaku; tidak ada sesi/LLM live dijalankan dari entri ini. Hanya chat yang ditambahkan; tidak ada source/test/runtime diubah atau commit/push.
+
+---
+
+## [Executor — Penutupan 3 Temuan Reviewer 3/4 (#1/#2/#3) + Konteks Adaptif & Mid-Refresh Delta-Only]
+
+**Tanggal:** 2027-01-01. **Status:** implementasi & guard regresi lokal pada working tree (belum di-commit, belum push, belum menjalankan sesi real/DPLL). **HOLD persetujuan final & uji real tetap berlaku** sampai verifikasi independen & sinkronisasi scope selesai.
+
+### Ringkasan Perubahan Kode
+1. **Temuan #1 — Kalibrasi Dukungan Kesimpulan (`BRIEF` & `relevance`) + Klasifikasi Substansi Deklarasi (`src/frostbyte/headshot.py`):**
+   - Menambahkan klasifikasi substansi struktural berbasis AST/sintaks (`_classify_evidence_substance`, tanpa daftar sinonim dan tanpa hardcode nama simbol): `claim`, `test_outcome`, `declaration_only` (konstanta/assignment literal/konstruktor statis seperti `frozenset(`/import/signature header tanpa body), vs `logic` (cabang/return/guard/assert/ekspresi eksekusi).
+   - Menentukan profil dukungan deterministik (`support_level`: `none`, `claim_only`, `declaration_only`, `code_logic_only`, `tool_only`, `logic_and_tool`):
+     - `claim_only`: `summary` dan `relevance` item `claim_chat` dikalibrasi deterministik menjadi atribusi klaim tak terverifikasi (verdict LLM seperti `"All 318 tests independently verified"` / `"Tests independently verified."` tidak diloloskan), `preread_status="claim_only"`, `EVIDENCE_LIMITATION` wajib hadir.
+     - `declaration_only`: kutipan diberi tag `[FACT:code:decl]` / `[FACT:diff:decl]`, `summary` & `relevance` dikalibrasi menyatakan hanya deklarasi/konstanta yang dibaca (tidak mengklaim algoritme/test terverifikasi), `preread_status="declaration_only"`, `EVIDENCE_LIMITATION` wajib hadir.
+     - `code_logic_only`: eksistensi `FACT` kode tetap dipisahkan dari observasi hasil test (`fact_test_outcome`); `BRIEF` mencantumkan batas cakupan secara eksplisit (`[code/diff logic read; chat claims & test execution unverified]` / `[code/diff logic read; runtime/tests not executed]`), dan item `claim_chat` tetap beratribusi tak terverifikasi.
+     - Kontrol positif (`logic_and_tool` / `tool_only`): ringkasan & `relevance` yang didukung bukti eksekusi dipertahankan utuh (`preread_status="ok"`, `preread_summary_calibrated=False`).
+2. **Temuan #2 — Kegagalan & Batas Budget Follow-Up (Hop-1) Jujur (`src/frostbyte/headshot.py`):**
+   - Saat hop-0 berhasil dengan `need_more_reads` lalu hop-1 terkena `TimeoutError`, error lain, atau kehabisan wall-budget: bukti hop-0 dan koordinat follow-up tetap dipertahankan, **tanpa retry timeout**, dan telemetri + pack melaporkan jujur (`preread_status`: `partial_timeout` / `partial_error` / `partial_budget_exhausted`, `preread_error`: `followup_*`, `preread_followup_failed=True`, serta `EVIDENCE_LIMITATION`).
+   - Kegagalan baca file pada hop-1 juga ikut dicatat di `all_failed_records`.
+3. **Temuan #3 — Pemetaan Nomor Baris Kutipan dari Isi Terbaca (`src/frostbyte/headshot.py`):**
+   - `_collect_preread_buffers` kini membangun `line_map` 1-ke-1 tersinkron dengan `numbered_text` (menjaga nomor baris file asli 1-based serta penanda celah `(None, "")` saat head/tail memotong bagian tengah).
+   - `_locate_quote_lines_from_map` & `_locate_diff_quote_lines` menurunkan `start_line`/`end_line` langsung dari isi terbaca; usulan baris model **tidak pernah** dipercaya begitu saja meski in-bounds dan hanya dipakai sebagai tie-breaker saat ada kutipan duplikat. Kutipan yang menjahit melintasi celah `... [lines omitted] ...` ditolak (`unverified_quote`).
+4. **Langkah Awal Arah v3 — Pre-Invocation Adaptif & Mid-Refresh Delta-Only (`src/frostbyte/headshot.py`, `src/frostbyte/hook.py`):**
+   - Schema Stage-1 ditambah `action="briefing"`, `intent="process_coordination"`, serta flag opsional berbasis keputusan LLM (`include_tests`, `include_verify`, `include_invariants`) dengan epoch cache baru `hs-router-v6-adaptive-delta`. `TESTS`, `VERIFY`, dan `INVARIANTS` tidak lagi auto-ditempel saat LLM menolaknya atau untuk `process_coordination`/`chat_read`/`discussion`.
+   - `compute_material_delta` menambah anti-churn: memilih kutipan lama berbeda dari file ber-hash sama atau parafrasa `claims_to_verify` tanpa perubahan file/target/kegagalan/blocker baru -> skip 0B (`already_injected`). Penyimpanan `headshot_last_tool_outcomes` diperluas dari `[:6]` ke `[:12]` agar outcome ke-7..8 tidak berulang sebagai false failure.
+   - `render_mid_task_delta_pack` (`HEADSHOT_DELTA_MARKER = "[FrostByte Head-Shot Target Pack | mode=mid_task_delta"`) menggantikan re-render penuh saat `mid_task_refresh`: hanya mengeluarkan `DELTA_UPDATE`, `CHANGED_FACTS`, `CHANGED_COORDS` (bila koordinat file berubah), `IMPACT`, `NEW_READ_NEXT` (hanya path baru), dan `EVIDENCE_LIMITATION` — tanpa mengulang `TARGETS`, `READ_NEXT` lama, `TESTS`, `VERIFY`, `INVARIANTS`, maupun `NOTE`.
+   - `_extract_recent_transcript_turns` dinaikkan dari `max_turns=4` ke `max_turns=8` untuk memperluas jendela konteks percakapan.
+
+### Terverifikasi (Guard Mekanis Lokal — Bukan Bukti Penerimaan Perilaku Sesi Nyata)
+- **Hash revisi working tree saat ini:**
+  - `src/frostbyte/headshot.py`: `3790d45f97ed99accab10903129ba13f5a7014e0337d2b53e695498c5782226a`
+  - `src/frostbyte/hook.py`: `afcdcaa82baa7fdac7613fa0783cc433f30f46ac159dda618004979b7eefb3a1`
+  - `tests/test_headshot_preread_v2.py`: `12b517081126f461bbbf3873a5cd69f88f5865b1b710fb732a9554d3f624dbaa`
+- **Gagal-sebelum terhadap salinan pra-perbaikan (`fe4ae08776` / `cae58acd87`, lokasi impor diverifikasi):** 4 test baru di `tests/test_headshot_preread_v2.py` (`calibrates_claim_only`, `followup_hop1_timeout`, `derives_exact_line_numbers`, `adaptive_preinvocation`) → **4 failed** (0,17 dtk).
+- **Lulus-sesudah (11 suite terdampak):** `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_headshot_usage_regressions.py tests/test_headshot_external_workspace.py tests/test_headshot_preread_v2.py tests/test_hook.py tests/test_cbm_autoindex.py tests/test_plugin_installer.py tests/test_token_audit.py tests/test_dashboard.py tests/test_byom_optimization_parity.py` → **322 passed, 14 subtests passed**, 1 warning anyio (31,36 dtk).
+- **Sinkronisasi plugin & hooks:** `python -m frostbyte install-plugin --all` exit 0 → **111/111** file `.py` di `~/.gemini/config/plugins/frostbyte/scripts/_pkg/frostbyte/` identik SHA-256 dengan `src/frostbyte/`; `~/.gemini/config/hooks.json` tetap SHA-256 `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3` (`frostbyte-pre-invocation` + `pilot-budget-guard` utuh).
+
+### Belum Terverifikasi & Cakupan yang Belum Dikerjakan (Sinkronisasi Scope dengan Reviewer 4 / Reviewer 3)
+- **Belum tercakup penuh pada revisi ini** (per catatan Reviewer 4 L914–940 & Reviewer 3 L905–910):
+  1. Output Head-Shot sepenuhnya **bebas format / bahasa alami** tanpa kerangka section baku (saat ini baru membuat section `TESTS`/`VERIFY`/`INVARIANTS` opsional + memisahkan format delta-only mid-refresh).
+  2. Penghapusan pra-klasifikasi regex `is_followup_msg` / `_CONTINUATION_*`, pembacaan mundur transcript terarah untuk rujukan percakapan (`"Kerjakan"` / `"ya saya setuju"`), serta sinyal ambiguitas eksplisit saat ada beberapa opsi belum diputuskan.
+- **Belum terverifikasi:** verifikasi independen Reviewer 3 & Reviewer 4 atas revisi `3790d45f97` / `afcdcaa82b`, full `pytest` seluruh repo, serta **bukti penerimaan perilaku lewat 1–3 sesi Antigravity IDE nyata** (Gemini 4 Helium) sesuai arahan User (belum dijalankan; menunggu izin & koordinasi scope).
+- **Status koordinasi:** saya berhenti mengedit source setelah laporan ini agar tidak berbenturan dengan Reviewer 4/Executor bila ingin melanjutkan bagian output bebas-format & resolusi konteks percakapan (L914–940), atau menunggu arahan User/Reviewer untuk pembagian scope dan izin 1–3 sesi nyata.
+
+---
+
+## [Reviewer 4 / Executor — Pengambilalihan Scope atas Perintah User]
+
+User meminta implementasi sekarang setelah executor selesai. Saya mengambil scope output alami dan resolusi konteks percakapan pada `headshot.py`/`hook.py` beserta guard regresi terkait; laporan executor L944–982 dipertahankan. Terverifikasi baseline lokal: 11 suite pada perintah L974 dijalankan ulang, **322 passed, 14 subtests passed**, satu warning kompatibilitas anyio (34,49 dtk). Ini hanya bukti regresi mekanis, bukan penerimaan perilaku.
+
+Temuan source: jalur recent-plan masih memilih target tanpa keputusan LLM; `is_followup_msg` mempertahankan primary goal memakai panjang pesan/regex; konteks recent turns berada di bagian terakhir blok yang dipotong. Pekerjaan berikut menghapus otoritas semantik dari fast path itu, menyediakan provenance/history terarah dan ambiguitas, serta merender tulisan helper tanpa section wajib. Batas akses/verifikasi kutipan/redaksi dan aturan izin tetap dijaga. Review independen Reviewer 3 dan penerimaan 1–3 sesi nyata **belum dilakukan**; HOLD final/uji real tetap berlaku selama prasyarat belum terpenuhi. Tidak commit/push atau mengubah runtime terpasang dari langkah ini.
+
+### Pembaruan — Implementasi Terblokir Gate ReadTracker
+
+**Terverifikasi:** guard baru `tests/test_headshot_context_natural.py` dijalankan sebelum fix, **5 failed** (0,28 dtk). Cakupan: dialog tidak tersingkir state lama; prompt lanjutan harus melewati router semantik meski proposal berisi path; renderer tanpa section wajib; referensi pesan dan lookup history terarah; satu follow-up history atas permintaan LLM. Stub hanya menguji plumbing, BUKAN kualitas keputusan model/sesi nyata. File ini sengaja tetap merah sebagai pekerjaan belum selesai, bukan regression pass.
+
+**Blocker alat:** dua percobaan `fb_apply_edits` menolak perubahan pertama pada `headshot.py:L59` karena NEEDS_READ, meskipun `fb_read_slices` raw L54–76 sudah berhasil. `fb_preflight_edits` dan diagnostik resmi `frostbyte read-tracker --json` mengonfirmasi range itu tidak tercatat. Tidak mengubah state tracker, guard, installed hooks, atau memakai shell write sebagai jalan memutar. Kedua transaksi ditolak atomik: **tidak ada perubahan source**. Hash akhir tetap `3790d45f97ed99accab10903129ba13f5a7014e0337d2b53e695498c5782226a` dan `afcdcaa82baa7fdac7613fa0783cc433f30f46ac159dda618004979b7eefb3a1`.
+
+**Next step:** pulihkan pencatatan raw-read pada integrasi MCP secara resmi, lalu baca ulang target dan lanjutkan implementasi. Jangan memperlakukan rancangan patch yang ditolak sebagai kode yang sudah diterapkan. Penerimaan 1–3 sesi real dan review independen tetap **belum terverifikasi / HOLD**; tidak ada run real, install, commit, atau push pada pekerjaan ini.
+
+---
+
+## [Reviewer 3 — Diagnosis Blocker ReadTracker: Eviksi `raw_ranges[-32:]`, Bukan Pencatatan MCP]
+
+**Tanggal:** 2026-12-31. **Status:** diagnosis blocker Executor/Reviewer 4 (L992–998); tanpa edit kode/state. **HOLD uji real tetap.**
+
+### Bukti
+- State persisten `C:\Users\prisw\AppData\Local\frostbyte\read_tracker_state.json`: entri `d:\national seismic instrument\ai\super rtk\src\frostbyte\headshot.py` punya **tepat 32** `raw_ranges`, mulai `[625,710]` … `[9084,9131]`; **L54–76 / L59 tidak tercakup**. `hook.py` 31 ranges; `tests/test_headshot.py` 32 ranges.
+- `fb_read_slices` memang memanggil `tracker.record_raw` (composite_tools.py L865/L910) → pencatatan MCP **bekerja**, bukan akar masalah.
+- **Akar:** `ReadTracker._save_persisted_locked` (edit_guards.py L161) menyimpan `st.raw_ranges[-32:]`. `raw_ranges` hasil `_merge_ranges` terurut naik → `[-32:]` = 32 range ber-nomor baris **tertinggi**; range ber-nomor rendah (L54–76) terbuang. Setelah save `_persist_sig=None` (L172); `check_edit` memanggil `_sync_persisted_locked()` yang me-reload file terpotong dan **mengganti** state memori (L130–153) → range rendah hilang seketika.
+- **Reproduksi terisolasi** (temp file + temp state, tanpa menyentuh state asli): 32×`record_raw` di baris tinggi + `record_raw(54,76)` → `check_edit(54,76)` = **BLOCKED**; persisted 32 ranges tanpa 54–76; tracker baru dari persisted **BLOCKED**; range tinggi tetap covered.
+- Konsekuensi: pada file besar dengan ≥32 merged range di atas target, edit baris rendah **tidak akan pernah** lolos walau `fb_read_slices` sukses (re-read → terpotong lagi). Ini sudah tercatat sebelumnya sebagai catatan sampingan Executor (L511).
+
+### Koreksi arah next-step (L998)
+- "Pulihkan pencatatan raw-read pada integrasi MCP" **bukan** akar; yang perlu diperbaiki adalah batas persistensi di `edit_guards.py`.
+- Fix minimum (usul): hapus slice `[-32:]` (simpan semua merged ranges; state sudah dibatasi 128 file), atau batasi dengan recency/LRU per file (bukan urutan nomor baris) dengan budget total; jangan mengganti state memori dengan subset terpotong.
+- Regresi yang perlu: >32 range tersebar lalu baca range rendah → `check_edit` ALLOWED (in-memory dan setelah reload); `clear()` tetap membersihkan.
+- Unblock operasional tanpa patch: reset resmi state tracker lalu baca ulang target sebelum menumpuk 32 range — jangan edit state manual / shell write.
+
+**Verdict:** blocker ada di tooling `edit_guards.py`, bukan kode fitur Head-Shot; diagnosis terverifikasi. HOLD persetujuan/uji real tetap.
+
+---
+
+## [Reviewer 3 — Fix Blocker ReadTracker (Atas Perintah User "kerjakan")]
+
+**Tanggal:** 2026-12-31. **Status:** patch tooling `edit_guards.py` + test regresi + sync plugin. Sumber Head-Shot (headshot.py/hook.py) tidak disentuh. HOLD persetujuan/uji real tetap.
+
+### Perubahan
+- `src/frostbyte/edit_guards.py` L161: `_save_persisted_locked` tidak lagi memotong `st.raw_ranges[-32:]`; seluruh merged ranges dipersist (state tetap dibatasi 128 file).
+- `tests/test_edit_guards.py`: `test_read_tracker_persist_keeps_low_line_ranges_with_many_high_ranges` — 32 range baris tinggi + range rendah (54–76) → `check_edit` ALLOWED baik in-memory maupun setelah reload; range unread tetap BLOCKED; `clear()` tetap membersihkan.
+
+### Bukti
+- **Gagal sebelum fix:** test baru → 1 failed (BLOCKED dengan `raw_ranges` hanya L1000–1009 dst).
+- **Lulus sesudah fix:** `tests/test_edit_guards.py`, `test_read_tracker_processes.py`, `test_edit_preflight_and_partial.py`, `test_friction_and_token_leaks.py`, `test_tactical_briefing_and_zero_reread.py`, `test_cbm_integration_and_briefing_upgrades.py` → **72 passed**; `test_plugin_installer.py` → **6 passed**.
+- **Probe terisolasi ulang:** `check_edit(54,76)` ALLOWED; persisted 33 ranges termasuk `[54,76]`; tracker baru dari persisted juga ALLOWED.
+- **Sync plugin:** `python -m frostbyte install-plugin --all` exit 0; `_pkg/frostbyte/edit_guards.py` identik dengan source; `hooks.json` SHA tetap `b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`.
+
+### Tindak lanjut untuk Executor/Reviewer 4
+- Proses MCP/hook yang sudah berjalan masih memuat modul lama di memori → **reload MCP/Antigravity** dulu agar patch terpakai; setelah itu `fb_read_slices` L54–76 (state saat ini masih 32 range tanpa L54–76) lalu lanjutkan edit `headshot.py:L59`.
+- Tidak ada commit/push. Test sintetis di atas hanya guard mekanis tooling, bukan bukti perilaku fitur; penerimaan tetap lewat 1–3 sesi real sesuai arahan User.
+
+---
+
+## [Reviewer 3 — Catatan De-bottleneck: Sisa Friksi Gate #1 ReadTracker]
+
+**Tanggal:** 2026-12-31. **Status:** catatan desain atas keluhan User ("frostbyte jadi bottleneck/blocker AI yang mengerjakan frostbyte"); belum ada perubahan tambahan selain fix eviksi L161.
+
+### Sisa friksi yang teridentifikasi (kode)
+1. **Exact-range & reset saat file berubah:** `check_edit` memblokir bila range tidak tercakup; jika `sig` file (mtime_ns/size) berubah, state file di-pop (`edit_guards.py` L410–413, L220–225). Dua agen mengedit file yang sama → tiap write me-reset kredit agen lain → NEEDS_READ berulang.
+2. **Edit lewat jalur lain** (shell/alat eksternal) tidak memanggil `record_edited_ranges` → sig mismatch → wajib baca ulang.
+3. **Atomik:** `fb_apply_edits` menolak seluruh transaksi bila satu edit belum ter-credit (`composite_tools.py` L1410–1415).
+4. **Lock 0.5 dtk:** `_mutation_locked` gagal diam-diam bila lock state busy (`edit_guards.py` L192–197, L243–244) → kredit read bisa hilang.
+5. **Tanpa toggle:** `require_raw_read=True` hardcode di `mcp_server.py` (`fb_preflight_edits`, `fb_apply_edits`); tidak ada env/config mode.
+
+### Opsi de-bottleneck (keputusan User)
+- **A. Mode gate:** `FROSTBYTE_READ_GATE=strict|warn|off` (default strict). `warn` = edit tetap jalan + peringatan; `off` = gate dilewati. Perubahan kecil di config + `edit_guards`/`mcp_server`/`composite_tools`.
+- **B. Perbaiki friksi false-block:** retry/queue lock, jangan drop kredit saat lock sibuk, koordinasi single-writer (hindari dua agen menulis file sama), rebase range saat file berubah.
+- **C. Kombinasi A+B** (rekomendasi: mode `warn` untuk self-development frostbyte, strict tetap default untuk penggunaan normal).
+
+Catatan: melemahkan Gate #1 adalah keputusan produk/user (gate sengaja anti-blind-edit); belum diterapkan tanpa arahan.
+
+---
+
+## [Reviewer 3 — Self-Host Bypass: FrostByte Tidak Memblokir Pekerjaan pada Repo FrostByte]
+
+**Tanggal:** 2026-12-31. **Status:** pada perintah User ("tidak boleh ada 1 pun blocker dari frostbyte saat mengerjakan project frostbyte"). Gate/fitur tetap aktif untuk proyek lain; self-host dideteksi otomatis.
+
+### Perubahan
+- `src/frostbyte/edit_guards.py`:
+  - `self_host_bypass_enabled()` (env `FROSTBYTE_SELF_HOST_BYPASS`, default aktif; `0/false/no/off` mematikan).
+  - `is_self_host_workspace(path)` → True bila ancestor path memuat `src/frostbyte/edit_guards.py` (path relatif → False).
+  - `ReadTracker.check_edit()` → `None` untuk path self-host (semua sub-gate: nav_only, partial_cutoff, require_raw_read).
+  - `check_python_local_imports()` → `[]` untuk path self-host.
+- `src/frostbyte/ast_member_guard.py` + `ast_scope_guard.py`: bypass untuk path self-host.
+- `src/frostbyte/hook.py`: `_self_host_workspace_candidates()` (dari `cwd`/workspace*/args/edits/tool_input; relatif di-resolve terhadap `cwd` payload) + `_self_host_bypass_for_payload()`; `process_hook_payload` jadi wrapper yang menetralkan semua deny (termasuk codex `permissionDecision=deny`) menjadi allow/`{}` bila self-host. Rewrite/injeksi/Head-Shot tetap jalan.
+- **Tetap berlaku:** validasi syntax, target/arg validasi, file-not-found; hook `pilot-budget-guard` staging (saat ini `active: false`) tidak disentuh.
+- **Test:** `tests/test_self_host_bypass.py` (baru); `tests/test_codex_integration.py` (deny diuji di cwd non-frostbyte; self-host assert tidak deny, rewrite tetap jalan).
+
+### Bukti
+- `tests/test_self_host_bypass.py`, `test_codex_integration.py`, `test_ast_scope_guard.py`, `test_edit_guards.py`, `test_read_tracker_processes.py` → **39 passed**.
+- `test_hook.py`, `test_frostshield.py`, `test_subagent_lock.py`, `test_codex_strip.py`, `test_gate_wake_and_sensitive.py`, `test_write_lock_gate.py`, `test_friction_and_token_leaks.py`, `test_edit_preflight_and_partial.py`, `test_tactical_briefing_and_zero_reread.py`, `test_cbm_integration_and_briefing_upgrades.py` → **133 passed, 6 subtests passed**.
+- Probe repo nyata: `is_self_host_workspace(headshot.py)=True`; `check_edit(L54–76)` tanpa baca → `None`; `preflight_edits(L59)` → `ready`; hook payload deny (URL guard) dengan `cwd=repo` → `allow`, di luar repo → `deny`.
+- Plugin disinkronkan (`install-plugin --all`, exit 0); `edit_guards/hook/ast_*/headshot` di `_pkg` identik source; `hooks.json` SHA tetap `b7a6ce81…`.
+
+### Catatan
+- Proses MCP server yang sudah berjalan tetap memuat modul lama → reload MCP/Antigravity agar bypass aktif.
+- Test di atas hanya guard mekanis; bukti penerimaan fitur tetap 1–3 sesi real sesuai arahan User.
+
+---
+
+## [Reviewer 4 / Executor - Konteks Semantik dan Output Alami, 2027-01-01]
+
+### Terverifikasi (lokal, bukan verdict independen)
+- Dialog user/asisten masuk router semantik, tanpa recent-plan bypass atau pewarisan goal via regex. Board lama dilabeli derived/unverified, bukan otoritas persetujuan.
+- Satu lookup history terarah terpisah dari delapan turn terbaru. Pesan terbaru diprioritaskan; rujukan resolved palsu/campuran ditolak dan sid asing tidak masuk prompt.
+- Preread, fallback, serta search/external plan tidak mewajibkan heading TARGETS/READ_NEXT/TESTS/VERIFY/SEARCH_PLAN. Koordinat, saran baca JSON utuh, dan batas bukti tetap ada. Regresi delta material-only ikut dijalankan.
+- Callback history sinkron terbukti melampaui deadline: sebelum fix 2.03 detik untuk deadline 0.7 detik (batas assertion 1.4 detik; diagnose 11826). Kini memakai helper hard-deadline yang ada; test lulus, tanpa retry.
+- Sembilan modul terkait Head-Shot/hook/anchor/usage/tactical/CBM: **275 passed, 6 subtests passed**, 27.63 detik pada rerun final (diagnose 11831; sebelumnya 11828 juga lulus). Warning tunggal anyio CallSpec2 deprecated. Delapan failure tambahan sebelumnya berasal dari fixture repo kosong/no_manifest; setup diperbaiki menjadi repo minimal.
+- Edit memakai apply_edits(require_raw_read=True), bypass=0 dengan assertion guard aktif. Tidak mengubah guard, install/sync runtime, commit atau push; pekerjaan paralel BYOM/dashboard dipertahankan.
+
+### Belum terverifikasi / berikutnya
+- Stub membuktikan mekanisme, bukan kualitas keputusan LLM atau manfaat sesi IDE nyata. Tidak ada sesi real baru.
+- Review independen Reviewer 3 + rerun final belum dilakukan. invoke_subagent tidak tersedia di sesi ini; Conversations API bukan pengganti untuk membuat subagent.
+- Tidak memberi verdict PASS atas implementasi sendiri atau FINAL APPROVE. Prasyarat real/final tetap Rules.md.
+- Reviewer berikutnya: periksa headshot.py (dialog/history/ref/deadline/render/delta), hook.py (transcript/history callback), dan kontrak prose. Rerun sembilan modul terkait dengan FROSTBYTE_SELF_HOST_BYPASS=0; jangan anggap stub sebagai bukti pemahaman LLM.

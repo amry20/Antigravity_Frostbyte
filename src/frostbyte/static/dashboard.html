@@ -2164,6 +2164,18 @@
   .byom-model-alias { font-family: var(--mono); font-size: 11px; color: var(--muted); }
   .byom-model-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 11.5px; color: var(--text-2); }
   .byom-model-actions label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .byom-ctx-input {
+    width: 84px;
+    padding: 2px 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text);
+    background: var(--bg-2, rgba(255,255,255,0.04));
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    text-align: right;
+  }
+  .byom-ctx-input:focus { outline: none; border-color: var(--accent, #38bdf8); }
   .byom-empty {
     padding: 32px 20px;
     text-align: center;
@@ -8577,6 +8589,7 @@ function renderByomProviders(providers) {
           <span id="probe-${esc(p.id)}-${esc(m.id)}" style="font-size:11px"></span>
         </div>
         <div class="byom-model-actions">
+          <label title="Context window model (token). Jika Native Max Token Limit > 0, nilai efektif = min(Ctx, Native Max Token Limit).">Ctx <input type="number" class="byom-ctx-input" min="1024" max="10000000" step="1000" value="${Number(m.context_window || 131072)}" onchange="byomUpdateModelNumber('${esc(p.id)}','${esc(m.id)}','context_window',this,1024,10000000)"></label>
           <label><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{enabled:this.checked},this)"> Active</label>
           <label><input type="checkbox" ${m.hidden ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{hidden:this.checked},this)"> Hidden</label>
           <label><input type="checkbox" ${m.reasoning ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{reasoning:this.checked},this)"> Thinking</label>
@@ -8673,6 +8686,38 @@ async function byomToggleModel(provider_id, model_id, patch, checkboxEl) {
     }
   } catch (e) {
     if (checkboxEl) checkboxEl.checked = !checkboxEl.checked;
+    loadByomState();
+  } finally {
+    _byomToggleInFlight = Math.max(0, _byomToggleInFlight - 1);
+  }
+}
+
+async function byomUpdateModelNumber(provider_id, model_id, field, inputEl, minVal, maxVal) {
+  const prov = _byomProviders.find(p => p.id === provider_id);
+  const mod = prov && (prov.models || []).find(m => m.id === model_id);
+  const prevVal = mod && mod[field] != null ? Number(mod[field]) : minVal;
+  const parsed = parseInt(inputEl.value, 10);
+  if (!Number.isFinite(parsed) || parsed < minVal || parsed > maxVal) {
+    inputEl.value = String(prevVal);
+    return;
+  }
+  if (mod) mod[field] = parsed;
+  _byomToggleInFlight++;
+  try {
+    const res = await fetch('/api/byom/model/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider_id, model_id, [field]: parsed })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'update failed');
+    if (_byomToggleInFlight === 1 && data.config && Array.isArray(data.config.providers)) {
+      _byomProviders = data.config.providers;
+    }
+  } catch (e) {
+    if (mod) mod[field] = prevVal;
+    inputEl.value = String(prevVal);
     loadByomState();
   } finally {
     _byomToggleInFlight = Math.max(0, _byomToggleInFlight - 1);

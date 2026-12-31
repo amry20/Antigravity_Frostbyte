@@ -250,13 +250,25 @@ def test_codex_hooks_session_start_and_pre_tool_use(tmp_path: Path) -> None:
         {
             "hook_event_name": "PreToolUse",
             "session_id": "codex_sess_01",
-            "cwd": str(ROOT),
+            "cwd": str(tmp_path),
             "tool_name": "Bash",
             "tool_input": {"command": "rm -rf /"},
         },
         config=cfg,
     )
     assert deny_resp["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    self_host_resp = process_hook_payload(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex_sess_01",
+            "cwd": str(ROOT),
+            "tool_name": "Bash",
+            "tool_input": {"command": "rm -rf /"},
+        },
+        config=cfg,
+    )
+    assert self_host_resp == {}, "self-host FrostByte workspace must not be denied by its own guards"
 
     allow_rewrite = json.loads(
         handle_hook_stdin(
@@ -279,7 +291,7 @@ def test_codex_hooks_session_start_and_pre_tool_use(tmp_path: Path) -> None:
         {
             "hook_event_name": "PreToolUse",
             "session_id": "codex_sess_01",
-            "cwd": str(ROOT),
+            "cwd": str(tmp_path),
             "tool_name": "mcp__frostbyte__fb_execute",
             "tool_input": {"language": "shell", "code": "rm -rf /"},
         },

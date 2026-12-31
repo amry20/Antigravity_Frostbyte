@@ -2292,6 +2292,29 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                                     if not same_origin or hk not in existing.custom_headers:
                                         raise ValueError("Masked header has no matching credential at this origin")
                                     new_p.custom_headers[hk] = existing.custom_headers[hk]
+                            # Preserve per-model customizations (context_window, max_tokens, etc.)
+                            # when the UI re-saves a provider without resending those fields.
+                            old_by_id = {m.id: m for m in existing.models}
+                            raw_models_by_id = {
+                                str(rm.get("id") or "").strip(): rm
+                                for rm in (raw_p.get("models") or [])
+                                if isinstance(rm, dict)
+                            }
+                            for nm in new_p.models:
+                                old_m = old_by_id.get(nm.id)
+                                raw_m = raw_models_by_id.get(nm.id) or {}
+                                if old_m is not None:
+                                    if "context_window" not in raw_m:
+                                        nm.context_window = old_m.context_window
+                                    if "max_tokens" not in raw_m:
+                                        nm.max_tokens = old_m.max_tokens
+                                    if "hidden" not in raw_m:
+                                        nm.hidden = old_m.hidden
+                                    if "fast" not in raw_m:
+                                        nm.fast = old_m.fast
+                                    for pkey in ("input_per_m", "output_per_m", "cache_read_per_m", "cache_create_per_m"):
+                                        if pkey not in raw_m:
+                                            setattr(nm, pkey, getattr(old_m, pkey))
                             cfg_byom.providers = [new_p if p.id.lower() == pid.lower() else p for p in cfg_byom.providers]
                         else:
                             cfg_byom.providers.append(new_p)
@@ -2319,6 +2342,22 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                                             m.reasoning = bool(body["reasoning"])
                                         if "fast" in body:
                                             m.fast = bool(body["fast"])
+                                        if "context_window" in body:
+                                            raw_cw = body["context_window"]
+                                            if isinstance(raw_cw, bool):
+                                                raise ValueError("context_window must be an integer")
+                                            val_cw = int(raw_cw)
+                                            if val_cw < 1024 or val_cw > 10_000_000:
+                                                raise ValueError("context_window must be between 1024 and 10000000")
+                                            m.context_window = val_cw
+                                        if "max_tokens" in body:
+                                            raw_mt = body["max_tokens"]
+                                            if isinstance(raw_mt, bool):
+                                                raise ValueError("max_tokens must be an integer")
+                                            val_mt = int(raw_mt)
+                                            if val_mt < 256 or val_mt > 1_000_000:
+                                                raise ValueError("max_tokens must be between 256 and 1000000")
+                                            m.max_tokens = val_mt
                                         for pkey in ("input_per_m", "output_per_m", "cache_read_per_m", "cache_create_per_m"):
                                             if pkey in body:
                                                 raw_p = body[pkey]

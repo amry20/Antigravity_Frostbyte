@@ -17,10 +17,11 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from frostbyte.state_store import resolve_mitm_dir
-from ..generation_shaper import is_native_checkpoint_request
+from ..generation_shaper import is_native_checkpoint_request, load_shaping_config
 
 from . import BYOM_DEFAULT_HOST, BYOM_DEFAULT_PORT
 from .browser_guard import browser_request_allowed
+from .catalog import effective_byom_context_window
 from .chatgpt_auth import ChatGPTAuthManager, apply_codex_headers
 from .config import (
     BYOMConfig,
@@ -823,6 +824,13 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
 
             if path in {"/models", "/v1beta/models", "/v1/models"}:
                 cfg = state.current_config()
+                shaping = load_shaping_config(state.mitm_dir)
+                allow_native_cp = str(shaping.get("compactor_priority", "native_only")) not in {"frostbyte_only", "off"}
+                native_cp_max = (
+                    max(0, int(shaping.get("native_checkpoint_max_tokens", 0) or 0))
+                    if allow_native_cp
+                    else 0
+                )
                 models_out = []
                 for p in cfg.providers:
                     if not p.enabled:
@@ -833,7 +841,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                         models_out.append({
                             "name": f"models/{p.id}/{m.id}",
                             "displayName": m.display_name(),
-                            "inputTokenLimit": m.context_window,
+                            "inputTokenLimit": effective_byom_context_window(m, native_cp_max),
                             "outputTokenLimit": m.max_tokens,
                             "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
                         })

@@ -467,6 +467,25 @@ def test_byom_native_only_falls_back_to_auto_compact_with_native_cap(tmp_path):
     assert rw.call_args.kwargs["compact_min_chars"] == 240000
 
 
+def test_byom_native_only_fallback_respects_high_native_cap_bounded_by_model_ctx(tmp_path):
+    """High native_checkpoint_max_tokens must not be prematurely clamped to compact_min_chars."""
+    configure(
+        tmp_path,
+        auto_compact=False,
+        compactor_priority="native_only",
+        native_checkpoint_max_tokens=512000,
+        compact_min_chars=420000,
+    )
+    req = request("byom-native-high-cap")
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target("openai-compatible")
+    t.model.context_window = 272000
+    with patch.object(optimizer.rewriter, "apply", return_value={"skipped": True}) as rw:
+        optimizer.optimize(req, target=t)
+    assert rw.call_args.kwargs["auto_compact"] is True
+    assert rw.call_args.kwargs["compact_min_chars"] == 272000 * 3
+
+
 def test_byom_native_checkpoint_request_is_slimmed_and_skips_cache(tmp_path):
     """Native /compact checkpoint requests on BYOM must be slimmed and routed with skip_cache=True."""
     from frostbyte.byom.config import BYOMConfig

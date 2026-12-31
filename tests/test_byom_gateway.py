@@ -1444,6 +1444,155 @@ def test_nested_freeform_object_schema_preserves_additional_properties() -> None
     assert "properties" not in req["tools"][0]["parameters"]["properties"]["Arguments"]
 
 
+def test_mitm_and_gateway_byom_native_max_token_limit_override(tmp_path: Path) -> None:
+    """MITM fetchAvailableModels and BYOM /v1beta/models both honor Native Max Token Limit."""
+    from frostbyte.byom.catalog import CASCADE_CHECKPOINTER_KEY
+    from frostbyte.generation_shaper import save_shaping_config
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    cfg = BYOMConfig(
+        enabled=True,
+        providers=[
+            BYOMProviderConfig(
+                id="chatgpt",
+                name="ChatGPT",
+                dialect="openai-responses",
+                base_url="https://chatgpt.com/backend-api/codex",
+                auth_mode="chatgpt-codex",
+                models=[
+                    BYOMModelConfig(
+                        id="gpt-6.2-sol",
+                        alias="sol",
+                        reasoning=True,
+                        thinking_efforts=["low", "high"],
+                        default_thinking_level="high",
+                        context_window=500000,
+                        max_tokens=65536,
+                    )
+                ],
+            )
+        ],
+    )
+    save_byom_config(cfg, tmp_path)
+    save_shaping_config(
+        tmp_path,
+        {
+            "compactor_priority": "native_only",
+            "native_checkpoint_max_tokens": 120000,
+            "native_checkpoint_token_threshold": 88000,
+            "native_checkpoint_model": "MODEL_GOOGLE_GEMINI_3_5_FLASH_LITE",
+            "native_checkpoint_strip_snapshots": True,
+        },
+    )
+
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+    req_out = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:fetchAvailableModels",
+            method="POST",
+            raw_text="{}",
+        )
+    )
+    upstream_catalog = {
+        "models": {
+            "gemini-4-neon": {
+                "model": "MODEL_PLACEHOLDER_M1",
+                "displayName": "Gemini 4 Neon",
+                "maxTokens": 1048576,
+                "modelExperiments": {
+                    "experiments": {
+                        CASCADE_CHECKPOINTER_KEY: {
+                            "stringValue": json.dumps(
+                                {
+                                    "enabled": True,
+                                    "strategy": "CHECKPOINT_STRATEGY_SAME_MODEL",
+                                    "max_token_limit": "256000",
+                                    "token_threshold": "192000",
+                                    "include_artifact_snapshots": True,
+                                }
+                            )
+                        }
+                    }
+                },
+            }
+        },
+        "groupedModels": {"gemini-4": {"displayName": "Gemini 4"}},
+    }
+    resp_out = pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:fetchAvailableModels",
+        method="POST",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_text=json.dumps(upstream_catalog),
+        metadata=req_out.metadata,
+    )
+    assert resp_out.rewritten_text is not None
+    mutated = json.loads(resp_out.rewritten_text)
+    byom_entry = mutated["models"]["byom/sol-high"]
+    assert byom_entry["maxTokens"] == 120000 + 65536
+    byom_cp = json.loads(
+        byom_entry["modelExperiments"]["experiments"][CASCADE_CHECKPOINTER_KEY]["stringValue"]
+    )
+    assert byom_cp["enabled"] is True
+    assert byom_cp["max_token_limit"] == "120000"
+    assert byom_cp["token_threshold"] == "88000"
+    assert byom_cp["strategy"] == "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL"
+    assert byom_cp["checkpoint_model"] == "MODEL_GOOGLE_GEMINI_3_5_FLASH_LITE"
+    assert byom_cp["use_last_planner_model"] is False
+    assert byom_cp["include_artifact_snapshots"] is False
+
+    # Disabling native compactor (frostbyte_only) must not override BYOM context window
+    save_shaping_config(tmp_path, {"compactor_priority": "frostbyte_only"})
+    req_off = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:fetchAvailableModels",
+            method="POST",
+            raw_text="{}",
+        )
+    )
+    resp_off = pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:fetchAvailableModels",
+        method="POST",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_text=json.dumps(upstream_catalog),
+        metadata=req_off.metadata,
+    )
+    mutated_off = json.loads(resp_off.rewritten_text)
+    assert mutated_off["models"]["byom/sol-high"]["maxTokens"] == 500000 + 65536
+    byom_cp_off = json.loads(
+        mutated_off["models"]["byom/sol-high"]["modelExperiments"]["experiments"][CASCADE_CHECKPOINTER_KEY]["stringValue"]
+    )
+    assert byom_cp_off["max_token_limit"] == "500000"
+
+    # BYOM Gateway /v1beta/models reflects Native Max Token Limit live from shaping_config.json
+    save_shaping_config(tmp_path, {"compactor_priority": "native_only", "native_checkpoint_max_tokens": 120000})
+    gw = create_byom_server(host="127.0.0.1", port=0, mitm_dir=tmp_path)
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{gw.server_port}/v1beta/models"
+        st, body = _http_json(url)
+        assert st == 200
+        assert body["models"][0]["inputTokenLimit"] == 120000
+
+        save_shaping_config(tmp_path, {"native_checkpoint_max_tokens": 0})
+        st_def, body_def = _http_json(url)
+        assert st_def == 200
+        assert body_def["models"][0]["inputTokenLimit"] == 500000
+
+        save_shaping_config(tmp_path, {"compactor_priority": "off", "native_checkpoint_max_tokens": 120000})
+        st_off, body_off = _http_json(url)
+        assert st_off == 200
+        assert body_off["models"][0]["inputTokenLimit"] == 500000
+    finally:
+        gw.shutdown()
+        gw.server_close()
+
+
 
 
 
