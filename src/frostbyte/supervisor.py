@@ -297,10 +297,6 @@ def run_supervisor(
     ui_thread: Thread | None = None
     byom_server: ThreadingHTTPServer | None = None
     byom_thread: Thread | None = None
-    wake_thread: Thread | None = None
-    wake_restarts = 0
-    wake_warned_dead = False
-    max_wake_restarts = 3
     ctrl_handler_ref = None
 
     def _request_stop(*_args: object) -> None:
@@ -339,12 +335,6 @@ def run_supervisor(
             ctrl_handler_ref = None
 
     def _cleanup() -> None:
-        stop_event.set()
-        if wake_thread is not None and wake_thread.is_alive():
-            try:
-                wake_thread.join(timeout=2.0)
-            except Exception:
-                pass
         _terminate_proc(mitm_proc)
         if kill_ide_on_exit:
             _terminate_proc(ide_proc)
@@ -363,6 +353,7 @@ def run_supervisor(
         close_job_handle(job_handle)
 
     atexit.register(_cleanup)
+
     print("=== AntigravityFrostByte Single-Window Supervisor ===", flush=True)
 
     try:
@@ -467,26 +458,16 @@ def run_supervisor(
                 pass
 
         # 2b. CIE wake-from-idle supervisor (bounded, idle-gated; disable with FROSTBYTE_CIE_WAKE=0)
-        def _start_wake_thread() -> Thread | None:
-            try:
-                from . import cie_wake as _cw
+        try:
+            from . import cie_wake as _cw
 
-                if _cw.wake_enabled():
-                    th = Thread(
-                        target=_cw.wake_watch_loop,
-                        args=(stop_event, None),
-                        name="frostbyte-cie-wake",
-                        daemon=True,
-                    )
-                    th.start()
-                    return th
-            except Exception as exc:
-                print(f"[warn] CIE wake supervisor failed to start: {exc}", flush=True)
-            return None
+            if _cw.wake_enabled():
+                _wake_th = Thread(target=_cw.wake_watch_loop, args=(stop_event, None), name="frostbyte-cie-wake", daemon=True)
+                _wake_th.start()
+                print("[ok] CIE wake supervisor running (idle-gated headless build worker).", flush=True)
+        except Exception as exc:
+            print(f"[warn] CIE wake supervisor failed to start: {exc}", flush=True)
 
-        wake_thread = _start_wake_thread()
-        if wake_thread is not None:
-            print("[ok] CIE wake supervisor running (idle-gated headless build worker).", flush=True)
         # 3. Optionally launch Antigravity IDE (detached unless kill_ide_on_exit is set)
         if launch_ide:
             ide_exe = _default_ide_path()
@@ -526,24 +507,11 @@ def run_supervisor(
                 print(f"[info] Antigravity IDE not found at {ide_exe}", flush=True)
 
         targets = "MITM, UI & IDE" if kill_ide_on_exit else "MITM & UI"
+        print(f"Running in single window. Close this window (X) or press Ctrl+C to stop {targets}.", flush=True)
         while not stop_event.is_set():
             if mitm_proc is not None and mitm_proc.poll() is not None:
                 print(f"[warn] MITM Proxy stopped (code {mitm_proc.returncode}).", flush=True)
                 mitm_proc = None
-            if wake_thread is not None and not wake_thread.is_alive():
-                if wake_restarts < max_wake_restarts:
-                    wake_restarts += 1
-                    print(
-                        f"[warn] CIE wake supervisor stopped unexpectedly; restarting ({wake_restarts}/{max_wake_restarts}).",
-                        flush=True,
-                    )
-                    wake_thread = _start_wake_thread()
-                elif not wake_warned_dead:
-                    wake_warned_dead = True
-                    print(
-                        "[warn] CIE wake supervisor stopped and reached restart cap; running degraded.",
-                        flush=True,
-                    )
             stop_event.wait(0.5)
     finally:
         _cleanup()
