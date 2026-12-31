@@ -4100,6 +4100,7 @@ def _resolve_pre_invocation_headshot(
     invocation_num: int | None = None,
     data_dir: Path | str | None = None,
     transcript_path: Any = None,
+    defer_commit_out: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any], str]:
     """Compute Head-Shot Target Pack (3-step: Deterministic Fast Path -> LLM Router -> Strict Verify).
 
@@ -4387,61 +4388,125 @@ def _resolve_pre_invocation_headshot(
             board_hs_patch["headshot_injected_step"] = user_step
             if mid_task_refresh:
                 board_hs_patch["headshot_mid_refresh_step"] = user_step
-        try:
-            collab_blackboard.update_blackboard(rid, board_hs_patch, base_dir=cdir)
-        except Exception:
-            pass
 
-        headshot.record_headshot_pack_pending(
-            sid=rid,
-            pack_hash=pack_hash,
-            targets=list(ev_targets or []) + list(ev_cands or []),
-            workspace=ws_cwd,
-            data_dir=data_dir,
-        )
+        _committed = [False]
 
-        _emit_hs_event(
-            injected=True,
-            reused=False,
-            pack_hash_val=pack_hash,
-            source_val=str(telem.get("headshot_source") or "none"),
-            latency_val=float(telem.get("headshot_ms") or 0.0),
-            pack_bytes_val=int(telem.get("headshot_bytes") or 0),
-            targets_val=ev_targets,
-            candidates_val=ev_cands,
-            tests_val=ev_tests,
-            graph_expanded_val=bool(telem.get("headshot_graph_expanded")),
-            inf_t_val=ev_inf_t,
-            rendered_val=rendered,
-        )
+        def _commit_headshot_injection(*, delivered: bool = True, reason: str = "") -> None:
+            if _committed[0]:
+                return
+            _committed[0] = True
+            if not delivered:
+                _emit_hs_event(
+                    injected=False,
+                    reused=False,
+                    pack_hash_val=pack_hash,
+                    source_val=str(telem.get("headshot_source") or "none"),
+                    latency_val=float(telem.get("headshot_ms") or 0.0),
+                    pack_bytes_val=int(telem.get("headshot_bytes") or 0),
+                    targets_val=ev_targets,
+                    candidates_val=ev_cands,
+                    tests_val=ev_tests,
+                    graph_expanded_val=bool(telem.get("headshot_graph_expanded")),
+                    inf_t_val=ev_inf_t,
+                    skipped_reason_val=reason or "delivery_aborted",
+                )
+                return
+            try:
+                collab_blackboard.update_blackboard(rid, board_hs_patch, base_dir=cdir)
+            except Exception:
+                pass
+            headshot.record_headshot_pack_pending(
+                sid=rid,
+                pack_hash=pack_hash,
+                targets=list(ev_targets or []) + list(ev_cands or []),
+                workspace=ws_cwd,
+                data_dir=data_dir,
+            )
+            _emit_hs_event(
+                injected=True,
+                reused=False,
+                pack_hash_val=pack_hash,
+                source_val=str(telem.get("headshot_source") or "none"),
+                latency_val=float(telem.get("headshot_ms") or 0.0),
+                pack_bytes_val=int(telem.get("headshot_bytes") or 0),
+                targets_val=ev_targets,
+                candidates_val=ev_cands,
+                tests_val=ev_tests,
+                graph_expanded_val=bool(telem.get("headshot_graph_expanded")),
+                inf_t_val=ev_inf_t,
+                rendered_val=rendered,
+            )
+
+        if defer_commit_out is not None:
+            defer_commit_out["commit"] = _commit_headshot_injection
+        else:
+            _commit_headshot_injection(delivered=True)
         return rendered, telem, pack_hash
     except Exception as exc:
         _emit_hs_event(injected=False, skipped_reason_val=f"error:{type(exc).__name__}")
         return "", _empty_headshot_telemetry(f"error:{type(exc).__name__}"), ""
 
-def handle_pre_invocation(
+
+_PRE_INVOCATION_DELIVERY_BUDGET_SEC = 10.0
+
+
+def _pre_invocation_delivery_budget_sec() -> float:
+    raw = (os.environ.get("FROSTBYTE_PRE_INVOCATION_BUDGET_SEC") or "").strip()
+    if raw:
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            pass
+    return _PRE_INVOCATION_DELIVERY_BUDGET_SEC
+
+
+def _response_contains_headshot(resp: Any, block: str) -> bool:
+    if not isinstance(resp, dict) or not block:
+        return False
+    steps = resp.get("injectSteps")
+    if not isinstance(steps, list):
+        return False
+    needle = "[FrostByte Head-Shot Target Pack"
+    for st in steps:
+        if isinstance(st, dict) and isinstance(st.get("systemMessage"), dict):
+            msg = str(st["systemMessage"].get("systemMessage") or "")
+            if needle in msg and (block in msg or block[:80] in msg):
+                return True
+    return False
+
+
+def _handle_pre_invocation_with_commit(
     payload: dict[str, Any] | None = None,
     *,
     config: Config | None = None,
-) -> dict[str, Any]:
-    """Build Antigravity PreInvocation injectSteps JSON for smart routing, Blackboard advisories, and strict live Git-state checks (fail-open -> {})."""
+    t0: float | None = None,
+    delivery_budget_sec: float | None = None,
+) -> tuple[dict[str, Any], Any]:
+    """Build PreInvocation response and return a delivery-verified Head-Shot commit callback."""
+    start_ts = float(t0) if t0 is not None else time.monotonic()
+    budget = float(delivery_budget_sec) if delivery_budget_sec is not None else _pre_invocation_delivery_budget_sec()
     meta: dict[str, Any] = {}
     resp = _handle_pre_invocation_core(payload, config=config, _meta=meta)
-    if meta.get("headshot_block"):
-        try:
-            resp = _merge_with_headshot(resp, str(meta["headshot_block"]))
-            hs_hash = str(meta.get("headshot_pack_hash") or "")
-            ws_cwd_hs = meta.get("ws_cwd")
-            if hs_hash and isinstance(ws_cwd_hs, Path):
-                from . import headshot as _hs_mod
+    hs_block = str(meta.get("headshot_block") or "")
+    hs_commit = meta.get("headshot_commit")
+    hs_hash = str(meta.get("headshot_pack_hash") or "")
+    ws_cwd_hs = meta.get("ws_cwd")
+    prompt_hs = str(meta.get("prompt") or "")
+    hs_merged_ok = False
+    hs_abort_reason = ""
 
-                _hs_mod.record_headshot_dedupe(
-                    ws_cwd_hs,
-                    str(meta.get("prompt") or ""),
-                    hs_hash,
-                )
-        except Exception:
-            pass
+    if hs_block:
+        if (time.monotonic() - start_ts) >= budget:
+            hs_abort_reason = "hook_budget_exceeded"
+        else:
+            try:
+                resp = _merge_with_headshot(resp, hs_block)
+                hs_merged_ok = _response_contains_headshot(resp, hs_block)
+                if not hs_merged_ok:
+                    hs_abort_reason = "not_in_inject_steps"
+            except Exception:
+                hs_abort_reason = "merge_failed"
+
     if meta.get("new_user_turn"):
         try:
             ws_cwd = meta.get("ws_cwd")
@@ -4470,6 +4535,42 @@ def handle_pre_invocation(
                         resp = _attach_live_git_notice(resp, notice)
         except Exception:
             pass
+
+    _finalized = [False]
+
+    def _finalize(*, delivered: bool = True, reason: str = "") -> None:
+        if _finalized[0]:
+            return
+        _finalized[0] = True
+        if not callable(hs_commit):
+            return
+        elapsed = time.monotonic() - start_ts
+        if not delivered or not hs_merged_ok or elapsed >= budget:
+            fail_reason = reason or hs_abort_reason or (
+                "hook_budget_exceeded" if elapsed >= budget else "delivery_aborted"
+            )
+            hs_commit(delivered=False, reason=fail_reason)
+            return
+        hs_commit(delivered=True)
+        if hs_hash and isinstance(ws_cwd_hs, Path):
+            try:
+                from . import headshot as _hs_mod
+
+                _hs_mod.record_headshot_dedupe(ws_cwd_hs, prompt_hs, hs_hash)
+            except Exception:
+                pass
+
+    return resp, _finalize
+
+
+def handle_pre_invocation(
+    payload: dict[str, Any] | None = None,
+    *,
+    config: Config | None = None,
+) -> dict[str, Any]:
+    """Build Antigravity PreInvocation injectSteps JSON for smart routing, Blackboard advisories, and strict live Git-state checks (fail-open -> {})."""
+    resp, finalize_hs = _handle_pre_invocation_with_commit(payload, config=config)
+    finalize_hs(delivered=True)
     return resp
 def _handle_pre_invocation_core(
     payload: dict[str, Any] | None = None,
@@ -4822,6 +4923,7 @@ def _handle_pre_invocation_core(
                             and cur_diff_norm != prev_diff_fup
                             and (has_uncovered_mod or prev_hs_stale)
                         ):
+                            _hs_commit_box_f: dict[str, Any] = {}
                             hs_blk_f, hs_tel_f, hs_hash_f = _resolve_pre_invocation_headshot(
                                 prompt=prompt or prev_prim_fup,
                                 ws_cwd=ws_fup,
@@ -4838,10 +4940,12 @@ def _handle_pre_invocation_core(
                                 mitm_dir=mdir,
                                 invocation_num=inv_num,
                                 transcript_path=t_path,
+                                defer_commit_out=_hs_commit_box_f if _meta is not None else None,
                             )
                             if hs_blk_f and _meta is not None:
                                 _meta["headshot_block"] = hs_blk_f
                                 _meta["headshot_pack_hash"] = hs_hash_f
+                                _meta["headshot_commit"] = _hs_commit_box_f.get("commit")
                                 _meta["ws_cwd"] = ws_fup
                                 _meta["prompt"] = prompt or prev_prim_fup
             except Exception:
@@ -4870,6 +4974,7 @@ def _handle_pre_invocation_core(
                 goal_off = " ".join(prompt.split())[:280]
                 is_fup_off = bool(prev_primary_off and len(goal_off) <= 120 and goal_off != prev_primary_off)
                 prim_off = prev_primary_off if is_fup_off else goal_off
+                _hs_commit_box_off: dict[str, Any] = {}
                 hs_blk_off, hs_tel_off, hs_hash_off = _resolve_pre_invocation_headshot(
                     prompt=prompt,
                     ws_cwd=ws_off,
@@ -4885,11 +4990,13 @@ def _handle_pre_invocation_core(
                     mitm_dir=mdir,
                     invocation_num=inv_num,
                     transcript_path=t_path,
+                    defer_commit_out=_hs_commit_box_off if _meta is not None else None,
                 )
                 if hs_blk_off:
                     if _meta is not None:
                         _meta["headshot_block"] = hs_blk_off
                         _meta["headshot_pack_hash"] = hs_hash_off
+                        _meta["headshot_commit"] = _hs_commit_box_off.get("commit")
                     _log_route(
                         "tools",
                         "auto_route_off_headshot",
@@ -5125,6 +5232,7 @@ def _handle_pre_invocation_core(
                 }
             return {}
 
+        _hs_commit_box: dict[str, Any] = {}
         _hs_block, _hs_telemetry, _hs_pack_hash = _resolve_pre_invocation_headshot(
             prompt=prompt,
             ws_cwd=ws_cwd,
@@ -5140,10 +5248,12 @@ def _handle_pre_invocation_core(
             mitm_dir=mdir,
             invocation_num=inv_num,
             transcript_path=t_path,
+            defer_commit_out=_hs_commit_box if _meta is not None else None,
         )
         if _hs_block and _meta is not None:
             _meta["headshot_block"] = _hs_block
             _meta["headshot_pack_hash"] = _hs_pack_hash
+            _meta["headshot_commit"] = _hs_commit_box.get("commit")
         try:
             _debate_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
         except Exception:
@@ -6547,9 +6657,23 @@ def _read_hook_stdin_dict() -> dict[str, Any] | None:
 
 def pre_invocation_main() -> int:
     """PreInvocation hook CLI entrypoint: reads stdin, writes injectSteps JSON, always exits 0."""
+    t0 = time.monotonic()
     payload = _read_hook_stdin_dict()
-    sys.stdout.write(json.dumps(handle_pre_invocation(payload), ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    budget = _pre_invocation_delivery_budget_sec()
+    resp, finalize_hs = _handle_pre_invocation_with_commit(payload, t0=t0, delivery_budget_sec=budget)
+    if (time.monotonic() - t0) >= budget:
+        finalize_hs(delivered=False, reason="hook_budget_exceeded")
+        return 0
+    try:
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except OSError:
+        finalize_hs(delivered=False, reason="stdout_delivery_failed")
+        return 0
+    if (time.monotonic() - t0) >= budget:
+        finalize_hs(delivered=False, reason="hook_budget_exceeded")
+        return 0
+    finalize_hs(delivered=True)
     return 0
 
 

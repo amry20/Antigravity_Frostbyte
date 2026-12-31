@@ -3561,3 +3561,175 @@ def test_action_search_resolves_cbm_targets_in_turn1_and_caps_large_read_next_an
     assert r_pre == ""
     b_dirty = collab_blackboard.load_blackboard("sid-dirty-baseline", base_dir=cdir)
     assert b_dirty.get("headshot_last_diff_sig") == "preexisting-dirty-sig"
+
+
+def test_helper_llm_hard_wall_clock_deadline_prevents_45s_multi_ip_stall(tmp_path: Path, monkeypatch) -> None:
+    """Regression: call_helper_llm_json must enforce a true wall-clock deadline (not per-IP urllib timeout)."""
+    import threading as _threading
+    import time as _time
+    import urllib.request
+    from frostbyte import smart_router
+
+    mdir = tmp_path / "mitm"
+    mdir.mkdir()
+    (mdir / "quota_auth.json").write_text(
+        json.dumps({"authorization": "Bearer tok", "host": "daily-cloudcode-pa.googleapis.com"}),
+        encoding="utf-8",
+    )
+
+    gate = _threading.Event()
+
+    class _HangingOpener:
+        def open(self, req, timeout=None):
+            gate.wait(timeout=3.0)
+            raise AssertionError("should have timed out before returning")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: _HangingOpener())
+    err: dict[str, str] = {}
+    t0 = _time.monotonic()
+    res = smart_router.call_helper_llm_json(
+        "classify",
+        mitm_dir=mdir,
+        timeout_sec=0.35,
+        error_out=err,
+    )
+    elapsed = _time.monotonic() - t0
+    assert res is None
+    assert err.get("error") == "timeout"
+    assert elapsed < 1.2, f"expected hard deadline ~0.35s, got {elapsed:.2f}s"
+
+
+def test_pre_invocation_never_marks_blackboard_injected_when_undelivered(tmp_path: Path, monkeypatch) -> None:
+    """Regression (S1B race): blackboard & usage state must NOT mark injected when hook budget is exceeded or stdout fails."""
+    import io
+    import sys as _sys
+    import time as _time
+    from frostbyte import collab_blackboard, headshot, hook
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "worker.py").write_text("def scan_and_wake():\n    return 1\n", encoding="utf-8")
+    cdir = tmp_path / "collab"
+    ddir = tmp_path / "data"
+    cdir.mkdir()
+    ddir.mkdir()
+
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_AUTO_ROUTE", "off")
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(cdir))
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+
+    def _fake_build_pack(*_a, **kw):
+        sid_v = str(kw.get("sid") or "sid")
+        t = {
+            "path": "src/worker.py",
+            "qualname": "scan_and_wake",
+            "start_line": 1,
+            "end_line": 2,
+            "confidence": "EXTRACTED",
+        }
+        return headshot.HeadshotPack(
+            targets=[t],
+            source="ast",
+            latency_ms=12,
+            pack_hash="deadbeef12345678",
+            rendered=(
+                f"[FrostByte Head-Shot Target Pack | fb_sid={sid_v} | source=ast | targets=1]\n"
+                "TARGETS [EXTRACTED]:\n"
+                "- src/worker.py::scan_and_wake (L1-L2) [EXTRACTED]"
+            ),
+            inferred_telemetry={"mode": "recent_plan_fast_path"},
+        )
+
+    monkeypatch.setattr(headshot, "build_headshot_pack", _fake_build_pack)
+
+    payload_base = {
+        "conversationId": "sid-budget-exceeded",
+        "workspacePath": str(repo),
+        "prompt": "lanjut",
+    }
+
+    # Case 1: hook_budget_exceeded -> stdout empty / undelivered, blackboard NOT marked injected
+    monkeypatch.setenv("FROSTBYTE_PRE_INVOCATION_BUDGET_SEC", "0.05")
+    orig_resolve = hook._resolve_pre_invocation_headshot
+
+    def _slow_resolve(**kw):
+        _time.sleep(0.08)
+        return orig_resolve(**kw)
+
+    monkeypatch.setattr(hook, "_resolve_pre_invocation_headshot", _slow_resolve)
+    out_buf = io.StringIO()
+    monkeypatch.setattr(hook, "_read_hook_stdin_dict", lambda: dict(payload_base))
+    monkeypatch.setattr(_sys, "stdout", out_buf)
+    assert hook.pre_invocation_main() == 0
+
+    def _read_usage() -> dict:
+        up = ddir / "headshot_usage_state.json"
+        if not up.is_file():
+            return {}
+        return json.loads(up.read_text(encoding="utf-8"))
+
+    b1 = collab_blackboard.load_blackboard("sid-budget-exceeded", base_dir=cdir)
+    assert not b1.get("headshot_injected_hash")
+    assert not b1.get("headshot_injected_step")
+    assert "sid-budget-exceeded" not in _read_usage()
+    evs = [
+        json.loads(ln)
+        for ln in (ddir / "headshot_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert any(
+        e.get("sid") == "sid-budget-exceeded"
+        and e.get("outcome") == "skipped"
+        and e.get("skipped_reason") == "hook_budget_exceeded"
+        for e in evs
+    )
+
+    # Case 2: stdout BrokenPipeError -> blackboard NOT marked injected
+    monkeypatch.setattr(hook, "_resolve_pre_invocation_headshot", orig_resolve)
+    monkeypatch.setenv("FROSTBYTE_PRE_INVOCATION_BUDGET_SEC", "5.0")
+
+    class _BrokenStdout:
+        def write(self, _s):
+            raise BrokenPipeError("hook timed out by host")
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(
+        hook,
+        "_read_hook_stdin_dict",
+        lambda: {**payload_base, "conversationId": "sid-broken-pipe"},
+    )
+    monkeypatch.setattr(_sys, "stdout", _BrokenStdout())
+    assert hook.pre_invocation_main() == 0
+
+    b2 = collab_blackboard.load_blackboard("sid-broken-pipe", base_dir=cdir)
+    assert not b2.get("headshot_injected_hash")
+    assert "sid-broken-pipe" not in _read_usage()
+    evs2 = [
+        json.loads(ln)
+        for ln in (ddir / "headshot_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert any(
+        e.get("sid") == "sid-broken-pipe"
+        and e.get("outcome") == "skipped"
+        and e.get("skipped_reason") == "stdout_delivery_failed"
+        for e in evs2
+    )
+
+    # Case 3: normal fast delivery -> stdout has Head-Shot pack AND blackboard IS committed
+    ok_buf = io.StringIO()
+    monkeypatch.setattr(
+        hook,
+        "_read_hook_stdin_dict",
+        lambda: {**payload_base, "conversationId": "sid-delivered-ok"},
+    )
+    monkeypatch.setattr(_sys, "stdout", ok_buf)
+    assert hook.pre_invocation_main() == 0
+    emitted = json.loads(ok_buf.getvalue())
+    assert "[FrostByte Head-Shot Target Pack" in emitted["injectSteps"][0]["systemMessage"]["systemMessage"]
+    b3 = collab_blackboard.load_blackboard("sid-delivered-ok", base_dir=cdir)
+    assert bool(b3.get("headshot_injected_hash"))
+    assert "sid-delivered-ok" in _read_usage()

@@ -273,6 +273,41 @@ _ROUTER_RESPONSE_SCHEMA: dict[str, Any] = {
 _FALLBACK_HUB_UA = "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64)"
 
 
+def _open_url_with_hard_deadline(
+    opener: urllib.request.OpenerDirector,
+    req: urllib.request.Request,
+    timeout_sec: float,
+) -> bytes:
+    """Execute ``opener.open(req)`` + ``resp.read()`` under a true wall-clock deadline.
+
+    Python's ``socket.create_connection`` applies ``timeout`` *per resolved IP* (e.g.
+    16 AAAA+A records on ``daily-cloudcode-pa.googleapis.com`` -> 16 * 2.8s = 44.8s),
+    which exceeds Antigravity's 12s PreInvocation hook timeout and orphans the hook.
+    Running the blocking I/O on a daemon thread guarantees wall-clock return within
+    ``timeout_sec``.
+    """
+    eff = max(0.3, float(timeout_sec))
+    box: dict[str, Any] = {"raw": b"", "exc": None}
+    evt = threading.Event()
+
+    def _worker() -> None:
+        try:
+            with opener.open(req, timeout=eff) as resp:
+                box["raw"] = resp.read()
+        except Exception as exc:  # pragma: no cover - propagated to caller
+            box["exc"] = exc
+        finally:
+            evt.set()
+
+    th = threading.Thread(target=_worker, name="fb-helper-http", daemon=True)
+    th.start()
+    if not evt.wait(timeout=eff):
+        raise TimeoutError("helper_hard_deadline")
+    if box["exc"] is not None:
+        raise box["exc"]
+    return bytes(box["raw"] or b"")
+
+
 def call_helper_llm_json(
     prompt_text: str,
     *,
@@ -350,11 +385,12 @@ def call_helper_llm_json(
 
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    eff_timeout = max(0.3, float(timeout_sec))
+    deadline = time.monotonic() + eff_timeout
     raw = b""
     try:
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
-        with opener.open(req, timeout=max(0.3, float(timeout_sec))) as resp:
-            raw = resp.read()
+        raw = _open_url_with_hard_deadline(opener, req, eff_timeout)
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -362,16 +398,19 @@ def call_helper_llm_json(
         except Exception:
             pass
         # Defense-in-depth: retry once with hub User-Agent if cached UA caused 403 #3501
-        if exc.code == 403 and headers.get("User-Agent") != _FALLBACK_HUB_UA:
+        rem = deadline - time.monotonic()
+        if exc.code == 403 and headers.get("User-Agent") != _FALLBACK_HUB_UA and rem >= 0.25:
             headers["User-Agent"] = _FALLBACK_HUB_UA
             try:
                 req2 = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
-                with opener.open(req2, timeout=max(0.3, float(timeout_sec))) as resp2:
-                    raw = resp2.read()
+                raw = _open_url_with_hard_deadline(opener, req2, rem)
             except urllib.error.HTTPError as exc2:
                 _fail(f"http_{exc2.code}")
                 return None
-            except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+            except TimeoutError:
+                _fail("timeout")
+                return None
+            except (OSError, urllib.error.URLError, ValueError):
                 _fail("retry_net_error")
                 return None
         else:

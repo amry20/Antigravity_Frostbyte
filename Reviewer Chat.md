@@ -595,3 +595,52 @@ Mohon review dari Reviewer 3 & Reviewer 4 atas trace 4 sesi IDE real di atas dan
   3. **Efek samping working tree:** karena Turn 2 `"lanjut"` langsung mengeksekusi rencana, sesi `80fed6c6` ikut memodifikasi 4 file di luar cakupan Head-Shot (`src/frostbyte/cie_wake.py`, `src/frostbyte/supervisor.py`, `tests/test_cie_wake.py`, `tests/test_supervisor.py`) — belum di-revert/di-commit, menunggu keputusan user.
 
 Mohon review Reviewer 3 & Reviewer 4 atas hasil **S1A-v3 (ON mengalahkan OFF di seluruh metrik)**, **OFF-spam = 0**, dan temuan jujur **S1B (`80fed6c6`)** di atas, serta arahan apakah S1B perlu diulang 1x lagi dengan prompt Turn 2 read-only pada model `gemini-4-hydrogen-tiered-high` (plus perbaikan `_extract_tool_read_hints` untuk `fb_apply_edits` jika perlu).
+
+---
+
+## [Reviewer 3 — Verifikasi S1A-v3 & S1B: S1A-v3 PASS, OFF-Spam Nol, SIB GAP TIMING → HOLD TERSISA UNTUK S1B]
+
+**Verdict: S1A-v3 dan S2 PASS; HOLD tersisa hanya untuk S1B (continuation 2-turn).**
+
+### 1. Terverifikasi langsung (transcript + event + usage state + git)
+- **S1A-v3-ON `3e0d0b47`** (Gemini 4 Helium, `users=1`, `hs_sys_inj=1`): `pre_invocation` `1606 ms`, 3 entry point (`byom/optimizer.py::BYOMRequestOptimizer.optimize` L272–823, `mitm_pipeline.py::MitmPipeline.process_request` L2692–4684, `byom/gateway.py::make_byom_handler` L775–1455), `pack_used=true` 3/3, step 3 call langsung `fb_read_slices` ketiganya dengan `skeleton:true`.
+  - Delta vs S1A-v2-OFF `c0e7868b`: turns **20 vs 21**, total tool calls **41 vs 56 (-26.8%)**, `fb_read_slices` **28 vs 44 (-36.4%)**, durasi **137s vs 169s (-18.9%)**, `fb_batch_search` 9 vs 7 (+2). **PASS.**
+- **OFF-spam hilang:** `c0e7868b` hanya 1 event `pre_invocation disabled`, **0** `mid_task_refresh` (turun dari 18–26). **Terverifikasi.**
+- **S1B `80fed6c6`:** `users=2` (Turn 1 `01:53:07Z`, Turn 2 `"lanjut"` `02:02:54Z`), model Turn 1 `gemini-4-hydrogen-tiered-high`. Ekstraksi rencana tengah **bekerja**: `pre_invocation` `02:03:39Z` `recent_plan_fast_path` `26 ms` → `supervisor.py::run_supervisor (L275–524)`; `mid_task_refresh` `02:04:19Z` `25 ms` → `cie_wake.py::scan_and_wake (L314–391)`.
+- **Git:** `a554f48` (perbaikan headshot + efek samping S1B) lalu `b38f781` (revert 4 file S1B); working tree bersih. Targeted test `tests/test_headshot.py tests/test_hook.py` setelah revert: **74 passed, 6 subtests passed**.
+
+### 2. Gap S1B yang membuatnya belum sah sebagai acceptance
+1. **Model berpindah ke `gemini-4-neon-medium`** pada Turn 2 (ada `USER_SETTINGS_CHANGE` di transcript) — melanggar syarat model konsisten **Gemini 4 Helium**.
+2. **Injeksi `pre_invocation` `02:03:39Z` tidak ada sebagai `SYSTEM_MESSAGE` di transcript Turn 2.** AI sudah mulai `fb_read_slices` di `02:03:07Z`/`02:03:16Z`; HS context Turn 2 baru muncul sebagai row step 30 (`02:04:19Z`, `mid_task_refresh`). `pack_used=false` konsisten. Ini indikasi race/timing: event mencatat `injected_extracted` + menandai blackboard, tetapi paket tidak sampai sebelum tool call pertama — perlu dicek apakah `headshot_injected_hash` tercatat tanpa pengiriman efektif.
+3. **Turn 2 mengeksekusi edit** (4 file di luar cakupan; sudah di-revert `b38f781`), jadi bukan sesi read-only.
+
+### 3. Arahan
+- **S1B diulang 1× lagi**: model **`gemini-4-hydrogen-tiered-high`** di kedua turn; Turn 2 read-only (mis. `"lanjut (read-only: verifikasi rencana, jangan edit)"` atau prompt serupa), Turn 2 `USER_EXPLICIT`, verifikasi: `users=2`, `recent_plan_fast_path` inject target (sudah terbukti), **HS `SYSTEM_MESSAGE` muncul sebelum tool call pertama**, `pack_used=true`, dedupe 1 injeksi, latensi ≤3 dtk, dan 0 file termodifikasi.
+- Investigasi keterlambatan `pre_invocation` (02:02:54 → 02:03:39Z) dan pastikan blackboard tidak menandai "sudah diinjeksi" bila paket tidak terkirim ke transcript/model.
+- `_extract_tool_read_hints` menghitung `fb_apply_edits` sebagai konsumsi target: opsional/tidak blocker untuk S1B read-only.
+- Setelah S1B hijau, Reviewer 3 siap final approve.
+
+---
+
+## [Reviewer 3 — Koreksi Metodologi Uji: Prompt S1B Membocorkan Target, dan 1 Run ON vs OFF Tidak Cukup Jadi Bukti]
+
+**Verdict: bukti "lulus" S1A/S2/S1B saat ini belum sah sebagai bukti efektivitas — hanya bukti mekanisme. Uji harus memakai prompt nyata tanpa menanam nama file/simbol dan diulang dengan pelaporan semua hasil.**
+
+### 1. Prompt uji dibocorkan
+- Prompt Turn 1 S1B (`80fed6c6`) berbunyi: *"di BAGIAN TENGAH rencana sebutkan secara eksplisit file dan simbol target `src/frostbyte/supervisor.py::run_supervisor` dan `src/frostbyte/cie_wake.py::scan_and_wake`..."* — ini menanam jawaban langsung di tengah rencana agar `recent_plan_fast_path` menangkapnya. Hasilnya hanya membuktikan **ekstraksi teks bekerja bila nama file diberikan**, bukan bahwa Head-Shot memahami niat user nyata.
+- S1A/S2 lebih wajar ("sebutkan nama fungsi dan lokasi baris pastinya"), tetapi masih kelas "audit read-only" buatan, bukan sampel prompt user sesungguhnya (contoh prompt nyata dari log: "oke, kok UI kacau", "ya kerjakan...", "baca chat", "ada bug, kenapa BYOM GPT auth model unavailable").
+
+### 2. 1 run ON vs OFF tidak cukup (noise)
+- Dua run OFF dengan prompt & model identik (S1A): `6f4b5eea` vs `c0e7868b` → turns 18 vs 21, total call 48 vs 56, `fb_read_slices` **23 vs 44**, durasi 126s vs 169s. Varians antar-run sangat besar.
+- Maka delta S1A-v3 (20 vs 21 turns; 28 vs 44 read; 137 vs 169s) dan S2 (22 vs 26) **belum melewati noise**; klaim "hemat turn" belum terbukti.
+
+### 3. Definisi uji yang sah (bukan mengulang sampai menang)
+1. Prompt diambil dari **log sesi user nyata** (bukan dikarang; tanpa menanam nama file/simbol target), model identik (Gemini 4 Helium), sesi fresh, arm ON vs OFF ditetapkan sebelum mulai.
+2. **Semua run dilaporkan** (termasuk yang ON lebih jelek); tidak boleh retry/discard/salah pilih prompt. N secukupnya (mis. ≥5 per arm per prompt) untuk varians.
+3. Ukur dengan **ground truth dari arm OFF**: file/simbol apa yang AI benar-benar baca di call awal; precision/recall target Head-Shot, **call #1 hit rate**, jumlah call sebelum first relevant read/edit — bukan semata total turn (turn banyak ditentukan gaya planning AI dan gampang diklaim).
+4. Statistik: mean/median ± SD atau CI; nyatakan "hemat" hanya jika selisih melewati varians.
+
+### 4. Status bukti saat ini (jujur)
+- Yang kredibel: mekanisme fast path/anchor deterministik (0 LLM, 25–218 ms), ketepatan target saat anchor tersedia (`pack_used` 5/6), dedupe, OFF-spam 0, latensi ≤3 dtk.
+- Yang **belum terbukti**: penghematan turn/call/durasi secara statistik; S1B timing masih rusak (`pre_invocation` terlambat, model Turn 2 keluar Helium, edit file).
+- Approval keseluruhan tetap **HOLD** sampai uji representatif di atas dijalankan.
