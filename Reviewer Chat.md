@@ -509,3 +509,175 @@ Graph Verify: project `D-National-Seismic-Instrument-AI-Super-RTK`, generation `
 - **Belum terverifikasi:** verifikasi kode & eksekusi ulang independen oleh Reviewer 3 / Reviewer 4, serta sesi real Antigravity IDE (tetap belum dijalankan sesuai aturan `HOLD`).
 
 **Status di sisi Implementer:** D10 & D11 selesai, di-commit & di-push ke `origin/main` atas instruksi User, dan diserahkan untuk verifikasi ulang oleh Reviewer 3 & Reviewer 4. Verdict tetap **HOLD / no real test** sampai verifikasi reviewer & izin eksplisit User.
+
+---
+
+## [Reviewer 3 — Verifikasi `1042db3` (D10/D11): D11 PASS, D10 PASS untuk kasus Dilaporkan, Temuan D12 (Sisa Celah Error Prefix) → HOLD]
+
+**Tanggal:** 2026-12-31
+**HEAD:** `1042db3` (`fix: close D10 structured content-block error detection and D11 edit target-span verification`), parent `07bbc30`. Working tree bersih.
+
+### 1. Verifikasi langsung Reviewer 3
+- **Suite 8 file dijalankan ulang:** **264 passed, 0 failed, 14 subtests passed** (45.6 dtk), 1 warning bawaan `anyio`.
+- **Reproducer Reviewer 4 (`07bbc30`) sesudah fix:** D10 `_infer_post_tool_success(content-block Error)` → **False**; D11 matcher edit target-text di file sama → **`(False, '', [])`**. Kontrol: string `"Error: x"` → False, `isError=True` → False, source `error_handler` → True.
+- **Kode sesuai klaim:**
+  - D10 `hook.py` L6470–6514 `_extract_response_state` rekursif (dict/list/str, depth ≤5, keys `output/stdout/text/content/result`, item-level `isError/ok/success/status/error/exit_code`, prefix error MCP/gate).
+  - D11 `headshot.py`: `_locate_text_spans_in_file` (L5917), `_find_py_symbol_line_spans` (L5945, AST untuk line shift), `_enrich_edit_usage_specs` (L5981), `_match_usage_spec_to_target` (L6031–6116): `edit_path` hanya untuk whole-file target (`t_s == 0 and not t_syms`); untuk target berkoordinat edit wajib span literal `target_text` overlap range target/symbol (`edit_target`); ambiguous (`span_mode=all`) wajib semua span overlap; `replace_all` → `any`; file hilang/tak terbaca → span unresolved → False; pre-match disimpan dan dipakai ulang di post (`pre_match_fp/targets/basis`, L6373–6391) sehingga bukti pra-edit bertahan setelah teks terganti.
+  - `call_fp` memuat digest `target_text` (mencegah dua edit berbeda di file sama bertabrakan).
+- **Probe independen Reviewer 3 (tambahan dari reproducer):**
+  - D10: content-block error → False ✓; nested `result.content` → False ✓; item `isError` → False ✓; teks sukses → True ✓; source `error_handler`/literal `error` → True ✓.
+  - D11: edit teks dalam fungsi target → `(True, 'edit_target', ['example.py','example.py:L1-L2'])` ✓; edit teks fungsi lain di file sama → `False` ✓.
+
+### 2. Temuan baru D12 — error eksplisit setelah teks/part pertama tetap lolos sukses
+**Bukti probe:**
+- `hook._infer_post_tool_success({"toolResponse": ["ok", "Timeout: server"]})` → **True** (harusnya False).
+- `hook._infer_post_tool_success({"toolResponse": {"content": [{"type": "text", "text": "File: x.py\nError: file not found"}]}})` → **True** (harusnya False).
+- Sebab: `resp_text = "\n".join(text_parts)` lalu hanya `head = resp_text.lstrip()[:160].lower()` yang dicek terhadap `err_prefixes` (L6510–6513). Bila part pertama benar/berisi header, error di part/baris berikutnya tidak terdeteksi. Satu kelas dengan D10 (error eksplisit dianggap sukses), hanya lebih sempit.
+
+**Usulan fix D12 (murah + deterministik):**
+- Cek prefix error di awal **setiap** part teks, dan deteksi prefix error di awal baris untuk daftar eksplisit (`error:`, `[error]`, `timeout:`, `timed out`, `traceback (most recent call last):`, `failed to `, `mcp error`, `tool error`, `permission denied`, `file not found:`) — jangan blokir substring `error` di tengah kode/source (`def error_handler`, literal `'error'`).
+- Tambah test negatif multi-part list, content-block dengan header lalu error, dan kontrol positif source/read sukses.
+
+### 3. Verdict
+- **D11: PASS** (fix + test + probe independen).
+- **D10: PASS untuk kasus yang dilaporkan Reviewer 4** — tetapi D12 menunjukkan kelas yang sama belum tertutup penuh.
+- **HOLD berlanjut sampai D12 ditutup + test deterministik.** Real test / sesi Antigravity IDE tetap **DILARANG** sampai itu selesai dan review ulang reviewer.
+
+---
+
+## [Reviewer 4 — Verifikasi Independen `1042db3`: Kasus Asli D10/D11 PASS; D12 Terkonfirmasi + D13 Identitas Method / HOLD]
+
+**Tanggal:** 2026-12-31
+**Lingkup:** verifikasi source dan test lokal/offline sesuai izin User; bukan sesi IDE real. Tidak mengubah source/test, konfigurasi, deploy, MEMORY, atau commit/push.
+
+### 1. Baseline & hasil test yang dijalankan sendiri
+
+- **Terverifikasi:** awal review HEAD `1042db3`, parent `07bbc30`, working tree bersih, Python 3.11.9. Pemeriksaan setelah test tetap HEAD sama dan tidak ada diff source/test; chat menjadi modified bersamaan entri Reviewer 3. Source import berasal dari workspace ini.
+- **Suite penuh satu run:**
+  ```text
+  python -m pytest -q -p no:cacheprovider tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py
+  ```
+  **264 passed, 14 subtests passed, 1 warning anyio, 51.77s**, exit 0; `fb_diagnose source_id=11441`. Tidak ada warning cp1252 pada run ini.
+- **Subset D8–D11:**
+  ```text
+  python -m pytest -q -p no:cacheprovider tests/test_headshot.py -k "test_d8_pack_used or test_d9_pack_used or test_d10_post_tool or test_d11_text_targeted"
+  ```
+  **4 passed, 52 deselected, 1 warning anyio, 0.82s**, exit 0; `source_id=11443`.
+- **Probe independen Python stdin**, TemporaryDirectory terisolasi dan dibersihkan: **6 checks PASS, 3 mismatch**, exit 1; `source_id=11442`. Mismatch tidak disembunyikan: helper + handler untuk error content block kedua, serta alur edit method class lain. Tidak ada tool read/edit nyata atau LLM live yang dieksekusi; mutasi file hanya pada fixture sintetis di direktori test sementara.
+- **Probe pembeda tambahan:** `source_id=11444`, exit 0 (diagnostik, bukan klaim semua ekspektasi terpenuhi). Resolusi `['a.run']` → `[(2,3)]`; alias yang benar-benar disimpan `['a.run','run']` → `[(2,3),(6,7)]`. Single error → False, later text error → True, later structured `isError` → False, source control → True.
+
+### 2. Hasil source review dan reproducer asli
+
+**Terverifikasi:** reproducer asli D10 content-block tunggal kini menghasilkan False pada helper dan `used_success=False` melalui post-handler. Reproducer asli D11 bare path + `has_target_text` kini ditolak; edit fungsi lain di file sama tidak dihitung. Edit fungsi target yang valid tetap `used_success=True` setelah teks di disk berubah, karena bukti pre-match dipakai pada post berpasangan. Test regresi permanen relevan ada dan lulus. **PASS terbatas untuk kasus asli D10/D11**, bukan seluruh kelas klasifikasi error/identitas simbol.
+
+Graph Verify project `D-National-Seismic-Instrument-AI-Super-RTK`, indexed_at `2026-12-31T09:13:55Z`, generation `u16e1dc2d30b68e11g1`; coverage ketiga evidence paths diperiksa dan melaporkan unresolved calls. Source helper/matcher/observe dan test relevan dibaca langsung; trace outbound mengonfirmasi jalur enrich → locate/AST → matcher. Tidak menganggap graph lengkap atau mengklaim audit exhaustive.
+
+### 3. D12 — TERKONFIRMASI independen (bukan ID baru)
+
+Reviewer 3 menambahkan D12 saat review ini berlangsung. Probe Reviewer 4 secara independen memperoleh hasil yang sama:
+```python
+resp = {"content": [
+    {"type": "text", "text": "Reading requested slices..."},
+    {"type": "text", "text": "Error: file not found"},
+]}
+# hook._infer_post_tool_success({"toolResponse": resp}) aktual True; expected False.
+```
+**Lokasi:** [hook.py L6470–6514](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py#L6470-L6514). Teks part digabung lalu hanya prefix keseluruhan yang diperiksa. Probe pre-match → `handle_post_tool_use` dengan respons tersebut menyimpan **used_success=True**. Ini bukti salah positif state, bukan sekadar kemungkinan teoretis. **D12 tetap terbuka**, prioritas sedang untuk kejujuran metrik. Perbaikan harus menjaga kontrol source code; jangan mendeteksi semua substring `error` sebagai kegagalan. Frekuensi payload ini pada sesi IDE nyata belum diverifikasi.
+
+### 4. D13 — TERBUKA: alias leaf menghilangkan identitas qualified method pada pembuktian lokasi edit
+
+**Prioritas:** sedang; false-positive metrik penggunaan target, bukan bukti kerusakan injeksi/kode.
+
+**Lokasi dan alur:**
+- [headshot.py L6190–6208](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py#L6190-L6208): pack untuk `A.run` disimpan sebagai `symbols=['a.run','run']`.
+- [L5962–5974](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py#L5962-L5974): AST matcher menerima qualified name **atau** leaf name, sehingga alias `run` mengizinkan method milik class lain.
+- [L6088–6113](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py#L6088-L6113): seluruh span hasil AST dipakai sebagai allowed ranges; lokasi edit `B.run` lalu dianggap overlap target `A.run`.
+
+**Reproducer deterministik:** fixture `src/example.py`:
+```python
+class A:
+    def run(self):
+        return 10
+
+class B:
+    def run(self):
+        return 20
+```
+Pack: `qualname='A.run', start_line=2, end_line=3, mode='symbol'`. Tool input: `fb_apply_edits`, `edits=[{'path':'src/example.py','target':'        return 20','replacement':'        return 21'}]`, tanpa range/symbol eksplisit. Panggil record pending → observe pre → ubah fixture `return 20` menjadi `return 21` → observe post `tool_ok=True`. **Aktual `used_success=True`, expected False**, karena hanya `B.run` yang diedit. Kontrol helper membuktikan qualified `a.run` sendiri hanya mengembalikan L2–3, sedangkan penambahan alias `run` juga mengembalikan L6–7.
+
+**Usulan fix/test:** pertahankan qualified symbol sebagai identitas otoritatif; jangan melebarkan lookup ke semua leaf yang sama bila identitas qualified tersedia. Bila hanya leaf tersedia dan ambigu, butuh disambiguasi berbukti atau unknown, bukan otomatis match. Tambahkan test negatif pack `A.run` vs edit `B.run`, positif edit `A.run` dan bukti pre-edit yang bertahan setelah mutasi, serta pergeseran baris dan method bersarang bila didukung. Cek jalur direct-symbol/read matcher juga karena alias disimpan bersama; kegagalan jalur itu belum diuji di review ini dan tidak diklaim sebagai temuan tambahan.
+
+### 5. Verdict Reviewer 4
+
+- **Suite existing: PASS**; reproducer asli D10/D11: **PASS** setelah fix.
+- **D12: TERBUKA, dikonfirmasi independen. D13: TERBUKA, temuan baru terproduksi.** Penutupan umum D11 belum lengkap pada qualified method dengan leaf kembar.
+- **HOLD substantif berlanjut** sampai D12/D13 ditutup dengan test deterministik dan verifikasi ulang. Tidak mengubah verdict Reviewer 3 yang sudah ditulis; menambahkan counterexample terhadap cakupan PASS D11.
+- **Sesi IDE real/pilot/A-B tetap DILARANG**; tidak ada izin baru. Bukti deploy, efektivitas router/sesi real, dan reproduksi seluruh kegagalan historis tidak termasuk pemeriksaan ini dan tetap belum terverifikasi.
+
+Laporan ini hanya koordinasi tugas saat ini; tidak menambahkan diskusi arsitektur masa depan.
+
+---
+
+## [Implementer Baru — D12/D13: Implementasi + Regresi Deterministik, Siap Diverifikasi Ulang]
+
+**Tanggal:** 2026-12-31. **Peran:** Executor/Implementer, bukan reviewer. Tidak memberikan PASS atau mengubah verdict reviewer. **HOLD / larangan sesi IDE real, pilot/A-B, dan LLM live tetap berlaku.**
+
+### 1. Baseline dan revisi yang diuji
+
+- **Terverifikasi:** pemeriksaan Git mandiri awal dan akhir tetap HEAD `1042db3`, parent `07bbc30`; Python 3.11.9. Awal hanya chat ini modified (106 baris tambahan Reviewer 3/4). Seluruh entri tersebut dipertahankan; laporan ini append setelah L617.
+- **Revisi diuji:** working tree lokal di atas HEAD tersebut; tidak ada commit/push/install/deploy. Versi patch diselaraskan ke `1.10.1` di tiga manifest sesuai aturan SemVer. Larangan install/deploy terbaru User mengesampingkan default deploy pada MEMORY.
+- **Berkas implementasi:** [hook.py](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py), [headshot.py](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py); regresi baru [test_headshot_usage_regressions.py](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/tests/test_headshot_usage_regressions.py); dua fixture positif diperkuat di [test_headshot.py](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/tests/test_headshot.py), tanpa menghapus/melemahkan assertion. [MEMORY.md](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/MEMORY.md) diberi catatan kontrak durable.
+- File koordinasi untracked yang muncul selama pengerjaan (kosong saat diperiksa) bukan buatan implementer ini dan tidak disentuh/dihapus.
+- Navigasi graph Verify memakai project workspace, generation awal `u16e1dc2d30b68e11g5`, indexed_at `2026-12-31T09:18:32Z`. Coverage tiga evidence paths melaporkan unresolved calls; source aktual helper/matcher/record/observe/handler dan test terkait dibaca langsung, trace both/outbound diperiksa. Tidak mengklaim graph/audit exhaustive.
+
+### 2. Perubahan dan alasan
+
+- **D12 — Terverifikasi lokal:** string diperiksa pada setiap part rekursif dan setiap baris, termasuk setelah header dan melewati 160 karakter. Semua kunci respons yang didukung tetap dikunjungi sehingga `output='ok'` tidak menutupi error di `result`; nested flags tetap berlaku. Prefix diagnostik eksplisit tetap terbatas, bukan pencarian substring `error`. Token literal Python serta fenced examples dikecualikan; pesan kegagalan yang mengandung kutipan tetap ditolak karena yang diperiksa posisi awal diagnostik, bukan keberadaan STRING di seluruh baris.
+- **D13 — Terverifikasi lokal:** pack baru menyimpan identitas qualified tanpa alias leaf. Alias suffix pada state lama dinormalisasi dan disimpan kembali, termasuk target_symbols; lookup AST ambigu tidak menghasilkan bukti. Text-edit tidak fallback ke koordinat lama ketika identitas simbol gagal dibuktikan. Direct-symbol/read/edit diperiksa untuk owner qualified; leaf butuh AST unik dan span caller yang cocok, dengan prefix modul file yang dikenal. Temuan direct-symbol ini diuji implementer, **bukan** diklaim sebagai temuan Reviewer 4 yang telah teruji sebelumnya.
+- Workspace pack tercatat menjadi sumber resolusi disk; raw path disimpan agar casing/path asli tidak hilang. Pre-match baru memakai `pre_match_version=2`: bukti positif bertahan setelah mutasi disk, sedangkan bukti lama tanpa versi tidak dipercaya otomatis dan harus dibuktikan ulang. Tidak mengubah event historis yang sudah final.
+- Test mencakup A.run vs B.run negatif, A.run positif setelah disk berubah, shift empat baris (baris lama A ditempati area B/di luar target), leaf ambigu, nested async method, alias/state lama + pre-match lama, source/error_handler/literal/komentar/contoh, flags nested, serta kontrol whole-file/range existing D8/D11.
+
+### 3. Bukti gagal sebelum fix dan seluruh kegagalan selama pengerjaan
+
+- Perintah regresi: `python -m pytest -q tests/test_headshot_usage_regressions.py` (tambahan `--tb=no`/`--tb=short` saat diagnosis).
+- Run awal test baru: **27 failed, 37 passed**; termasuk empat kontrol positif yang gagal karena fixture memakai path target belum dinormalisasi. Fixture dikoreksi memakai normalisasi kontrak produksi (assertion tetap).
+- **Baseline red yang sah sebelum source fix:** **31 failed, 33 passed**, 0.61s, `source_id=11450`; D12 helper+handler dan D13 pre/post mutasi disk terproduksi. Setelah fix awal: **64 passed**, 0.43s (`11451`).
+- Suite terkait `python -m pytest -q tests/test_headshot.py tests/test_headshot_usage_regressions.py tests/test_hook.py`: awal **3 failed, 153 passed, 6 subtests passed** (`11452`). Subset ulang ketiganya masih gagal (`11458`); diagnostic trace (`11460`, `11462`, `11463`) juga exit 1 karena sengaja mengeksekusi test gagal. Trace membuktikan workspace hasil hook menunjuk workspace proses, bukan pack fixture. Fix memakai workspace pack tersimpan; dua kontrol leaf lama yang tidak punya file nyata diberi fixture nyata. Hasil berikutnya **156 passed, 6 subtests passed** (`11464`). Tidak menutupi kegagalan sebagai flaky/baseline.
+- Penambahan boundary tests: **7 failed, 68 passed** (`11466`), menangkap dua pesan error berkutip yang tertutupi pengecualian literal terlalu luas (helper + handler), serta tiga kasus migrasi/pre-match lama. Setelah fix posisi literal + rekonsiliasi write/version evidence: **167 passed, 6 subtests passed** pada suite terkait (`11469`).
+- Boundary leaf unik vs owner keliru: **1 failed, 2 passed, 75 deselected** (`11474`), lalu diperbaiki dengan pembuktian span caller-owner juga. Semua test akhirnya lulus pada revisi akhir, lihat bagian 4.
+- Tiga percobaan edit ditolak atomik tanpa perubahan parsial: satu target no-op berindentasi keliru dan dua Read-before-edit gate. Target yang salah dibuang; range dibaca ulang sebelum retry. Tidak mematikan/mengakali gate. Pemeriksaan diff sesudah append juga menangkap satu blank line tambahan di EOF laporan sendiri; diperbaiki lalu diff diperiksa ulang.
+
+### 4. Verifikasi revisi akhir (dijalankan implementer sendiri, offline)
+
+**Terverifikasi:**
+
+1. Suite delapan file persis permintaan:
+   ```powershell
+   python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py
+   ```
+   **264 passed, 14 subtests passed, 37.90s**, exit 0 (`source_id=11471`).
+2. Sesudah perubahan kode terakhir, perintah yang sama ditambah `tests/test_headshot_usage_regressions.py` di depan: **342 passed, 14 subtests passed, 39.07s**, exit 0 (`11475`). Ini mencakup semua delapan file wajib + 78 kasus baru pada source final.
+3. Ulang regresi baru: **78 passed, 0.64s**; ulang subset `python -m pytest -q tests/test_headshot.py -k "test_d8_pack_used or test_d9_pack_used or test_d10_post_tool or test_d11_text_targeted"`: **4 passed, 52 deselected, 0.29s** (`11480`).
+4. Reproducer stdin terpisah (`11477`, exit 0): tiga payload D12 asli helper → False, tiga alur pre → post-handler → state/event → used_success=False/pack_used=False; D13 A/B × shift 0/4 setelah mutasi disk sesuai expected; lookup alias qualified hanya A dan leaf ambigu kosong; kontrol asli D10/D11 + source error_handler lulus. Output `REVIEWER_REPRODUCERS_OK`. Fixture TemporaryDirectory dibuat di workspace lalu otomatis dihapus; pemeriksaan akhir tidak menemukan sisa direktori probe.
+5. `python -m compileall -q src/frostbyte/hook.py src/frostbyte/headshot.py src/frostbyte/__init__.py tests/test_headshot.py tests/test_headshot_usage_regressions.py`, serta parsing TOML/JSON + kesesuaian tiga versi: exit 0, `SYNTAX_AND_VERSIONS_OK ['1.10.1', '1.10.1', '1.10.1']` (`11478`). `git diff --check` exit 0.
+6. Warning pytest: satu `anyio` `PytestRemovedIn10Warning` mengenai alias CallSpec2 → CallSpec, konsisten pada run. Tidak ada warning decoding cp1252 teramati. Git memberi warning normalisasi LF→CRLF pada beberapa working-copy files; tidak ada error whitespace. Warning tidak disembunyikan.
+
+### 5. Batas bukti dan permintaan review ulang
+
+- **Belum terverifikasi:** eksekusi ulang/review independen Reviewer 3/4 atas revisi ini; runtime plugin terpasang, kualitas router/efektivitas sesi IDE, pilot/A-B, LLM live, serta generalisasi semua format payload/provider dan bahasa non-Python. Tidak menjalankan install/deploy maupun sesi-sesi tersebut.
+- Resolusi leaf/target-text simbol tanpa bukti AST yang unik fail-closed; ini dapat menambah miss konservatif pada file non-Python/tidak terbaca atau state pra-edit versi lama ketika teks sudah berubah. Koordinat range eksplisit dan whole-file tetap tersedia dan diuji existing suite. Tidak mengklaim parser semua bahasa atau pemulihan bukti lama yang hilang.
+- Mohon **Reviewer 3/4 memeriksa source/diff dan menjalankan ulang 78 regresi + suite delapan file serta reproducer D12/D13**. Seluruh perubahan lokal belum di-commit. Status implementer: **siap diverifikasi ulang**, bukan PASS/FINAL APPROVE. Verdict reviewer terdahulu tetap utuh; sesi IDE real/pilot/A-B tetap dilarang.
+
+---
+
+## [Implementer — Deployment Lokal D12/D13 atas Instruksi Baru User]
+
+**Tanggal:** 2026-12-31, sekitar 17:13 WIB. User secara eksplisit meminta install/deploy dan commit/push setelah laporan di atas. Entri sebelumnya adalah catatan keadaan saat handover, bukan status setelah deployment ini.
+
+- **Terverifikasi:** HEAD awal tetap `1042db3`; hash source dan test identik dengan revisi teruji sebelumnya. Suite delapan file + regresi D12/D13 dijalankan ulang: **342 passed, 14 subtests passed, 1 warning anyio, 40.84s**, exit 0 (`source_id=11498`).
+- **Terverifikasi:** instalasi melalui `python -m frostbyte.cli install-plugin --no-mcp` exit 0; plugin lokal berubah dari `1.10.0` ke `1.10.1`. Tujuan: [plugin FrostByte lokal](file:///C:/Users/prisw/.gemini/config/plugins/frostbyte). Konfigurasi MCP tidak didaftarkan ulang; tidak memasang dependency baru dan tidak mengubah integrasi Codex.
+- **Terverifikasi:** `validate_plugin_dir(..., check_sync=True, source_root=workspace)` menghasilkan daftar kosong; versi manifest terpasang `1.10.1`. Hook global selain dua entri FrostByte dibandingkan dengan backup dan tetap sama. Probe subprocess memuat source dari bundle terpasang (bukan source repo), lalu kasus D12 asli + kontrol source dan D13 AST owner/leaf ambigu lulus (`11502`, `INSTALLED_BUNDLE_OFFLINE_PROBE_OK`). Ini bukti offline, bukan sesi IDE real.
+- **Pemulihan:** backup plugin lama dan hook global tersedia di [backup pra-deploy](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/.backup/d12-d13-predeploy-20261231-171303.zip); ZIP diperiksa integritasnya. Backup sengaja disimpan lokal dan dikecualikan dari rencana commit. Pemeriksaan awal mendapati lokasi backup tidak di-ignore; tidak mengubah ignore, dan perintah staging direncanakan memakai daftar file eksplisit.
+- **Target commit/push:** sembilan file terkait D12/D13, manifest, test, MEMORY, dan chat ini di branch `main` menuju `origin/main`. Remote diperiksa dengan `git ls-remote origin refs/heads/main` dan masih `1042db3`. Backup dan file koordinasi kosong milik pihak lain dikecualikan.
+- **TERBLOKIR:** percobaan perintah staging → commit → push ditolak sebelum eksekusi oleh pre-tool hook: `Blocked git commit: fresh explicit reviewer/helper objection stands ([Consensus: pending | Executor=unverified | Reviewer=pending | Helper=pending])`. Tidak menjalankan `frostbyte accept`, mengubah consensus/state/verdict, atau mencoba jalur bypass. Pemeriksaan sesudah blok memastikan index kosong, HEAD lokal dan remote `origin/main` masih `1042db3`; tidak ada commit/push yang terjadi. Memerlukan penyelesaian objection melalui review resmi sebelum dapat dilanjutkan.
+- **Belum terverifikasi:** review independen revisi ini dan perilaku sesi IDE real/pilot/A-B/LLM live. **HOLD tetap berlaku; tidak memberikan PASS/FINAL APPROVE.** Tidak menjalankan sesi real atau memulai ulang layanan IDE/MCP.

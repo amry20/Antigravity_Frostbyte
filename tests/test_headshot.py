@@ -4232,6 +4232,11 @@ def test_d6_pack_used_counts_fb_apply_edits_and_edit_tools(
     ws = tmp_path / "ws_d6"
     ws.mkdir(parents=True)
 
+    # Use a real unique symbol: a leaf string alone cannot prove identity (D13).
+    supervisor = ws / "src" / "frostbyte" / "supervisor.py"
+    supervisor.parent.mkdir(parents=True)
+    supervisor.write_text("def run_supervisor():\n    return False\n", encoding="utf-8")
+
     # 1) fb_apply_edits targeting injected file marks pack_used=True
     headshot.record_headshot_pack_pending(
         sid="sid-d6-apply",
@@ -4527,6 +4532,9 @@ def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
     assert obs_edit_range.get("match_basis") == "range"
 
     # D) Positive: pathless get_code_snippet with matching qualified_name marks USED via symbol
+    symbol_file = ws / "src" / "frostbyte" / "headshot.py"
+    symbol_file.parent.mkdir(parents=True)
+    symbol_file.write_text("def _resolve_search_queries_to_targets():\n    return []\n", encoding="utf-8")
     headshot.record_headshot_pack_pending(
         sid="sid-d8-sym",
         pack_hash="hash-d8-sym",

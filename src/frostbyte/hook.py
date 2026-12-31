@@ -6427,7 +6427,7 @@ _POST_TOOL_SKIP_REPLACE = frozenset({
 
 
 def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
-    """Infer whether a PostToolUse payload represents a successful tool call (D9 Option A / D10)."""
+    """Infer PostToolUse success from structured flags and explicit diagnostic lines (D9/D10/D12)."""
     if not isinstance(payload, dict):
         return True
     fail_statuses = {"error", "failed", "fail", "denied", "rejected", "timeout", "aborted", "cancelled"}
@@ -6451,6 +6451,38 @@ def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
         "no edits applied",
     )
 
+    def _text_indicates_failure(text: str) -> bool:
+        # Diagnostics are line prefixes, not occurrences of "error" inside source.
+        # Exclude quoted source literals and fenced examples before scanning lines.
+        import io
+        import tokenize
+
+        literal_ranges: list[tuple[tuple[int, int], tuple[int, int]]] = []
+        try:
+            for token in tokenize.generate_tokens(io.StringIO(text).readline):
+                if token.type == tokenize.STRING:
+                    literal_ranges.append((token.start, token.end))
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            pass  # Tool prose need not be valid Python; keep any proven literal spans.
+        fence = ""
+        for number, line in enumerate(text.splitlines(), 1):
+            head = line.lstrip().lower()
+            position = (number, len(line) - len(line.lstrip()))
+            if any(start <= position < end for start, end in literal_ranges):
+                continue
+            if head.startswith(("```", "~~~")):
+                marker = head[:3]
+                if not fence:
+                    fence = marker
+                elif marker == fence:
+                    fence = ""
+                continue
+            if fence:
+                continue
+            if head.startswith(err_prefixes):
+                return True
+        return False
+
     def _dict_indicates_failure(d: dict[str, Any]) -> bool:
         if d.get("isError") is True or d.get("is_error") is True:
             return True
@@ -6471,7 +6503,7 @@ def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
         if obj is None or depth > 5:
             return False, []
         if isinstance(obj, str):
-            return (False, [obj] if obj.strip() else [])
+            return (_text_indicates_failure(obj), [obj] if obj.strip() else [])
         if isinstance(obj, list):
             texts: list[str] = []
             for item in obj:
@@ -6507,10 +6539,6 @@ def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
     if failed:
         return False
 
-    resp_text = "\n".join(text_parts)
-    head = resp_text.lstrip()[:160].lower()
-    if head and any(head.startswith(pref) for pref in err_prefixes):
-        return False
     return True
 
 

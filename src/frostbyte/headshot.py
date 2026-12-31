@@ -5942,11 +5942,17 @@ def _locate_text_spans_in_file(file_path: Path, needle: str, *, max_hits: int = 
     return spans
 
 
+def _canonical_usage_symbols(symbols: Sequence[str]) -> list[str]:
+    """Keep qualified identities; discard suffix aliases persisted by older versions."""
+    normalized = list(dict.fromkeys(str(s).strip().lower() for s in symbols if str(s or "").strip()))
+    return [s for s in normalized if not any(other.endswith("." + s) for other in normalized if other != s)]
+
+
 def _find_py_symbol_line_spans(file_path: Path, target_syms: Sequence[str]) -> list[tuple[int, int]]:
     """Resolve current 1-based line ranges of matching Python symbols on disk (handles line shifts)."""
     if not target_syms or file_path.suffix.lower() != ".py":
         return []
-    wanted = [str(s).strip().lower() for s in target_syms if str(s or "").strip()]
+    wanted = _canonical_usage_symbols(target_syms)
     if not wanted:
         return []
     try:
@@ -5957,7 +5963,7 @@ def _find_py_symbol_line_spans(file_path: Path, target_syms: Sequence[str]) -> l
     except Exception:
         return []
 
-    spans: list[tuple[int, int]] = []
+    matches: dict[str, list[tuple[int, int]]] = {s: [] for s in wanted}
 
     def _visit(node: ast.AST, prefix: list[str]) -> None:
         for child in ast.iter_child_nodes(node):
@@ -5965,25 +5971,31 @@ def _find_py_symbol_line_spans(file_path: Path, target_syms: Sequence[str]) -> l
                 name = str(getattr(child, "name", "") or "")
                 stack = prefix + [name]
                 qname = ".".join(stack).lower()
-                leaf = name.lower()
-                if any(qname == ts or leaf == ts or qname.endswith("." + ts) for ts in wanted):
+                hits = [ts for ts in wanted if qname == ts or qname.endswith("." + ts)]
+                if hits:
                     decs = getattr(child, "decorator_list", None) or []
                     start_ln = min([int(getattr(child, "lineno", 0) or 0)] + [int(getattr(d, "lineno", 0) or 0) for d in decs if getattr(d, "lineno", 0)])
                     end_ln = int(getattr(child, "end_lineno", start_ln) or start_ln)
                     if start_ln > 0 and end_ln >= start_ln:
-                        spans.append((start_ln, end_ln))
+                        for ts in hits:
+                            matches[ts].append((start_ln, end_ln))
                 _visit(child, stack)
 
     _visit(tree, [])
-    return spans
+    # A leaf (or partial nested name) with multiple owners is not evidence of identity.
+    return list(dict.fromkeys(spans[0] for spans in matches.values() if len(spans) == 1))
 
 
 def _enrich_edit_usage_specs(
     call_specs: list[dict[str, Any]],
     workspace: Path | str | None,
 ) -> None:
-    """D11: Resolve on-disk line spans for text-targeted edits lacking explicit line/symbol coordinates."""
+    """Resolve disk paths for symbol reads and literal spans for uncoordinated text edits."""
     for cs in call_specs:
+        # Reads with leaf symbols also need on-disk uniqueness evidence (D13).
+        disk_path = _resolve_usage_disk_path(str(cs.get("raw_path") or cs.get("path") or ""), workspace)
+        if disk_path is not None:
+            cs["resolved_disk_path"] = str(disk_path)
         if str(cs.get("kind") or "").strip().lower() != "edit":
             continue
         if str(cs.get("symbol") or "").strip():
@@ -6049,14 +6061,31 @@ def _match_usage_spec_to_target(
         return False, "", []
 
     c_sym = str(call_spec.get("symbol") or "").strip().lower()
-    t_syms = [str(s).strip().lower() for s in (target_spec.get("symbols") or []) if str(s or "").strip()]
+    t_syms = _canonical_usage_symbols(target_spec.get("symbols") or [])
     c_s, c_e = _parse_usage_line_range(call_spec.get("start_line"), call_spec.get("end_line"))
     t_s, t_e = _parse_usage_line_range(target_spec.get("start_line"), target_spec.get("end_line"))
 
     # 1) Explicit symbol match
     if c_sym and t_syms:
-        c_leaf = c_sym.rsplit(".", 1)[-1]
-        sym_hit = next((ts for ts in t_syms if c_sym == ts or c_leaf == ts or c_sym.endswith("." + ts)), "")
+        sym_hit = ""
+        for ts in t_syms:
+            if "." in ts and (c_sym == ts or c_sym.endswith("." + ts)):
+                sym_hit = ts
+                break
+            if "." not in ts and (c_sym == ts or c_sym.endswith("." + ts)):
+                disk = str(call_spec.get("resolved_disk_path") or target_spec.get("resolved_disk_path") or "")
+                file_path = Path(disk) if disk else _resolve_usage_disk_path(t_path, None)
+                if file_path is not None:
+                    target_spans = _find_py_symbol_line_spans(file_path, [ts])
+                    # Strip a verified file-module prefix, never an arbitrary owner.
+                    module_marker = file_path.stem.lower() + "."
+                    local_symbol = c_sym.rsplit("." + module_marker, 1)[-1]
+                    if local_symbol.startswith(module_marker):
+                        local_symbol = local_symbol[len(module_marker):]
+                    call_spans = _find_py_symbol_line_spans(file_path, [local_symbol])
+                    if len(target_spans) == 1 and call_spans == target_spans:
+                        sym_hit = ts
+                        break
         if sym_hit:
             labels = [x for x in (t_path, sym_hit) if x]
             return True, "symbol", labels
@@ -6091,7 +6120,7 @@ def _match_usage_spec_to_target(
             disk_path_s = str(call_spec.get("resolved_disk_path") or "").strip()
             if t_syms and disk_path_s:
                 allowed_ranges = _find_py_symbol_line_spans(Path(disk_path_s), t_syms)
-            if not allowed_ranges and t_s > 0:
+            if not allowed_ranges and t_s > 0 and not t_syms:
                 allowed_ranges = [(t_s, t_e)]
             if not allowed_ranges:
                 return False, "", []
@@ -6193,16 +6222,13 @@ def record_headshot_pack_pending(
             syms_for_t.append(q)
             if q not in t_syms:
                 t_syms.append(q)
-            leaf = q.rsplit(".", 1)[-1]
-            if leaf and leaf not in syms_for_t:
-                syms_for_t.append(leaf)
-            if leaf and leaf not in t_syms:
-                t_syms.append(leaf)
+
         s_ln, e_ln = _parse_usage_line_range(t.get("start_line"), t.get("end_line"))
         if p:
             t_specs.append(
                 {
                     "path": p,
+                    "raw_path": str(t.get("path") or ""),
                     "symbols": syms_for_t,
                     "start_line": s_ln,
                     "end_line": e_ln,
@@ -6361,6 +6387,11 @@ def observe_headshot_tool_usage(
                     {"path": tp, "symbols": t_syms if len(t_paths) == 1 else [], "start_line": 0, "end_line": 0, "mode": ""}
                     for tp in t_paths
                 ]
+            # Reconcile legacy aliases on write, not just via a read-time override.
+            for spec in t_specs:
+                spec["symbols"] = _canonical_usage_symbols(spec.get("symbols") or [])
+            entry["target_specs"] = t_specs
+            entry["target_symbols"] = list(dict.fromkeys(s for spec in t_specs for s in spec["symbols"]))[:16]
             calls = int(entry.get("calls_observed") or 0) if is_paired_post else (int(entry.get("calls_observed") or 0) + 1)
             entry["calls_observed"] = calls
             entry["last_phase"] = phase
@@ -6370,12 +6401,15 @@ def observe_headshot_tool_usage(
 
             matched: list[str] = []
             match_basis = ""
-            if is_paired_post and str(entry.get("pre_match_fp") or "") == call_fp and isinstance(entry.get("pre_match_targets"), list):
+            if (is_paired_post and entry.get("pre_match_version") == 2
+                    and str(entry.get("pre_match_fp") or "") == call_fp
+                    and isinstance(entry.get("pre_match_targets"), list)):
                 matched = [str(x) for x in (entry.get("pre_match_targets") or []) if str(x or "").strip()]
                 match_basis = str(entry.get("pre_match_basis") or "")
             else:
-                eff_ws = workspace or entry.get("workspace")
+                eff_ws = entry.get("workspace") or workspace
                 _enrich_edit_usage_specs(call_specs, eff_ws)
+                _enrich_edit_usage_specs(t_specs, eff_ws)
                 for cs in call_specs:
                     for ts in t_specs:
                         ok, basis, labels = _match_usage_spec_to_target(cs, ts)
@@ -6386,6 +6420,7 @@ def observe_headshot_tool_usage(
                                 if lbl and lbl not in matched:
                                     matched.append(lbl)
                 if phase == "pre":
+                    entry["pre_match_version"] = 2
                     entry["pre_match_fp"] = call_fp
                     entry["pre_match_targets"] = matched[:5]
                     entry["pre_match_basis"] = match_basis

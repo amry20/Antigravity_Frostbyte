@@ -60,6 +60,8 @@ Diperbarui: 2026-12-31 (v1.10.0).
 
 - **Isolasi state P0**: MITM native/BYOM memakai partisi workspace+sesi dan pin v4; rekaman epoch, snapshot/pin, dan jurnal lama tanpa scope tidak diinjeksi. Workspace/identitas yang tidak diketahui gagal tertutup. ReadTracker memakai lock lintas proses; pytest mengisolasi direktori data sebelum koleksi dan per tes.
 - **Windows `os.replace`**: pembaca file JSON akun BYOM dapat menahan penggantian atomik sementara. Retry singkat untuk WinError 5/32/33 saja; kegagalan persisten tetap dilaporkan.
+- **Telemetri Head-Shot D12/D13**: periksa diagnostik eksplisit per part/baris, bukan substring `error`; literal source/fenced examples bukan status tool. Simpan qualified symbol tanpa alias leaf; leaf Python memerlukan resolusi AST unik dan owner yang cocok. State alias lama direkonsiliasi pada write; hanya `pre_match_version=2` boleh mempertahankan bukti pra-edit setelah disk berubah (versi lama divalidasi ulang, dapat miss konservatif).
+- **Regresi penggunaan target**: `python -m pytest -q tests/test_headshot_usage_regressions.py` menguji helper + post-handler/event, owner method, shift, mutasi disk dan state lama. Workspace pack yang tercatat diprioritaskan untuk resolusi disk; fixture kontrol leaf harus punya source nyata.
 
 ## Perintah Terverifikasi
 - Test suite: `python -m pytest -q`
