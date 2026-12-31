@@ -1,0 +1,73 @@
+{
+  "run_id": "preflight_h1",
+  "cid": "60b39284-20e7-4ac7-b36a-7fd8312e1ce3",
+  "model": "gemini-4-hydrogen-tiered-high",
+  "wall_sec": 14.2,
+  "final_run_state": "RUN_STATE_IDLE",
+  "saw_running": true,
+  "budget": {
+    "max_turns": 1,
+    "max_tool_calls": 1,
+    "max_wall_sec": 60.0
+  },
+  "terminated_by_guard": true,
+  "stop_verified": true,
+  "pre_stop_snapshot_files": [
+    "transcript_full.jsonl"
+  ],
+  "guard_events": [
+    {
+      "ts": 1798721122.0034475,
+      "cid": "60b39284-20e7-4ac7-b36a-7fd8312e1ce3",
+      "event": "PostInvocation",
+      "invocationNum": 0,
+      "tool_calls": 1,
+      "wall_sec": 11.46,
+      "action": "terminate",
+      "reason": "over_budget_turns (completed=1 >= 1)",
+      "snapshot": "C:\\Users\\prisw\\AppData\\Local\\frostbyte\\pilot_3488fef_staging\\runs\\preflight_h1\\pre_stop_snapshot\\transcript_full.jsonl;C:\\Users\\prisw\\AppData\\Local\\frostbyte\\pilot_3488fef_staging\\runs\\preflight_h1\\pre_stop_snapshot\\transcript_full.jsonl"
+    }
+  ],
+  "headshot_events_count": 1,
+  "headshot_events_summary": [
+    {
+      "decision": null,
+      "targets_count": null,
+      "elapsed_ms": null,
+      "pack_used": null,
+      "used_success": null
+    }
+  ],
+  "copied_logs": [
+    "transcript.jsonl",
+    "transcript_full.jsonl"
+  ],
+  "git_clean_delta": true,
+  "git_after": [
+    " M \"Reviewer Chat.md\"",
+    " M .commandcode/taste/taste-learnings/taste.md"
+  ],
+  "parsed": {
+    "log_file_parsed": "transcript_full.jsonl",
+    "entries_count": 6,
+    "entry_types_sample": [
+      "USER_INPUT",
+      "SYSTEM_MESSAGE",
+      "SYSTEM_MESSAGE",
+      "PLANNER_RESPONSE",
+      "GENERIC",
+      "ERROR_MESSAGE"
+    ],
+    "model_turns_parsed": 1,
+    "tool_calls_count": 0,
+    "tool_batches_count": 0,
+    "first_batch_len": 0,
+    "first_batch_tools": [],
+    "first_turn_hit": false,
+    "call1_hit": false,
+    "first_batch_hit": false,
+    "tool_calls_to_first_target": null,
+    "has_budget_error_in_log": true,
+    "final_answer_chars": 0
+  }
+}

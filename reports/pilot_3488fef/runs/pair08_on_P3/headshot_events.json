@@ -1,0 +1,98 @@
+[
+  {
+    "ts": "2026-12-31T13:36:48Z",
+    "sid": "b2466870-d7a2-4f49-b0ed-0ffb8aac67dd",
+    "invocation_num": 0,
+    "event_type": "pre_invocation",
+    "workspace": "Super RTK",
+    "workspace_path": "D:/National Seismic Instrument/AI/Super RTK",
+    "prompt_preview": "Jelaskan secara teknis berdasarkan kode aktual di repo ini mekanisme hard gate anti-halusinasi untuk operasi edit: bagaimana pelacak bacaan raw memeriksa perubahan file eksternal dan cakupan rentang baris, bagaimana validasi import Python lokal menangani modul dinamis dan menghas",
+    "prompt_hash": "bc8eafd1509535b7",
+    "action": "read",
+    "reason": "Examine the technical implementation of anti-hallucination edit hard gates: read tracker verification, local import validation, and boundary snapping.",
+    "provider": "native",
+    "model": "gemini-3.5-flash-lite",
+    "fallback_reason": "",
+    "outcome": "injected_inferred_t2",
+    "source": "cbm",
+    "reused": false,
+    "pack_hash": "a3b3491ea57e2782",
+    "latency_ms": 1826.0,
+    "pack_bytes": 1689,
+    "target_count": 3,
+    "candidate_count": 0,
+    "test_count": 3,
+    "targets": [
+      {
+        "path": "src/frostbyte/edit_guards.py",
+        "qualname": "ReadTracker.check_edit",
+        "start_line": 394,
+        "end_line": 457,
+        "confidence": "LLM_VERIFIED"
+      },
+      {
+        "path": "src/frostbyte/edit_guards.py",
+        "qualname": "check_python_local_imports",
+        "start_line": 823,
+        "end_line": 880,
+        "confidence": "LLM_VERIFIED"
+      },
+      {
+        "path": "src/frostbyte/output_budget.py",
+        "qualname": "_snap_head_boundary",
+        "start_line": 37,
+        "end_line": 47,
+        "confidence": "LLM_VERIFIED"
+      }
+    ],
+    "candidates": [],
+    "tests": [
+      "tests/test_edit_guards.py::test_gate2_ast_local_import_guard_catches_hallucinated_symbol_and_allows_staged",
+      "tests/test_bom_handling.py::test_import_guard_reports_missing_symbol",
+      "tests/test_cbm_integration_and_briefing_upgrades.py::test_get_code_snippet_credits_gate1_read_tracker_across_processes"
+    ],
+    "graph_expanded": false,
+    "inferred_mode": "llm_router",
+    "margin": null,
+    "unknown_ratio": null,
+    "abstained": false,
+    "abstain_reason": "",
+    "skipped_reason": "",
+    "note": "",
+    "tier2": {
+      "attempted": true,
+      "trigger": "llm_primary",
+      "status": "accepted",
+      "action": "read",
+      "reason": "Examine the technical implementation of anti-hallucination edit hard gates: read tracker verification, local import validation, and boundary snapping.",
+      "provider": "native",
+      "model": "gemini-3.5-flash-lite",
+      "fallback_reason": "",
+      "ms": 1795.15,
+      "accepted": 3,
+      "rejected": 0,
+      "cache_hit": false
+    },
+    "rendered": "[FrostByte Head-Shot Target Pack | fb_sid=b2466870-d7a2-4f49-b0ed-0ffb8aac67dd | source=cbm | targets=3]\nTARGETS [VERIFIED]: (kandidat titik awal \u2014 eksistensi terverifikasi, cek relevansi)\n- src/frostbyte/edit_guards.py::ReadTracker.check_edit (L394-L457) [VERIFIED]\n- src/frostbyte/edit_guards.py::check_python_local_imports (L823-L880) [VERIFIED]\n- src/frostbyte/output_budget.py::_snap_head_boundary (L37-L47) [VERIFIED]\nREAD_NEXT (opsional, kandidat baca awal jika relevan): fb_read_slices(requests=[{\"path\":\"src/frostbyte/edit_guards.py\",\"symbol\":\"ReadTracker.check_edit\"},{\"path\":\"src/frostbyte/edit_guards.py\",\"symbol\":\"check_python_local_imports\"},{\"path\":\"src/frostbyte/output_budget.py\",\"symbol\":\"_snap_head_boundary\"}])\nTESTS: tests/test_edit_guards.py::test_gate2_ast_local_import_guard_catches_hallucinated_symbol_and_allows_staged (L123-L197); tests/test_bom_handling.py::test_import_guard_reports_missing_symbol (L95-L107); tests/test_cbm_integration_and_briefing_upgrades.py::test_get_code_snippet_credits_gate1_read_tracker_across_processes (L245-L317)\nVERIFY: python -m pytest -q tests/test_edit_guards.py tests/test_bom_handling.py\nINVARIANTS: **5 Mechanical Hard Gates (`src/frostbyte/edit_guards.py`, `src/frostbyte/ast_member_guard.py`)**: (1) `ReadTracker`\u2026 ; **Ripwire DNA #8 (v1.8.1)**: `dev_tools.py` + `edit_guards.py` + `task_pack.py` + `repo_map.py` + `mcp_server.py` + `cli.py` +\u2026\nNOTE: Kandidat titik awal hasil router (eksistensi disk/CBM terverifikasi, BUKAN jaminan relevansi/cakupan penuh). Periksa kesesuaian dengan tugas sebelum memanggil `READ_NEXT`; abaikan atau cari sendiri jika tidak relevan. Pack ini BELUM mengkredit Gate #1 (ReadTracker).",
+    "rendered_truncated": false,
+    "legacy": false
+  },
+  {
+    "ts": "2026-12-31T13:36:53Z",
+    "sid": "b2466870-d7a2-4f49-b0ed-0ffb8aac67dd",
+    "event_type": "pack_usage",
+    "pack_hash": "a3b3491ea57e2782",
+    "workspace": "Super RTK",
+    "workspace_path": "D:/National Seismic Instrument/AI/Super RTK",
+    "pack_used": true,
+    "used_attempted": true,
+    "used_success": true,
+    "pack_usage_status": "used",
+    "pack_usage_match_basis": "range",
+    "pack_used_targets": [
+      "src/frostbyte/output_budget.py",
+      "src/frostbyte/output_budget.py:L37-L47"
+    ],
+    "pack_calls_checked": 1
+  }
+]

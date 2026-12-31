@@ -1,0 +1,65 @@
+{
+  "run_id": "calib_off_P2",
+  "cid": "a39a686c-ba88-4183-aede-2267eb99db74",
+  "model": "gemini-4-hydrogen-tiered-high",
+  "wall_sec": 86.47,
+  "final_run_state": "RUN_STATE_IDLE",
+  "saw_running": true,
+  "budget": {
+    "max_turns": 15,
+    "max_tool_calls": 30,
+    "max_wall_sec": 360.0
+  },
+  "terminated_by_guard": false,
+  "stop_verified": false,
+  "pre_stop_snapshot_files": [],
+  "guard_events": [],
+  "headshot_events_count": 1,
+  "headshot_events_summary": [
+    {
+      "event_type": "pre_invocation",
+      "action": "skip",
+      "reason": "disabled",
+      "targets_count": null,
+      "elapsed_ms": null,
+      "pack_used": null,
+      "used_success": null,
+      "match_basis": null
+    }
+  ],
+  "copied_logs": [
+    "transcript.jsonl",
+    "transcript_full.jsonl"
+  ],
+  "git_clean_delta": true,
+  "git_after": [
+    " M \"Reviewer Chat.md\"",
+    " M .commandcode/taste/taste-learnings/taste.md"
+  ],
+  "parsed": {
+    "log_file_parsed": "transcript_full.jsonl",
+    "entries_count": 25,
+    "models_seen": [
+      "gemini-4-hydrogen-tiered-high"
+    ],
+    "model_turns_parsed": 10,
+    "tool_calls_count": 13,
+    "tool_batches_count": 9,
+    "first_batch_len": 2,
+    "first_batch_tools": [
+      "call_mcp_tool",
+      "call_mcp_tool"
+    ],
+    "first_turn_hit": false,
+    "call1_hit": false,
+    "first_batch_hit": false,
+    "tool_calls_to_first_target": 4,
+    "turns_to_first_target": 2,
+    "has_budget_error_in_log": false,
+    "has_headshot_pack_injected": false,
+    "total_input_tokens": 36995,
+    "total_cache_read_tokens": 169647,
+    "total_output_tokens": 9656,
+    "final_answer_chars": 10376
+  }
+}

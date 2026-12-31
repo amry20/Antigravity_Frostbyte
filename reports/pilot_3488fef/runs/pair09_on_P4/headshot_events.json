@@ -1,0 +1,92 @@
+[
+  {
+    "ts": "2026-12-31T13:39:51Z",
+    "sid": "07cda391-418c-47d9-b550-348274c84063",
+    "invocation_num": 0,
+    "event_type": "pre_invocation",
+    "workspace": "Super RTK",
+    "workspace_path": "D:/National Seismic Instrument/AI/Super RTK",
+    "prompt_preview": "Jelaskan secara teknis berdasarkan kode aktual di repo ini bagaimana pelacakan kuota Antigravity menormalisasi nilai sisa kuota, mengklasifikasikan jendela reset 5-jam vs mingguan (termasuk prioritas sinyalnya), menggabungkan hasil tangkapan endpoint ke state persisten, serta men",
+    "prompt_hash": "9436cab039ad0a34",
+    "action": "read",
+    "reason": "Examine the technical implementation of Antigravity quota normalization, reset windows, persistence state merging, burn rate, and safety projections in quota_tracker.py.",
+    "provider": "native",
+    "model": "gemini-3.5-flash-lite",
+    "fallback_reason": "",
+    "outcome": "injected_inferred_t2",
+    "source": "cbm",
+    "reused": false,
+    "pack_hash": "fc76f8aed5e41ffe",
+    "latency_ms": 1489.0,
+    "pack_bytes": 1591,
+    "target_count": 2,
+    "candidate_count": 0,
+    "test_count": 3,
+    "targets": [
+      {
+        "path": "src/frostbyte/quota_tracker.py",
+        "qualname": "extract_antigravity_quota",
+        "start_line": 314,
+        "end_line": 430,
+        "confidence": "LLM_VERIFIED"
+      },
+      {
+        "path": "src/frostbyte/quota_tracker.py",
+        "qualname": "build_quota_report",
+        "start_line": 1688,
+        "end_line": 1784,
+        "confidence": "LLM_VERIFIED"
+      }
+    ],
+    "candidates": [],
+    "tests": [
+      "tests/test_quota_tracker.py::test_weekly_identity_beats_countdown_and_keeps_gemini_pool",
+      "tests/test_mitm_telemetry.py::TestTurnClassificationAndShaping.test_extract_and_merge_antigravity_quota_5h_1w_and_tier",
+      "tests/test_dashboard.py::TestDashboard.test_dashboard_exposes_antigravity_5h_and_1w_quota_meters"
+    ],
+    "graph_expanded": true,
+    "inferred_mode": "llm_router",
+    "margin": null,
+    "unknown_ratio": null,
+    "abstained": false,
+    "abstain_reason": "",
+    "skipped_reason": "",
+    "note": "",
+    "tier2": {
+      "attempted": true,
+      "trigger": "llm_primary",
+      "status": "accepted",
+      "action": "read",
+      "reason": "Examine the technical implementation of Antigravity quota normalization, reset windows, persistence state merging, burn rate, and safety projections in quota_tracker.py.",
+      "provider": "native",
+      "model": "gemini-3.5-flash-lite",
+      "fallback_reason": "",
+      "ms": 1465.5,
+      "accepted": 2,
+      "rejected": 0,
+      "cache_hit": false
+    },
+    "rendered": "[FrostByte Head-Shot Target Pack | fb_sid=07cda391-418c-47d9-b550-348274c84063 | source=cbm | targets=2]\nTARGETS [VERIFIED]: (kandidat titik awal \u2014 eksistensi terverifikasi, cek relevansi)\n- src/frostbyte/quota_tracker.py::extract_antigravity_quota (L314-L430) [VERIFIED]\n- src/frostbyte/quota_tracker.py::build_quota_report (L1688-L1784) [VERIFIED]\nREAD_NEXT (opsional, kandidat baca awal jika relevan): fb_read_slices(requests=[{\"path\":\"src/frostbyte/quota_tracker.py\",\"symbol\":\"extract_antigravity_quota\"},{\"path\":\"src/frostbyte/quota_tracker.py\",\"symbol\":\"build_quota_report\"}])\nTESTS: tests/test_quota_tracker.py::test_weekly_identity_beats_countdown_and_keeps_gemini_pool (L304-L340); tests/test_mitm_telemetry.py::TestTurnClassificationAndShaping.test_extract_and_merge_antigravity_quota_5h_1w_and_tier (L936-L1058); tests/test_dashboard.py::TestDashboard.test_dashboard_exposes_antigravity_5h_and_1w_quota_meters (L798-L836)\nVERIFY: python -m pytest -q tests/test_quota_tracker.py tests/test_mitm_telemetry.py\nGRAPH (advisory, 1-hop): FLOW: mitm_telemetry.py::mitm_telemetry.py -[imports]-> quota_tracker.py::extract_antigravity_quota; cli.py::main -> quota_tracker.py::build_quota_report; quota_tracker.py -[imports]-> collab_blackboard.py | NEIGHBORS: mitm_telemetry.py::mitm_telemetry.py | IMPACT_TESTS: 5\nNOTE: Kandidat titik awal hasil router (eksistensi disk/CBM terverifikasi, BUKAN jaminan relevansi/cakupan penuh). Periksa kesesuaian dengan tugas sebelum memanggil `READ_NEXT`; abaikan atau cari sendiri jika tidak relevan. Pack ini BELUM mengkredit Gate #1 (ReadTracker).",
+    "rendered_truncated": false,
+    "legacy": false
+  },
+  {
+    "ts": "2026-12-31T13:39:57Z",
+    "sid": "07cda391-418c-47d9-b550-348274c84063",
+    "event_type": "pack_usage",
+    "pack_hash": "fc76f8aed5e41ffe",
+    "workspace": "Super RTK",
+    "workspace_path": "D:/National Seismic Instrument/AI/Super RTK",
+    "pack_used": true,
+    "used_attempted": true,
+    "used_success": true,
+    "pack_usage_status": "used",
+    "pack_usage_match_basis": "symbol",
+    "pack_used_targets": [
+      "src/frostbyte/quota_tracker.py",
+      "extract_antigravity_quota",
+      "build_quota_report"
+    ],
+    "pack_calls_checked": 1
+  }
+]

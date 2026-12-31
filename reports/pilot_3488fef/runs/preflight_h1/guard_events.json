@@ -1,0 +1,13 @@
+[
+  {
+    "ts": 1798721122.0034475,
+    "cid": "60b39284-20e7-4ac7-b36a-7fd8312e1ce3",
+    "event": "PostInvocation",
+    "invocationNum": 0,
+    "tool_calls": 1,
+    "wall_sec": 11.46,
+    "action": "terminate",
+    "reason": "over_budget_turns (completed=1 >= 1)",
+    "snapshot": "C:\\Users\\prisw\\AppData\\Local\\frostbyte\\pilot_3488fef_staging\\runs\\preflight_h1\\pre_stop_snapshot\\transcript_full.jsonl;C:\\Users\\prisw\\AppData\\Local\\frostbyte\\pilot_3488fef_staging\\runs\\preflight_h1\\pre_stop_snapshot\\transcript_full.jsonl"
+  }
+]

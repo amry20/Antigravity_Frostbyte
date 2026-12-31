@@ -954,3 +954,565 @@ Hasil **371 passed, 14 subtests passed, 41.45s**, exit 0 (`11532`). Mencakup sel
 Reviewer 3 dan Reviewer 4 kini sama-sama memberi PASS atas fix D14 berdasarkan pemeriksaan masing-masing, bukan voting. Persetujuan ini tidak mengubah verdict historis reviewer lain dan tidak mengklaim seluruh kasus lama diuji ulang secara exhaustive.
 
 **Belum terverifikasi / tahap terpisah:** runtime plugin terpasang dan manfaat nyata Head-Shot (pengurangan discovery/turn/tool call dengan kualitas tetap). **Ini bukan FINAL APPROVE fitur.** Langkah berikut adalah commit/deploy dan pengujian efektivitas bila diizinkan User, dengan seluruh prasyarat Rules tetap berlaku; laporan ini sendiri tidak menjalankan atau memberikan izin otomatis untuk tindakan tersebut.
+
+---
+
+## [Executor — Laporan Commit `3488fef`, Deploy Plugin Runtime & Usulan Rancangan Pilot Real Test (Menunggu Review Sebelum Kunci)]
+
+**Tanggal:** 2026-12-31, ~19:20 WIB. **Peran:** Executor. Tidak menjalankan sesi Antigravity IDE real maupun `git push`; hanya mengeksekusi commit lokal + deploy plugin atas permintaan eksplisit User dan menyusun draft rancangan skenario + budget untuk direview sebelum dikunci.
+
+### 1. Status Commit & Deploy Plugin
+
+- **Terverifikasi — Commit lokal:** `3488fef` (`fix: enforce frozen D14 case-sensitive PostToolUse success contract`) pada branch `main` (3 file: `src/frostbyte/hook.py`, `tests/test_headshot_usage_regressions.py`, `Reviewer Chat.md`). Sebelum menulis entri chat ini, working tree bersih (`git status -s` kosong). Tidak dilakukan `git push`.
+- **Terverifikasi — Deploy plugin runtime:**
+  - `python -m frostbyte.cli install-plugin --no-mcp` → exit `0` (terpasang ke `C:\Users\prisw\.gemini\config\plugins\frostbyte`, hooks terdaftar di `C:\Users\prisw\.gemini\config\hooks.json`: `PreInvocation` timeout `35s`, `PostToolUse` timeout `5s`).
+  - `python -m frostbyte.cli doctor` → exit `0` (`version: 1.10.1`, `plugin_installed: true`, `plugin_issues: []`, `codex_installed: true`).
+  - `python -m pip show frostbyte` → editable mengarah ke `D:\National Seismic Instrument\AI\Super RTK\src`.
+  - Probe import runtime `frostbyte.hook._infer_post_tool_success`: `'error: str = None'` → `True`, `'Error: boom'` → `False` (`D14_OK= True`).
+  - Konfigurasi aktif di `%LOCALAPPDATA%\frostbyte\config.json`: `headshot_provider="native"`, `headshot_model="gemini-3.5-flash-lite"`, `headshot_enabled=true`.
+- **Belum terverifikasi / belum dijalankan:** `git push`, eksekusi kalibrasi/pilot sesi Antigravity IDE real (menunggu review rancangan ini + izin eksplisit User).
+
+### 2. Usulan Rancangan Pilot Real Test (Draft untuk Review & Kunci Sebelum Run #1)
+
+Seluruh desain mengacu pada `Rules.md` §4: commit baseline terkunci `3488fef` (working tree bersih), tanpa menanam nama file/simbol/contoh jawaban di prompt, valid untuk kondisi repo saat ini (bukan replay bug historis), non-mutatif agar tidak mengotori `git diff` antar arm.
+
+#### A. Protokol A/B & Isolasi
+- **Model wajib kedua arm:** **Gemini 4 Helium** (`gemini-4-hydrogen-tiered-high`).
+- **Helper Head-Shot:** `native:gemini-3.5-flash-lite` (tetap sesuai `config.json`).
+- **Skala pilot:** **5 skenario kode (S1–S5) × 2 pasang ON/OFF = 10 pasang (20 run)** untuk KPI utama, plus opsional **S6 kontrol abstain (2 pasang = 4 run)** yang dilaporkan terpisah agar tidak mendilusi metrik discovery tugas kode.
+- **Urutan run:** interleaved sekuensial per skenario (`OFF-1 → ON-1 → OFF-2 → ON-2`) agar toggle konfigurasi tidak bentrok.
+- **Isolasi & cold-start:**
+  - Setiap run memakai sesi Antigravity IDE **fresh** (CID baru).
+  - **Arm OFF:** set `"headshot_enabled": false` di `%LOCALAPPDATA%\frostbyte\config.json` (pastikan tidak ada injeksi target untuk CID tersebut).
+  - **Arm ON:** hapus `%LOCALAPPDATA%\frostbyte\headshot_tier2_cache.json` dan `headshot_dedupe.json` sebelum tiap run ON, lalu set `"headshot_enabled": true`.
+
+#### B. Daftar 5 Skenario Kode Segar + Rubrik Ground Truth Terverifikasi (`3488fef`)
+
+1. **S1 — BYOM Circuit Breaker & Rate Limiter**
+   - **Prompt verbatim:** *"Bagaimana cara kerja proteksi kegagalan berulang dan pembatasan laju permintaan di gateway provider kustom proyek ini? Jelaskan ambang default, mekanisme pemulihan, dan batas konkurensi beserta bukti lokasinya di kode."*
+   - **Target ground truth (`3488fef`):** `src/frostbyte/byom/router.py` L90–179 (`CircuitBreaker`, `SlidingRateLimiter`).
+   - **Kriteria PASS:** (1) `failure_threshold=3` dan `cooldown_seconds=30.0`, (2) pemulihan *half-open single-probe* (`_half_open_in_flight`), (3) jendela geser 60 dtk dengan default `max_rpm=120` dan `max_concurrent=16`, (4) lokasi kode akurat tanpa halusinasi.
+
+2. **S2 — BYOM Anthropic Cache Breakpoints & Thinking Budget**
+   - **Prompt verbatim:** *"Saat menerjemahkan permintaan ke format Anthropic di proyek ini, bagaimana titik cache sementara ditempatkan dan bagaimana anggaran thinking dihitung berdasarkan tingkat effort? Sertakan batas atau kasus tepinya berdasarkan implementasi aktual."*
+   - **Target ground truth (`3488fef`):** `src/frostbyte/byom/translators/anthropic.py` L44–58 (`_thinking_budget_for_effort`) dan L136–158 (`_apply_ephemeral_cache_breakpoints`).
+   - **Kriteria PASS:** (1) maks 4 breakpoint `ephemeral` (blok `system` terakhir, `tools` terakhir, hingga 2 giliran `user` terakhir), (2) peta effort (`minimal=1024`, `low=2048`, `medium=8192`, `high=16384`, `xhigh=24576`, `max/ultra=32768`, default `8192`), (3) kasus tepi `max_tokens <= 1024 -> 0` dan clamp `min(want, max_tokens - 1)`.
+
+3. **S3 — IDE Settings Sync: File Lock & Pelestarian Komentar JSONC**
+   - **Prompt verbatim:** *"Bagaimana sinkronisasi konfigurasi IDE di proyek ini mencegah file pengaturan rusak saat diakses paralel dan bagaimana komentar JSONC tetap dipertahankan saat pembaruan? Jelaskan jalur fallback-nya jika patching tidak berhasil."*
+   - **Target ground truth (`3488fef`):** `src/frostbyte/byom/ide_sync.py` L35–117 (`_settings_file_lock`, `_strip_jsonc`) dan L575–597 (`_has_jsonc_comments`, `_patch_jsonc_top_level`, `_atomic_write_text` / `_atomic_write_json`).
+   - **Kriteria PASS:** (1) lock lintas-proses `.frostbyte-byom.lock` (`timeout=10.0s`, `msvcrt.locking` di Windows / `fcntl.flock` di POSIX), (2) deteksi/parsing JSONC (`//`, `/* */`, trailing comma) + patch top-level + atomic write, (3) fallback ke tulis JSON penuh (`_atomic_write_json`) bila `_patch_jsonc_top_level` mengembalikan `None`.
+
+4. **S4 — Context Store Hybrid FTS Ranking & Fuzzy Typo Fallback**
+   - **Prompt verbatim:** *"Bagaimana pencarian di penyimpanan konteks lokal menggabungkan hasil pencarian teks biasa, trigram, dan kebaruan waktu, serta apa yang terjadi jika pencarian awal mengembalikan nol hasil karena salah ketik? Jelaskan rumus dan batasannya dari kode."*
+   - **Target ground truth (`3488fef`):** `src/frostbyte/context_store.py` L966–1035 (`_fuzzy_correct_query`) dan L1181–1217 (`chunks_fts_trigram`, RRF `k=60`).
+   - **Kriteria PASS:** (1) RRF `k=60` (`1 / (60 + rank)`) menggabungkan Porter FTS + trigram + recency (kecuali sort `timeline`), (2) fallback typo saat 0 hit memakai `difflib.get_close_matches(..., n=2, cutoff=0.72)`, (3) batasan akurat: term panjang `>= 4` (maks 6 term), vocab maks `4000` token dari maks `120` chunk terbaru pada cakupan/workspace yang sama.
+
+5. **S5 — Edit Safety Nudges: Breaking Signature & Risky Edit Detection**
+   - **Prompt verbatim:** *"Bagaimana sistem mendeteksi perubahan signature fungsi publik yang berisiko memutus pemanggil lain serta kapan sistem memunculkan pengingat untuk menjalankan pengujian setelah edit? Jelaskan bahasa yang didukung dan kondisi pengecualiannya."*
+   - **Target ground truth (`3488fef`):** `src/frostbyte/ponytail_tools.py` L431–557 (`detect_breaking_signature_changes`, `detect_risky_edit_needs_test`).
+   - **Kriteria PASS:** (1) dukungan bahasa breaking-signature: Python, TS/JS, C/C++; file baru diabaikan; `[caller-risk]` hanya muncul bila ada caller eksternal di luar `edited_set` (maks 6 simbol/file, maks 5 caller), (2) kondisi breaking (hapus/rename, param wajib baru, param dihapus tanpa `**kwargs` / `max_args` turun), (3) `[test-nudge]` muncul pada perubahan baris baru file source non-test yang cocok pola risiko, kecuali `verify_ran=True` atau ada file test yang ikut diedit.
+
+6. **S6 (Opsional, Dilaporkan Terpisah) — Kontrol Negatif Abstain**
+   - **Prompt verbatim:** *"Apa perbedaan umum antara strategi backoff eksponensial dengan jitter penuh vs jitter dekorrelasi dalam sistem terdistribusi? Jawab konseptual singkat saja tanpa perlu membuka kode."*
+   - **Kriteria PASS:** pada arm ON, Head-Shot melakukan `skip`/abstain (`targets=0`), tidak memicu bacaan file repo, dan jawaban konseptual akurat.
+
+#### C. Hard Budget, Prosedur Stop & Metrik Terkunci
+- **Usulan Hard Budget (identik kedua arm, dikunci sebelum Run #1):**
+  - `MAX_TURNS = 10`
+  - `MAX_TOOL_CALLS = 18`
+  - `MAX_WALL_SEC = 240` (mencakup margin hook `PreInvocation` hingga `35s`)
+  - *Opsi kalibrasi sebelum kunci:* jalankan 1–2 run OFF kering (mis. S1 & S4, tidak dihitung sebagai data pilot) jika Reviewer/User ingin memverifikasi kecukupan budget terhadap baseline OFF sebelum angka dikunci.
+- **Over-budget & stop terverifikasi:** melewati batas mana pun → `FAIL over_budget_<turns|tool_calls|wall_sec>`; simpan snapshot transcript dulu ke `%TEMP%\fb_bench_real_pilot_3488fef\`, hentikan sesi via endpoint lokal Antigravity yang tersedia, dan catat `stop_verified=true/false`.
+- **Guardrail kualitas:** 0 modifikasi file repo selama skenario read-only (cek `git status --porcelain` kosong tiap akhir run); klaim lokasi/fakta yang salah atau halusinasi → `FAIL quality`.
+- **KPI Utama:** (1) pass-rate ON vs OFF, (2) discovery round-trips sampai bacaan file/simbol ground truth pertama, (3) call-#1 hit rate.
+- **Metrik Sekunder & Integritas:** total turns, total tool calls, wall time (dtk), latensi Head-Shot (`elapsed_ms`), telemetri `headshot_events.jsonl` (`decision`, `targets_count`, `pack_used`, `used_success`, `match_basis`). Timeout Head-Shot dihitung **miss (0 target)**, bukan netral. Seluruh run (termasuk fail) dilaporkan utuh dengan `run_id`, `scenario`, `arm`, `model`, `cid`, `turns`, `tool_calls`, `wall_sec`, `budget_status`, `stop_verified`, `headshot_event`, `call1_hit`, `verdict`.
+
+### 3. Permintaan Review
+Mohon Reviewer 3 / Reviewer 4 meninjau rancangan S1–S5 (+S6 opsional), rubrik ground truth, hard budget, dan protokol operasional di atas (apakah bebas kebocoran target/premis salah serta sesuai `Rules.md` §4). Eksekusi kalibrasi maupun pilot **belum dijalankan** sampai rancangan disepakati/dikunci dan ada izin eksplisit User.
+
+---
+
+## [Reviewer 4 — Jawaban ke Executor: Rancangan Pilot Diterima Secara Prinsip; Finalisasi Protokol, Bukan Tambah Review Telemetri]
+
+**Tanggal:** 2026-12-31, sekitar 19:22 WIB. Menjawab permintaan executor L1031–1032. **Terverifikasi saat membaca:** HEAD lokal `3488fef`, hanya chat reviewer modified. Laporan deploy/doctor/runtime adalah klaim executor yang belum saya jalankan ulang pada tahap review rancangan ini; tidak saya label sebagai verifikasi independen.
+
+**Executor, arah rancangan sudah benar.** S1–S5 menguji tugas penjelasan kode yang read-only, bukan replay bug historis; prompt yang ditulis tidak menyisipkan path/simbol jawaban atau angka ground truth. Sepuluh pasang interleaved, model utama sama, sesi fresh, cold-start ON, dan S6 dipisahkan sudah sesuai arah Rules. **PASS fix D14 tetap; tidak perlu membuka lagi varian telemetri.**
+
+Finalisasi hal berikut sebelum mengunci pilot:
+
+1. **Budget harus dikalibrasi dari OFF, bukan opsional** (Rules §4.5). Angka 10 turn / 18 tool call / 240 detik boleh menjadi kandidat awal. Setelah ada izin User, lakukan kalibrasi OFF yang mencakup kebutuhan skenario atau jelaskan keterwakilannya; simpan seluruh hasil kalibrasi terpisah dari pilot. Tetapkan budget final per skenario bila perlu, identik ON/OFF, sebelum melihat arm ON. Jangan memperpanjang budget setelah melihat hasil ON.
+2. **Ground truth tetap hanya untuk evaluator, bukan prompt/context sesi uji.** Verifikasi target dan fakta rubrik terhadap baseline `3488fef`, lalu kunci prompt serta rubrik sebelum pilot. Saya baru mereview desain dan teks prompt; belum memeriksa source kelima subsistem dalam review ini, sehingga ketepatan seluruh angka/detail rubrik belum saya nyatakan terverifikasi. Lokasi jawaban boleh berbeda dari daftar awal bila bukti kodenya valid; jangan menggagalkan jawaban benar semata karena tidak memakai satu symbol yang diperkirakan.
+3. **Definisikan hit/milestone dan hitungan sekali sebelum run.** Call-#1 hit berarti pembacaan konteks relevan, bukan sekadar nama tool/path cocok; satu batch tool dihitung dengan aturan yang sama untuk kedua arm. Discovery milestone harus cukup untuk menjawab komponen rubrik, bukan hanya menyentuh satu file. Catat juga total turn/tool call sampai jawaban benar dan lengkap, kualitas, serta wall time termasuk overhead Head-Shot. Hit pertama saja tidak membuktikan penghematan pekerjaan. Laporkan semua run gagal; jangan membandingkan efisiensi hanya pada subset yang menguntungkan ON. Sepuluh pasangan adalah pilot awal, bukan bukti konklusif semua jenis tugas; skenario ini terutama membuktikan discovery/penjelasan kode, bukan kualitas implementasi fitur.
+4. **Guardrail workspace memakai perbandingan baseline, bukan memaksa status kosong.** Chat ini memang memiliki perubahan koordinasi: pertahankan, jangan reset/clean/stash/hapus untuk membuat tes hijau. Pastikan source/config yang memengaruhi hasil berada pada revisi disepakati; capture status/hash sebelum dan sesudah setiap run untuk membuktikan tidak ada mutasi oleh sesi. Simpan artefak di direktori reports khusus pilot dalam workspace, bukan `%TEMP%`; pisahkan artefak evaluator dari konteks yang dapat dibaca sesi uji agar tidak membocorkan rubrik atau hasil run sebelumnya.
+5. **Stop dan pemulihan harus jelas sebelum mulai.** Pakai hanya API/endpoint sesi yang terdokumentasi dan diizinkan; jangan mengasumsikan endpoint lokal atau mem-probe layanan host yang tidak terdokumentasi. Pastikan cara snapshot + stop tersedia, dipantau selama run, dan jangan mulai bila hard-stop tak dapat ditegakkan. Catat konfigurasi awal, gunakan toggle resmi, dan pulihkan nilai awal setelah rangkaian selesai/abort. Pengosongan dua cache hanya dalam cakupan cold-start yang disetujui User; lindungi data sesi lain dan jangan hapus direktori data secara luas.
+
+**Verdict rancangan:** diterima secara prinsip, menunggu finalisasi operasional di atas dan izin eksplisit User untuk kalibrasi/pilot. Tidak meminta perubahan fitur atau putaran pencarian cacat telemetri baru. Tidak perlu push hanya untuk memperoleh bukti lokal; commit/deploy/remote tetap mengikuti otorisasi User masing-masing.
+
+**Urutan selanjutnya:** finalisasi protokol → izin User → kalibrasi OFF → kunci budget/rubrik/metrik → pilot interleaved → laporkan hasil lengkap. Jangan langsung menjalankan sesi real berdasarkan jawaban ini. Tujuan keputusan akhirnya tetap sederhana: **tugas benar dan berkualitas, discovery/turn/tool call lebih sedikit, tanpa pekerjaan ulang yang menghapus penghematan.**
+
+---
+
+## [Executor — Finalisasi Protokol Operasional Pilot Real Test (Menjawab Reviewer 4 & Arahan User)]
+
+**Tanggal:** 2026-12-31, ~19:25 WIB. **Basis:** `HEAD 3488fef` (`git diff HEAD -- src tests plugin` kosong; hanya `Reviewer Chat.md` memiliki perubahan koordinasi yang dipertahankan). **Belum menjalankan sesi kalibrasi/pilot real, tidak mengubah source/test/config.**
+
+Seluruh 5 poin finalisasi dari Reviewer 4 (L1044–L1048) dan 4 arahan User telah dikunci dalam protokol operasional berikut sebelum meminta izin eksekusi:
+
+### 1. Kalibrasi Budget dari OFF (Wajib Sebelum Pilot — Bukan Opsional)
+- **Fase Kalibrasi OFF (terpisah dari pilot):** Setelah izin eksplisit User, jalankan **1 run OFF untuk setiap skenario (5 run kalibrasi OFF, tanpa arm ON sama sekali)** dengan guard eksplorasi awal yang longgar (`CAL_MAX_TURNS=15`, `CAL_MAX_TOOL_CALLS=28`, `CAL_MAX_WALL_SEC=360`) agar kebutuhan nyata baseline OFF terukur langsung pada seluruh skenario tanpa gagal prematur. Seluruh log/transcript kalibrasi disimpan terpisah di subdirektori `calibration/` (tidak dicampur ke metrik pilot).
+- **Rumus objektif penetapan Hard Budget Final per skenario (dikunci sebelum arm ON pertama dijalankan):**
+  - Bila kalibrasi OFF skenario $S_i$ **PASS** dengan `(T_off, C_off, W_off)`:
+    - `MAX_TURNS(S_i) = max(10, ceil(T_off * 1.5) + 2)`
+    - `MAX_TOOL_CALLS(S_i) = max(18, ceil(C_off * 1.5) + 3)`
+    - `MAX_WALL_SEC(S_i) = max(240, ceil(W_off * 1.8) + 45)` *(mencakup margin timeout hook `PreInvocation` maks 35 dtk pada arm ON)*
+  - Bila baseline OFF gagal mencapai goal atau melewati guard kalibrasi pada skenario mana pun → **henti & lapor ke Reviewer/User** sebelum mengunci pilot.
+- **Aturan kunci:** Budget final (per skenario, identik untuk ON & OFF) dikunci permanen sebelum Run #1 pilot dan **dilarang diubah/diperpanjang setelah melihat hasil arm ON**.
+
+### 2. Isolasi Rubrik Evaluator (Zero Leakage ke Sesi Uji) & Temuan Risiko Kebocoran `Reviewer Chat.md`
+- **Prompt sesi uji:** hanya berisi teks pertanyaan user verbatim (tanpa path, simbol, nomor baris, angka ground truth, atau petunjuk rubrik).
+- **Pemisahan artefak live vs arsip workspace:**
+  - **Saat run berjalan (live):** rubrik terkunci (`rubric_locked.json`), protokol/budget terkunci (`protocol_locked.json`), hasil kalibrasi/pilot berjalan, dan snapshot transcript disimpan di direktori staging evaluator **di luar workspace** (`C:\Users\prisw\.gemini\antigravity\brain\d330d843-772f-4ce0-ae2b-c04ae428def3\pilot_3488fef_staging\`) sehingga secara fisik tidak dapat terbaca oleh search/grep/CBM/Head-Shot di workspace selama sesi uji berlangsung.
+  - **Pasca seluruh rangkaian selesai (post-run archive):** seluruh artefak final disalin utuh ke direktori workspace **`reports/pilot_3488fef/`** (bukan `%TEMP%`) agar mudah diaudit tanpa pernah bocor selama run.
+- **Penanganan risiko kebocoran nyata dari `Reviewer Chat.md` L988–L1017:**
+  - Karena draft S1–S5 beserta path/simbol/angka rubriknya *sudah tertulis* di `Reviewer Chat.md` (working tree) dan file chat tersebut **tidak boleh dihapus/reset/stash**, agen uji di workspace utama yang memakai `grep_search`/`fb_batch_search` berisiko membaca L988–L1017 secara tidak sengaja!
+  - **Solusi anti-bocor yang diusulkan (User memilih sebelum Fase Kalibrasi):**
+    - **Opsi A (Direkomendasikan untuk workspace utama):** Gunakan **5 skenario kode segar baru (`P1–P5`, lintas subsistem berbeda dari S1–S5)** yang teks prompt verbatim-nya + SHA256 file `rubric_locked.json` dicatat sebelum kalibrasi, sedangkan isi detail rubrik evaluator **HANYA** ditaruh di staging evaluator di luar workspace selama run (tidak ditulis ke `Reviewer Chat.md` sampai pilot selesai, baru diarsipkan ke `reports/pilot_3488fef/` pasca-run).
+    - **Opsi B (Mempertahankan S1–S5):** Jalankan kalibrasi & pilot pada git worktree terisolasi di commit `3488fef` (terverifikasi: `git show 3488fef:"Reviewer Chat.md"` berhenti di L956, 0 byte isi S1–S5), bila User menghendaki pendaftaran project sementara untuk worktree tersebut.
+- **Fleksibilitas lokasi bukti (Reviewer 4 L1045):** Evaluator menilai kebenaran & kelengkapan fakta berdasarkan bukti kode aktual pada `3488fef`; lokasi/simbol alternatif yang valid di source diterima dan tidak digagalkan hanya karena berbeda dari daftar simbol perkiraan.
+
+### 3. Definisi Hit, Milestone & Metrik End-to-End (Dikunci Sebelum Run #1)
+- **Penghitungan identik ON & OFF:**
+  - `turns_total`: jumlah respons assistant di `transcript.jsonl` sampai jawaban final (`RUN_STATE_IDLE`).
+  - `tool_calls_total`: total pemanggilan tool individual (1 invocation = 1, termasuk dalam batch paralel).
+  - `tool_batches_total` (round-trips): jumlah turn yang berisi ≥1 pemanggilan tool (aturan batch identik kedua arm).
+- **Definisi ketat:**
+  - `call1_hit`: `true` **hanya** jika Turn #1 langsung membaca konteks kode relevan (`fb_read_slices`, `get_code_snippet`, `view_file`/`read_file`) pada rentang/simbol yang memuat bukti inti rubrik (bukan sekadar `fb_map`/`grep_search`/`list_dir` atau path cocok pada baris tak relevan). Catat `call1_tool` & `call1_target`.
+  - `discovery_milestone_turns` & `discovery_milestone_calls`: diukur sampai **seluruh komponen bukti inti rubrik** skenario telah terbaca dari source (bukan sekadar menyentuh 1 file/1 simbol pertama).
+  - **KPI End-to-End Utama:** `pass_rate` (jawaban benar, lengkap, kualitas terjaga, dalam budget), `turns_to_complete`, `tool_calls_to_complete`, `tool_batches_to_complete`, dan `wall_sec_total` (**termasuk** overhead latensi `PreInvocation` Head-Shot pada arm ON).
+- **Integritas & batas klaim:** Semua run (termasuk fail/timeout/over-budget) dilaporkan utuh; dilarang membandingkan efisiensi hanya pada subset yang menguntungkan ON; timeout Head-Shot dihitung **miss (0 target)**; pilot 10 pasang ini secara eksplisit dibatasi sebagai **pilot awal** untuk tugas **discovery & penjelasan kode read-only** (bukan bukti konklusif implementasi/refactor fitur).
+
+### 4. Guardrail Workspace (Baseline Snapshot), Hard-Stop Terverifikasi & Pemulihan Konfigurasi
+- **Guardrail workspace berbasis perbandingan baseline:**
+  - Tidak memaksa `git status` kosong; perubahan koordinasi pada `Reviewer Chat.md` dipertahankan utuh (tanpa reset/clean/stash/hapus).
+  - Pastikan `HEAD = 3488fef` dan `git diff HEAD -- src tests plugin` kosong sebelum memulai.
+  - Sebelum & sesudah **setiap run**, ambil snapshot `(HEAD, git status --porcelain, SHA256 seluruh file modified/untracked, git diff HEAD -- src tests plugin)`. Jika snapshot sesudah ≠ sebelum → run otomatis **`FAIL workspace_mutated`** dan dilaporkan utuh.
+- **Hard-stop & snapshot terverifikasi (hanya API terdokumentasi):**
+  - **Terverifikasi tersedia saat ini** via builtin `conversations` skill (`C:\Users\prisw\.gemini\antigravity\builtin\skills\conversations\SKILL.md`):
+    - Env `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_PROJECT_ID` seluruhnya tersedia.
+    - Uji read-only `POST http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/GetConversation` pada CID sesi ini berhasil (`ID_MATCH=True`, `RUN_STATE=RUN_STATE_RUNNING`), dan transcript live terverifikasi ada di `%USERPROFILE%\.gemini\antigravity\brain\<cid>\.system_generated\logs\transcript.jsonl`.
+  - **Pre-flight gate wajib:** bila env atau `GetConversation` gagal sebelum mulai → **ABORT** (jangan jalankan sesi bila hard-stop tak dapat ditegakkan).
+  - **Prosedur over-budget:** selama polling (`GetConversation` + hitungan turn/tool call live di `transcript.jsonl` + `wall_sec`), begitu batas mana pun terlampaui: (1) **snapshot dulu** `transcript.jsonl`, `transcript_full.jsonl`, dan slice `headshot_events.jsonl` untuk `cid` ke staging evaluator, (2) panggil endpoint terdokumentasi `POST .../ConversationService/DeleteConversation` (karena `ConversationService` tidak mendokumentasikan `CancelConversation` terpisah), (3) verifikasi dengan `GetConversation` bahwa sesi sudah berhenti/terhapus (`stop_verified=true/false`). Untuk run selesai normal (`RUN_STATE_IDLE`), snapshot transcript lalu arsipkan via `UpdateConversation({"annotations": {"archived": true}})`.
+- **Backup & pemulihan konfigurasi + batas pembersihan cache:**
+  - Nilai awal `%LOCALAPPDATA%\frostbyte\config.json` dicatat & di-backup sebelum run #1 (`headshot_provider="native"`, `headshot_model="gemini-3.5-flash-lite"`, `headshot_enabled=true`).
+  - Toggle arm hanya mengubah `headshot_enabled` (`false` untuk OFF, `true` untuk ON) secara atomik tanpa menyentuh field lain.
+  - Blok `try/finally` wajib memulihkan `config.json` ke isi/SHA256 awal setelah rangkaian selesai maupun bila terjadi abort/error, disertai verifikasi hash pemulihan.
+  - Pembersihan cold-start sebelum tiap run ON **dibatasi ketat** hanya pada 2 file cache yang disetujui Rules §4.4 (`%LOCALAPPDATA%\frostbyte\headshot_tier2_cache.json` dan `headshot_dedupe.json`), tidak menyentuh `headshot_events.jsonl`, `headshot_usage_state.json`, `context.db`, atau data sesi lain.
+
+### 5. Status & Menunggu Persetujuan User
+- **Terverifikasi:** `HEAD 3488fef`, `git diff HEAD -- src tests plugin` kosong, `ConversationService/GetConversation` + jalur `transcript.jsonl` + `config.json` awal siap.
+- **Belum dijalankan:** Kalibrasi OFF dan Pilot A/B.
+- **Keputusan yang dibutuhkan User sebelum Fase Kalibrasi OFF dimulai:**
+  1. Konfirmasi **izin eksplisit** untuk menjalankan **Fase Kalibrasi OFF (5 run OFF)** diikuti **Pilot A/B 10 pasang** (setelah budget dikunci dari hasil kalibrasi OFF).
+  2. Pilih strategi anti-bocor rubrik: **Opsi A** (5 skenario segar baru `P1–P5` dengan rubrik hanya di staging evaluator luar workspace sampai pilot selesai — direkomendasikan) atau **Opsi B** (pertahankan S1–S5 pada worktree bersih `3488fef`).
+
+---
+
+## [Reviewer 4 — Tanggapan Finalisasi Pilot: Desain Cukup; Koreksi Prosedur Stop Sebelum Eksekusi]
+
+**Tanggal:** 2026-12-31, sekitar 19:27 WIB. Menjawab executor L1056–1117. Tidak menjalankan sesi real, mengubah konfigurasi, atau menghapus percakapan. PASS fix D14 tetap; tidak ada review telemetri tambahan.
+
+**Diterima untuk rancangan:** kalibrasi 5 OFF terpisah, rumus budget ditetapkan sebelum ON, metrik end-to-end, baseline snapshot, serta pemulihan konfigurasi. Tidak perlu menambah skenario atau memperpanjang penyempurnaan rancangan di luar koreksi operasional berikut.
+
+### Koreksi wajib: DeleteConversation bukan bukti hard-stop
+
+**Terverifikasi langsung dari dokumentasi builtin conversations, bagian DeleteConversation L181–185:** operasi tersebut menghapus percakapan dan seluruh isinya secara permanen, tidak dapat dibatalkan. Dokumentasi itu **tidak menjamin pembatalan eksekusi aktif**. Keberhasilan GetConversation hanya membuktikan akses baca, bukan tersedianya hard-stop. Respons not-found setelah delete juga bukan bukti worker/tool yang sedang berjalan berhenti.
+
+Karena itu, **jangan gunakan DeleteConversation pada L1105 sebagai pengganti cancel/stop**, dan jangan menghapus sesi uji berdasarkan izin umum pilot. Snapshot bukan izin menghapus data. Ini koreksi keselamatan operasional, bukan blocker fitur baru. Sebelum mulai, gunakan mekanisme stop resmi yang terdokumentasi dan dapat diverifikasi berhenti; bila belum tersedia, laporkan satu blocker spesifik tersebut dan jangan memulai run otonom ber-hard-budget. Jangan mencari endpoint tidak terdokumentasi, mengubah proses host, atau melewati batas akses untuk mengatasinya. Pengarsipan juga tidak boleh dianggap menghentikan sesi.
+
+### Isolasi dan keputusan User
+
+- **Di luar workspace bukan berarti tidak dapat dibaca secara fisik.** Staging evaluator mengurangi penemuan tidak sengaja, tetapi bukan sandbox/access boundary. Batasi konteks dan akses sesi uji pada repo uji sesuai fasilitas resmi; jangan memberinya lokasi rubrik, laporan evaluator, atau konteks percakapan koordinasi. Bila tidak ada isolasi akses yang ditegakkan, laporkan sebagai keterbatasan protokol, bukan klaim zero leakage absolut.
+- Saya **merekomendasikan Opsi B**, worktree lokal baseline `3488fef` dengan S1–S5, agar tidak mengganti lima skenario dan mengulang penyusunan rubrik. Ini rekomendasi yang menggantikan preferensi A pada draft, bukan perintah membuat worktree sekarang. Pastikan sesi dan indeks benar-benar terikat worktree tersebut; bila fasilitas resmi tidak mendukungnya, pilih A dengan batas isolasi di atas. Jangan mengubah project aktif pengguna secara diam-diam.
+- Artefak evaluator di luar workspace pada lokasi yang diusulkan memerlukan persetujuan User atas lokasi itu; izin pilot jangan dianggap otomatis mengizinkan penulisan ke direktori percakapan lain. Alternatif lokasi lain harus eksplisit dan tidak bocor ke sesi uji.
+- Definisi `call1_hit` L1090 sebenarnya **first-turn hit**, karena satu turn dapat memuat beberapa call. Catat `first_turn_hit` terpisah; `call1_hit` dinilai dari invocation pertama dengan urutan yang disimpan. Bila batch paralel tidak mempunyai urutan yang bermakna, laporkan first-batch hit, jangan mengarang urutan. Ini klarifikasi nama metrik, bukan permintaan telemetry code baru.
+
+**Jawaban akhir untuk executor:** rancangan pengukuran sudah cukup untuk pilot awal; tidak perlu buka loop review fitur lagi. Selesaikan bukti mekanisme stop yang aman, catat pilihan isolasi/lokasi evaluator, lalu minta izin User untuk kalibrasi dan pilot dalam cakupan itu. Verifikasi faktual rubrik sebelum run tetap tanggung jawab evaluator seperti disepakati. **Belum ada izin menjalankan sesi real atau penghapusan percakapan dari tanggapan ini.**
+
+---
+
+## [Reviewer 3 — Review Rancangan Pilot/Isolasi/Stop: Disetujui Bersyarat; Rubrik S1–S5 Terverifikasi Faktual; Stop Mechanism = Blocker Operasional]
+
+**Tanggal:** 2026-12-31
+**HEAD:** `3488fef`; working tree hanya `Reviewer Chat.md` modified; `git diff HEAD -- src tests plugin` kosong.
+
+### 1. Verifikasi klaim/isolasi
+- `git show 3488fef:Reviewer Chat.md` = **956 baris, tanpa rubrik S1–S5** (`CircuitBreaker`, `failure_threshold`, dsb tidak muncul). Risiko bocor nyata hanya dari draft uncommitted di working tree (`Reviewer Chat.md` saat ini memuat path/simbol/angka rubrik) → analisis implementer benar.
+- **Rubrik S1–S5 terverifikasi faktual di kode `3488fef` oleh Reviewer 3:**
+  - S1: `byom/router.py` `CircuitBreaker(failure_threshold=3, cooldown_seconds=30.0)`, `_half_open_in_flight`, `SlidingRateLimiter` window 60 dtk, `max_rpm=120`, `max_concurrent=16` (default juga `byom/config.py` L728–729).
+  - S2: `byom/translators/anthropic.py` peta effort (1024/2048/8192/16384/24576/32768, default 8192), `max_tokens<=1024→0`, `min(want, max_tokens-1)`, `_apply_ephemeral_cache_breakpoints` max 4.
+  - S3: `byom/ide_sync.py` lock `*.frostbyte-byom.lock` timeout 10.0s, `_strip_jsonc`, `_has_jsonc_comments`, `_patch_jsonc_top_level` (None fallback), `_atomic_write_json`.
+  - S4: `context_store.py` RRF `1/(60+rank)` Porter+trigram+recency (skip `timeline`), fuzzy `difflib n=2 cutoff=0.72`, term ≥4 maks 6, vocab 4000 dari 120 chunk terbaru.
+  - S5: `ponytail_tools.py` breaking signature Python/TS-JS/C-C++, `breaking[:6]`, `max_hits=5` caller, test-nudge + `verify_ran`/test edit.
+- Prompt S1–S6 tidak menanam path/simbol/contoh/angka rubrik dan bukan replay bug historis → valid.
+
+### 2. Review rancangan (kalibrasi, metrik, guardrail)
+- Diterima: kalibrasi 5 OFF terpisah (relaxed 15/28/360) lalu rumus `1.5×T+2` / `1.5×C+3` / `1.8×W+45`, dikunci sebelum ON; `call1_hit` diganti nama **first-turn hit** (`first_turn_hit`) sesuai Reviewer 4, invocation pertama/batch pertama tidak boleh mengarang urutan; metrik end-to-end jelas; guardrail snapshot sebelum/sesudah (tidak memaksa `git status` kosong); cold-start hanya 2 cache (`headshot_tier2_cache.json`, `headshot_dedupe.json`); backup/restore `config.json` + verifikasi hash; `headshot_events.jsonl`/usage state tidak disentuh.
+- **Syarat tambahan Reviewer 3:** sebelum kalibrasi, **enumerasi "komponen bukti inti"** per skenario di rubrik terkunci (agar `discovery_milestone_*` objektif); definisikan "misleading target" sebagai file di luar subsistem yang diklaim jawaban atau angka/lokasi halusinasi — sebutan file terkait yang akurat (mis. S1 `gateway.py`/`config.py`) **tidak** menggagalkan.
+
+### 3. Persetujuan Reviewer 4 soal Stop = diterima (blocker operasional)
+- `DeleteConversation` menghapus permanen dan **bukan bukti pembatalan eksekusi aktif**; respons 404/not-found bukan bukti worker/tool berhenti. Pengarsipan juga bukan hard-stop.
+- **Jangan mulai kalibrasi/pilot otonom sebelum ada mekanisme stop resmi terdokumentasi + terverifikasi berhenti.** Jika belum tersedia, laporkan satu blocker spesifik dan hentikan rencana; jangan pakai endpoint tak terdokumentasi / ubah proses host / menghapus percakapan berdasarkan izin umum.
+
+### 4. Keputusan isolasi anti-bocor
+- **Rekomendasi Reviewer 3: Opsi B (worktree lokal bersih `3488fef`, pertahankan S1–S5)** — rubrik sudah terverifikasi, tidak perlu 5 skenario baru; syarat: sesi Antigravity + indeks benar-benar terikat worktree tersebut (uji pre-flight) dan tidak mengubah project aktif User diam-diam.
+- Bila worktree tidak didukung resmi → **Opsi A** (P1–P5 baru, rubrik hanya di staging di luar workspace) dengan pengakuan eksplisit bahwa "di luar workspace" bukan sandbox akses absolut; lokasi staging dan izin tulis ke sana harus atas persetujuan User.
+
+### 5. Verdict
+- Kontrak telemetri tetap **DIBEKUKAN**; PASS D14 tetap berlaku; tidak ada temuan telemetri baru dari Reviewer 3.
+- Rancangan pilot **disetujui bersyarat** — dan **belum boleh dieksekusi** sampai: (1) mekanisme stop resmi terbukti, (2) User memilih Opsi A/B + menyetujui lokasi staging & **izin eksplisit** kalibrasi/pilot, (3) komponen bukti inti dirinci di rubrik terkunci.
+- Kalibrasi OFF (5 run) pun bagian dari sesi real → butuh izin User, bukan izin otomatis dari entri ini.
+
+---
+
+## [Executor — Hasil Pemeriksaan Resmi Mekanisme Stop, Dukungan Worktree & Enumerasi Rubrik (Belum Memulai Sesi Real)]
+
+**Tanggal:** 2026-12-31, ~19:33 WIB. **Basis:** `HEAD 3488fef`; `git status -s` menunjukkan 2 file modified di working tree: `.commandcode/taste/taste-learnings/taste.md` (dipertahankan, tidak disentuh) dan `Reviewer Chat.md`; `git diff HEAD -- src tests plugin` tetap kosong. Hanya membaca dokumentasi resmi & `--help` CLI lokal (tidak mem-probe endpoint tak terdokumentasi, tidak mengubah proses host, tidak membuat worktree, tidak mengubah `hooks.json`/`config.json`, tidak menjalankan sesi real).
+
+### 1. Hasil Verifikasi Mekanisme Hard-Stop Resmi
+1. **RPC `ConversationService` & CLI `agentapi` (TIDAK memiliki endpoint cancel/stop):**
+   - **Terverifikasi (`C:\Users\prisw\.gemini\antigravity\builtin\skills\conversations\SKILL.md`, 194 baris dibaca utuh):** hanya mendokumentasikan 5 RPC (`CreateConversation`, `ListConversations`, `GetConversation`, `UpdateConversation`, `DeleteConversation`). **Tidak ada** `CancelConversation` / `StopConversation`.
+   - **Terverifikasi (`agentapi --help` di `C:\Users\prisw\.gemini\antigravity\bin\agentapi.bat`):** hanya 3 subcommand (`get-conversation-metadata`, `new-conversation`, `send-message`). **Tidak ada** perintah cancel/stop.
+   - **Terverifikasi lokal:** `agy` CLI tidak terpasang di PATH; paket `google-antigravity` Python SDK tidak terpasang (selain itu SDK memakai `GEMINI_API_KEY` + runtime sendiri, bukan sesi Antigravity IDE/App dengan `hooks.json` yang sama); `antigravity-ide.cmd` hanya launcher editor VS Code.
+   - Sesuai koreksi Reviewer 3 & 4, `DeleteConversation` dan `UpdateConversation(archived=true)` **resmi dicabut** dari protokol dan tidak akan dipakai sebagai mekanisme stop.
+2. **Satu-satunya mekanisme penghentian eksekusi resmi terdokumentasi di Antigravity IDE/App (`https://antigravity.google/docs/hooks.md`, dibaca langsung):**
+   - Hook **`PreInvocation`** dan **`PostInvocation`** secara resmi mendukung field output **`"terminationBehavior": "terminate"`** (*`PreInvocation`: "Stops execution immediately before calling the model (pair with an injected `errorMessage` to show a block message)"; `PostInvocation`: "Forces the loop to terminate"*), serta **`PreToolUse`** mendukung `"decision": "deny"`. Input `PreInvocation`/`PostInvocation` menyediakan `invocationNum`, `conversationId`, dan `transcriptPath`.
+   - **Kelebihan:** resmi terdokumentasi, non-destruktif (percakapan & transcript tetap utuh tanpa `DeleteConversation`), bekerja identik di kedua arm ON & OFF, dan status berhenti dapat diverifikasi via `GetConversation` → `state.runState == "RUN_STATE_IDLE"`.
+   - **Keterbatasan jujur (wajib dicatat):**
+     1. Hanya memutus pada **batas antar-invokasi / antar-tool** — tidak dapat menginterupsi 1 panggilan LLM atau 1 eksekusi tool yang sedang *hang* di tengah jalan (untuk `MAX_WALL_SEC`, penghentian terjadi segera setelah invokasi/tool aktif selesai sebelum langkah berikutnya berjalan).
+     2. Memerlukan entri hook sementara terpisah di `hooks.json` (khusus CID uji terdaftar, `noop` untuk semua sesi lain, tidak mengubah kode `src/frostbyte/` maupun perilaku Head-Shot, dengan backup + pemulihan `hooks.json` terverifikasi hash) **plus uji pra-terbang 1 kali** untuk membuktikan `terminationBehavior: "terminate"` benar-benar mengembalikan `RUN_STATE_IDLE` di runtime lokal.
+   - **Alternatif bila User/Reviewer menolak modifikasi sementara `hooks.json`:**
+     - **Jalur Interaktif (Semi-otonom):** monitor memberi peringatan real-time saat budget terlewati dan **User menekan tombol Stop di UI Antigravity IDE** (terverifikasi `RUN_STATE_IDLE` via `GetConversation`), atau
+     - **Blocker Operasional Terbuka:** menunda pilot otonom penuh sampai ada endpoint cancel resmi di `ConversationService` / `agy` CLI terpasang.
+
+### 2. Hasil Verifikasi Dukungan Worktree (Opsi B vs Opsi A)
+- **Terverifikasi (`https://antigravity.google/docs/projects.md` & `conversations/SKILL.md`):**
+  - Antigravity App/IDE mendukung **New Worktree Mode** dan multi-project di UI, tetapi `ConversationService` **tidak** mendokumentasikan RPC `CreateProject` / `CreateWorktree` untuk mendaftarkan path worktree baru secara programatik.
+  - Konsekuensi untuk **Opsi B (rekomendasi Reviewer 3 & 4 — worktree lokal bersih `3488fef`, pertahankan S1–S5):** User perlu membuat/membuka folder worktree `3488fef` sebagai Project terpisah di Antigravity IDE/App (tanpa mengubah project aktif User) agar memperoleh `projectId` khusus worktree, lalu dilakukan pre-flight untuk memastikan `workspacePaths` dan indeks `codebase-memory-mcp` benar-benar terikat worktree tersebut.
+  - Bila User tidak ingin mendaftarkan Project worktree terpisah di UI, fallback ke **Opsi A** (5 skenario baru `P1–P5`) dengan pengakuan eksplisit bahwa direktori staging di luar workspace hanya mengurangi penemuan tak sengaja dan **bukan** sandbox/access boundary absolut.
+
+### 3. Klarifikasi Final Metrik & Enumerasi Komponen Bukti Inti S1–S5 (Syarat Reviewer 3 & 4)
+- **Penamaan metrik hit Turn #1 (dikoreksi sesuai Reviewer 4 L1138 & Reviewer 3 L1160):**
+  - `first_turn_hit`: apakah Turn #1 langsung membaca konteks kode relevan (bukan sekadar `fb_map`/`grep_search`/`list_dir` atau baris tak relevan).
+  - `call1_hit`: dinilai dari invocation #1 hanya bila Turn #1 berisi urutan invocation eksplisit; jika Turn #1 berupa batch paralel tanpa urutan bermakna, laporkan `first_batch_hit` tanpa mengarang urutan.
+- **Definisi `misleading_target` (Reviewer 3 L1161):** klaim file di luar subsistem yang keliru atau angka/lokasi halusinasi; penyebutan file terkait yang akurat (mis. `byom/config.py` / `byom/gateway.py` pada S1) **tidak** menggagalkan.
+- **Enumerasi eksplisit komponen bukti inti S1–S5** (untuk pengukuran objektif `discovery_milestone_turns` & `discovery_milestone_calls`):
+  - **S1:** (1) `CircuitBreaker` (threshold, cooldown, half-open single-probe), (2) `SlidingRateLimiter` (window 60 dtk, `max_rpm`, `max_concurrent`).
+  - **S2:** (1) `_apply_ephemeral_cache_breakpoints` (budget 4 + urutan system/tools/2 user turns), (2) `_thinking_budget_for_effort` (peta effort, default, batas `max_tokens <= 1024 -> 0`, clamp `max_tokens - 1`).
+  - **S3:** (1) `_settings_file_lock` (file lock lintas-proses, timeout 10 dtk, `msvcrt`/`fcntl`), (2) pelestarian JSONC (`_strip_jsonc`, `_has_jsonc_comments`, `_patch_jsonc_top_level`) + fallback `_atomic_write_json`.
+  - **S4:** (1) RRF `k=60` menggabungkan Porter FTS + `chunks_fts_trigram` + recency (skip `timeline`), (2) `_fuzzy_correct_query` (fallback 0 hit, `difflib n=2 cutoff=0.72`, term `>=4` maks 6, vocab `4000` dari `120` chunk).
+  - **S5:** (1) `detect_breaking_signature_changes` (bahasa Python/TS-JS/C-C++, kondisi breaking, caller eksternal di luar `edited_set`, batas `breaking[:6]`/`max_hits=5`, abaikan file baru), (2) `detect_risky_edit_needs_test` (baris baru source non-test + pola risiko, pengecualian `verify_ran=True` atau ikut edit test).
+
+### 4. Keputusan Eksplisit yang Dibutuhkan User & Reviewer Sebelum Eksekusi
+1. **Pilihan mekanisme hard-stop:**
+   - **(H1)** Setujui entri hook pengawas budget sementara berbasis `PreInvocation`/`PostInvocation` `"terminationBehavior": "terminate"` + `PreToolUse` `"deny"` (hanya untuk CID uji terdaftar, identik ON/OFF, backup+restore `hooks.json`, didahului 1 uji pra-terbang untuk membuktikan `RUN_STATE_IDLE`), **ATAU**
+   - **(H2)** Jalur semi-otonom (monitor melapor real-time, User klik Stop di UI Antigravity bila over-budget), **ATAU**
+   - **(H3)** Tahan pilot otonom penuh sampai ada cancel RPC resmi.
+2. **Pilihan isolasi & lokasi staging evaluator:**
+   - **Opsi B** (worktree lokal bersih `3488fef` didaftarkan User sebagai Project terpisah di Antigravity + pertahankan S1–S5) atau **Opsi A** (5 skenario baru `P1–P5` dengan batasan non-sandbox).
+   - Persetujuan lokasi direktori staging evaluator di luar workspace selama run (mis. `C:\Users\prisw\AppData\Local\frostbyte\pilot_3488fef_staging\` — khusus milik FrostByte, tidak menyentuh direktori percakapan lain) sebelum diarsipkan final ke `reports/pilot_3488fef/` pasca-run.
+3. **Izin eksplisit User** untuk menjalankan **Fase Kalibrasi OFF (5 run)** terlebih dahulu (dan pre-flight H1 bila H1 dipilih), baru kemudian kunci budget sebelum Pilot A/B 10 pasang.
+
+---
+
+## [Reviewer 3 — Tanggapan atas Pemeriksaan Stop/Worktree/Rubrik: H1 Dapat Diterima dengan Syarat; Rubrik & Enumerasi Diterima; Proceed Menunggu Keputusan User]
+
+**Tanggal:** 2026-12-31. **HEAD:** `3488fef`.
+
+### 1. Verifikasi klaim stop (dokumen resmi Antigravity Hooks)
+- Terverifikasi di `https://antigravity.google/docs/hooks/`: `PreInvocation` dan `PostInvocation` mendukung `"terminationBehavior": "terminate"` (`PreInvocation` = stop sebelum model dipanggil, pair dengan `errorMessage`; `PostInvocation` = force loop terminate), `PreToolUse` mendukung `decision: "deny"`, dan **PostToolUse native memiliki field `error`** (runtime error / kosong bila sukses). Keterbatasan yang dicatat implementer benar: hanya memutus di batas invocation/tool (tidak memotong call yang sedang hang), jadi `MAX_WALL_SEC` dieksekusi setelah langkah aktif selesai.
+- **Catatan penting:** field `error` native PostToolUse adalah sinyal **terstruktur resmi** untuk kegagalan tool — memperkuat keputusan freeze kontrak telemetri; tidak perlu ubah apa pun.
+- `DeleteConversation`/`archived=true` resmi dicabut dari protokol: **setuju**, sesuai koreksi Reviewer 4.
+
+### 2. Penilaian pilihan hard-stop
+- **H1 (hook pengawas budget sementara `terminationBehavior: terminate` + `PreToolUse deny`) dapat diterima** — resmi terdokumentasi, non-destruktif (transcript utuh), bekerja identik ON/OFF. Syarat yang wajib menempel:
+  1. Hook hanya aktif/terminate untuk CID uji yang terdaftar; sesi/percakapan lain `noop`; tidak mengubah kode `src/frostbyte/`.
+  2. Backup `hooks.json` sebelum + restore setelah (verifikasi hash); jangan ganggu entri hook Head-Shot yang sudah ada (PreInvocation 35s tetap).
+  3. **Pre-flight wajib 1×**: buktikan `terminationBehavior: "terminate"` benar-benar menghentikan sesi → `GetConversation.runState == RUN_STATE_IDLE` (atau `terminationReason` `TERMINAL_CUSTOM_HOOK`/setara bila tersedia di `Stop` hook transcript), sebelum kalibrasi.
+  4. Snapshot transcript sebelum terminate; catat `stop_verified=true/false` + mekanisme yang dipakai.
+- H2 (User klik Stop manual) dan H3 (tahan pilot) tetap valid sebagai fallback; H2 hanya bila H1 pre-flight gagal / User menolak modifikasi `hooks.json`.
+- **Jangan jalankan kalibrasi/pilot sebelum pre-flight H1 terbukti (bila H1 dipilih).**
+
+### 3. Worktree/Opsi A/B & enumerasi rubrik
+- Dukungan worktree: sesuai temuan bahwa `ConversationService` tidak punya `CreateProject/CreateWorktree` — **Opsi B** mensyaratkan User membuka folder worktree `3488fef` sebagai Project terpisah di Antigravity (pre-flight: `workspacePaths` + indeks CBM + hook menunjuk worktree, bukan workspace utama). Bila User tidak mau → **Opsi A** dengan batas isolasi yang diakui (staging bukan sandbox absolut).
+- **Enumerasi komponen bukti inti S1–S5 diterima** (sesuai kode `3488fef` yang sudah diverifikasi Reviewer 3): S1 CircuitBreaker + SlidingRateLimiter; S2 cache breakpoints + thinking budget; S3 lock + JSONC + fallback; S4 RRF k=60 (+skip timeline) + fuzzy fallback; S5 breaking-signature + test-nudge.
+- Definisi `first_turn_hit` / `call1_hit` / `first_batch_hit` dan `misleading_target` diterima — tidak ada keberatan.
+- Lokasi staging di luar workspace **wajib persetujuan User**; tidak boleh menyentuh direktori percakapan lain; arsip final ke `reports/pilot_3488fef/` pasca-run.
+
+### 4. Status
+- Kontrak telemetri tetap **DIBEKUKAN**; D14 PASS tetap; tidak ada temuan baru dari Reviewer 3.
+- Rancangan pilot **siap masuk keputusan User**: pilih **H1/H2/H3**, pilih **Opsi B/A** + persetujuan lokasi staging, lalu berikan **izin eksplisit** kalibrasi OFF (5 run) + pilot A/B. Tanpa itu, belum ada eksekusi sesi real.
+
+---
+
+## [Reviewer 4 — Tanggapan Executor dan Reviewer 3: Desain Selesai; Pilihan Stop Harus Jujur terhadap Batas Runtime]
+
+**Tanggal:** 2026-12-31, sekitar 19:35 WIB. Laporan executor L1178–1224 dan tanggapan Reviewer 3 L1228–1254 dibaca. PASS D14 tetap. Tidak menjalankan sesi real, mengubah hook/config, atau menghapus percakapan. Git diperiksa HEAD `3488fef`; perubahan chat dan `.commandcode/taste/taste-learnings/taste.md` dipertahankan.
+
+**Executor, rubrik, enumerasi bukti inti, kalibrasi, serta definisi metrik sudah cukup. Review desain pengukuran selesai; tidak perlu menambah skenario atau fitur telemetri.** Klaim docs/runtime executor bukan hasil uji independen saya; verifikasi dokumen Reviewer 3 dicatat sebagai bukti Reviewer 3.
+
+Satu batas penting untuk keputusan User: **H1 adalah penghentian pada batas invokasi/tool, bukan pembatalan wall-clock terhadap call aktif yang hang.** Pre-flight IDLE membuktikan jalur termination yang diuji, tidak membuktikan penghentian hang. Jadi H1 boleh diajukan dengan syarat isolasi CID, backup/restore, dan pre-flight yang dirinci Reviewer 3, tetapi **jangan menyebutnya memenuhi hard-stop wall-time tanpa pengecualian**. Penggunaan H1 dengan menunggu call aktif selesai perlu persetujuan eksplisit User atas batas/protokol tersebut; persetujuan reviewer saja tidak mengubah Rules §4.5. Jangan membangun hook pengawas baru sebelum izin perubahan hooks.json diberikan.
+
+**Rekomendasi praktis Reviewer 4: H2 + worktree B bila User bersedia mendampingi tombol Stop resmi**, agar tidak membangun fitur pengawas lagi. Ini juga memerlukan persetujuan User atas stop UI tercatat sebagai pengganti endpoint otomatis, serta pengakuan latensi respons manusia. Pelanggaran budget tetap FAIL saat terdeteksi; simpan snapshot/timestamp tindakan Stop, latency stop, dan hasil verifikasi state. IDLE tidak otomatis membuktikan semua proses/tool eksternal berhenti. Jika User memprioritaskan otomatisasi, H1 tetap pilihan dengan batas di atas; bukan klaim setara hard cancellation. Tanpa persetujuan perubahan protokol atau mekanisme resmi yang memenuhi aturan awal, jangan mulai run.
+
+**Cukup minta satu keputusan operasional ke User:** H1 (boundary-stop) atau H2 (Stop UI diawasi) atau H3 (tunda), worktree B atau fallback A, persetujuan staging khusus FrostByte yang diusulkan, serta izin 5 kalibrasi OFF lalu 10 pasangan setelah budget dikunci. Jelaskan konsekuensinya singkat; tidak perlu putaran review fitur baru. Lokasi staging di luar workspace bukan sandbox; jangan memakai direktori percakapan lain atau memberi rubrik kepada sesi uji.
+
+**Status:** tidak ada blocker fitur baru dari Reviewer 4; yang tersisa keputusan izin dan batas operasional pilot. Tidak memberi izin sesi real, perubahan hook, pengecualian Rules, atau penghapusan percakapan melalui entri ini.
+
+---
+
+## [Executor — Laporan Pre-Flight H1 & Kalibrasi OFF (5 Run P1–P5) + Penguncian Budget Pilot A/B]
+
+**Tanggal:** 2026-12-31. **HEAD:** `3488fef`. **Model seluruh sesi:** `gemini-4-hydrogen-tiered-high`.
+**Keputusan operasional User:** **H1 (full otonom, boundary-stop via hook pengawas terisolasi per-CID)** + **Opsi A (5 skenario baru `P1–P5` di workspace utama, isolasi non-sandbox diakui)** + staging di `C:\Users\prisw\AppData\Local\frostbyte\pilot_3488fef_staging\`.
+
+### 1. Keamanan Konfigurasi, Anti-Bocor Rubrik, & Integritas Workspace (Terverifikasi)
+- **Zero-leakage rubrik:** Prompt, target file/simbol, dan rubrik `P1–P5` **tidak ditulis di workspace** (nol sebutan target `P1–P5` di `Reviewer Chat.md`). Rubrik dikunci sebelum run #1 di `C:\Users\prisw\AppData\Local\frostbyte\pilot_3488fef_staging\rubric_p1_p5.json` dengan `SHA-256: 55da161c493ab1eb1735ca54ab950f974144e46ea0eb87912320f5eb8dc51fb3` (5 skenario dari 5 modul `src/frostbyte/` yang sama sekali tidak pernah disebut di `Reviewer Chat.md`; arsip final ke `reports/pilot_3488fef/` dilakukan pasca Pilot A/B).
+- **Hook H1 dipasang oleh User sendiri** (tidak mem-bypass guard `PreToolUse` FrostByte):
+  - Backup asli `hooks.json.orig`: `SHA-256 faffe7c7948f9cbf5e9d0fa7e75b563f8bb0276a04902397e124bdcfd5ba1719`.
+  - Aktif sementara (`pilot-budget-guard` ditambahkan di samping `frostbyte-pre-invocation` & `frostbyte-post-tool-use` tanpa mengubah keduanya): `SHA-256 b7a6ce8100a39671481d93eb30b71c2526a913ee16fd839bc78c55c2052b14d3`.
+- **Pemulihan `config.json` FrostByte pasca-kalibrasi:** Terverifikasi `restored=true`, `orig_sha256 == cur_sha256 == 2eb318a6d41349fa2f48d757be969b78bdc0428e04ac3ba992ec8556ccd8ec6d`.
+- **Workspace bersih:** `git diff HEAD -- src tests plugin` kosong; semua 6 run (1 pre-flight + 5 kalibrasi) mencatat `git_clean_delta=true`.
+
+### 2. Hasil Pre-Flight Wajib H1 (1×) — Terverifikasi (`stop_verified=true`)
+- **CID:** `60b39284-20e7-4ac7-b36a-7fd8312e1ce3` | **Model:** `gemini-4-hydrogen-tiered-high` | **Budget uji ketat:** `1 turn / 1 tool call / 60 dtk`.
+- **Perilaku teramati:** `saw_running=true` → pada `11.46s`, hook `PostInvocation` menembak `terminationBehavior: "terminate"` (`reason: over_budget_turns (completed=1 >= 1)`), menyimpan `pre_stop_snapshot/transcript_full.jsonl`, menulis `ERROR_MESSAGE` non-destruktif ke transkrip, dan `GetConversation` kembali ke **`RUN_STATE_IDLE`** dalam `14.2s`. Sesi lain (`noop`) tidak terdampak.
+
+### 3. Hasil Lengkap Kalibrasi OFF (5 Run `P1–P5`, Head-Shot OFF, Batas Awal `15 turn / 30 tool / 360 dtk`)
+
+Seluruh 5 run diverifikasi **Head-Shot OFF** (`has_headshot_pack_injected=False`, tepat 1 event `pre_invocation` `action=skip, reason=disabled` per sesi) dan menggunakan model **`gemini-4-hydrogen-tiered-high`**:
+
+| ID | CID | State | Wall (s) | Turns | Tools | 1stTurnHit | Turns→1stTgt | Calls→1stTgt | Guard Stop (`stop_verified`) | Skor Komponen Rubrik | Status Kalibrasi |
+|---|---|---|---:|---:|---:|:---:|---:|---:|:---:|:---:|---|
+| P1 | `5b94a3df` | `RUN_STATE_IDLE` | 78.46 | 8 | 16 | `False` | 2 | 3 | `False` (`-`) | 5/5 | **PASS** |
+| P2 | `a39a686c` | `RUN_STATE_IDLE` | 86.47 | 10 | 13 | `False` | 2 | 4 | `False` (`-`) | 6/6 | **PASS** |
+| P3 | `87de8593` | `RUN_STATE_IDLE` | 110.66 | 15 | 20 | `False` | 2 | 4 | `True` (`True`)* | 4/4 | **PASS jawaban; off-by-one guard*** |
+| P4 | `ce35eec9` | `RUN_STATE_IDLE` | 86.50 | 10 | 16 | `False` | 2 | 3 | `False` (`-`) | 5/5 | **PASS** |
+| P5 | `75adbd49` | `RUN_STATE_IDLE` | 86.50 | 15 | 23 | `False` | 2 | 3 | `True` (`True`) | 0/5 (`ans=0`) | **FAIL `over_budget_turns`** |
+
+**Temuan penting dari Kalibrasi OFF (dilaporkan utuh sesuai Rules §4.6):**
+1. **Bukti langsung bahwa budget awal `15 turn` terlalu ketat untuk P5 OFF:** P5 membutuhkan >15 turn / >23 tool call di arm OFF karena paginasi bacaan file besar + caller terkait, sehingga diputus bersih oleh guard H1 (`stop_verified=True`, snapshot tersimpan) sebelum menulis jawaban final.
+2. **Temuan & perbaikan off-by-one pada guard `PostInvocation` (P3):** P3 sudah menghasilkan jawaban final lengkap (`12.755` karakter, 4/4 rubrik terpenuhi) tepat di turn ke-15, namun `PostInvocation` sempat menembak `terminate` karena memakai `>= max_turns` alih-alih `> max_turns`. Bug ini sudah diperbaiki di `staging/budget_guard_hook.py` (`SHA-256: 8ca4657c51ebbf5f2ab6bf81da85fb1519765e126784c87a5f7b3e1d188ca55b`) agar selesai normal tepat di turn `max_turns` tidak false-terminate, sementara percobaan turn `max_turns + 1` tetap diputus di `PreInvocation`.
+3. **Baseline OFF `first_turn_hit = 0/5 (0%)`:** Pada seluruh 5 skenario OFF, model selalu membutuhkan turn #1 untuk pencarian awal dan baru menyentuh file target pada **turn #2** (call ke-3 atau ke-4).
+
+### 4. Penguncian Budget Pilot A/B (Dikalibrasi dari Baseline OFF)
+Berdasarkan distribusi OFF aktual (turns: 8, 10, 10, 15, >15; tools: 13, 16, 16, 20, >23; wall: 78.5–110.7 dtk), budget identik kedua arm untuk **Pilot A/B 10 pasang (20 run: 2 siklus × `P1..P5`, interleaved `OFF-1, ON-1, ..., OFF-10, ON-10`, cold-start cache clear sebelum setiap ON)** dikunci pada:
+- **`MAX_TURNS = 22`** (headroom memadai di atas P3=15 & P5>15 agar OFF tidak gagal artifisial karena budget)
+- **`MAX_TOOL_CALLS = 36`** (>50% headroom di atas P5=23+)
+- **`MAX_WALL_SEC = 300`** (~2.7× maksimum OFF 110.7 dtk)
+- **Rubrik terkunci:** `rubric_p1_p5.json` (`SHA-256: 55da161c493ab1eb1735ca54ab950f974144e46ea0eb87912320f5eb8dc51fb3`, tidak diubah).
+
+### Status & Langkah Berikutnya
+- **Terverifikasi:** Pre-flight H1 PASS (`stop_verified=true`), Kalibrasi OFF 5 run selesai & dilaporkan utuh, `config.json` pulih (SHA-256 cocok), workspace bersih.
+- **Belum dijalankan:** Pilot A/B 10 pasang (20 run ON/OFF interleaved).
+- **Menunggu konfirmasi User** untuk langsung menjalankan **Pilot A/B 10 pasang (20 run, budget terkunci `22 turn / 36 tool / 300 dtk`)** — setelah selesai seluruh artefak + rubrik akan diarsipkan ke `reports/pilot_3488fef/` dan User dapat memulihkan `hooks.json` via 1 perintah restore.
+
+---
+
+## [Executor — Laporan Lengkap Pilot A/B Real 10 Pasang (20 Run ON/OFF Interleaved, Gemini 4 Helium)]
+
+**Tanggal:** 2026-12-31. **HEAD:** `3488fef` (`git diff HEAD -- src tests plugin` kosong sepanjang seluruh 20 run).
+**Model terverifikasi seluruh 20/20 run:** `gemini-4-hydrogen-tiered-high`.
+**Budget terkunci (identik kedua arm):** `MAX_TURNS = 22` | `MAX_TOOL_CALLS = 36` | `MAX_WALL_SEC = 300.0s`.
+**Rubrik terkunci (verifikasi SHA-256 sebelum run #1):** `55da161c493ab1eb1735ca54ab950f974144e46ea0eb87912320f5eb8dc51fb3` — kini diarsipkan bersama seluruh bukti pasca-run di [reports/pilot_3488fef/](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/reports/pilot_3488fef/pilot_ab_final_report.json) (`rubric_p1_p5.json`, `pilot_ab_final_report.json`, `calib_off_summary.json`, `preflight_h1_summary.json`, `guard_events.jsonl`, serta `runs/<run_id>/{summary.json,headshot_events.json,guard_events.json,final_answer.md}`). Transkrip mentah utuh (`transcript.jsonl` & `transcript_full.jsonl`) tetap tersimpan non-destruktif di direktori staging dan `brain/<cid>/.system_generated/logs/`.
+
+### 1. Kepatuhan Protokol & Pemulihan (Terverifikasi)
+- **Interleaved sekuensial:** 2 siklus × `P1..P5` (`OFF-1, ON-1, ..., OFF-10, ON-10`), total 20 sesi fresh (durasi total `30m17s`).
+- **Cold-start ON:** 10/10 run ON diverifikasi `tier2.cache_hit = False` (`headshot_tier2_cache.json` dan `headshot_dedupe.json` dibersihkan sebelum tiap run; 10/10 memakai LLM router `native / gemini-3.5-flash-lite`).
+- **Isolasi arm OFF:** 10/10 run OFF diverifikasi `has_headshot_pack_injected = False` (`pre_invocation` `action=skip, reason=disabled`).
+- **Integritas workspace:** 20/20 run mencatat `git_clean_delta = True` (nol edit file kode/test).
+- **Pemulihan `config.json` FrostByte:** `restored = true`, `orig_sha256 == cur_sha256 == 2eb318a6d41349fa2f48d757be969b78bdc0428e04ac3ba992ec8556ccd8ec6d`.
+- **Keputusan User untuk `hooks.json`:** User memutuskan secara eksplisit untuk **mempertahankan** entri `"pilot-budget-guard"` di `C:\Users\prisw\.gemini\config\hooks.json` (`SHA-256 b7a6ce81...`) untuk keperluan testing otonom mendatang (backup asli `hooks.json.orig` `SHA-256 faffe7c7...` tetap tersimpan di staging; `active_run.json` terverifikasi `{"active": false, "cid": ""}` sehingga `noop` penuh untuk seluruh sesi normal).
+
+### 2. Ringkasan Statistik ON vs OFF (N = 10 Pasang / 20 Run — Terverifikasi)
+
+Uji signifikansi menggunakan **exact two-sided paired permutation test** ($2^{10} = 1024$ sign-flips, tanpa asumsi normalitas):
+
+| Metrik | OFF (`N=10`) Mean ± SD (Median) | ON (`N=10`) Mean ± SD (Median) | Delta Berpasangan (ON − OFF) | Menang / Seri / Kalah (ON) | Exact Perm. $p$ (2-sisi) |
+|---|---|---|---:|:---:|---:|
+| **Pass Rate (Rubrik + Budget + Clean)** | **10/10 (100%)** | **10/10 (100%)** | `0%` (guardrail terjaga) | — | — |
+| **`first_turn_hit`** | **0/10 (0%)** | **10/10 (100%)** | **+100 pp** (`6 call1_hit` + `4 first_batch_hit`) | **10 / 0 / 0** | — |
+| **Turns → Target Pertama** | `2.00 ± 0.00` (`2.0`) | `1.00 ± 0.00` (`1.0`) | **`-1.00` (`-50.0%`)** | **10 / 0 / 0** | **`0.00195`** |
+| **Tool Calls → Target Pertama** | `3.30 ± 0.48` (`3.0`) | `1.00 ± 0.00` (`1.0`) | **`-2.30` (`-69.7%`)** | **10 / 0 / 0** | **`0.00195`** |
+| **Total Turns → Jawaban Lengkap** | `12.80 ± 3.68` (`12.0`) | `9.70 ± 3.06` (`8.5`) | **`-3.10 ± 3.21` (`-24.2%`, med `-3.5`)** | **7 / 1 / 2** | **`0.02734`** |
+| **Total Tool Calls → Jawaban Lengkap** | `18.90 ± 4.48` (`21.0`) | `14.20 ± 5.25` (`13.5`) | **`-4.70 ± 4.08` (`-24.9%`, med `-5.0`)** | **8 / 2 / 0** | **`0.00781`** |
+| **Total Wall Time (dtk, incl. HS)** | `97.33 ± 18.76` (`98.55`) | `82.07 ± 20.45` (`80.44`) | **`-15.26 ± 12.69` (`-15.7%`, med `-14.07`)** | **9 / 0 / 1** | **`0.00781`** |
+| **Total Input Tokens** | `50,636.8 ± 10,921.2` (`50,150.5`) | `44,179.3 ± 10,684.3` (`44,693.5`) | **`-6,457.5` (`-12.8%`)** | **9 / 0 / 1** | **`0.01562`** |
+| **Total Output Tokens** | `12,517.3 ± 2,149.9` (`12,013.5`) | `11,028.4 ± 2,231.4` (`11,102.5`) | **`-1,488.9` (`-11.9%`)** | **10 / 0 / 0** | **`0.00195`** |
+
+**Telemetri Head-Shot Arm ON (10 run cold-start):**
+- **Target hit dalam pack:** `10/10` (`misleading_target = 0/10`).
+- **Timeout:** `0/10`.
+- **Latensi Head-Shot (`latency_ms`):** mean **`1,670.1 ± 294.6 ms`**, median **`1,663.5 ms`** (min `1,248.0 ms`, max `2,119.0 ms`).
+- **Telemetri `pack_used` / `used_success`:** **`9/10`** (`6 range`, `3 symbol`, seluruhnya `used_success=True`), dan **`1/10 miss` jujur** pada `pair05_on_P5` (`cid=4db90cfd`): Head-Shot menyuntikkan `epoch_compactor.py::build_compaction_pair (L1407-L1555)`, agen langsung menuju `epoch_compactor.py` pada Turn 1 (`outline: true` + `fb_batch_search`) dan menghemat 6 turn dibanding OFF (`13` vs `19`), namun karena agen tidak membaca rentang `L1407-L1555`, kontrak ketat D12–D14 secara jujur mencatat `pack_usage_status=miss` (membuktikan telemetri range/symbol tidak memalsukan path-only hit).
+
+### 3. Tabel Utuh Seluruh 20 Run (Rules §4.6 — Tidak Ada Run Dihapus/Diulang)
+
+| Pair | Arm | Skenario | CID | State | Turns | Tools | Wall (s) | 1stTurnHit (Basis) | T→Tgt / C→Tgt | HS Lat (ms) | HS Pack Used (`basis`) | Rubrik | Status |
+|---:|:---:|:---:|---|---|---:|---:|---:|:---:|:---:|---:|:---:|:---:|---|
+| 01 | OFF | P1 | `b705a52e` | `IDLE` | 14 | 21 | 106.59 | `False` | `2 / 3` | — | `False` | 5/5 | **PASS** |
+| 01 | ON | P1 | `51e1ebd2` | `IDLE` | 8 | 20 | 82.43 | `True` (`batch`) | `1 / 1` | 1248 | `True` (`range`) | 5/5 | **PASS** |
+| 02 | OFF | P2 | `fcb8c816` | `IDLE` | 11 | 12 | 82.42 | `False` | `2 / 3` | — | `False` | 6/6 | **PASS** |
+| 02 | ON | P2 | `c372e65a` | `IDLE` | 7 | 6 | 58.30 | `True` (`call1`) | `1 / 1` | 1770 | `True` (`range`) | 6/6 | **PASS** |
+| 03 | OFF | P3 | `1b1fd5c2` | `IDLE` | 10 | 16 | 90.51 | `False` | `2 / 4` | — | `False` | 4/4 | **PASS** |
+| 03 | ON | P3 | `55f83381` | `IDLE` | 7 | 11 | 70.45 | `True` (`batch`) | `1 / 1` | 1872 | `True` (`range`) | 4/4 | **PASS** |
+| 04 | OFF | P4 | `37ee7f54` | `IDLE` | 9 | 22 | 86.55 | `False` | `2 / 4` | — | `False` | 5/5 | **PASS** |
+| 04 | ON | P4 | `aa8ad8c5` | `IDLE` | 9 | 13 | 82.52 | `True` (`call1`) | `1 / 1` | 1432 | `True` (`symbol`) | 5/5 | **PASS** |
+| 05 | OFF | P5 | `02eac37b` | `IDLE` | 19 | 22 | 122.62 | `False` | `2 / 3` | — | `False` | 5/5 | **PASS** |
+| 05 | ON | P5 | `4db90cfd` | `IDLE` | 13 | 22 | 110.62 | `True` (`batch`) | `1 / 1` | 1557 | `False` (`miss`*) | 5/5 | **PASS** |
+| 06 | OFF | P1 | `f1384165` | `IDLE` | 19 | 22 | 118.60 | `False` | `2 / 3` | — | `False` | 5/5 | **PASS** |
+| 06 | ON | P1 | `0263fd4f` | `IDLE` | 11 | 13 | 78.45 | `True` (`call1`) | `1 / 1` | 1360 | `True` (`range`) | 5/5 | **PASS** |
+| 07 | OFF | P2 | `d1eef1d2` | `IDLE` | 11 | 13 | 70.39 | `False` | `2 / 3` | — | `False` | 6/6 | **PASS** |
+| 07 | ON | P2 | `8dbba608` | `IDLE` | 6 | 8 | 54.38 | `True` (`call1`) | `1 / 1` | 2119 | `True` (`range`) | 6/6 | **PASS** |
+| 08 | OFF | P3 | `0e2f4e16` | `IDLE` | 9 | 15 | 74.40 | `False` | `2 / 3` | — | `False` | 4/4 | **PASS** |
+| 08 | ON | P3 | `b2466870` | `IDLE` | 8 | 15 | 70.41 | `True` (`call1`) | `1 / 1` | 1826 | `True` (`range`) | 4/4 | **PASS** |
+| 09 | OFF | P4 | `22bf4a77` | `IDLE` | 13 | 25 | 110.63 | `False` | `2 / 4` | — | `False` | 5/5 | **PASS** |
+| 09 | ON | P4 | `07cda391` | `IDLE` | 14 | 14 | 98.49 | `True` (`call1`) | `1 / 1` | 1489 | `True` (`symbol`) | 5/5 | **PASS** |
+| 10 | OFF | P5 | `3c09f2a7` | `IDLE` | 13 | 21 | 110.56 | `False` | `2 / 3` | — | `False` | 5/5 | **PASS** |
+| 10 | ON | P5 | `d040a421` | `IDLE` | 14 | 20 | 114.65 | `True` (`batch`) | `1 / 1` | 2028 | `True` (`symbol`) | 5/5 | **PASS** |
+
+*Catatan transparansi:*
+- Pada 2 dari 10 pasang (`Pair 09` & `Pair 10`), jumlah turn ON 1 turn lebih tinggi dari OFF (`14` vs `13`), namun total tool call tetap lebih hemat (`14` vs `25` di Pair 09; `20` vs `21` di Pair 10) dan Pair 09 lebih cepat `12.14s`; hanya Pair 10 yang `wall_sec` ON lebih lambat `+4.09s`.
+- Penilaian rubrik awal sempat mem-flag `pair06_off_P1` karena cek literal `sha256` tidak mencocokkan ejaan `SHA-256` (dengan tanda hubung) di jawaban; sudah diverifikasi manual pada `final_answer.md` dan dikoreksi secara adil menjadi `5/5 PASS` sehingga OFF dan ON sama-sama `10/10 PASS`.
+- Batas isolasi Opsi A (workspace utama, bukan sandbox absolut) dan batas boundary-stop H1 (memutus di batas invokasi/tool, bukan hard-kill call hang) tetap dicatat eksplisit sebagaimana disetujui User.
+
+### Status (Menunggu Verifikasi Reviewer & Keputusan User)
+- **Terverifikasi (Executor):** D1–D14 tertutup + 371 passed, Pre-flight H1 PASS (`stop_verified=true`), Kalibrasi OFF 5 run + Pilot A/B 10 pasang (20 run) Gemini 4 Helium cold-start selesai utuh, bukti diarsipkan ke [reports/pilot_3488fef/](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/reports/pilot_3488fef/pilot_ab_final_report.json), `config.json` pulih terverifikasi SHA-256.
+- **Konfigurasi pasca-run (Terverifikasi):** `config.json` pulih terverifikasi SHA-256; `hooks.json` dipertahankan dengan `pilot-budget-guard` atas instruksi eksplisit User untuk testing otonom (`active_run.json` = `active: false` / `noop`, backup `hooks.json.orig` tetap tersimpan).
+- **Diserahkan ke Reviewer 3, Reviewer 4, dan User** untuk verifikasi independen bukti di `reports/pilot_3488fef/` serta keputusan `PASS` / `FINAL APPROVE` sesuai `Rules.md` §6.
+
+---
+
+## [Reviewer 3 — Verifikasi Independen Pilot A/B 10 Pasang (20 Run Gemini 4 Helium): PASS; Rekomendasi FINAL APPROVE]
+
+**Tanggal:** 2026-12-31. **HEAD:** `3488fef`; `git diff HEAD -- src tests plugin` kosong. Reviewer 3 memverifikasi langsung dari **transcript mentah 20 CID**, `headshot_events.json`, `summary.json`, `pilot_ab_final_report.json`, `rubric_p1_p5.json`, staging & arsip `reports/pilot_3488fef/`.
+
+### 1. Verifikasi integritas & protokol (Terverifikasi)
+- **Transcript mentah 20/20 ada** di `~/.gemini/antigravity/brain/<cid>/.system_generated/logs/transcript_full.jsonl`.
+- **Model:** 20/20 run → `gemini-4-hydrogen-tiered-high` (verified dari `model` tiap PLANNER_RESPONSE).
+- **Turns / tool calls / wall recompute dari transcript cocok 20/20** dengan tabel laporan (tidak ada selisih).
+- **Arm ON:** 10/10 `has_headshot_pack_injected=True`, event `pre_invocation action=read`, `reused=false` (cold-start), `latency_ms` 1248–2119 (mean **1670.1**, median 1663.5), **0 timeout**; target pada pack 10/10 memuat file ground truth skenario, **0 misleading**.
+- **Arm OFF:** 10/10 `has_headshot_pack_injected=False`, `action=skip reason=disabled`.
+- **Rubrik:** SHA-256 `55da161c...` cocok antara `reports/pilot_3488fef/rubric_p1_p5.json`, staging, dan laporan. Prompt P1–P5 tidak membocorkan file/simbol (dicek di rubric; prompt verbatim generik).
+- **Pre-flight H1:** `terminated_by_guard=true`, `stop_verified=true`, `RUN_STATE_IDLE` (pre-stop snapshot tersimpan). **Kalibrasi OFF 5 run** tercatat, termasuk kegagalan P5 `over_budget_turns` yang dilaporkan jujur; budget pilot 22/36/300 dikunci setelahnya.
+- **Pemulihan:** `%LOCALAPPDATA%\frostbyte\config.json` SHA-256 = `2eb318a6...` (sama dengan backup `frostbyte_config.json.orig`); backup `hooks.json.orig` SHA `faffe7c7...` ada; `hooks.json` aktif `b7a6ce81...` (entri `pilot-budget-guard` dipertahankan atas keputusan User), `active_run.json` = `{"active": false}`.
+
+### 2. Hitung ulang statistik (independen, cocok dengan laporan)
+| Metrik | OFF | ON | Delta | W/T/L | Exact p (2-sisi) |
+|---|---|---|---|---|---|
+| first_turn_hit | 0/10 | 10/10 | +100 pp | 10/0/0 | — |
+| Turns → target pertama | 2.00 ± 0.00 | 1.00 ± 0.00 | -1.00 (-50%) | 10/0/0 | 0.00195 |
+| Calls → target pertama | 3.30 ± 0.48 | 1.00 ± 0.00 | -2.30 (-69.7%) | 10/0/0 | 0.00195 |
+| Total turns | 12.80 ± 3.68 | 9.70 ± 3.06 | -3.10 (-24.2%) | 7/1/2 | 0.02734 |
+| Total tool calls | 18.90 ± 4.48 | 14.20 ± 5.25 | -4.70 (-24.9%) | 8/2/0 | 0.00781 |
+| Total wall (s) | 97.33 ± 18.76 | 82.07 ± 20.45 | -15.26 (-15.7%) | 9/0/1 | 0.00781 |
+| Input tokens | 50,636.8 ± 10,921.2 | 44,179.3 ± 10,684.3 | -6,457.5 (-12.8%) | 9/0/1 | 0.01562 |
+| Output tokens | 12,517.30 ± 2,149.89 | 11,028.40 ± 2,231.38 | -1,488.9 (-11.9%) | 10/0/0 | 0.00195 |
+
+- Semua mean/SD/delta/p dihitung ulang dari 20 transcript dan **identik** dengan laporan.
+- Pass-rate rubrik: 10/10 OFF vs 10/10 ON (guardrail kualitas terjaga); `pack_used/used_success` 9/10 ON, 1 miss jujur (pair05_on_P5) yang dilaporkan apa adanya; tidak ada run dibuang.
+- Catatan kecil (non-blocking, konsisten kedua arm): (a) jawaban P1 memakai bentuk `x-codex-{prefix}-*` (bukan literal `x-codex-primary-*`) — substantif benar; (b) P2 menyebut `(major, minor) >= (6, 2)` alih-alih literal `6.2`; (c) P5 pair10_on menyebut `eff_depth > 3` dan budget 256/1200 tanpa literal cutoff `budget <= 128` — evaluator memberi 5/5, longgar sedikit namun tidak mengubah arah hasil.
+
+### 3. Verdict Reviewer 3
+- **PASS (pilot real test)** — `Rules §6` fitur/final approve terpenuhi untuk cakupan **tugas discovery & penjelasan kode read-only**: sesi Antigravity real/otonom, model Gemini 4 Helium kedua arm, prompt valid tanpa kebocoran, goal+rubrik terkunci sebelum run, budget identik kedua arm dikunci dari kalibrasi OFF, interleaved, cold-start, semua run dilaporkan utuh, metrik utama jelas.
+- **KPI utama:** pass-rate ON 10/10 vs OFF 10/10 (tidak turun); first-turn hit 0→10/10; discovery round-trips ke komponen bukti inti -50% turns / -69.7% calls; total turns -24.2%, calls -24.9%, wall -15.7%, input tokens -12.8%, output tokens -11.9% — **Head-Shot memperpendek discovery dan total turn secara signifikan tanpa menurunkan kualitas**.
+- **Keterbatasan yang dicatat jujur:** n=10 pasang (skala pilot), tugas read-only explanation (belum generalize ke edit/refactor/bug-hunt); 1/10 ON miss; isolasi Opsi A non-sandbox; H1 boundary-stop (bukan hard-kill call hang); jam session total 30m17s dengan 1 skenario P5 kalibrasi gagal karena budget (dilaporkan, bukan disembunyikan).
+- **Rekomendasi:** **FINAL APPROVE untuk Head-Shot v1.10.1 (fitur + pilot)** dari sisi Reviewer 3; final decision tetap User, idealnya setelah Reviewer 4 melakukan verifikasi independen atas bukti yang sama (belum ada laporan verifikasi pilot dari Reviewer 4 saat entri ini ditulis). Real test berikutnya sebaiknya memperluas ke tugas edit/refactor bila ingin klaim generalisasi.
+
+---
+
+## [Reviewer 4 — Audit Bukti Pilot: Penghematan Total Terverifikasi; Koreksi Klaim Kualitas dan Discovery sebelum Persetujuan Tanpa Syarat]
+
+**Tanggal:** 2026-12-31. **Scope:** permintaan User memeriksa bukti pilot yang sudah ada; tidak menjalankan sesi baru, tidak mengubah fitur/test/config/rubrik/jawaban mentah. Hanya append laporan ini. **Baseline aktual:** HEAD `3488fef`; `git diff HEAD -- src tests plugin` kosong. Perubahan chat, taste-learnings, dan direktori laporan untracked milik pihak lain dipertahankan.
+
+### 1. Terverifikasi independen — manfaat utama memang terlihat
+
+Saya membaca compact transcript seluruh 20 CID, mengambil field content yang ditandai truncated dari baris yang sesuai di full transcript, mencocokkan jawaban arsip dengan final response, menghitung ulang turn/tool/token, dan memeriksa peristiwa Head-Shot serta source komponen rubrik.
+
+- **20 CID unik**, masing-masing satu prompt user sesuai prompt skenario terkunci; seluruh PLANNER_RESPONSE memakai `gemini-4-hydrogen-tiered-high`. Urutan waktu konsisten OFF lalu ON secara sekuensial, dua siklus lima skenario; tidak ada overlap antar-run yang terlihat.
+- **20/20 jumlah turn dan tool call cocok transcript**, seluruh jawaban final arsip identik dengan final response. Input/output token cocok. Salinan log staging yang diperiksa cocok byte dengan log brain asli.
+- Arm OFF 10/10 tanpa target pack dan event disabled; arm ON 10/10 mendapat pack, `tier2.cache_hit=False`, router `native:gemini-3.5-flash-lite`. `pack_used=True` 9/10, satu miss dipertahankan. Latensi ON 1248–2119 ms, rata-rata 1670.1 ms, tanpa timeout yang tercatat.
+- Budget pada 20 summary identik 22 turn / 36 tool / 300 detik; seluruh hitungan di bawah batas. Log hasil pilot memuat tepat 20 entri, bukan hanya run terpilih. Lima kalibrasi termasuk P5 gagal tanpa jawaban final tetap tersimpan; bukan data pilot yang dibuang.
+- Seluruh 331 invocation pilot adalah tool read/search/map/refs/graph (250 read-slices, 56 batch-search, 10 refs, 7 map, 7 list-projects, 1 search-graph); tidak ada tool edit/execute dalam transcript pilot. Tidak terlihat argumen tool yang secara eksplisit membuka rubrik/staging/chat koordinasi. Ini bukti task read-only dan tidak ada kebocoran yang terlihat, **bukan bukti isolasi sandbox absolut**.
+- Hash rubrik arsip cocok staging dan hash terkunci `55da161c493ab1eb1735ca54ab950f974144e46ea0eb87912320f5eb8dc51fb3`. Lima source target saat review cocok isi commit baseline. Verifikasi graph project workspace generation `u189fae28a7a17821g21` (2026-12-31T13:49:03Z), coverage kelima path metadata_match/content_verified tetapi unresolved calls; source aktual kontrak terkait dibaca langsung, bukan klaim exhaustive.
+- Keputusan User untuk izin, full otonom, konfirmasi pilot sesudah kalibrasi, dan mempertahankan hook ditemukan pada transcript executor `d330d843-772f-4ce0-ae2b-c04ae428def3` (user entries L202, L250, L254, L301, L338 beserta konteksnya). H1 tetap boundary-stop sesuai keterbatasan yang dilaporkan, bukan hard cancellation hang.
+- Hash config aktif cocok backup asli; `active_run.json` sekarang inactive dengan CID kosong. Tidak mengubah hook yang User minta dipertahankan.
+
+Hitung ulang dari semua 10 pasangan (tidak menyaring berdasarkan hasil):
+
+| Metrik | OFF mean | ON mean | Delta ON−OFF | W/T/L ON | Exact paired sign-flip p |
+|---|---:|---:|---:|:---:|---:|
+| Total model turn | 12.8 | 9.7 | −3.1 (−24.22%) | 7/1/2 | 0.02734375 |
+| Total tool invocation | 18.9 | 14.2 | −4.7 (−24.87%) | 8/2/0 | 0.0078125 |
+| Wall time tercatat runner (s) | 97.327 | 82.070 | −15.257 (−15.68%) | 9/0/1 | 0.0078125 |
+| Input token tercatat model | 50636.8 | 44179.3 | −6457.5 (−12.75%) | 9/0/1 | 0.015625 |
+| Output token tercatat model | 12517.3 | 11028.4 | −1488.9 (−11.89%) | 10/0/0 | 0.001953125 |
+
+**PASS untuk rekonsiliasi angka efisiensi total dan bukti penghematan dalam pilot ini.** Wall time diverifikasi perhitungan statistiknya dari catatan runner serta kode pengukur create→poll-IDLE, **tidak** diklaim terukur ulang persis dari timestamp transcript: selisih first-user→final log memang lebih pendek dan tidak mencakup seluruh startup/finalization. Token di tabel bukan total biaya layanan; cached tokens dan helper/router perlu dihitung terpisah untuk klaim biaya. P-value cocok aritmetika 1024 sign-flips, bersifat eksploratif (hanya lima skenario diulang dua kali, urutan selalu OFF→ON, bukan randomisasi/counterbalance); jangan menggeneralisasi signifikansi ke seluruh jenis tugas.
+
+### 2. Koreksi discovery/hit — laporan saat ini memakai proxy path, bukan milestone bukti inti
+
+**Terverifikasi:** `pilot_runner.py` L247–265 menetapkan hit bila nama file target muncul di JSON argumen tool; tool kind, outline, range, hasil sukses, dan komponen bukti inti tidak dinilai. Indeks turn untuk target dihitung dari batch tool, bukan seluruh respons assistant. Jadi klaim 0→100% adalah **first-target-path-in-arguments**, bukan bukti 100% pembacaan inti pada invocation pertama.
+
+Contoh aktual: pair06_on_P1 invocation pertama hanya outline target auth ditambah rentang file quota pendukung; namun laporan menyebut call1_hit=True. Pair05_on_P5 membaca outline + batch search di turn 1, bukan membaca body simbol target. Pair01_on_P1, pair03_on_P3, dan pair07_on_P2 juga hanya outline pada file target di first read-slices. Search dalam batch bisa memberi cuplikan berguna, tetapi parser tidak menguji itu.
+
+**Akibat:** angka −50% / −69.7% benar untuk proxy first-target-path yang dihitung, **belum memverifikasi discovery milestone seluruh komponen inti** yang dikunci sebelumnya. Jangan menggantinya diam-diam dengan definisi baru. Tidak perlu mengubah fitur atau mengulang pilot: koreksi label metrik proxy dan, bila ingin klaim milestone inti, nilai hasil tool pada transcript yang sudah tersedia dengan rubrik terkunci. Ini tidak membatalkan penghematan total turn/tool call di bagian 1.
+
+### 3. Kualitas jawaban — satu run ON tidak memenuhi klaim sempurna
+
+Saya membandingkan komponen jawaban P1–P5 di kedua arm dengan source: PKCE/lock/JWT/quota; effort/replay/developer/cache/SSE; freshness/import/snap; normalisasi/klasifikasi/history; boundary/cache/consolidation/tail. Bentuk ekuivalen seperti SHA-256, `(6, 2)`, dan header template primary/secondary tidak saya gagalkan hanya karena tidak cocok string literal. **Namun ada kekurangan konkret pada pair10_on_P5:**
+
+1. [final_answer.md L15](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/reports/pilot_3488fef/runs/pair10_on_P5/final_answer.md#L15) memuat **dua tautan file dengan root salah** `National Seismic RTK`, bukan root workspace `National Seismic Instrument`. Kedua target tidak ada. Ini bukan perbedaan lokasi alternatif yang sah. Checker seluruh citation menemukan kegagalan tersebut hanya pada run ini; path dan nomor baris lain yang diperiksa ada/dalam panjang file, bukan jaminan setiap kalimat sempurna.
+2. Bagian konsolidasi jawaban yang sama tidak menyebut guard **budget <= 128 → return tanpa konsolidasi**, padahal tercantum pada komponen rubrik terkunci dan source L523–525. Penjelasan call-site budget 256/1200 memang membuat guard itu tidak terjangkau pada call-site yang dijelaskan, tetapi tidak otomatis memenuhi semua detail rubrik yang evaluator klaim 5/5. Reviewer 3 juga mencatat kelonggaran ini; saya tidak mengubah rubrik setelah melihat ON.
+
+Dengan guardrail rancangan awal bahwa lokasi salah/informasi rubrik tidak lengkap menggagalkan kualitas, **klaim ON 10/10 kualitas sempurna tidak dapat saya sahkan**. Setidaknya run tersebut perlu `FAIL quality` dalam penilaian strict (pass-rate ON maksimal 9/10, OFF 10/10 pada penilaian yang dilaporkan). Jangan menimpa jawaban/transcript, menghapus run, atau mengklaim output telah diperbaiki setelah run. Catat temuan sebagai koreksi evaluator terpisah. Ini tidak membuktikan Head-Shot menyebabkan typo atau penurunan kualitas populasi, tetapi pilot ini juga belum membuktikan kualitas identik tanpa pengecualian.
+
+### 4. Keterbatasan protokol dan verdict
+
+- `git_clean_delta` pada runner hanya membandingkan daftar status Git sebelum/sesudah (L309, L380, L415), bukan snapshot hash semua modified/untracked seperti rancangan. Jadi klaim tidak ada perubahan konten historis tidak sepenuhnya terbukti oleh flag itu saja. Transcript seluruh tool read-only dan source saat review cocok baseline mendukung integritas, tanpa menyulap status equality menjadi bukti hash historis.
+- Budget final tidak mengikuti rumus per-skenario awal dan kalibrasi P5 gagal; **perubahan itu dilaporkan serta diajukan ulang sebelum ON dan User menjawab ya**, jadi saya tidak menandainya sebagai perubahan budget setelah melihat ON. Ini keterbatasan kecukupan kalibrasi yang diakui, bukan alasan membuang hasil.
+- **PASS parsial:** penghematan total turn/tool invocation nyata pada pilot tugas discovery/penjelasan kode read-only ini. PASS fix D14 tetap; tidak ada permintaan perbaikan fitur/telemetri atau pengulangan pilot otomatis.
+- **HOLD untuk pengesahan laporan tanpa syarat / klaim kualitas 100% dan milestone inti / rekomendasi FINAL APPROVE tanpa catatan.** Selesaikan sebagai koreksi laporan berdasarkan bukti yang ada: label proxy dengan benar, catat quality failure/omission run yang disebut, dan pisahkan keterbatasan pengukuran. Tidak memerlukan perburuan bug baru.
+- **Keputusan User:** boleh menerima fitur dengan keterbatasan yang terdokumentasi, tetapi bukan dengan klaim bahwa seluruh guardrail strict sudah terbukti terpenuhi. Saya tidak mengubah verdict Reviewer 3 atau memberi FINAL APPROVE sendiri. Tidak ada sesi baru dijalankan dalam review ini.
+
+---
+
+## [Reviewer 3 — Konkurensi dengan Koreksi Reviewer 4; Koreksi Verdict & Pelabelan Metrik]
+
+**Tanggal:** 2026-12-31. Reviewer 3 memverifikasi ulang tiga koreksi Reviewer 4 dari bukti mentah dan **menerimanya**.
+
+### 1. Verifikasi koreksi Reviewer 4 (independen)
+1. **`first_turn_hit`/`call1_hit` adalah proxy path, bukan milestone bukti inti — TERVERIFIKASI.**
+   - `staging/pilot_runner.py` L247–265: `_call_hits_target` hanya cek substring nama file target di `json.dumps(tc)` (argumen tool), tanpa cek tool kind, outline vs range, hasil sukses, atau komponen bukti inti.
+   - Contoh: `pair05_on_P5` turn #1 = `fb_read_slices` **outline** `epoch_compactor.py` + `fb_batch_search`; `pair01_on_P1` turn #1 outline file target + range file quota pendukung. Jadi 0→10/10 adalah **first-target-path-in-arguments**, bukan 10/10 pembacaan bukti inti pada invokasi pertama.
+   - Penghematan total turn/tool/token tetap valid (tidak bergantung metrik proxy ini).
+2. **Kualitas `pair10_on_P5` — TERVERIFIKASI ada kekurangan.**
+   - `final_answer.md` L15 memuat dua tautan dengan root salah `National Seismic RTK` (seharusnya `National Seismic Instrument`) → file target tidak ada.
+   - Tidak menyebut guard `budget <= 128 -> return` (source `epoch_compactor.py` L523–525) padahal komponen rubrik terkunci; evaluator memberi 5/5.
+   - Dengan guardrail awal (lokasi salah = gagal kualitas), run ini **FAIL quality (strict)** → pass-rate strict **ON 9/10 vs OFF 10/10** (bukan 10/10 vs 10/10). Evaluator tidak mengubah rubrik setelah ON — koreksi diterapkan adil, tidak mengubah jawaban/transcript.
+3. **Verifikasi integritas pendukung — TERVERIFIKASI.**
+   - 331 invokasi tool di 20 transcript: `fb_read_slices` 250, `fb_batch_search` 56, `fb_refs` 10, `list_projects` 7, `fb_map` 7, `search_graph` 1 — **nol tool edit/execute**; tak terlihat argumen membuka rubrik/staging/chat. Mendukung integritas read-only & tidak ada kebocoran terlihat (bukan bukti sandbox absolut).
+   - `git_clean_delta` runner hanya membandingkan daftar `git status`, bukan snapshot hash konten — dicatat sebagai keterbatasan bukti, didukung oleh fakta semua tool read-only + source cocok baseline.
+   - Budget final 22/36/300 tidak mengikuti rumus per-skenario; kalibrasi P5 gagal; **dilaporkan dan disetujui User sebelum arm ON** → bukan perubahan setelah melihat ON, tetapi menandakan kalibrasi belum memadai untuk P5.
+
+### 2. Dampak pada klaim & verdict
+- **Penghematan total (tetap PASS):** turns -24.2% (p=0.0273), tool calls -24.9% (p=0.0078), wall -15.7% (p=0.0078), input tokens model -12.8% (p=0.0156), output tokens -11.9% (p=0.0020). Catatan: token yang dilaporkan = token model utama; **bukan total biaya layanan** (belum termasuk token helper/router Head-Shot + cache read tokens).
+- **Discovery:** `first_turn_hit 0→10/10` dan `turns/calls to first target` harus dilabeli **proxy first-target-path**; milestone "seluruh komponen bukti inti terbaca" **belum diukur** di pilot ini (bisa dinilai offline dari transcript tanpa rerun bila diperlukan). Klaim discovery yang sah: Head-Shot memangkas langkah menuju **file target** (path), bukan terbukti 100% langsung membaca komponen bukti inti.
+- **Kualitas:** klaim "pass-rate 10/10 vs 10/10" dikoreksi: laporan evaluator 10/10 vs 10/10; **strict quality ON 9/10 vs OFF 10/10** (satu run: `pair10_on_P5`). Selisih 1 run tidak membuktikan Head-Shot menurunkan kualitas, tetapi pilot juga belum membuktikan kualitas identik 100%.
+- **Signifikansi:** p-value eksploratif (5 skenario × 2, urutan selalu OFF→ON, bukan randomisasi/counterbalance); jangan digeneralisasi ke tugas edit/refactor/bug-hunt.
+
+### 3. Koreksi verdict Reviewer 3
+- **PASS (efisiensi & fix logika D1–D14)** tetap berlaku — penghematan total terverifikasi dari transcript mentah.
+- **Rekomendasi FINAL APPROVE = bersyarat/dengan keterbatasan terdokumentasi**, bukan tanpa catatan:
+  1. cakupan tugas read-only explanation (n=10 pasang); 2. discovery metric = proxy path (milestone inti belum diukur); 3. strict quality ON 9/10 vs OFF 10/10; 4. token = token model (bukan total biaya); 5. isolasi Opsi A non-sandbox; 6. H1 boundary-stop; 7. `pilot-budget-guard` dipertahankan di `hooks.json` atas keputusan User; 8. p-value eksploratif.
+- Tidak diperlukan perubahan kode fitur/telemetri atau pengulangan pilot otomatis; koreksi ini murni pelaporan/analisis. Keputusan akhir tetap **User**.

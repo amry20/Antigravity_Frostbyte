@@ -1,0 +1,100 @@
+[
+  {
+    "ts": "2026-12-31T13:43:22Z",
+    "sid": "d040a421-f0e9-4d5f-8b0f-3bf51cd599cc",
+    "invocation_num": 0,
+    "event_type": "pre_invocation",
+    "workspace": "Super RTK",
+    "workspace_path": "D:/National Seismic Instrument/AI/Super RTK",
+    "prompt_preview": "Jelaskan secara teknis berdasarkan kode aktual di repo ini bagaimana mekanisme epoch compaction memilih batas pemotongan history yang valid terhadap pasangan tool call dan keep_recent_turns, bagaimana kunci cache epoch dihitung (termasuk field apa yang sengaja dikecualikan dan al",
+    "prompt_hash": "73e7e924300561e1",
+    "action": "read",
+    "reason": "Examine epoch compaction boundary calculation, cache key formulation, multi-epoch state consolidation, and conversation tail verification rules as requested by the user.",
+    "provider": "native",
+    "model": "gemini-3.5-flash-lite",
+    "fallback_reason": "",
+    "outcome": "injected_inferred_t2",
+    "source": "cbm",
+    "reused": false,
+    "pack_hash": "ed2de523e62525ee",
+    "latency_ms": 2028.0,
+    "pack_bytes": 1813,
+    "target_count": 3,
+    "candidate_count": 0,
+    "test_count": 3,
+    "targets": [
+      {
+        "path": "src/frostbyte/epoch_compactor.py",
+        "qualname": "build_compaction_pair",
+        "start_line": 1407,
+        "end_line": 1555,
+        "confidence": "LLM_VERIFIED"
+      },
+      {
+        "path": "src/frostbyte/epoch_memory.py",
+        "qualname": "run_slot_fill_with_cache",
+        "start_line": 881,
+        "end_line": 1008,
+        "confidence": "LLM_VERIFIED"
+      },
+      {
+        "path": "src/frostbyte/post_compact_continuity.py",
+        "qualname": "PostCompactContinuityStore.apply_post_compact_injection",
+        "start_line": 1181,
+        "end_line": 1340,
+        "confidence": "LLM_VERIFIED"
+      }
+    ],
+    "candidates": [],
+    "tests": [
+      "tests/test_epoch_memory.py::test_incident_2026_12_21_ideas_and_numbers_survive_epoch_compaction",
+      "tests/test_epoch_workspace_scope.py::test_epoch_scope_isolated_across_workspaces_and_providers",
+      "tests/test_dashboard.py::TestDashboard.test_idle_compact_and_prune_idle_skills"
+    ],
+    "graph_expanded": false,
+    "inferred_mode": "llm_router",
+    "margin": null,
+    "unknown_ratio": null,
+    "abstained": false,
+    "abstain_reason": "",
+    "skipped_reason": "",
+    "note": "",
+    "tier2": {
+      "attempted": true,
+      "trigger": "llm_primary",
+      "status": "accepted",
+      "action": "read",
+      "reason": "Examine epoch compaction boundary calculation, cache key formulation, multi-epoch state consolidation, and conversation tail verification rules as requested by the user.",
+      "provider": "native",
+      "model": "gemini-3.5-flash-lite",
+      "fallback_reason": "",
+      "ms": 1878.13,
+      "accepted": 3,
+      "rejected": 0,
+      "cache_hit": false
+    },
+    "rendered": "[FrostByte Head-Shot Target Pack | fb_sid=d040a421-f0e9-4d5f-8b0f-3bf51cd599cc | source=cbm | targets=3]\nTARGETS [VERIFIED]: (kandidat titik awal \u2014 eksistensi terverifikasi, cek relevansi)\n- src/frostbyte/epoch_compactor.py::build_compaction_pair (L1407-L1555) [VERIFIED]\n- src/frostbyte/epoch_memory.py::run_slot_fill_with_cache (L881-L1008) [VERIFIED]\n- src/frostbyte/post_compact_continuity.py::PostCompactContinuityStore.apply_post_compact_injection (L1181-L1340) [VERIFIED]\nREAD_NEXT (opsional, kandidat baca awal jika relevan): fb_read_slices(requests=[{\"path\":\"src/frostbyte/epoch_compactor.py\",\"symbol\":\"build_compaction_pair\"},{\"path\":\"src/frostbyte/epoch_memory.py\",\"start_line\":881,\"end_line\":1008,\"skeleton\":true},{\"path\":\"src/frostbyte/post_compact_continuity.py\",\"start_line\":1181,\"end_line\":1340,\"skeleton\":true}])\nTESTS: tests/test_epoch_memory.py::test_incident_2026_12_21_ideas_and_numbers_survive_epoch_compaction (L78-L90); tests/test_epoch_workspace_scope.py::test_epoch_scope_isolated_across_workspaces_and_providers (L9-L44); tests/test_dashboard.py::TestDashboard.test_idle_compact_and_prune_idle_skills (L1021-L1076)\nVERIFY: python -m pytest -q tests/test_epoch_memory.py tests/test_epoch_workspace_scope.py\nINVARIANTS: **MITM Prefix & Auto-Compact V2** (`mitm_pipeline.py`, `mitm_summarizer.py`, `epoch_compactor.py`, `tail_condenser.py`\u2026 ; **Cache Persistence & Compaction-on-Expiry**: `mitm_pipeline.py` menyimpan cache lintas restart; `prune_expired_tool_outputs`\u2026\nNOTE: Kandidat titik awal berukuran besar (eksistensi disk terverifikasi; rentang efektif dibatasi dengan `skeleton:true` untuk navigasi cepat). Cek relevansi dengan tugas sebelum memanggil `READ_NEXT`, lalu baca raw slice sempit hanya untuk baris yang diperlukan. Pack ini BELUM mengkredit Gate #1 (ReadTracker).",
+    "rendered_truncated": false,
+    "legacy": false
+  },
+  {
+    "ts": "2026-12-31T13:43:29Z",
+    "sid": "d040a421-f0e9-4d5f-8b0f-3bf51cd599cc",
+    "event_type": "pack_usage",
+    "pack_hash": "ed2de523e62525ee",
+    "workspace": "Super RTK",
+    "workspace_path": "D:/National Seismic Instrument/AI/Super RTK",
+    "pack_used": true,
+    "used_attempted": true,
+    "used_success": true,
+    "pack_usage_status": "used",
+    "pack_usage_match_basis": "symbol",
+    "pack_used_targets": [
+      "src/frostbyte/epoch_compactor.py",
+      "build_compaction_pair",
+      "src/frostbyte/epoch_memory.py",
+      "src/frostbyte/epoch_memory.py:L881-L1008"
+    ],
+    "pack_calls_checked": 2
+  }
+]

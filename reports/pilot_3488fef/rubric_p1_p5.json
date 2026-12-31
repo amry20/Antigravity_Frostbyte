@@ -1,0 +1,77 @@
+{
+  "version": "pilot_3488fef_p1_p5_v1",
+  "head_commit": "3488fef",
+  "model": "gemini-4-hydrogen-tiered-high",
+  "scenarios": [
+    {
+      "id": "P1",
+      "title": "ChatGPT Codex OAuth PKCE, Lock, JWT & Quota Parsing",
+      "prompt": "Jelaskan secara teknis berdasarkan kode aktual di repo ini bagaimana alur autentikasi OAuth untuk ChatGPT Codex menangani pembuatan pasangan PKCE, penguncian penyimpanan akun lintas proses, ekstraksi metadata dari token JWT, serta perhitungan kuota 5-jam dan mingguan baik dari payload endpoint usage maupun dari header respons live. Sertakan nama file dan fungsi/simbol utamanya.",
+      "target_files": [
+        "src/frostbyte/byom/chatgpt_auth.py"
+      ],
+      "core_evidence_components": [
+        "PKCE S256: make_pkce_pair() membuat verifier 32 byte random base64url tanpa padding dan challenge SHA-256 base64url tanpa padding",
+        "Cross-process lock: _account_store_lock() memakai threading.RLock in-process + file sidecar .lock (menolak symlink) dengan msvcrt.locking 1-byte di Windows dan fcntl.flock LOCK_EX di POSIX, serta tidak meng-unlink file lock",
+        "JWT metadata: extract_openai_jwt_claims() mendekode payload segmen tengah (tanpa verifikasi tanda tangan, metadata only) untuk sub, email, name (termasuk namespace https://api.openai.com/profile), chatgpt_account_id & chatgpt_plan_type (namespace https://api.openai.com/auth), serta exp",
+        "Quota parsing: parse_chatgpt_quota() menormalisasi payload wham/usage (rate_limit.primary_window -> 5-Hour, secondary_window -> Weekly + allowed/limit_reached/credits), dan parse_codex_quota_headers() membaca header x-codex-primary-* dan x-codex-secondary-* (used-percent, window-minutes, reset-after-seconds, reset-at)"
+      ]
+    },
+    {
+      "id": "P2",
+      "title": "Gemini to OpenAI Responses API Translator & SSE Gating",
+      "prompt": "Jelaskan secara teknis berdasarkan kode aktual di repo ini bagaimana translator dari request Gemini ke OpenAI Responses API menangani clamping reasoning effort untuk backend Codex vs OpenAI resmi, sanitasi item replay saat mode stateless (store=false), syarat model yang memakai role developer di awal, pembuatan prompt cache key yang stabil, serta kapan tool call baru boleh dirilis pada stream SSE. Sertakan nama file dan fungsi/simbol utamanya.",
+      "target_files": [
+        "src/frostbyte/byom/translators/openai_responses.py"
+      ],
+      "core_evidence_components": [
+        "Effort clamping: resolve_responses_effort() memilih ladder CODEX_SUPPORTED_EFFORTS vs OFFICIAL_OPENAI_RESPONSES_EFFORTS (diiriskan dengan model_efforts), memetakan none->low pada Codex, max/ultra->xhigh/high, minimal->low bila tak didukung, lalu memilih rank terdekat (tie ke lebih rendah)",
+        "Stateless replay sanitization: sanitize_codex_replay_items() membuang item bertipe item_reference dan saat store=False menghapus field id yang berawalan prefix server-generated (_SERVER_REPLAY_ID_PREFIXES)",
+        "Developer prefix: uses_developer_prefix() mengembalikan True hanya untuk model GPT numerik >= 6.2",
+        "Prompt cache key: _derive_prompt_cache_key() membentuk UUID5 (NAMESPACE_URL) deterministik dari fb-byom|{model_id}|{conversation_key} (fallback ke instructions jika identity kosong)",
+        "SSE tool release gating: iter_openai_responses_sse_to_gemini() menahan function_call dari response.output_item.done di dict pending (menolak konflik/argumen invalid) dan hanya merilisnya setelah event terminal response.completed / response.done / response.incomplete dengan finishReason == STOP; jika stream berakhir tanpa event terminal, raise UpstreamProtocolError"
+      ]
+    },
+    {
+      "id": "P3",
+      "title": "Edit Mechanical Anti-Hallucination Hard Gates",
+      "prompt": "Jelaskan secara teknis berdasarkan kode aktual di repo ini mekanisme hard gate anti-halusinasi untuk operasi edit: bagaimana pelacak bacaan raw memeriksa perubahan file eksternal dan cakupan rentang baris, bagaimana validasi import Python lokal menangani modul dinamis dan menghasilkan saran simbol, serta bagaimana pemotongan di tengah fungsi di-snap agar fungsi tidak terpotong. Sertakan nama file dan fungsi/simbol utamanya.",
+      "target_files": [
+        "src/frostbyte/edit_guards.py"
+      ],
+      "core_evidence_components": [
+        "Raw read freshness & range coverage: ReadTracker memakai _file_sig() berupa (st_mtime_ns, st_size) untuk mendeteksi perubahan eksternal dan menghapus stale raw_ranges/partial_cutoff; rentang digabung via _merge_ranges() (termasuk yang bersebelahan s <= pe + 1) dan dicek dengan _ranges_cover()",
+        "Local Python import validation: check_python_local_imports() membandingkan diff from-import baru terhadap orig_text, mengekstrak ekspor AST via _extract_module_exports_from_tree() (termasuk __all__ dan submodul/subpaket sibling pada __init__.py), menganggap modul dinamis (is_dynamic=True -> skip error) jika ada __getattr__ atau wildcard import *, serta memberi saran via _suggest_symbols()",
+        "Mid-function snap: snap_end_line_to_function() mendeteksi fungsi yang terpotong di cut_line (AST untuk Python, brace scanner untuk bahasa kurung kurawal) dan memperluas ke min(fn_end, requested_end, total) hanya bila tambahan byte tidak melebihi slack_bytes (SNAP_FUNCTION_SLACK_BYTES)"
+      ]
+    },
+    {
+      "id": "P4",
+      "title": "Antigravity Quota Normalization, Window Classification & Burn Rate",
+      "prompt": "Jelaskan secara teknis berdasarkan kode aktual di repo ini bagaimana pelacakan kuota Antigravity menormalisasi nilai sisa kuota, mengklasifikasikan jendela reset 5-jam vs mingguan (termasuk prioritas sinyalnya), menggabungkan hasil tangkapan endpoint ke state persisten, serta menghitung pemakaian jam pertama pasca-reset, pemakaian 1 jam terakhir, burn rate per jam, dan proyeksi aman sebelum reset dari riwayat kuota. Sertakan nama file dan fungsi/simbol utamanya.",
+      "target_files": [
+        "src/frostbyte/quota_tracker.py"
+      ],
+      "core_evidence_components": [
+        "Remaining fraction normalization: _extract_remaining_fraction() membaca remainingFraction / remaining(.value) / quotaInfo.remainingFraction (mengabaikan bool), mengembalikan langsung jika 0..1 dan membagi 100 jika >1..100",
+        "Window classification priority: _classify_quota_window() memprioritaskan regex identitas/teks (bucket_id, label, description -> 1w lalu 5h) sebelum fallback ke delta jam reset_at terhadap now_dt (0 < delta <= 6.5 jam -> 5h; 6.5 < delta <= 192 jam -> 1w; selainnya other)",
+        "State merge: merge_quota_state() mensanitasi state lama, menggabungkan tier non-kosong, memperbarui groups/models dan sources_seen (maks 8), serta mereklasifikasi ulang bucket yang tidak window_locked terhadap timestamp saat ini",
+        "History analytics & burn rate: summarize_quota_history() mendeteksi event reset (perubahan five_hour_reset atau lonjakan five_hour_rem >= 5.0), menentukan window_start (cur_reset_dt - 5 jam atau reset terakhir), menghitung first_hour (baseline 100% bila cur_reset_dt ada), burn_rate_per_hour = total_used / elapsed_hrs (syarat elapsed_hrs >= 0.05), projected_empty_minutes & safe_before_reset, serta last_1h_used dari titik terdekat 1 jam lalu (rentang 180..5400 detik)"
+      ]
+    },
+    {
+      "id": "P5",
+      "title": "Epoch Compaction Boundary, Cache Key, Chain Consolidation & Tail Success",
+      "prompt": "Jelaskan secara teknis berdasarkan kode aktual di repo ini bagaimana mekanisme epoch compaction memilih batas pemotongan history yang valid terhadap pasangan tool call dan keep_recent_turns, bagaimana kunci cache epoch dihitung (termasuk field apa yang sengaja dikecualikan dan alasannya), kapan dan apa yang dilakukan konsolidasi state multi-epoch, serta syarat agar tail percakapan dideteksi berakhir dengan verifikasi uji/build sukses. Sertakan nama file dan fungsi/simbol utamanya.",
+      "target_files": [
+        "src/frostbyte/epoch_compactor.py"
+      ],
+      "core_evidence_components": [
+        "Safe split boundary: _find_compaction_target() bersama _is_complete_boundary_at() dan _compute_prefix_call_balance() mewajibkan batas berada pada fresh user text turn setelah turn model dengan teks non-thought non-kosong dan seluruh functionCall/functionResponse sebelumnya seimbang; berjalan mundur untuk menjaga keep_recent_turns turn terbaru (termasuk menangani trailing consecutive user messages)",
+        "Deterministic cache key: _epoch_cache_key() menghitung SHA-256 atas [format_version, model, raw_prefix_hash] dan sengaja mengecualikan context_config_hash agar drift/osilasi systemInstruction atau tools tidak menginvalidasi epoch",
+        "Multi-epoch consolidation: consolidate_prior_epoch_state() dipicu saat chain_depth > 3 (menghormati budget > 128), melakukan deduplikasi entri file per path (mempertahankan sha256 terbaru & menggabung syms/read_syms), mempertahankan goals/decisions/constraints/open_tasks, serta memangkas log command trial-and-error perantara",
+        "Verified tail success detection: detect_verified_success_in_tail() memasangkan command uji/verifikasi (call_id/queue) dengan output respons (exit 0 + verify cmd, atau metrik pass tanpa sinyal error), menolak jika ada failure setelah pass (has_failure_after_pass), mewajibkan resp_idx dalam 6 pesan terakhir (>= n - 6), call_idx > start_idx + 2, dan ada aktivitas sebelumnya (prior_failures >= 1 atau prior_writes >= 2)"
+      ]
+    }
+  ]
+}
