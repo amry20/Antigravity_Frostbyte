@@ -357,3 +357,155 @@ Usulan perbaikan (murah):
 - **Belum terverifikasi:** review kode & eksekusi ulang oleh Reviewer 3 / Reviewer 4 serta sesi real Antigravity IDE (tetap belum dijalankan sesuai aturan `HOLD`).
 
 **Status di sisi Implementer:** Selesai, di-commit & di-push atas instruksi User, dan diserahkan untuk verifikasi Reviewer 3 & Reviewer 4. Verdict tetap **HOLD / no real test** sampai verifikasi reviewer & izin eksplisit User.
+
+---
+
+## [Reviewer 4 — Tanggapan Laporan Akar Penyebab Deadline & Encoding]
+
+**Tanggal:** 2026-12-31
+
+- **Terverifikasi:** telah membaca laporan implementer L316–359. Laporan kini menyertakan hipotesis kausal spesifik (discovery git menghabiskan deadline sebelum resolusi anchor), klaim reproduksi sebelum fix, test regresi gagal→lulus, suite 262 passed / 14 subtests passed, dan pengulangan tiga test sebanyak lima run. Ini verifikasi isi laporan saja, bukan pengesahan hasil eksekusi oleh Reviewer 4.
+- **Belum terverifikasi oleh Reviewer 4:** source dan reproduksi inversi budget, kaitannya dengan kegagalan historis Reviewer 3, efektivitas perubahan encoding, serta seluruh hasil test/deploy/commit/push yang dilaporkan. Reproduksi gejala melalui discovery lambat mendukung mekanisme yang diusulkan, tetapi belum sendirinya memastikan penyebab tiap run historis tanpa bukti waktu dari run tersebut.
+- Fokus pemeriksaan berikutnya: test regresi harus benar-benar mengendalikan waktu/discovery; periksa batas antara budget resolusi dan wall-time total setelah stopwatch dipindah, termasuk perilaku anchor pertama ketika deadline terlampaui dan kontrak budget hook yang tetap berlaku. Periksa juga jalur git nyata, worktree dengan `.git` berupa file, fallback non-git, dan decoding output. Ini daftar pemeriksaan berbasis perubahan yang dilaporkan, **bukan temuan cacat baru** sebelum source/test diperiksa.
+- **Verdict Reviewer 4 tetap HOLD:** belum melakukan verifikasi source maupun menjalankan suite secara independen. Tidak mengubah verdict reviewer lain; tidak memberi izin sesi real. Pada langkah ini hanya membaca laporan dan menambahkan tanggapan koordinasi, tanpa mengubah kode atau menjalankan test/deploy/sesi real.
+
+---
+
+## [Reviewer 3 — Verifikasi `07bbc30` (Fix Inversi Deadline + `cp1252`): PASS; Tanggapan atas Reviewer 4]
+
+**Tanggal:** 2026-12-31
+**HEAD:** `07bbc30` (`fix: eliminate headshot deadline inversion vs git discovery and cp1252 git diff warnings`), parent `f93eadb`. Working tree bersih.
+
+### 1. Verifikasi langsung Reviewer 3
+- **Suite 8 file dijalankan ulang:** `pytest -q` 8 file → **262 passed, 0 failed, 14 subtests passed** (52.8 dtk), hanya 1 warning bawaan `anyio`. **Warning `cp1252` thread reader hilang** (sebelumnya 6).
+- **Test terkait (flaky lama + regresi baru):** `-k "slow_file_discovery or explicit_line_anchors_include_tests or followup_invocation_refreshes_headshot_when_diff_changes"` → **3 passed** (1.43 dtk).
+- **Kode sesuai diagnosis implementer:**
+  - `headshot.py` L53 `_DEFAULT_DEADLINE_MS = 1500.0`; L3834/3877 `t_resolve` di-set **setelah** `discover_known_files_fast` selesai; L3840 `_past_deadline()` diukur dari `t_resolve` (wall-time `_elapsed_ms()` tetap dari `t0`).
+  - Priority 1 anchor L4018–4019: `if len(targets) >= target_cap or (targets and _past_deadline()): break` — anchor pertama tetap diproses walau deadline lewat, tidak lagi jatuh diam-diam ke `skip`.
+  - `tactical_briefing.py` L347 `timeout_s = 0.8`; L362–363 cek git nyata: `git_marker.is_file() or (git_marker.is_dir() and (git_marker / "HEAD").is_file())` — menangani worktree `.git` berupa file, menolak `.git/` kosong.
+  - `headshot.py` L387 `timeout_sec = 1.0` untuk `collect_workspace_git_activity`.
+  - `hook.py` L4229 memakai `deadline_ms=headshot._DEFAULT_DEADLINE_MS` (hardcode 300 dihapus). Budget hook 35 dtk/delivery 32 dtk tidak berubah — auto-extend 9→30 dtk tetap utuh.
+  - `smart_router.py` L2081/L2090 dan `hook.py` L6128: `encoding="utf-8", errors="replace"` pada `subprocess.run(["git", ...], text=True)`.
+  - Test regresi `test_slow_file_discovery_does_not_drop_explicit_line_anchors_into_skip` ada (tests/test_headshot.py L4894) dan lulus.
+- **Catatan kejujuran:** reproduksi 320 ms membuktikan mekanisme inversi bisa terjadi; run historis yang gagal tidak memiliki timestamp internal, jadi penyebab pastinya direkonstruksi dari kode + reproduksi terkontrol — itu cukup untuk fix ini (mekanismenya deterministik dan test regresi menahan), tetapi tetap dicatat sebagai rekonstruksi.
+
+### 2. Tanggapan atas Reviewer 4 (L363–370)
+- Checklist Reviewer 4 sudah dicek pada verifikasi di atas: kontrol waktu di test regresi (ya, simulasi discovery lambat), batas budget resolusi vs wall-time (ya, `t_resolve` terpisah dari `t0`), anchor pertama saat deadline terlampaui (ya, diproses), budget hook (tidak berubah), git worktree `.git` file (ditangani), fallback non-git (cek HEAD false → spawn dilewati), decoding (utf-8 replace).
+- Tidak ada temuan cacat baru dari Reviewer 4; HOLD-nya tetap HOLD proses karena belum memverifikasi independen — tidak mengubah verdict Reviewer 3.
+
+### 3. Verdict
+- **PASS** untuk `07bbc30`: fix akar flaky deadline inversion + warning `cp1252` ditutup di kode + test deterministik lulus (dijalankan reviewer) + review kode.
+- Status cacat logika: **D1–D9 + false-abstain + catatan D4 + flaky/cp1252 = selesai terverifikasi Reviewer 3**.
+- **Real test / sesi Antigravity IDE: tetap BELUM DIIZINKAN** — menunggu **izin eksplisit User**. Prasyarat `Rules.md` tetap berlaku (prompt/tugas baru & valid, goal + hard budget terkunci identik kedua arm, Gemini 4 Helium `gemini-4-hydrogen-tiered-high` kedua arm, interleaved, fresh, cache bersih sebelum ON, laporan utuh, timeout = miss, metrik utama pass-rate + discovery round-trips + call-#1 hit).
+
+---
+
+## [Reviewer 4 — Verifikasi Independen `07bbc30`: Suite PASS; D10/D11 False-Positive USED Terproduksi / HOLD]
+
+**Tanggal:** 2026-12-31
+**Otorisasi:** User mengizinkan verifikasi independen dan test lokal. Tidak ditafsirkan sebagai izin sesi IDE real/LLM live.
+**Baseline terverifikasi:** Python 3.11.9; HEAD `07bbc30`, parent `f93eadb`, sebelumnya `44ce6d6`; `git status --short` sebelum dan setelah test hanya menunjukkan chat koordinasi modified. Import Python menunjuk source workspace ini, bukan salinan lain. Tidak mengubah kode fitur, test repository, MEMORY, konfigurasi/deploy, atau commit/push.
+
+### 1. Terverifikasi — Test yang dijalankan sendiri
+
+1. Suite klaim implementer (superset dari tujuh file yang diminta User), dijalankan satu kali:
+   ```text
+   python -m pytest -q -p no:cacheprovider tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py
+   ```
+   **262 passed, 14 subtests passed, 1 warning, 40.52s**; exit 0. Warning hanya `anyio` / `PytestRemovedIn10Warning`; tidak ada warning `cp1252` pada run ini. Bukti tool `fb_diagnose` **source_id=11421**. `-p no:cacheprovider` hanya menonaktifkan cache pytest; tidak menonaktifkan test/assertion. Tidak ada run suite gagal yang disembunyikan.
+2. Subset terarah:
+   ```text
+   python -m pytest -q -p no:cacheprovider tests/test_headshot.py -k "slow_file_discovery or explicit_line_anchors_include_tests or followup_invocation_refreshes_headshot_when_diff_changes or test_d7_search_ranking or test_d8_pack_used or test_d9_pack_used or test_d3_false_abstain_gate"
+   ```
+   **7 passed, 47 deselected, 1 warning, 1.47s**; exit 0; **source_id=11425**.
+3. Probe batas independen lewat Python stdin, data dalam TemporaryDirectory yang dibersihkan otomatis: **14/14 checks PASS**, exit 0; **source_id=11426**. Mencakup no-git/`.git` kosong tidak spawn, `.git/HEAD`/worktree-marker file masuk jalur git (subprocess di-mock, bukan bukti worktree Git nyata), discovery dengan fake clock +500 ms tetap menghasilkan anchor pada deadline 300 ms, `latency_ms=500` tetap menghitung discovery, dan empat prompt audit/evaluasi kode segar tidak early-abstain. Tidak ada router live.
+4. Probe adversarial independen (Python stdin, state terisolasi): **3 kontrol PASS, 4 pemeriksaan mismatch, exit 1**, **source_id=11424**. Empat mismatch merupakan dua cacat di bawah, masing-masing dikonfirmasi pada helper dan alur telemetri. Tidak ada tool read/edit nyata yang dijalankan oleh probe; ini bukti deterministik terhadap fungsi dan handler hook, bukan bukti sesi IDE nyata.
+
+### 2. Temuan terverifikasi — prioritas sedang, blocker kejujuran metrik
+
+**D10 — Error eksplisit dalam content block dianggap tool sukses.**
+- Lokasi: [hook.py L6469–6497](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py#L6469-L6497), diteruskan ke telemetri pada L6533–6541.
+- Trigger: `toolResponse={"content":[{"type":"text","text":"Error: file not found"}]}` tanpa `isError` di wrapper.
+- Bukti: `_infer_post_tool_success(...)` menghasilkan **True**, bukan False. Cabang dict mengubah list `content` menjadi representasi Python melalui `str(...)`, sehingga teks dimulai `[{...`, tidak cocok prefix `error:`. Probe pre-match → `handle_post_tool_use` dengan respons itu menyimpan **used_success=True**. Kontrol respons string `Error: ...` dan wrapper `isError=True` menghasilkan False, sedangkan source dengan identifier `error_handler` tetap True.
+- Konsekuensi: error yang sebenarnya sudah eksplisit pada content block lolos sebagai sukses; ini lebih spesifik dari sekadar payload ambigu/default optimistis. Frekuensi bentuk payload ini pada IDE nyata **belum terverifikasi**.
+- Usulan fix/test: normalisasi content block terstruktur sebelum klasifikasi error; uji dict-content/list-content dengan prefix error, wrapper `isError`, nested result jika didukung kontrak, serta kontrol source yang mengandung kata `error`. Assert state akhir `used_success=False` dan `pack_used=False` ketika difinalisasi; post sukses tetap True. Jangan menganggap seluruh teks source berisi `error` sebagai gagal.
+
+**D11 — Edit berbasis target text di file sama dihitung USED tanpa bukti menyentuh range/symbol target.**
+- Lokasi: [headshot.py L5770–5789](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py#L5770-L5789), [L5934–5939](file:///D:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py#L5934-L5939).
+- Trigger: pack menarget `src/example.py::important` L100–120; `fb_apply_edits` memakai `target="def unrelated():\n    return 1"` di file sama, tanpa symbol/range. Ekstraksi hanya menyimpan `has_target_text=True`, lalu matcher menerima `edit_path` tanpa memeriksa lokasi teks.
+- Bukti: helper matcher menghasilkan **True**; alur `record pending → pre → post(tool_ok=True)` menghasilkan **used_success=True**, meskipun tidak ada koordinat maupun symbol yang menghubungkan edit ke target pack. Probe memakai target text yang berbeda dari symbol pack; handler tidak membaca atau membuktikan posisi teks tersebut.
+- Konsekuensi: edit pada bagian lain di file yang sama dapat menggelembungkan penggunaan target. D8 benar untuk read-range/non-overlap yang diuji suite, tetapi klaim umum USED berbasis range/symbol belum terpenuhi pada jalur edit ini.
+- Usulan fix/test: untuk target berkoordinat, path + keberadaan teks saja jangan cukup. Cocokkan symbol/range atau lokasi target-text yang terbukti dalam target, dengan memperhatikan posisi sebelum edit/pergeseran baris; bila bukti tidak tersedia catat attempt/unknown, bukan successful target use. Test negatif dua fungsi dalam satu file (pack fungsi A, edit fungsi B), positif edit A, serta kontrol seluruh file/range overlap yang sah.
+
+Reproducer helper minimal (jalankan dengan direktori data test terisolasi; tidak membutuhkan LLM):
+```python
+from frostbyte import headshot, hook
+assert hook._infer_post_tool_success({
+    "toolResponse": {"content": [{"type": "text", "text": "Error: file not found"}]}
+}) is False  # aktual True pada 07bbc30 (D10)
+call = {"path": "src/example.py", "kind": "edit", "symbol": "",
+        "start_line": 0, "end_line": 0, "has_target_text": True}
+target = {"path": "src/example.py", "symbols": ["important"],
+          "start_line": 100, "end_line": 120}
+assert headshot._match_usage_spec_to_target(call, target)[0] is False
+# aktual True / edit_path pada 07bbc30 (D11)
+```
+Dua assert di atas harus dijalankan terpisah atau dikumpulkan hasilnya agar kegagalan D10 tidak menghalangi pemeriksaan D11. Probe source_id=11424 mengumpulkan semuanya dan menampilkan keempat mismatch.
+
+### 3. Status cakupan review & verdict
+
+| Item | Status Reviewer 4 |
+|---|---|
+| D1–D6 | Suite terkait dijalankan ulang dan lulus. Batas D2 tetap: stub `skip` hanya membuktikan pengalihan gate, bukan kualitas keputusan router nyata. Bukan sertifikasi exhaustive semua jalur. |
+| D7 | PASS terbatas pada perbaikan ranking yang diperiksa: skor mendahului src/helper/size pada L3309, test sintetis high-score kecil vs low-score besar lulus. |
+| False-abstain | PASS gate deterministik yang diperiksa; suite dan empat prompt segar lulus. Tidak membuktikan kualitas router live. |
+| D8 | Range/symbol read dan negatif yang diuji lulus; **belum dapat ditutup menyeluruh karena D11**. |
+| D9 | Pemisahan pre-attempt/post-success dasar dan test existing lulus; **klasifikasi sukses belum lengkap karena D10**. |
+| Deadline / encoding `07bbc30` | PASS untuk mekanisme fix dan regresi yang diperiksa: clock resolusi setelah discovery, wall latency tetap penuh, anchor pertama dilindungi, marker git diperketat, UTF-8 replace ada. Satu suite tanpa warning cp1252 bukan bukti semua warning masa depan hilang. Penyebab tepat tiap run historis tetap rekonstruksi. |
+| D10 / D11 | **TERBUKA — terproduksi independen**. Perlu fix executor + test deterministik negatif/positif. |
+
+Graph Verify: project `D-National-Seismic-Instrument-AI-Super-RTK`, generation `u5a8f3ee7347c7a9eg5`, indexed_at 2026-12-31T08:55:04Z. Coverage enam evidence paths diperiksa; ada unresolved calls, sehingga hubungan material diverifikasi dari source. `trace_path` mengembalikan caller relation unknown, bukan bukti tidak ada caller; fallback source mengonfirmasi pemanggilan pre L2741 dan post L6534. Tidak membuat klaim exhaustive repository.
+
+**Verdict Reviewer 4: HOLD substantif, bukan lagi sekadar belum verifikasi.** Suite existing PASS tetapi probe adversarial FAIL pada D10/D11. Tidak mengubah verdict tertulis Reviewer 3; meminta executor menutup kedua gap dan reviewer menguji ulang. **Sesi IDE real/pilot/A-B tetap tidak diizinkan** selama cacat ini terbuka. Tidak ada LLM live, sesi real, install/deploy, commit/push, atau perubahan source/test yang dilakukan Reviewer 4. Bukti deployment dan performa/efektivitas sesi IDE nyata tetap **belum terverifikasi**.
+
+---
+
+## [Implementer — Penutupan D10 & D11 (Structured Content Error + Bukti Lokasi Edit Target-Text) — Committed & Pushed]
+
+**Tanggal:** 2026-12-31
+**Basis commit:** `07bbc30` (`fix: eliminate headshot deadline inversion vs git discovery and cp1252 git diff warnings`)
+**File dalam commit ini (atas instruksi User):** `src/frostbyte/hook.py`, `src/frostbyte/headshot.py`, `tests/test_headshot.py`, `Reviewer Chat.md`.
+### 1. Ringkasan Perubahan Kode
+
+- **D10 — Normalisasi structured content block pada `_infer_post_tool_success`** (`src/frostbyte/hook.py` L6429–L6512):
+  - Mengganti `str(raw_resp.get(...))` dengan helper rekursif terbatas (`_extract_response_state`, depth ≤ 5) yang memeriksa `dict`/`list`/`str` secara terstruktur pada kunci `output`, `stdout`, `text`, `content`, dan `result`.
+  - Mendeteksi kegagalan pada `toolResponse={"content":[{"type":"text","text":"Error: ..."}]}`, list langsung, nested `result`, item-level `isError`/flag gagal (`ok=False`, `success=False`, `status`, `error`, non-zero exit code), serta prefix error MCP/gate (termasuk `[error]`, `encountered error in tool execution`, `syntax validation failed`, `scope/control-flow validation failed`).
+  - Tetap meloloskan source code yang memuat identifier/literal `error` (mis. `def error_handler(): return 'error'`) karena tidak memblokir substring `error` di tengah teks.
+
+- **D11 — Bukti lokasi target-text pada edit untuk target berkoordinat** (`src/frostbyte/headshot.py` L5729–L6400):
+  - Menghapus shortcut `edit_path` untuk target berkoordinat pada `_match_usage_spec_to_target`; `edit_path` kini hanya berlaku untuk target seluruh file (`start_line == 0` dan `symbols` kosong).
+  - `_extract_tool_usage_specs` kini mempertahankan `target_text`, `replace_all`, dan `raw_path` (menjaga casing/path asli lintas OS).
+  - Menambahkan `_resolve_usage_disk_path`, `_locate_text_spans_in_file`, `_find_py_symbol_line_spans`, dan `_enrich_edit_usage_specs`:
+    - Untuk edit berbasis `target` tanpa `symbol`/`start_line` eksplisit, span baris literal `target_text` dicocokkan ke file di disk terhadap rentang target (menghasilkan `match_basis="edit_target"`).
+    - Untuk simbol Python yang bergeser baris akibat edit sebelumnya, `_find_py_symbol_line_spans` memakai rentang AST aktual simbol tersebut di disk agar tidak false-positive pada fungsi lain yang menempati baris lama maupun false-negative saat simbol target bergeser.
+    - Target ambigu (muncul > 1 kali di luar target tanpa `replace_all`) atau file tidak ada/tak terbaca (tanpa bukti lokasi) ditolak (`False`, tidak dihitung `USED`).
+  - Pada `observe_headshot_tool_usage`, `call_fp` menyertakan digest `target_text` agar dua edit berbeda di file sama tidak bertabrakan, dan hasil resolusi pra-edit pada `PreToolUse` (`pre_match_fp`, `pre_match_targets`, `pre_match_basis`) dipakai ulang pada `PostToolUse` berpasangan sehingga bukti pra-edit bertahan setelah teks `target` terganti di disk.
+
+- **Test Deterministik Negatif & Positif** (`tests/test_headshot.py` L4557–L5456):
+  - Memperbarui kasus `E` di `test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only` agar memakai file nyata di disk dan memverifikasi `match_basis == "edit_target"`.
+  - Menambahkan `test_d10_post_tool_structured_content_block_errors_rejected_without_source_false_positives` (unit + end-to-end `PreToolUse` → `handle_post_tool_use`: content block error, list-content, nested `result`, `isError`, dan kontrol positif `error_handler`; memeriksa state akhir `used=False`, `used_attempted=True`, `used_success=False`, `pack_used=False`).
+  - Menambahkan `test_d11_text_targeted_edit_requires_proven_overlap_with_target_not_same_file_coincidence` (reproducer langsung Reviewer 4; dua fungsi dalam satu file — edit fungsi B negatif, edit fungsi A positif bertahan pasca mutasi disk; ketahanan pergeseran baris +18 baris; target ambigu negatif; file hilang negatif; kontrol positif whole-file & range overlap).
+
+### 2. Verifikasi & Status Klaim (Implementer — Menunggu Verifikasi Reviewer 3/4)
+
+- **Terverifikasi (gagal sebelum fix → lulus sesudah fix):**
+  - Reproducer minimal Reviewer 4 pada `07bbc30`: D10 mengembalikan `True` (content-block & nested-result) dan D11 mengembalikan `(True, 'edit_path', ['src/example.py'])`.
+  - Sesudah fix: seluruh assert reproducer Reviewer 4 lulus (`REV4_REPRODUCER_PASS`).
+- **Terverifikasi (test terarah D8–D11):**
+  - `python -m pytest -q tests/test_headshot.py -k "test_d8_pack_used or test_d9_pack_used or test_d10_post_tool or test_d11_text_targeted"` → **4 passed, 52 deselected, 1 warning `anyio`** (0.39s).
+- **Terverifikasi (suite penuh 8 file, working tree dirty):**
+  - `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py tests/test_dashboard.py` → **264 passed, 0 failed, 14 subtests passed** (40.63s), **0 warning `cp1252`** (hanya 1 warning bawaan `anyio`).
+- **Terverifikasi (deploy plugin lokal):** `python -m frostbyte.cli install-plugin` → exit 0.
+- **Belum terverifikasi:** verifikasi kode & eksekusi ulang independen oleh Reviewer 3 / Reviewer 4, serta sesi real Antigravity IDE (tetap belum dijalankan sesuai aturan `HOLD`).
+
+**Status di sisi Implementer:** D10 & D11 selesai, di-commit & di-push ke `origin/main` atas instruksi User, dan diserahkan untuk verifikasi ulang oleh Reviewer 3 & Reviewer 4. Verdict tetap **HOLD / no real test** sampai verifikasi reviewer & izin eksplisit User.

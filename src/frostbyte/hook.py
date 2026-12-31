@@ -6427,14 +6427,18 @@ _POST_TOOL_SKIP_REPLACE = frozenset({
 
 
 def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
-    """Infer whether a PostToolUse payload represents a successful tool call (D9 Option A)."""
+    """Infer whether a PostToolUse payload represents a successful tool call (D9 Option A / D10)."""
     if not isinstance(payload, dict):
         return True
     fail_statuses = {"error", "failed", "fail", "denied", "rejected", "timeout", "aborted", "cancelled"}
     err_prefixes = (
         "error:",
+        "[error]",
         "mcp error",
         "tool error",
+        "encountered error in tool execution",
+        "syntax validation failed",
+        "scope/control-flow validation failed",
         "permission denied",
         "access denied",
         "file not found:",
@@ -6463,35 +6467,48 @@ def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
                 return True
         return False
 
+    def _extract_response_state(obj: Any, depth: int = 0) -> tuple[bool, list[str]]:
+        if obj is None or depth > 5:
+            return False, []
+        if isinstance(obj, str):
+            return (False, [obj] if obj.strip() else [])
+        if isinstance(obj, list):
+            texts: list[str] = []
+            for item in obj:
+                sub_fail, sub_texts = _extract_response_state(item, depth + 1)
+                if sub_fail:
+                    return True, []
+                if sub_texts:
+                    texts.extend(sub_texts)
+            return False, texts
+        if isinstance(obj, dict):
+            if _dict_indicates_failure(obj):
+                return True, []
+            chosen_texts: list[str] = []
+            for key in ("output", "stdout", "text", "content", "result"):
+                val = obj.get(key)
+                if val is None or val == "" or val == [] or val == {}:
+                    continue
+                sub_fail, sub_texts = _extract_response_state(val, depth + 1)
+                if sub_fail:
+                    return True, []
+                if sub_texts and not chosen_texts:
+                    chosen_texts = sub_texts
+            return False, chosen_texts
+        return False, []
+
     if _dict_indicates_failure(payload):
         return False
 
     raw_resp = payload.get("tool_response")
     if raw_resp is None:
         raw_resp = payload.get("toolResponse")
-    resp_text = ""
-    if isinstance(raw_resp, dict):
-        if _dict_indicates_failure(raw_resp):
-            return False
-        resp_text = str(
-            raw_resp.get("output")
-            or raw_resp.get("stdout")
-            or raw_resp.get("text")
-            or raw_resp.get("content")
-            or raw_resp.get("result")
-            or ""
-        )
-    elif isinstance(raw_resp, list):
-        parts_txt = [
-            str(item.get("text") or item.get("content") or "")
-            for item in raw_resp
-            if isinstance(item, dict)
-        ]
-        resp_text = "\n".join(p for p in parts_txt if p)
-    elif isinstance(raw_resp, str):
-        resp_text = raw_resp
+    failed, text_parts = _extract_response_state(raw_resp, 0)
+    if failed:
+        return False
 
-    head = resp_text.lstrip()[:120].lower()
+    resp_text = "\n".join(text_parts)
+    head = resp_text.lstrip()[:160].lower()
     if head and any(head.startswith(pref) for pref in err_prefixes):
         return False
     return True

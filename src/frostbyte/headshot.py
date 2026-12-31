@@ -19,6 +19,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import ast
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -5740,22 +5741,33 @@ def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) ->
         *,
         kind: str = "read",
         has_target_text: bool = False,
+        target_text: Any = "",
+        replace_all: bool = False,
     ) -> None:
         p = _norm_usage_path(str(path_val or ""))
         sym = str(sym_val or "").strip().lower()
         s_ln, e_ln = _parse_usage_line_range(start_val, end_val)
         if not p and not sym:
             return
-        specs.append(
-            {
-                "path": p,
-                "symbol": sym,
-                "start_line": s_ln,
-                "end_line": e_ln,
-                "kind": kind,
-                "has_target_text": bool(has_target_text),
-            }
-        )
+        t_txt = str(target_text or "")
+        raw_p = str(path_val or "").strip()
+        if raw_p.startswith("file:///"):
+            raw_p = urllib.parse.unquote(raw_p[8:])
+        spec: dict[str, Any] = {
+            "path": p,
+            "symbol": sym,
+            "start_line": s_ln,
+            "end_line": e_ln,
+            "kind": kind,
+            "has_target_text": bool(has_target_text or t_txt.strip()),
+        }
+        if raw_p:
+            spec["raw_path"] = raw_p
+        if t_txt.strip():
+            spec["target_text"] = t_txt[:65536]
+            if replace_all:
+                spec["replace_all"] = True
+        specs.append(spec)
 
     if t_low in ("fb_read_slices", "ctx_read_slices"):
         reqs = args.get("requests")
@@ -5774,7 +5786,8 @@ def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) ->
             args.get("start_line"),
             args.get("end_line"),
             kind="edit",
-            has_target_text=bool(str(args.get("target") or "").strip()),
+            target_text=args.get("target"),
+            replace_all=bool(args.get("replace_all")),
         )
         edits = args.get("edits")
         if isinstance(edits, Sequence) and not isinstance(edits, (str, bytes)):
@@ -5786,7 +5799,8 @@ def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) ->
                         ed.get("start_line"),
                         ed.get("end_line"),
                         kind="edit",
-                        has_target_text=bool(str(ed.get("target") or "").strip()),
+                        target_text=ed.get("target"),
+                        replace_all=bool(ed.get("replace_all")),
                     )
         br = args.get("batch_replace")
         if isinstance(br, Mapping):
@@ -5796,7 +5810,8 @@ def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) ->
                 br.get("start_line"),
                 br.get("end_line"),
                 kind="edit",
-                has_target_text=bool(str(br.get("target") or "").strip()),
+                target_text=br.get("target"),
+                replace_all=bool(br.get("replace_all")),
             )
             for key_list in ("edits", "files"):
                 sub = br.get(key_list)
@@ -5809,7 +5824,8 @@ def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) ->
                                 item.get("start_line"),
                                 item.get("end_line"),
                                 kind="edit",
-                                has_target_text=bool(str(item.get("target") or "").strip()),
+                                target_text=item.get("target"),
+                                replace_all=bool(item.get("replace_all")),
                             )
                         elif isinstance(item, str):
                             _add_spec(item, kind="edit")
@@ -5825,7 +5841,8 @@ def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) ->
                         ch.get("StartLine") or ch.get("start_line"),
                         ch.get("EndLine") or ch.get("end_line"),
                         kind="edit",
-                        has_target_text=bool(str(ch.get("TargetContent") or "").strip()),
+                        target_text=ch.get("TargetContent"),
+                        replace_all=bool(ch.get("AllowMultiple")),
                     )
         else:
             _add_spec(
@@ -5834,7 +5851,8 @@ def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) ->
                 args.get("StartLine") or args.get("start_line"),
                 args.get("EndLine") or args.get("end_line"),
                 kind="edit",
-                has_target_text=bool(str(args.get("TargetContent") or args.get("target") or "").strip()),
+                target_text=args.get("TargetContent") or args.get("target"),
+                replace_all=bool(args.get("AllowMultiple") or args.get("replace_all")),
             )
     elif t_low in ("fb_refs", "fb_impact"):
         p_val = args.get("path") or args.get("file_path")
@@ -5875,6 +5893,127 @@ def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) ->
     return specs
 
 
+def _resolve_usage_disk_path(spec_path: str, workspace: Path | str | None) -> Path | None:
+    """Resolve a normalized usage path to an existing file on disk (best-effort)."""
+    p_str = str(spec_path or "").strip()
+    if not p_str:
+        return None
+    try:
+        cand = Path(p_str)
+        if cand.is_absolute() and cand.is_file():
+            return cand
+    except Exception:
+        pass
+    if workspace:
+        try:
+            ws_cand = Path(workspace) / p_str
+            if ws_cand.is_file():
+                return ws_cand
+        except Exception:
+            pass
+    return None
+
+
+def _locate_text_spans_in_file(file_path: Path, needle: str, *, max_hits: int = 50) -> list[tuple[int, int]]:
+    """Locate 1-based inclusive (start_line, end_line) spans of literal ``needle`` in ``file_path``."""
+    needle_norm = str(needle or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not needle_norm.strip():
+        return []
+    try:
+        if file_path.stat().st_size > 2_000_000:
+            return []
+        raw = file_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return []
+    text_norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+    span_body = needle_norm[:-1] if needle_norm.endswith("\n") else needle_norm
+    span_nl = span_body.count("\n")
+    spans: list[tuple[int, int]] = []
+    start = 0
+    step = max(1, len(needle_norm))
+    while len(spans) < max_hits:
+        pos = text_norm.find(needle_norm, start)
+        if pos < 0:
+            break
+        s_ln = text_norm.count("\n", 0, pos) + 1
+        e_ln = s_ln + span_nl
+        spans.append((s_ln, e_ln))
+        start = pos + step
+    return spans
+
+
+def _find_py_symbol_line_spans(file_path: Path, target_syms: Sequence[str]) -> list[tuple[int, int]]:
+    """Resolve current 1-based line ranges of matching Python symbols on disk (handles line shifts)."""
+    if not target_syms or file_path.suffix.lower() != ".py":
+        return []
+    wanted = [str(s).strip().lower() for s in target_syms if str(s or "").strip()]
+    if not wanted:
+        return []
+    try:
+        if file_path.stat().st_size > 2_000_000:
+            return []
+        src = file_path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src)
+    except Exception:
+        return []
+
+    spans: list[tuple[int, int]] = []
+
+    def _visit(node: ast.AST, prefix: list[str]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = str(getattr(child, "name", "") or "")
+                stack = prefix + [name]
+                qname = ".".join(stack).lower()
+                leaf = name.lower()
+                if any(qname == ts or leaf == ts or qname.endswith("." + ts) for ts in wanted):
+                    decs = getattr(child, "decorator_list", None) or []
+                    start_ln = min([int(getattr(child, "lineno", 0) or 0)] + [int(getattr(d, "lineno", 0) or 0) for d in decs if getattr(d, "lineno", 0)])
+                    end_ln = int(getattr(child, "end_lineno", start_ln) or start_ln)
+                    if start_ln > 0 and end_ln >= start_ln:
+                        spans.append((start_ln, end_ln))
+                _visit(child, stack)
+
+    _visit(tree, [])
+    return spans
+
+
+def _enrich_edit_usage_specs(
+    call_specs: list[dict[str, Any]],
+    workspace: Path | str | None,
+) -> None:
+    """D11: Resolve on-disk line spans for text-targeted edits lacking explicit line/symbol coordinates."""
+    for cs in call_specs:
+        if str(cs.get("kind") or "").strip().lower() != "edit":
+            continue
+        if str(cs.get("symbol") or "").strip():
+            continue
+        c_s, _ = _parse_usage_line_range(cs.get("start_line"), cs.get("end_line"))
+        if c_s > 0:
+            continue
+        t_txt = str(cs.get("target_text") or "")
+        if not t_txt.strip():
+            continue
+        fpath = _resolve_usage_disk_path(str(cs.get("raw_path") or cs.get("path") or ""), workspace)
+        if fpath is None and cs.get("raw_path"):
+            fpath = _resolve_usage_disk_path(str(cs.get("path") or ""), workspace)
+        if fpath is None:
+            cs["target_spans"] = []
+            cs["target_span_mode"] = "unresolved"
+            continue
+        cs["resolved_disk_path"] = str(fpath)
+        spans = _locate_text_spans_in_file(fpath, t_txt)
+        if len(spans) == 1:
+            cs["target_spans"] = spans
+            cs["target_span_mode"] = "exact"
+        elif len(spans) > 1:
+            cs["target_spans"] = spans
+            cs["target_span_mode"] = "any" if bool(cs.get("replace_all")) else "all"
+        else:
+            cs["target_spans"] = []
+            cs["target_span_mode"] = "unresolved"
+
+
 def _extract_tool_read_hints(tool_name: str, args: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
     """Extract normalized (paths, symbols) consumed by a PreToolUse/PostToolUse read or edit call."""
     paths: list[str] = []
@@ -5893,10 +6032,11 @@ def _match_usage_spec_to_target(
     call_spec: Mapping[str, Any],
     target_spec: Mapping[str, Any],
 ) -> tuple[bool, str, list[str]]:
-    """D8: Determine whether a single observed tool call spec genuinely consumed a Head-Shot target.
+    """D8/D11: Determine whether a single observed tool call spec genuinely consumed a Head-Shot target.
 
-    Requires symbol match or overlapping line range whenever target coordinates exist;
-    pure search/outline calls and non-overlapping ranges on the same file do NOT count as USED.
+    Requires symbol match, overlapping line range, or proven on-disk target-text span whenever target
+    coordinates exist; pure search/outline calls, non-overlapping ranges, and unverified text-targeted
+    edits on the same file do NOT count as USED.
     """
     kind = str(call_spec.get("kind") or "read").strip().lower()
     if kind in ("search", "outline"):
@@ -5931,16 +6071,49 @@ def _match_usage_spec_to_target(
             return True, "range", labels
         return False, "", []
 
-    # 3) Path-only call (no symbol, no line range): allowed only for whole-file targets or text-targeted edits
+    # 3) Path-only call (no symbol, no explicit line range)
     if path_ok and not c_sym and c_s == 0:
         if t_s == 0 and not t_syms:
-            return True, "path", [t_path]
-        if kind == "edit" and (bool(call_spec.get("has_target_text")) or t_s == 0):
-            return True, "edit_path", [t_path]
+            return True, ("edit_path" if kind == "edit" else "path"), [t_path]
+        # D11: For coordinated targets, text-targeted edits MUST prove on-disk overlap with target range/symbol
+        if kind == "edit":
+            raw_spans = call_spec.get("target_spans")
+            valid_spans: list[tuple[int, int]] = []
+            if isinstance(raw_spans, Sequence) and not isinstance(raw_spans, (str, bytes)):
+                for sp in raw_spans:
+                    if isinstance(sp, Sequence) and len(sp) == 2:
+                        s_i, e_i = _parse_usage_line_range(sp[0], sp[1])
+                        if s_i > 0:
+                            valid_spans.append((s_i, e_i))
+            if not valid_spans:
+                return False, "", []
+            allowed_ranges: list[tuple[int, int]] = []
+            disk_path_s = str(call_spec.get("resolved_disk_path") or "").strip()
+            if t_syms and disk_path_s:
+                allowed_ranges = _find_py_symbol_line_spans(Path(disk_path_s), t_syms)
+            if not allowed_ranges and t_s > 0:
+                allowed_ranges = [(t_s, t_e)]
+            if not allowed_ranges:
+                return False, "", []
+            span_mode = str(call_spec.get("target_span_mode") or "exact").strip().lower()
+
+            def _overlaps_allowed(s_val: int, e_val: int) -> bool:
+                return any(s_val <= ae and e_val >= as_ for as_, ae in allowed_ranges)
+
+            if span_mode == "all":
+                if all(_overlaps_allowed(s_val, e_val) for s_val, e_val in valid_spans):
+                    ms, me = valid_spans[0]
+                    labels = [x for x in (t_path, f"{t_path}:L{ms}-L{me}") if x]
+                    return True, "edit_target", labels
+            else:
+                hit_spans = [(s_val, e_val) for s_val, e_val in valid_spans if _overlaps_allowed(s_val, e_val)]
+                if hit_spans:
+                    ms, me = hit_spans[0]
+                    labels = [x for x in (t_path, f"{t_path}:L{ms}-L{me}") if x]
+                    return True, "edit_target", labels
         return False, "", []
 
     return False, "", []
-
 def _usage_paths_match(read_p: str, target_p: str) -> bool:
     if not read_p or not target_p:
         return False
@@ -6127,10 +6300,15 @@ def observe_headshot_tool_usage(
         call_specs = _extract_tool_usage_specs(t_low, args)
         ws_norm = _norm_usage_path(str(workspace or "")) if workspace else ""
         phase = str(hook_phase or "").strip().lower()
-        fp_parts = [
-            f"{sp['path']}:{sp['symbol']}:{sp['start_line']}-{sp['end_line']}:{sp['kind']}"
-            for sp in call_specs[:4]
-        ]
+        fp_parts: list[str] = []
+        for sp in call_specs[:4]:
+            t_sig = ""
+            t_txt = str(sp.get("target_text") or "")
+            if t_txt:
+                t_sig = ":" + hashlib.sha1(t_txt.encode("utf-8", errors="replace")).hexdigest()[:10]
+                if sp.get("replace_all"):
+                    t_sig += ":all"
+            fp_parts.append(f"{sp['path']}:{sp['symbol']}:{sp['start_line']}-{sp['end_line']}:{sp['kind']}{t_sig}")
         call_fp = f"{t_low}|{'|'.join(fp_parts)}"
         now_ts = time.time()
         emit_rec: dict[str, Any] | None = None
@@ -6192,15 +6370,25 @@ def observe_headshot_tool_usage(
 
             matched: list[str] = []
             match_basis = ""
-            for cs in call_specs:
-                for ts in t_specs:
-                    ok, basis, labels = _match_usage_spec_to_target(cs, ts)
-                    if ok:
-                        if not match_basis:
-                            match_basis = basis
-                        for lbl in labels:
-                            if lbl and lbl not in matched:
-                                matched.append(lbl)
+            if is_paired_post and str(entry.get("pre_match_fp") or "") == call_fp and isinstance(entry.get("pre_match_targets"), list):
+                matched = [str(x) for x in (entry.get("pre_match_targets") or []) if str(x or "").strip()]
+                match_basis = str(entry.get("pre_match_basis") or "")
+            else:
+                eff_ws = workspace or entry.get("workspace")
+                _enrich_edit_usage_specs(call_specs, eff_ws)
+                for cs in call_specs:
+                    for ts in t_specs:
+                        ok, basis, labels = _match_usage_spec_to_target(cs, ts)
+                        if ok:
+                            if not match_basis:
+                                match_basis = basis
+                            for lbl in labels:
+                                if lbl and lbl not in matched:
+                                    matched.append(lbl)
+                if phase == "pre":
+                    entry["pre_match_fp"] = call_fp
+                    entry["pre_match_targets"] = matched[:5]
+                    entry["pre_match_basis"] = match_basis
 
             if phase == "pre":
                 if matched:

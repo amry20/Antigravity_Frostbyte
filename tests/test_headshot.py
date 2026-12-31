@@ -4554,7 +4554,24 @@ def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
     assert obs_sym is not None and obs_sym["pack_used"] is True
     assert obs_sym.get("match_basis") == "symbol"
 
-    # E) Positive: fb_apply_edits with target text (no range/symbol) marks USED via edit_path
+    # E) Positive: fb_apply_edits with target text proven inside target range marks USED via edit_target
+    sample_file = ws / "src" / "frostbyte" / "headshot.py"
+    sample_file.parent.mkdir(parents=True, exist_ok=True)
+    sample_file.write_text(
+        "\n".join(
+            [
+                "def unrelated():",
+                "    return 0",
+                "",
+                "def _resolve_search_queries_to_targets():",
+                "    ranked = []",
+                "    ranked.sort()",
+                "    return ranked",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     headshot.record_headshot_pack_pending(
         sid="sid-d8-edit-target",
         pack_hash="hash-d8-edit-target",
@@ -4562,8 +4579,8 @@ def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
             {
                 "path": "src/frostbyte/headshot.py",
                 "qualname": "_resolve_search_queries_to_targets",
-                "start_line": 3240,
-                "end_line": 3377,
+                "start_line": 4,
+                "end_line": 7,
                 "mode": "symbol",
             }
         ],
@@ -4573,15 +4590,14 @@ def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
     obs_edit_target = headshot.observe_headshot_tool_usage(
         sid="sid-d8-edit-target",
         tool_name="fb_apply_edits",
-        args={"edits": [{"path": "src/frostbyte/headshot.py", "target": "ranked.sort()", "replacement": "ranked.sort()\n"}]},
+        args={"edits": [{"path": "src/frostbyte/headshot.py", "target": "    ranked.sort()", "replacement": "    ranked.sort()\n"}]},
         workspace=ws,
         hook_phase="post",
         tool_ok=True,
         data_dir=ddir,
     )
     assert obs_edit_target is not None and obs_edit_target["pack_used"] is True
-    assert obs_edit_target.get("match_basis") == "edit_path"
-
+    assert obs_edit_target.get("match_basis") == "edit_target"
 
 def test_d3_false_abstain_gate_code_eval_and_fresh_prompt_matrix(
     tmp_path: Path,
@@ -4930,3 +4946,497 @@ def test_slow_file_discovery_does_not_drop_explicit_line_anchors_into_skip(
     paths = [t["path"] for t in pack.targets]
     assert "src/app/calc.py" in paths
     assert "tests/test_calc.py" in paths
+
+
+def test_d10_post_tool_structured_content_block_errors_rejected_without_source_false_positives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D10: Structured MCP content blocks with explicit error prefixes or nested error flags MUST mark tool_ok=False."""
+    from frostbyte import hook
+    from frostbyte.config import Config
+
+    # 1) Negative cases: structured content-block and nested-result errors -> False
+    assert (
+        hook._infer_post_tool_success(
+            {"toolResponse": {"content": [{"type": "text", "text": "Error: file not found"}]}}
+        )
+        is False
+    )
+    assert (
+        hook._infer_post_tool_success(
+            {"toolResponse": [{"type": "text", "text": "Error: file not found"}]}
+        )
+        is False
+    )
+    assert (
+        hook._infer_post_tool_success(
+            {"toolResponse": {"result": {"content": [{"type": "text", "text": "Error: permission denied"}]}}}
+        )
+        is False
+    )
+    assert (
+        hook._infer_post_tool_success(
+            {"toolResponse": {"result": {"isError": True, "content": [{"type": "text", "text": "normal text"}]}}}
+        )
+        is False
+    )
+    assert (
+        hook._infer_post_tool_success(
+            {"toolResponse": {"content": [{"type": "text", "isError": True, "text": "blocked"}]}}
+        )
+        is False
+    )
+    assert (
+        hook._infer_post_tool_success(
+            {"toolResponse": {"content": [{"type": "text", "text": "Read-before-edit gate: lines 10-20 not read"}]}}
+        )
+        is False
+    )
+
+    # 2) Positive controls: source code containing 'error' identifiers/literals MUST remain True
+    assert (
+        hook._infer_post_tool_success(
+            {
+                "toolResponse": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "### src/app.py:1-5\n1: def error_handler():\n2:     return 'Error: sample'",
+                        }
+                    ]
+                }
+            }
+        )
+        is True
+    )
+    assert (
+        hook._infer_post_tool_success(
+            {"toolResponse": {"content": [{"type": "text", "text": "def error_handler():\n    return 'error'"}]}}
+        )
+        is True
+    )
+    assert (
+        hook._infer_post_tool_success(
+            {"toolResponse": {"result": {"content": [{"type": "text", "text": "Applied 1 edit(s) to src/app.py"}]}}}
+        )
+        is True
+    )
+
+    # 3) End-to-end PreToolUse -> PostToolUse with content-block error -> used_success=False, pack_used=False
+    ddir = tmp_path / "usage_d10"
+    ddir.mkdir(parents=True)
+    ws = tmp_path / "ws_d10"
+    ws.mkdir(parents=True)
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    cfg = Config.from_env()
+    target = {
+        "path": "src/example.py",
+        "qualname": "important",
+        "start_line": 100,
+        "end_line": 120,
+        "mode": "symbol",
+    }
+    read_args = {"requests": [{"path": "src/example.py", "start_line": 100, "end_line": 120}]}
+
+    headshot.record_headshot_pack_pending(
+        sid="sid-d10-err",
+        pack_hash="hash-d10-err",
+        targets=[target],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "sid-d10-err",
+            "workspacePath": str(ws),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": read_args},
+            },
+        },
+        config=cfg,
+    )
+    hook.handle_post_tool_use(
+        {
+            "conversationId": "sid-d10-err",
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": read_args},
+            "toolResponse": {"content": [{"type": "text", "text": "Error: file not found"}]},
+        },
+        config=cfg,
+    )
+    st = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st["sid-d10-err"]["used"] is False
+    assert st["sid-d10-err"]["used_attempted"] is True
+    assert st["sid-d10-err"]["used_success"] is False
+
+    events = [
+        json.loads(line)
+        for line in (ddir / "headshot_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    err_ev = [e for e in events if e.get("pack_hash") == "hash-d10-err"]
+    assert len(err_ev) == 1
+    assert err_ev[0]["pack_used"] is False
+    assert err_ev[0]["used_attempted"] is True
+    assert err_ev[0]["used_success"] is False
+
+    # 4) End-to-end positive control: content-block returning source code containing error_handler -> used_success=True
+    headshot.record_headshot_pack_pending(
+        sid="sid-d10-ok",
+        pack_hash="hash-d10-ok",
+        targets=[target],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "sid-d10-ok",
+            "workspacePath": str(ws),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": read_args},
+            },
+        },
+        config=cfg,
+    )
+    hook.handle_post_tool_use(
+        {
+            "conversationId": "sid-d10-ok",
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": read_args},
+            "toolResponse": {
+                "content": [
+                    {"type": "text", "text": "### src/example.py:100-120\n100: def error_handler():\n101:     return 'error'"}
+                ]
+            },
+        },
+        config=cfg,
+    )
+    st_ok = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st_ok["sid-d10-ok"]["used"] is True
+    assert st_ok["sid-d10-ok"]["used_attempted"] is True
+    assert st_ok["sid-d10-ok"]["used_success"] is True
+
+
+def test_d11_text_targeted_edit_requires_proven_overlap_with_target_not_same_file_coincidence(
+    tmp_path: Path,
+) -> None:
+    """D11: Text-targeted edits on coordinated targets MUST prove on-disk overlap (respecting pre-edit & line shifts)."""
+    # 1) Direct helper reproducer: bare path + has_target_text without proven span MUST fail on coordinated target
+    call_bare = {
+        "path": "src/example.py",
+        "kind": "edit",
+        "symbol": "",
+        "start_line": 0,
+        "end_line": 0,
+        "has_target_text": True,
+    }
+    target_coord = {
+        "path": "src/example.py",
+        "symbols": ["important"],
+        "start_line": 100,
+        "end_line": 120,
+    }
+    assert headshot._match_usage_spec_to_target(call_bare, target_coord) == (False, "", [])
+
+    ddir = tmp_path / "usage_d11"
+    ddir.mkdir(parents=True)
+    ws = tmp_path / "ws_d11"
+    example_py = ws / "src" / "example.py"
+    example_py.parent.mkdir(parents=True, exist_ok=True)
+    base_lines = [
+        "def unrelated():",
+        "    x = 0",
+        "    return 1",
+        "",
+    ] + [f"# spacer {i}" for i in range(1, 16)] + [
+        "def important():",
+        "    x = 0",
+        "    return 100",
+        "",
+    ]
+    # unrelated: L1-L3; important: L20-L22
+    example_py.write_text("\n".join(base_lines), encoding="utf-8")
+    target_important = {
+        "path": "src/example.py",
+        "qualname": "important",
+        "start_line": 20,
+        "end_line": 22,
+        "mode": "symbol",
+    }
+
+    # 2) Negative: pack targets important (A), edit targets unrelated (B) in same file -> MUST NOT mark USED
+    headshot.record_headshot_pack_pending(
+        sid="sid-d11-neg-fn-b",
+        pack_hash="hash-d11-neg-fn-b",
+        targets=[target_important],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    edit_b_args = {
+        "edits": [
+            {
+                "path": "src/example.py",
+                "target": "def unrelated():\n    x = 0\n    return 1",
+                "replacement": "def unrelated():\n    x = 0\n    return 2",
+            }
+        ]
+    }
+    obs_b_pre = headshot.observe_headshot_tool_usage(
+        sid="sid-d11-neg-fn-b",
+        tool_name="fb_apply_edits",
+        args=edit_b_args,
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_b_pre is not None and obs_b_pre["pack_used"] is False
+    assert obs_b_pre["used_success"] is False
+
+    # Same negative case with max_calls=2 so PostToolUse also runs after actual disk edit
+    headshot.record_headshot_pack_pending(
+        sid="sid-d11-neg-fn-b-post",
+        pack_hash="hash-d11-neg-fn-b-post",
+        targets=[target_important],
+        workspace=ws,
+        max_calls=2,
+        data_dir=ddir,
+    )
+    assert (
+        headshot.observe_headshot_tool_usage(
+            sid="sid-d11-neg-fn-b-post",
+            tool_name="fb_apply_edits",
+            args=edit_b_args,
+            workspace=ws,
+            hook_phase="pre",
+            data_dir=ddir,
+        )
+        is None
+    )
+    # Apply the edit to disk so target text changes
+    example_py.write_text(
+        example_py.read_text(encoding="utf-8").replace("return 1\n", "return 2\n", 1),
+        encoding="utf-8",
+    )
+    obs_b_post = headshot.observe_headshot_tool_usage(
+        sid="sid-d11-neg-fn-b-post",
+        tool_name="fb_apply_edits",
+        args=edit_b_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=ddir,
+    )
+    assert obs_b_post is None
+    st_b = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st_b["sid-d11-neg-fn-b-post"]["used"] is None
+    assert not st_b["sid-d11-neg-fn-b-post"].get("used_success")
+    assert not st_b["sid-d11-neg-fn-b-post"].get("used_attempted")
+
+    # 3) Positive: pack targets important (A), edit targets A; pre-edit proof survives disk replacement at PostToolUse
+    example_py.write_text("\n".join(base_lines), encoding="utf-8")
+    headshot.record_headshot_pack_pending(
+        sid="sid-d11-pos-fn-a",
+        pack_hash="hash-d11-pos-fn-a",
+        targets=[target_important],
+        workspace=ws,
+        max_calls=2,
+        data_dir=ddir,
+    )
+    edit_a_args = {
+        "edits": [
+            {
+                "path": "src/example.py",
+                "target": "    return 100",
+                "replacement": "    val = 200\n    return val",
+            }
+        ]
+    }
+    assert (
+        headshot.observe_headshot_tool_usage(
+            sid="sid-d11-pos-fn-a",
+            tool_name="fb_apply_edits",
+            args=edit_a_args,
+            workspace=ws,
+            hook_phase="pre",
+            data_dir=ddir,
+        )
+        is None
+    )
+    # Simulate real edit mutation on disk BEFORE PostToolUse (target text no longer exists on disk)
+    example_py.write_text(
+        example_py.read_text(encoding="utf-8").replace("    return 100", "    val = 200\n    return val", 1),
+        encoding="utf-8",
+    )
+    obs_a_post = headshot.observe_headshot_tool_usage(
+        sid="sid-d11-pos-fn-a",
+        tool_name="fb_apply_edits",
+        args=edit_a_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=ddir,
+    )
+    assert obs_a_post is not None
+    assert obs_a_post["pack_used"] is True
+    assert obs_a_post["used_attempted"] is True
+    assert obs_a_post["used_success"] is True
+    assert obs_a_post["match_basis"] == "edit_target"
+
+    # 4) Line shift resilience: prepend 18 lines so unrelated now sits at L19-21 (stale range!) and important shifts to L38-40
+    shifted_lines = [f"# header {i}" for i in range(1, 19)] + base_lines
+    example_py.write_text("\n".join(shifted_lines), encoding="utf-8")
+    headshot.record_headshot_pack_pending(
+        sid="sid-d11-shift",
+        pack_hash="hash-d11-shift",
+        targets=[target_important],  # still carries stale L20-L22 + symbol 'important'
+        workspace=ws,
+        max_calls=3,
+        data_dir=ddir,
+    )
+    # Editing unrelated (now occupying stale L19-21!) MUST NOT falsely match 'important'
+    assert (
+        headshot.observe_headshot_tool_usage(
+            sid="sid-d11-shift",
+            tool_name="fb_apply_edits",
+            args=edit_b_args,
+            workspace=ws,
+            hook_phase="pre",
+            data_dir=ddir,
+        )
+        is None
+    )
+    assert (
+        headshot.observe_headshot_tool_usage(
+            sid="sid-d11-shift",
+            tool_name="fb_apply_edits",
+            args=edit_b_args,
+            workspace=ws,
+            hook_phase="post",
+            tool_ok=True,
+            data_dir=ddir,
+        )
+        is None
+    )
+    # Editing important (now shifted to L38-40) MUST match via live AST symbol range
+    assert (
+        headshot.observe_headshot_tool_usage(
+            sid="sid-d11-shift",
+            tool_name="fb_apply_edits",
+            args=edit_a_args,
+            workspace=ws,
+            hook_phase="pre",
+            data_dir=ddir,
+        )
+        is None
+    )
+    example_py.write_text(
+        example_py.read_text(encoding="utf-8").replace("    return 100", "    return 300", 1),
+        encoding="utf-8",
+    )
+    obs_shift_ok = headshot.observe_headshot_tool_usage(
+        sid="sid-d11-shift",
+        tool_name="fb_apply_edits",
+        args=edit_a_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=ddir,
+    )
+    assert obs_shift_ok is not None
+    assert obs_shift_ok["pack_used"] is True
+    assert obs_shift_ok["match_basis"] == "edit_target"
+
+    # 5) Negative: ambiguous target text appearing in both unrelated & important without replace_all -> NOT USED
+    example_py.write_text("\n".join(base_lines), encoding="utf-8")
+    headshot.record_headshot_pack_pending(
+        sid="sid-d11-ambig",
+        pack_hash="hash-d11-ambig",
+        targets=[target_important],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    obs_ambig = headshot.observe_headshot_tool_usage(
+        sid="sid-d11-ambig",
+        tool_name="fb_apply_edits",
+        args={"edits": [{"path": "src/example.py", "target": "    x = 0", "replacement": "    x = 1"}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=ddir,
+    )
+    assert obs_ambig is not None
+    assert obs_ambig["pack_used"] is False
+    assert obs_ambig["used_success"] is False
+
+    # 6) Negative: missing/unreadable file (no proof available) -> NOT USED
+    headshot.record_headshot_pack_pending(
+        sid="sid-d11-missing",
+        pack_hash="hash-d11-missing",
+        targets=[{"path": "src/missing.py", "qualname": "important", "start_line": 10, "end_line": 20, "mode": "symbol"}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    obs_missing = headshot.observe_headshot_tool_usage(
+        sid="sid-d11-missing",
+        tool_name="fb_apply_edits",
+        args={"edits": [{"path": "src/missing.py", "target": "return 1", "replacement": "return 2"}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=ddir,
+    )
+    assert obs_missing is not None
+    assert obs_missing["pack_used"] is False
+    assert obs_missing["used_success"] is False
+
+    # 7) Positive controls: whole-file target & explicit overlapping range remain valid
+    headshot.record_headshot_pack_pending(
+        sid="sid-d11-whole",
+        pack_hash="hash-d11-whole",
+        targets=[{"path": "src/example.py", "start_line": 0, "end_line": 0, "mode": "file"}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    obs_whole = headshot.observe_headshot_tool_usage(
+        sid="sid-d11-whole",
+        tool_name="fb_apply_edits",
+        args={"edits": [{"path": "src/example.py", "target": "    return 1", "replacement": "    return 2"}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=ddir,
+    )
+    assert obs_whole is not None and obs_whole["pack_used"] is True
+    assert obs_whole["match_basis"] == "edit_path"
+
+    headshot.record_headshot_pack_pending(
+        sid="sid-d11-range",
+        pack_hash="hash-d11-range",
+        targets=[target_important],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    obs_range = headshot.observe_headshot_tool_usage(
+        sid="sid-d11-range",
+        tool_name="fb_apply_edits",
+        args={"edits": [{"path": "src/example.py", "start_line": 21, "end_line": 22, "replacement": "    return 9\n"}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=ddir,
+    )
+    assert obs_range is not None and obs_range["pack_used"] is True
+    assert obs_range["match_basis"] == "range"
