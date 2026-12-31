@@ -2738,6 +2738,15 @@
           <select id="headshot-model-select" class="cfg-input" style="width:auto;min-width:210px;max-width:340px;" aria-label="Head-Shot Resolver Model (Native / BYOM)" onchange="saveHeadshotModelConfig()">
             <option value="native:gemini-3.5-flash-lite">Native · gemini-3.5-flash-lite (Default)</option>
           </select>
+          <label for="headshot-thinking-select" style="font-size:12px;color:var(--muted);white-space:nowrap;">Thinking:</label>
+          <select id="headshot-thinking-select" class="cfg-input" style="width:auto;min-width:118px;" aria-label="Head-Shot Resolver Thinking Level" title="Thinking/reasoning effort untuk Head-Shot resolver (Auto = Minimal untuk Native/OpenAI/Codex, Off untuk Anthropic)" onchange="saveHeadshotModelConfig()">
+            <option value="auto">Auto (Default)</option>
+            <option value="none">Off / None</option>
+            <option value="minimal">Minimal</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
           <span id="headshot-model-status" class="panel-meta" style="font-size:11px;"></span>
           <select id="headshot-limit-select" class="cfg-input" style="width:auto;min-width:96px;" aria-label="Batas jumlah log Head-Shot" onchange="loadHeadshotLog()">
             <option value="50">50 rows</option>
@@ -4058,6 +4067,7 @@ function selectHeadshotLog(idx) {
 
 async function loadHeadshotConfig() {
   const sel = document.getElementById('headshot-model-select');
+  const thinkSel = document.getElementById('headshot-thinking-select');
   const st = document.getElementById('headshot-model-status');
   if (!sel) return;
   try {
@@ -4082,13 +4092,21 @@ async function loadHeadshotConfig() {
     }
     sel.value = activeRef;
     sel.disabled = (data.source === 'env');
+    const activeThinking = String(data.thinking_level || 'auto').toLowerCase();
+    if (thinkSel) {
+      thinkSel.value = [...thinkSel.options].some(o => o.value === activeThinking) ? activeThinking : 'auto';
+      thinkSel.disabled = (data.thinking_source === 'env');
+    }
     if (st) {
+      const thinkTag = data.thinking_source === 'env'
+        ? ` · thinking=${activeThinking} (ENV)`
+        : (activeThinking !== 'auto' ? ` · thinking=${activeThinking}` : '');
       if (data.source === 'env') {
-        st.textContent = `ENV override (${activeRef})`;
+        st.textContent = `ENV override (${activeRef})${thinkTag}`;
       } else if (data.fallback_reason === 'model_missing') {
-        st.textContent = `Fallback native (${data.configured_ref} tidak tersedia)`;
+        st.textContent = `Fallback native (${data.configured_ref} tidak tersedia)${thinkTag}`;
       } else {
-        st.textContent = data.provider === 'native' ? 'Native default' : `BYOM: ${data.provider}`;
+        st.textContent = (data.provider === 'native' ? 'Native default' : `BYOM: ${data.provider}`) + thinkTag;
       }
     }
   } catch (err) {
@@ -4098,16 +4116,21 @@ async function loadHeadshotConfig() {
 
 async function saveHeadshotModelConfig() {
   const sel = document.getElementById('headshot-model-select');
+  const thinkSel = document.getElementById('headshot-thinking-select');
   const st = document.getElementById('headshot-model-status');
   if (!sel) return;
   const ref = String(sel.value || '').trim();
-  if (!ref) return;
+  const thinking_level = thinkSel ? String(thinkSel.value || 'auto').trim().toLowerCase() : 'auto';
+  if (!ref && !thinking_level) return;
   if (st) st.textContent = 'Menyimpan...';
   try {
+    const payload = {};
+    if (ref && !sel.disabled) payload.ref = ref;
+    if (thinkSel && !thinkSel.disabled) payload.thinking_level = thinking_level;
     const resp = await fetch('/api/headshot/config', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ref}),
+      body: JSON.stringify(payload),
     });
     const data = await resp.json();
     if (!resp.ok || !data || !data.ok) {
@@ -4115,7 +4138,8 @@ async function saveHeadshotModelConfig() {
       await loadHeadshotConfig();
       return;
     }
-    if (st) st.textContent = `Tersimpan (${data.ref})`;
+    const savedThink = String(data.thinking_level || 'auto');
+    if (st) st.textContent = `Tersimpan (${data.ref} · thinking=${savedThink})`;
   } catch (err) {
     if (st) st.textContent = 'Error menyimpan';
   }

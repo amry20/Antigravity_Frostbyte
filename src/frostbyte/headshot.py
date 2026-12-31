@@ -875,43 +875,99 @@ def load_headshot_model_catalog(
     return catalog
 
 
+HEADSHOT_THINKING_LEVELS: tuple[str, ...] = ("auto", "none", "minimal", "low", "medium", "high")
+
+
+def normalize_headshot_thinking_level(raw: Any, *, strict: bool = False) -> str:
+    """Normalize Head-Shot thinking level into ``auto|none|minimal|low|medium|high``."""
+    val = str(raw or "").strip().lower()
+    if not val or val == "auto":
+        return "auto"
+    if val == "off":
+        return "none"
+    if val in HEADSHOT_THINKING_LEVELS:
+        return val
+    if strict:
+        raise ValueError(
+            f"Invalid Head-Shot thinking_level {raw!r}; expected one of: {', '.join(HEADSHOT_THINKING_LEVELS)}"
+        )
+    return "auto"
+
+
+def resolve_headshot_thinking_config(
+    *,
+    data_dir: Path | str | None = None,
+) -> dict[str, str]:
+    """Resolve effective Head-Shot thinking level with env > config.json > default(auto)."""
+    for env_key in ("FROSTBYTE_HEADSHOT_THINKING", "FROSTBYTE_HEADSHOT_BYOM_THINKING"):
+        env_raw = str(os.environ.get(env_key) or "").strip()
+        if env_raw:
+            return {
+                "thinking_level": normalize_headshot_thinking_level(env_raw, strict=False),
+                "thinking_source": "env",
+            }
+    cfg_path = headshot_config_path(data_dir)
+    raw_cfg = state_store.read_json_dict(cfg_path) or {}
+    cfg_lvl = str(raw_cfg.get("headshot_thinking_level") or "").strip()
+    if cfg_lvl:
+        return {
+            "thinking_level": normalize_headshot_thinking_level(cfg_lvl, strict=False),
+            "thinking_source": "config",
+        }
+    return {"thinking_level": "auto", "thinking_source": "default"}
+
+
 def save_headshot_model_config(
-    model_ref: str,
+    model_ref: str = "",
     *,
     provider: str = "",
+    thinking_level: str | None = None,
     data_dir: Path | str | None = None,
     mitm_dir: Path | str | None = None,
     validate_catalog: bool = True,
 ) -> dict[str, Any]:
-    """Persist Head-Shot resolver model atomically in ``<data_dir>/config.json``."""
-    prov, mod = parse_headshot_model_spec(model_ref, provider)
-    if not prov or not mod or any(ord(ch) < 32 for ch in prov + mod) or len(prov) > 80 or len(mod) > 160:
+    """Persist Head-Shot resolver model and/or thinking level atomically in ``<data_dir>/config.json``."""
+    has_model_update = bool(str(model_ref or "").strip() or str(provider or "").strip())
+    norm_thinking: str | None = None
+    if thinking_level is not None:
+        norm_thinking = normalize_headshot_thinking_level(thinking_level, strict=True)
+    if not has_model_update and norm_thinking is None:
         raise ValueError("Invalid Head-Shot model specification")
-    if "/" in prov or "\\" in prov or ".." in prov:
-        raise ValueError("Invalid Head-Shot provider id")
 
-    if validate_catalog and prov != HEADSHOT_NATIVE_PROVIDER:
-        catalog = load_headshot_model_catalog(mitm_dir=mitm_dir, data_dir=data_dir)
-        matched = next(
-            (
-                item
-                for item in catalog
-                if not item.get("is_native")
-                and str(item.get("provider") or "").lower() == prov.lower()
-                and str(item.get("model") or "").lower() == mod.lower()
-            ),
-            None,
-        )
-        if matched is None:
-            raise ValueError(f"BYOM model not found in active catalog: {prov}:{mod}")
-        prov = str(matched["provider"])
-        mod = str(matched["model"])
+    prov = ""
+    mod = ""
+    if has_model_update:
+        prov, mod = parse_headshot_model_spec(model_ref, provider)
+        if not prov or not mod or any(ord(ch) < 32 for ch in prov + mod) or len(prov) > 80 or len(mod) > 160:
+            raise ValueError("Invalid Head-Shot model specification")
+        if "/" in prov or "\\" in prov or ".." in prov:
+            raise ValueError("Invalid Head-Shot provider id")
+
+        if validate_catalog and prov != HEADSHOT_NATIVE_PROVIDER:
+            catalog = load_headshot_model_catalog(mitm_dir=mitm_dir, data_dir=data_dir)
+            matched = next(
+                (
+                    item
+                    for item in catalog
+                    if not item.get("is_native")
+                    and str(item.get("provider") or "").lower() == prov.lower()
+                    and str(item.get("model") or "").lower() == mod.lower()
+                ),
+                None,
+            )
+            if matched is None:
+                raise ValueError(f"BYOM model not found in active catalog: {prov}:{mod}")
+            prov = str(matched["provider"])
+            mod = str(matched["model"])
 
     cfg_path = headshot_config_path(data_dir)
     existing = state_store.read_json_dict(cfg_path) or {}
     updated = dict(existing)
-    updated["headshot_provider"] = prov
-    updated["headshot_model"] = mod
+    if has_model_update:
+        updated["headshot_provider"] = prov
+        updated["headshot_model"] = mod
+    if norm_thinking is not None:
+        updated["headshot_thinking_level"] = norm_thinking
     state_store.atomic_write_json(cfg_path, updated)
     return resolve_headshot_model_config(data_dir=data_dir, mitm_dir=mitm_dir)
 
@@ -975,6 +1031,7 @@ def resolve_headshot_model_config(
             prov = str(matched["provider"])
             mod = str(matched["model"])
 
+    thinking_cfg = resolve_headshot_thinking_config(data_dir=data_dir)
     return {
         "provider": prov,
         "model": mod,
@@ -982,6 +1039,9 @@ def resolve_headshot_model_config(
         "configured_ref": configured_ref,
         "source": source,
         "fallback_reason": fallback_reason,
+        "thinking_level": thinking_cfg["thinking_level"],
+        "thinking_source": thinking_cfg["thinking_source"],
+        "thinking_levels": list(HEADSHOT_THINKING_LEVELS),
         "config_path": str(cfg_path),
         "catalog": catalog,
     }
@@ -2816,6 +2876,8 @@ def _call_byom_headshot_json(
     provider: str,
     model: str,
     mitm_dir: Path | None,
+    data_dir: Path | str | None = None,
+    thinking_level: str | None = None,
     timeout_sec: float = _TIER2_DEFAULT_TIMEOUT_S,
     connect_timeout_sec: float | None = None,
     max_timeout_sec: float | None = None,
@@ -2872,9 +2934,13 @@ def _call_byom_headshot_json(
     dialect = str(getattr(prov_obj, "dialect", "") or "").strip().lower()
     is_reasoning = bool(getattr(model_obj, "reasoning", False)) if model_obj is not None else True
 
-    env_thinking = str(os.environ.get("FROSTBYTE_HEADSHOT_BYOM_THINKING") or "").strip().upper()
+    cfg_thinking = (
+        normalize_headshot_thinking_level(thinking_level, strict=False)
+        if thinking_level is not None
+        else resolve_headshot_thinking_config(data_dir=data_dir)["thinking_level"]
+    )
     default_thinking = "NONE" if dialect == "anthropic-messages" else "MINIMAL"
-    eff_thinking = env_thinking if env_thinking in {"NONE", "OFF", "MINIMAL", "LOW", "MEDIUM", "HIGH"} else default_thinking
+    eff_thinking = default_thinking if cfg_thinking == "auto" else cfg_thinking.upper()
 
     # Lower thinking/reasoning effort for fast single-pass routing across all BYOM dialects,
     # avoid temperature on reasoning models (OpenAI chat/responses reject it), and omit any
@@ -2991,6 +3057,8 @@ def _call_headshot_llm(
     provider: str,
     model: str,
     mitm_dir: Path | None,
+    data_dir: Path | str | None = None,
+    thinking_level: str | None = None,
     timeout_sec: float,
     connect_timeout_sec: float | None = None,
     max_timeout_sec: float | None = None,
@@ -3009,6 +3077,12 @@ def _call_headshot_llm(
     """
     eff_schema = _TIER2_RESPONSE_SCHEMA if response_schema is None else response_schema
     eff_max_tokens = max(128, int(max_tokens or 512))
+    cfg_thinking = (
+        normalize_headshot_thinking_level(thinking_level, strict=False)
+        if thinking_level is not None
+        else resolve_headshot_thinking_config(data_dir=data_dir)["thinking_level"]
+    )
+    native_thinking = "MINIMAL" if cfg_thinking in ("auto", "none") else cfg_thinking.upper()
     eff_soft = max(0.1, float(timeout_sec))
     eff_max = max(eff_soft, float(max_timeout_sec)) if max_timeout_sec is not None else eff_soft
     eff_conn = (
@@ -3038,7 +3112,7 @@ def _call_headshot_llm(
                 max_tokens=eff_max_tokens,
                 response_schema=eff_schema,
                 error_out=error_out,
-                thinking_level="MINIMAL",
+                thinking_level=native_thinking,
             ),
             rem1,
             error_out,
@@ -3057,7 +3131,7 @@ def _call_headshot_llm(
                     max_tokens=eff_max_tokens,
                     response_schema=None,
                     error_out=r_err,
-                    thinking_level="MINIMAL",
+                    thinking_level=native_thinking,
                 ),
                 rem2,
                 r_err,
@@ -3091,6 +3165,8 @@ def _call_headshot_llm(
                 provider=provider,
                 model=model,
                 mitm_dir=mitm_dir,
+                data_dir=data_dir,
+                thinking_level=cfg_thinking,
                 timeout_sec=max(0.25, rem1_soft),
                 connect_timeout_sec=min(rem1_soft, eff_conn) if eff_conn is not None else None,
                 max_timeout_sec=max(0.25, rem1_max),
@@ -3115,6 +3191,8 @@ def _call_headshot_llm(
                     provider=provider,
                     model=model,
                     mitm_dir=mitm_dir,
+                    data_dir=data_dir,
+                    thinking_level=cfg_thinking,
                     timeout_sec=max(0.25, rem2_soft),
                     connect_timeout_sec=min(rem2_soft, eff_conn) if eff_conn is not None else None,
                     max_timeout_sec=max(0.25, rem2_max),
@@ -3154,7 +3232,7 @@ def _call_headshot_llm(
             max_tokens=eff_max_tokens,
             response_schema=eff_schema,
             error_out=error_out,
-            thinking_level="MINIMAL",
+            thinking_level=native_thinking,
         ),
         rem1_max + 0.15,
         error_out,
@@ -3177,7 +3255,7 @@ def _call_headshot_llm(
                 max_tokens=eff_max_tokens,
                 response_schema=None,
                 error_out=r_err,
-                thinking_level="MINIMAL",
+                thinking_level=native_thinking,
                 raw_text=True,
             ),
             rem2_max + 0.15,
@@ -4179,6 +4257,7 @@ def _resolve_llm_router(
             provider=eff_provider,
             model=eff_model,
             mitm_dir=resolved_mitm_dir,
+            data_dir=data_dir,
             timeout_sec=call_timeout,
             connect_timeout_sec=min(call_timeout, eff_connect_timeout),
             max_timeout_sec=call_max_timeout,
@@ -5866,6 +5945,7 @@ def _run_preread_synthesis(
                 provider=eff_provider,
                 model=eff_model,
                 mitm_dir=resolved_mitm_dir,
+                data_dir=data_dir,
                 timeout_sec=call_soft,
                 connect_timeout_sec=min(call_soft, eff_conn),
                 max_timeout_sec=call_max,

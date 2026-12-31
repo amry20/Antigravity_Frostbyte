@@ -2510,13 +2510,15 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     return
                 raw_ref = str(body.get("ref") or body.get("model_ref") or body.get("model") or "").strip()
                 raw_prov = str(body.get("provider") or "").strip()
-                if not raw_ref and not raw_prov:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "model ref is required"})
+                raw_thinking = body.get("thinking_level") if "thinking_level" in body else None
+                if not raw_ref and not raw_prov and raw_thinking is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "model ref or thinking_level is required"})
                     return
                 try:
                     updated = save_headshot_model_config(
                         raw_ref,
                         provider=raw_prov,
+                        thinking_level=str(raw_thinking) if raw_thinking is not None else None,
                         data_dir=config.data_dir,
                         mitm_dir=m_dir,
                         validate_catalog=True,

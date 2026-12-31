@@ -292,3 +292,149 @@ def test_byom_headshot_timeout_does_not_retry_and_bad_json_retries_once(
     assert resp_j == {"action": "skip", "targets": []}
     assert retried_j is True
     assert bad_calls == 2
+
+
+def test_headshot_thinking_level_dashboard_api_ui_and_runtime_propagation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dashboard /api/headshot/config and UI persist thinking_level and propagate it to Native & BYOM."""
+    import threading
+    import urllib.error
+    import urllib.request
+    from frostbyte.config import Config
+    from frostbyte.dashboard import ThreadingHTTPServer, make_handler
+
+    ddir = tmp_path / "fb_data"
+    mdir = ddir / "mitm"
+    mdir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    monkeypatch.setenv("FROSTBYTE_MITM_DIR", str(mdir))
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_THINKING", raising=False)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_BYOM_THINKING", raising=False)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_MODEL", raising=False)
+
+    bcfg = _make_multi_dialect_byom_config()
+    save_byom_config(bcfg, mdir)
+
+    cfg = Config.from_env()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mdir, mitm_port=59999))
+    port = srv.server_port
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base_url}/", timeout=3) as r_html:
+            html = r_html.read().decode("utf-8")
+        assert 'id="headshot-thinking-select"' in html
+        for opt_val in ("auto", "none", "minimal", "low", "medium", "high"):
+            assert f'value="{opt_val}"' in html
+
+        with urllib.request.urlopen(f"{base_url}/api/headshot/config", timeout=3) as r_get:
+            g0 = json.loads(r_get.read().decode("utf-8"))
+        assert g0["ok"] is True
+        assert g0["thinking_level"] == "auto"
+        assert g0["thinking_source"] == "default"
+
+        # Save thinking_level alone without altering model
+        req_only_think = urllib.request.Request(
+            f"{base_url}/api/headshot/config",
+            data=json.dumps({"thinking_level": "medium"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_only_think, timeout=3) as r_p1:
+            p1 = json.loads(r_p1.read().decode("utf-8"))
+        assert p1["ok"] is True
+        assert p1["thinking_level"] == "medium"
+        assert p1["thinking_source"] == "config"
+        assert p1["provider"] == "native"
+
+        # Save both BYOM model + thinking_level
+        req_both = urllib.request.Request(
+            f"{base_url}/api/headshot/config",
+            data=json.dumps({"ref": "chatgpt:gpt-6-sol", "thinking_level": "medium"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_both, timeout=3) as r_p2:
+            p2 = json.loads(r_p2.read().decode("utf-8"))
+        assert p2["ok"] is True
+        assert p2["ref"] == "chatgpt:gpt-6-sol"
+        assert p2["thinking_level"] == "medium"
+
+        # Invalid thinking_level must be rejected with HTTP 400 and preserve saved state
+        req_bad = urllib.request.Request(
+            f"{base_url}/api/headshot/config",
+            data=json.dumps({"thinking_level": "turbo_bogus"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_bad, timeout=3)
+        assert exc_info.value.code == 400
+
+        with urllib.request.urlopen(f"{base_url}/api/headshot/config", timeout=3) as r_reload:
+            reloaded = json.loads(r_reload.read().decode("utf-8"))
+        assert reloaded["ref"] == "chatgpt:gpt-6-sol"
+        assert reloaded["thinking_level"] == "medium"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Verify runtime propagation to Native caller (reads config.json thinking_level='medium' -> 'MEDIUM')
+    seen_native_thinking: list[str] = []
+
+    def fake_native(prompt: str, **kw: Any) -> dict[str, Any]:
+        seen_native_thinking.append(str(kw.get("thinking_level") or ""))
+        return {"action": "skip", "targets": []}
+
+    err_n: dict[str, str] = {}
+    resp_n, _ = headshot._call_headshot_llm(
+        "Hello",
+        provider="native",
+        model="gemini-3.5-flash-lite",
+        mitm_dir=mdir,
+        data_dir=ddir,
+        timeout_sec=5.0,
+        tier2_caller=fake_native,
+        error_out=err_n,
+    )
+    assert resp_n == {"action": "skip", "targets": []}
+    assert seen_native_thinking == ["MEDIUM"]
+
+    # Verify runtime propagation to BYOM gateway payload (config.json 'medium' -> Codex effort='medium')
+    captured_pl: list[dict[str, Any]] = []
+    opt_eng = BYOMRequestOptimizer(mdir)
+    rtr = ModelRouter(bcfg)
+
+    def fake_byom_open(opener: Any, req: Any, soft: float, **kw: Any) -> bytes:
+        greq = json.loads(req.data.decode("utf-8"))
+        t = rtr.plan_targets("chatgpt/gpt-6-sol", greq)[0]
+        ores = opt_eng.optimize(greq, target=t, is_helper=True)
+        pl = gemini_to_openai_responses(
+            ores.request, provider=t.provider, model=t.model, stream=True, effort=ores.effective_effort, codex_backend=True
+        )
+        captured_pl.append(pl)
+        return json.dumps({"candidates": [{"content": {"parts": [{"text": '{"action":"skip","targets":[]}'}]}}]}).encode("utf-8")
+
+    monkeypatch.setattr(headshot.smart_router, "_open_url_with_hard_deadline", fake_byom_open)
+    err_b: dict[str, str] = {}
+    resp_b, _ = headshot._call_headshot_llm(
+        "Hello",
+        provider="chatgpt",
+        model="gpt-6-sol",
+        mitm_dir=mdir,
+        data_dir=ddir,
+        timeout_sec=5.0,
+        tier2_caller=None,
+        error_out=err_b,
+    )
+    assert resp_b == {"action": "skip", "targets": []}
+    assert (captured_pl[0].get("reasoning") or {}).get("effort") == "medium"
+
+    # ENV override beats config.json
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_THINKING", "low")
+    cfg_env = headshot.resolve_headshot_model_config(data_dir=ddir, mitm_dir=mdir)
+    assert cfg_env["thinking_level"] == "low"
+    assert cfg_env["thinking_source"] == "env"
