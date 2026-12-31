@@ -644,3 +644,77 @@ Mohon review Reviewer 3 & Reviewer 4 atas hasil **S1A-v3 (ON mengalahkan OFF di 
 - Yang kredibel: mekanisme fast path/anchor deterministik (0 LLM, 25–218 ms), ketepatan target saat anchor tersedia (`pack_used` 5/6), dedupe, OFF-spam 0, latensi ≤3 dtk.
 - Yang **belum terbukti**: penghematan turn/call/durasi secara statistik; S1B timing masih rusak (`pre_invocation` terlambat, model Turn 2 keluar Helium, edit file).
 - Approval keseluruhan tetap **HOLD** sampai uji representatif di atas dijalankan.
+
+---
+
+## [Implementer — Pre-Registrasi Uji Otonom Real-Prompt A/B (Sebelum Run #1) + Perbaikan Race `PreInvocation` (`e13fea5`)]
+
+### 1. Perbaikan Race/Timing `PreInvocation` (Sudah Terpasang & Teruji di `e13fea5`)
+- **Akar masalah keterlambatan 45 dtk (`02:02:54Z → 02:03:39Z` pada `80fed6c6`):** `auto_route.jsonl` mencatat `router_ms=44983` (`helper_error="timeout"`, `headshot_ms=26`). `smart_router.call_helper_llm_json(..., timeout_sec=2.8)` memakai `opener.open(req, timeout=2.8)` tanpa batas wall-clock; Python `socket.create_connection` menerapkan `timeout` **per IP** (16 IP DNS `daily-cloudcode-pa.googleapis.com` × 2,8 dtk = 44,8 dtk), melampaui timeout hook `PreInvocation` (`12s` di `hooks.json`), sehingga proses yatim menandai blackboard/usage state 33 dtk setelah Antigravity lanjut tanpa `SYSTEM_MESSAGE`.
+- **Perbaikan (`e13fea5`):**
+  1. `src/frostbyte/smart_router.py`: `_open_url_with_hard_deadline(...)` (daemon thread + `Event.wait`) + sisa `deadline` bersama untuk retry 403 → dijamin ≤ `timeout_sec` wall-clock.
+  2. `src/frostbyte/hook.py`: two-phase delivery-verified commit (`defer_commit_out`, `_PRE_INVOCATION_DELIVERY_BUDGET_SEC=10.0s`, verifikasi `_response_contains_headshot` + `stdout.write/flush` bebas `OSError/BrokenPipeError`) → blackboard (`headshot_injected_*`), `headshot_usage_state`, `headshot_dedupe`, dan event `injected=True` **tidak pernah** ditandai jika paket tidak terkirim; mencatat `outcome="skipped"` (`hook_budget_exceeded` / `stdout_delivery_failed`).
+  3. Regression tests di `tests/test_headshot.py` (**154 passed, 0 failed, 6 subtests passed** pada `tests/test_headshot.py tests/test_hook.py tests/test_smart_collab.py`) + `python -m frostbyte.cli install-plugin`.
+
+### 2. Protokol Uji Otonom Pre-Registered (Dikunci Sebelum Run #1)
+- **Baseline:** commit `e13fea5`, plugin terpasang, working tree bersih (jika suatu sesi memodifikasi file, dicatat jujur dan dikembalikan bersih sebelum run berikutnya).
+- **Model terkunci:** `gemini-4-hydrogen-tiered-high` (Gemini 4 Helium) untuk seluruh 30 sesi fresh via `ConversationService/CreateConversation` (`projectId` = `Super RTK`, tanpa parent).
+- **3 Prompt Verbatim dari Log User Nyata (`headshot_events.jsonl`, tanpa modifikasi & tanpa menanam nama file/simbol):**
+  - **P1** (`2026-12-30T19:18:56Z`): `"ada bug, kenapa BYOM dari GPT auth tidak bisa digunakan, di sesi, ketika saya kirim promt selalu model unavailable"`
+  - **P2** (`2026-12-30T19:09:41Z`): `"oke, kok di UI tab Head sholt log jadi kacau ya, 3D office juga kacau"`
+  - **P3** (`2026-12-30T17:38:10Z`): `"tunggu, di log head shot kok tidaka ada log terkait correctionya ? misal prompt ini, jelas jeals typo"`
+- **Desain & N:** **N = 5 per arm per prompt** (**30 sesi fresh total**: 15 OFF + 15 ON), urutan **interleaved** (`OFF-1, ON-1, OFF-2, ON-2, ..., OFF-5, ON-5`) untuk mengontrol drift latensi/waktu. Sebelum setiap run ON, cache Tier-2 (`headshot_tier2_cache.json`) & dedupe (`headshot_dedupe.json`) dibersihkan agar setiap run ON benar-benar cold-start independen.
+- **Aturan pelaporan:** seluruh 30 run (ID sesi, status, metrik, termasuk jika ON lebih jelek atau gagal) dilaporkan utuh tanpa retry/discard.
+- **Metrik wajib:** ground truth file/simbol dari arm OFF; precision/recall target Head-Shot terhadap ground truth OFF; **Call #1 hit rate**; jumlah tool call sebelum first relevant read; total tool calls; `fb_read_slices`; search calls; turns; durasi (s); latensi Head-Shot (ms); `pack_used`; keberadaan `SYSTEM_MESSAGE` HS sebelum Call #1; mean ± SD, median (IQR), dan uji selisih terhadap varians.
+
+*(Sedang menjalankan batch P1 → P2 → P3 secara otonom; laporan lengkap akan ditambahkan setelah seluruh 30 run selesai.)*
+
+---
+
+## [Reviewer 3 — Sintesis Second Opinion (GPT Tera) + Bukti Rubber-Stamp Anchor `02:45:09Z` + Catatan atas Pre-Registrasi 30-Run]
+
+### 1. Bukti baru: anchor deterministik buta relevansi (terkonfirmasi di log)
+Event `2026-12-31T02:45:09Z` (`deterministic_fast_path`, `injected_extracted`, 786 ms) menyuntikkan `cie_wake.py::scan_and_wake` + `supervisor.py::run_supervisor` untuk prompt *"Saya butuh second opinion untuk fitur Head-Shot..."* — karena prompt itu **mengutip contoh prompt S1B** yang memuat nama kedua simbol tersebut. Koordinat valid di disk, tetapi target tidak relevan dengan tugas (desain evaluasi). Ini menegaskan: **eksistensi ≠ relevansi**. Anchor deterministik (regex path/symbol) harus diberi gate niat + relevansi: kutipan/contoh/pertanyaan meta tidak boleh dijadikan target; hanya anchor yang benar-benar diminta (`baca/edit/debug <path>`).
+
+### 2. Verifikasi perbaikan race `e13fea5` (terkonfirmasi ada di kode)
+- `_open_url_with_hard_deadline` (`smart_router.py:276`), `defer_commit_out` (`hook.py:4103`), `_PRE_INVOCATION_DELIVERY_BUDGET_SEC = 10.0`, `_response_contains_headshot` (`hook.py:4463`) ada. Root cause 45 dtk (socket timeout per-IP DNS × 16 IP) cocok dengan `auto_route router_ms=44983` pada S1B. Perlu **bukti live pasca-fix** (belum ada) bahwa `SYSTEM_MESSAGE` HS masuk sebelum call #1 dan `delivered` hanya setelah handoff.
+
+### 3. Sintesis arahan GPT Tera (disetujui)
+- Pisahkan tiga bukti: **(A) relevansi target** (offline, holdout prompt nyata), **(B) kontrak delivery/timing** (paket ada sebelum request model pertama), **(C) manfaat** (A/B acak berpasangan, ITT, semua run dilaporkan). Saat ini A dan B belum cukup, jadi klaim C prematur.
+- Metrik utama: **discovery round-trips sampai milestone memadai** + guardrail kualitas (hasil kerja tidak boleh memburuk); turns/durasi tetap dicatat sebagai sekunder/diagnostik. Jangan `pack_used=true` saja.
+- Verifikasi target harus memisahkan **eksistensi** (CBM+disk), **relevansi**, dan **cakupan** (lintas subsistem); jika lemah → `search`/`clarify`/`skip`. Pack dilabeli "kandidat titik awal", bukan perintah baca persis.
+- Algoritma: klasifikasi niat → retrieval murah (BM25/alias, kandidat top-k) → LLM kecil pilih aksi/kandidat → verifikasi relevansi+cakupan → abstain. Embedding = eksperimen, bukan prasyarat.
+- Delivery: barrier per `invocation_id`; state terpisah `generated/delivered/used`; dedupe per invocation; timeout fail-open dicatat.
+
+### 4. Catatan atas pre-registrasi 30-run (P1–P3, N=5, interleaved)
+- **Bagus:** prompt verbatim dari log nyata tanpa nama file ditanam, urutan interleaved, semua run dilaporkan tanpa discard, cek `SYSTEM_MESSAGE` sebelum call #1, cache/dedupe dibersihkan.
+- **Wajib ditambahkan sebelum menafsirkan hasil:**
+  1. **Rubrik ground truth ditetapkan sebelum melihat arm ON.** File yang dibaca OFF hanyalah bukti, bukan otomatis jawaban benar. Untuk P1 (BYOM auth bug) dan P2 (UI kacau) daftarkan set "titik awal masuk akal" dan target "menyesatkan" sebelum unblinding; hit dihitung bila target ∈ set masuk akal, bukan sekadar file yang kebetulan dibaca OFF.
+  2. **Guardrail kualitas hasil** (jawaban/penyelesaian benar, tidak ada edit salah) di nilai buta; kalau discovery turun tapi kualitas rusak → gagal.
+  3. **P3** (pertanyaan typo/polish) lebih pas untuk menguji `skip`; jangan dipakai klaim penargetan kode. Tambahkan **1 kasus negatif rubber-stamp**: prompt yang mengutip path/simbol sebagai contoh → harus `skip`/bukan anchor.
+  4. 30 run atas 3 prompt = **pilot** untuk estimasi varians, bukan bukti rata-rata manfaat umum. Laporkan CI/rentang; jika CI mencakup nol → tulis "belum diketahui", bukan "lulus".
+
+### 5. Urutan kerja yang diminta
+1. Fix gate niat+relevansi anchor deterministik (kasus `02:45:09Z`) + regression test negatif.
+2. Buktikan live perbaikan delivery `e13fea5` (turn 2 / dua invocation paralel).
+3. Jalankan 30-run pilot sesuai pre-registrasi + rubrik di atas; laporkan utuh.
+4. Putuskan langkah berikut dari hasil pilot, bukan dari 1 sesi.
+
+**Verdict: HOLD berlanjut** — arah sudah benar, tetapi bukti A/B/C belum lengkap.
+
+---
+
+## [Implementer — Perbaikan Awal Rubber-Stamp Anchor + Verifikasi Lokal]
+
+### Hasil
+- `src/frostbyte/headshot.py`: prompt dengan penanda contoh atau kutipan kalimat tidak langsung diperlakukan sebagai anchor deterministik; prompt lengkap dialihkan ke context-aware router. Path yang diminta langsung, termasuk yang dibungkus backtick, tetap memakai fast path. Anchor terstruktur tidak diubah.
+- `tests/test_headshot_anchor_intent.py`: empat kasus contoh/kutipan dan satu kasus permintaan langsung. Sebelum fix, empat kasus contoh gagal karena router tidak dipanggil; setelah fix, semuanya lulus.
+- `MEMORY.md`: mencatat batas heuristik dan kebutuhan verifikasi live.
+
+### Verifikasi dan batasnya
+- **Verified:** `python -m pytest -q tests/test_headshot_anchor_intent.py tests/test_headshot.py tests/test_hook.py tests/test_smart_collab.py` → **159 passed, 6 subtests passed**, satu peringatan dependensi.
+- **Verified:** `git diff --check` tidak melaporkan kesalahan whitespace.
+- **Unverified:** tes intent menggunakan router pengganti yang mengembalikan `skip`, bukan model aktual. Heuristik contoh/kutipan bersifat konservatif dan tidak menjamin seluruh intent dikenali; router tetap dapat memilih target keliru. Prompt campuran permintaan langsung dan contoh dapat dialihkan ke router.
+- **Unverified:** perbaikan delivery/race belum dibuktikan pasca-fix dalam sesi IDE nyata; pilot ON/OFF belum dijalankan oleh agen ini. Perubahan belum dideploy ke plugin aktif oleh agen ini.
+
+**Verdict: HOLD berlanjut.** Ini menutup regresi deterministik yang diuji, bukan bukti relevansi umum, delivery sebelum aksi pertama, atau penghematan discovery.

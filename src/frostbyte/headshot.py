@@ -2843,6 +2843,17 @@ def _verify_tier2_targets(
     return verified, rejected
 
 
+def _needs_anchor_intent_review(text: str) -> bool:
+    """Defer ambiguous examples and quoted instructions to the context-aware router.
+
+    Backticks and quotes around an individual path are normal direct references;
+    they are not, by themselves, evidence that the reference is an example.
+    """
+    if re.search(r"\b(?:contoh|misalnya|example|examples|for instance|e\.g\.)\b", text, re.IGNORECASE):
+        return True
+    return bool(re.search(r'''["“][^"”\n]*\s[^"”\n]*["”]''', text))
+
+
 def _has_unverified_explicit_path_anchor(text: str, root: Path) -> bool:
     """Return True when the prompt explicitly names a file path / path:line that does NOT exist on disk."""
     for m in _EXPLICIT_PATH_LINE_REF_RE.finditer(str(text or "")):
@@ -3403,8 +3414,11 @@ def build_headshot_pack(
         explicit_syms = [str(s) for s in (structured_anchors.get("symbols") or []) if str(s or "").strip()]
         keywords = [str(k) for k in (structured_anchors.get("keywords") or []) if str(k or "").strip()]
     else:
-        line_anchors = extract_explicit_line_anchors(text, norm_known, root=root)
-        explicit_files, explicit_syms = extract_explicit_code_anchors(text, norm_known)
+        # Quoted examples can contain real paths without requesting those files.
+        # Preserve the full prompt for the router instead of asserting their intent.
+        anchor_text = "" if _needs_anchor_intent_review(text) else text
+        line_anchors = extract_explicit_line_anchors(anchor_text, norm_known, root=root)
+        explicit_files, explicit_syms = extract_explicit_code_anchors(anchor_text, norm_known)
         for la in line_anchors:
             lp = str(la.get("path") or "")
             if lp and lp not in explicit_files:
@@ -3450,7 +3464,7 @@ def build_headshot_pack(
     has_lexical_explicit = bool(verified_line_anchors or verified_explicit_files or explicit_syms)
 
     # Reviewer 4 case (d): explicit path:line / repo path that does NOT exist on disk -> 0 targets / abstain (0 LLM)
-    if not has_lexical_explicit and not structured_anchors and _has_unverified_explicit_path_anchor(text, root):
+    if not has_lexical_explicit and not structured_anchors and not _needs_anchor_intent_review(text) and _has_unverified_explicit_path_anchor(text, root):
         return HeadshotPack(
             anchors={"line_ranges": [], "files": [], "symbols": [], "keywords": [], "session_context": False},
             source="none",
