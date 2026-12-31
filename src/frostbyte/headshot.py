@@ -2714,8 +2714,13 @@ _CHAT_OR_DOC_READ_RE = re.compile(
 
 _CODE_WORK_ACTION_RE = re.compile(
     r"\b(?:fix|perbaiki|ubah|edit|implement|implementasi|refactor|tambah|hapus|trace|audit|debug|"
-    r"cek\s+kode|baca\s+file|lihat\s+kode|di\s*mana\s+(?:kode|file|fungsi|logika)|file\s+mana|fungsi\s+mana|"
+    r"cek\s+(?:kode|file|fungsi|alur|logika|implementasi|kenapa|perilaku)|"
+    r"periksa\s+(?:kode|file|fungsi|alur|logika)|"
+    r"review\s+(?:kode|code|file|fungsi|pr|diff)|"
+    r"evaluasi\s+(?:kode|code|arsitektur|implementasi|modul|file|fungsi)|"
+    r"baca\s+file|lihat\s+kode|di\s*mana\s+(?:kode|file|fungsi|logika)|file\s+mana|fungsi\s+mana|"
     r"bug|error|exception|traceback|crash|kacau|broken|unavailable|timeout|macet|stuck|gagal|"
+    r"race\s+condition|deadlock|memory\s+leak|"
     r"tidak\s+(?:jalan|berjalan|bangun|bekerja|bisa\s+digunakan))\b",
     re.IGNORECASE,
 )
@@ -2739,16 +2744,27 @@ _SECOND_OPINION_OR_EVAL_RE = re.compile(
 )
 
 _META_LOG_TYPO_QUESTION_RE = re.compile(
-    r"(?:(?:\b(?:typo|auto[\s-]?correct|correction\w*|polisher|polish)\b.*?\b(?:log|kok|memang|kan|tidak\s+ada|tidaka\s+ada|misal\s+prompt)\b)"
-    r"|(?:\b(?:di\s+log|log\s+head\s*shot|head\s*shot\s+log)\b.*?\b(?:kok\s+tidak\w*\s+ada|correction\w*|typo|misal\s+prompt)\b)"
-    r"|(?:\b(?:ini\s+memang\s+dibuat\s+begini|kalau\s+saya\s+typo|misal\s+prompt\s+ini)\b))",
+    r"(?:(?:\b(?:typo|auto[\s-]?correct|correction\w*|polisher|polish)\b.*?\b(?:log|kok|memang|tidak\w*\s+ada|kenapa|misal|mencatat)\b)"
+    r"|(?:\b(?:di\s+log|log\s+\w+)\b.*?\b(?:kok\s+tidak\w*\s+ada|correction\w*|typo)\b)"
+    r"|(?:\b(?:memang\s+dibuat\s+begini|kalau\s+saya\s+typo|does\s+this\s+auto[\s-]?correct)\b))",
     re.IGNORECASE,
 )
 
 _META_CONVERSATIONAL_CHECK_RE = re.compile(
-    r"(?:\b(?:kamu\s+paham|kenapa\s+diam|apa\s+p\d+\s*-\s*p\d+|bagaimana\s+hasilnya|"
-    r"berarti\s+ini\s+sudah\s+multi\s+bahasa|intinya\s+apa\s+yang|yakin\s+head\s*shoo?t)\b)",
+    r"(?:\b(?:kamu\s+(?:paham|ngerti|mengerti)|sudah\s+paham|kenapa\s+diam|"
+    r"bagaimana\s+hasilnya|gimana\s+hasilnya|intinya\s+apa|"
+    r"terima\s+kasih|makasih|do\s+you\s+understand|are\s+you\s+(?:there|sure)|"
+    r"how\s+did\s+it\s+go|thank\s+you|thanks)\b)",
     re.IGNORECASE,
+)
+
+_QUOTED_MULTIWORD_SPAN_RE = re.compile(
+    r"""(?:["“][^"”\n]*\s[^"”\n]*["”]|'[^'\n]*\s[^'\n]*')"""
+)
+
+_CODE_FILE_OR_SYMBOL_REF_RE = re.compile(
+    r"(?:[A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|c|cpp|h|hpp|cs|rb|php|sh|ps1|yaml|yml|toml|json)\b"
+    r"|[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_.]*)"
 )
 
 _NARROW_STOPWORDS = frozenset(
@@ -2781,26 +2797,26 @@ def _detect_non_code_abstain_reason(
     prompt_text: str,
     session_context: Mapping[str, Any] | None = None,
 ) -> str:
-    """Structurally detect non-edit/meta/evaluation/log-behavior prompts that must abstain."""
+    """Structurally detect non-edit/meta/evaluation/log-behavior prompts that must abstain.
+
+    Code-work signals outside quoted example spans always override meta/evaluation/opinion
+    words so legitimate code audit/evaluation prompts are never false-abstained.
+    """
     s = str(prompt_text or "").strip()
     if not s:
         return ""
     if _is_chat_or_doc_read_prompt(s):
         return ""
-    if _SECOND_OPINION_OR_EVAL_RE.search(s):
-        has_direct_edit = bool(
-            re.search(r"\b(?:perbaiki|ubah|edit|implement|refactor|kerjakan|hapus|fix)\b", s, re.IGNORECASE)
-            and not _needs_anchor_intent_review(s)
-        )
-        if not has_direct_edit:
-            return "meta_second_opinion"
     if _CONTINUATION_PROMPT_RE.match(s) and len(s) <= 80:
         return ""
-    if _CODE_WORK_ACTION_RE.search(s):
+    s_outer = _QUOTED_MULTIWORD_SPAN_RE.sub(" ", s)
+    if _CODE_WORK_ACTION_RE.search(s_outer):
         return ""
-    if _META_LOG_TYPO_QUESTION_RE.search(s):
+    if _SECOND_OPINION_OR_EVAL_RE.search(s_outer):
+        return "meta_second_opinion"
+    if _META_LOG_TYPO_QUESTION_RE.search(s_outer):
         return "meta_log_behavior_question"
-    if _META_CONVERSATIONAL_CHECK_RE.search(s):
+    if not _CODE_FILE_OR_SYMBOL_REF_RE.search(s_outer) and _META_CONVERSATIONAL_CHECK_RE.search(s_outer):
         return "meta_conversational_check"
     return ""
 
@@ -3262,7 +3278,7 @@ def _resolve_search_queries_to_targets(
     seen_keys: set[tuple[str, str]] = set()
 
     def _accept_candidates(cands: Sequence[Mapping[str, Any]], *, per_call_cap: int, reason_tag: str) -> None:
-        ranked: list[tuple[tuple[int, int, int, float], Mapping[str, Any]]] = []
+        ranked: list[tuple[tuple[float, int, int, int], Mapping[str, Any]]] = []
         for c in cands:
             rel = str(c.get("path") or "").replace("\\", "/").lstrip("./")
             qn = str(c.get("qualname") or "").strip()
@@ -3278,9 +3294,9 @@ def _resolve_search_queries_to_targets(
             s_ln = int(c.get("start_line") or 0)
             e_ln = int(c.get("end_line") or 0)
             span = (e_ln - s_ln + 1) if (s_ln > 0 and e_ln >= s_ln) else 0
-            if 0 < span < 6:
+            if 0 < span < 3:
                 continue
-            # Prefer substantial entry-point/orchestrator symbols over tiny 6-15L helpers/wrappers
+            # D7: Relevance score MUST dominate; src/helper/size are tie-breakers only.
             size_tier = 0 if span >= 25 else (1 if span >= 12 else 2)
             helper_pen = (
                 1
@@ -3289,7 +3305,7 @@ def _resolve_search_queries_to_targets(
             )
             src_prio = 0 if rel.startswith("src/") else 1
             score = float(c.get("score") or 0.0)
-            ranked.append(((size_tier, helper_pen, src_prio, -score), c))
+            ranked.append(((-round(score, 4), src_prio, helper_pen, size_tier), c))
         ranked.sort(key=lambda item: item[0])
         added = 0
         for _, c in ranked:
@@ -5684,77 +5700,240 @@ def _norm_usage_path(raw: str) -> str:
     return s
 
 
-def _extract_tool_read_hints(tool_name: str, args: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
-    """Extract normalized (paths, symbols) consumed by a PreToolUse/PostToolUse read or edit call."""
+def _parse_usage_line_range(start_val: Any, end_val: Any) -> tuple[int, int]:
+    """Parse optional 1-based line range ``(start_line, end_line)``; returns ``(0, 0)`` if absent/invalid."""
+    try:
+        s_ln = int(start_val or 0)
+    except (TypeError, ValueError):
+        s_ln = 0
+    try:
+        e_ln = int(end_val or 0)
+    except (TypeError, ValueError):
+        e_ln = 0
+    if s_ln <= 0 and e_ln <= 0:
+        return 0, 0
+    if s_ln <= 0:
+        s_ln = 1
+    if e_ln < s_ln:
+        e_ln = s_ln
+    return s_ln, e_ln
+
+
+def _extract_tool_usage_specs(tool_name: str, args: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract structured ``{path, symbol, start_line, end_line, kind, has_target_text}`` entries from a tool call."""
     if not isinstance(args, Mapping):
-        return [], []
+        return []
     t_low = str(tool_name or "").rsplit("__", 1)[-1].rsplit(":", 1)[-1].strip().lower()
-    paths: list[str] = []
-    syms: list[str] = []
+    specs: list[dict[str, Any]] = []
 
-    def _add_p(v: Any) -> None:
-        s = _norm_usage_path(str(v or ""))
-        if s and s not in paths:
-            paths.append(s)
-
-    def _add_s(v: Any) -> None:
-        s = str(v or "").strip().lower()
-        if s and s not in syms:
-            syms.append(s)
+    def _add_spec(
+        path_val: Any = "",
+        sym_val: Any = "",
+        start_val: Any = 0,
+        end_val: Any = 0,
+        *,
+        kind: str = "read",
+        has_target_text: bool = False,
+    ) -> None:
+        p = _norm_usage_path(str(path_val or ""))
+        sym = str(sym_val or "").strip().lower()
+        s_ln, e_ln = _parse_usage_line_range(start_val, end_val)
+        if not p and not sym:
+            return
+        specs.append(
+            {
+                "path": p,
+                "symbol": sym,
+                "start_line": s_ln,
+                "end_line": e_ln,
+                "kind": kind,
+                "has_target_text": bool(has_target_text),
+            }
+        )
 
     if t_low in ("fb_read_slices", "ctx_read_slices"):
         reqs = args.get("requests")
         if isinstance(reqs, Sequence) and not isinstance(reqs, (str, bytes)):
             for r in reqs:
                 if isinstance(r, Mapping):
-                    _add_p(r.get("path"))
-                    _add_s(r.get("symbol"))
+                    s_ln, e_ln = _parse_usage_line_range(r.get("start_line"), r.get("end_line"))
+                    sym = str(r.get("symbol") or "").strip()
+                    is_outline = bool(r.get("outline") or r.get("signatures_only"))
+                    kind = "outline" if (is_outline and not sym and s_ln == 0) else "read"
+                    _add_spec(r.get("path"), sym, s_ln, e_ln, kind=kind)
     elif t_low in ("fb_apply_edits", "fb_preflight_edits"):
-        _add_p(args.get("path") or args.get("file_path"))
-        _add_s(args.get("symbol"))
+        _add_spec(
+            args.get("path") or args.get("file_path"),
+            args.get("symbol"),
+            args.get("start_line"),
+            args.get("end_line"),
+            kind="edit",
+            has_target_text=bool(str(args.get("target") or "").strip()),
+        )
         edits = args.get("edits")
         if isinstance(edits, Sequence) and not isinstance(edits, (str, bytes)):
             for ed in edits:
                 if isinstance(ed, Mapping):
-                    _add_p(ed.get("path") or ed.get("file_path"))
-                    _add_s(ed.get("symbol"))
+                    _add_spec(
+                        ed.get("path") or ed.get("file_path"),
+                        ed.get("symbol"),
+                        ed.get("start_line"),
+                        ed.get("end_line"),
+                        kind="edit",
+                        has_target_text=bool(str(ed.get("target") or "").strip()),
+                    )
         br = args.get("batch_replace")
         if isinstance(br, Mapping):
-            _add_p(br.get("path") or br.get("file_path"))
-            _add_s(br.get("symbol"))
+            _add_spec(
+                br.get("path") or br.get("file_path"),
+                br.get("symbol"),
+                br.get("start_line"),
+                br.get("end_line"),
+                kind="edit",
+                has_target_text=bool(str(br.get("target") or "").strip()),
+            )
             for key_list in ("edits", "files"):
                 sub = br.get(key_list)
                 if isinstance(sub, Sequence) and not isinstance(sub, (str, bytes)):
                     for item in sub:
                         if isinstance(item, Mapping):
-                            _add_p(item.get("path") or item.get("file_path"))
-                            _add_s(item.get("symbol"))
+                            _add_spec(
+                                item.get("path") or item.get("file_path"),
+                                item.get("symbol"),
+                                item.get("start_line"),
+                                item.get("end_line"),
+                                kind="edit",
+                                has_target_text=bool(str(item.get("target") or "").strip()),
+                            )
                         elif isinstance(item, str):
-                            _add_p(item)
+                            _add_spec(item, kind="edit")
     elif t_low in ("replace_file_content", "multi_replace_file_content", "edit_file", "write_to_file"):
-        _add_p(args.get("TargetFile") or args.get("AbsolutePath") or args.get("path") or args.get("file_path"))
-        _add_s(args.get("symbol"))
+        p_val = args.get("TargetFile") or args.get("AbsolutePath") or args.get("path") or args.get("file_path")
+        chunks = args.get("ReplacementChunks")
+        if isinstance(chunks, Sequence) and not isinstance(chunks, (str, bytes)) and chunks:
+            for ch in chunks:
+                if isinstance(ch, Mapping):
+                    _add_spec(
+                        p_val,
+                        args.get("symbol"),
+                        ch.get("StartLine") or ch.get("start_line"),
+                        ch.get("EndLine") or ch.get("end_line"),
+                        kind="edit",
+                        has_target_text=bool(str(ch.get("TargetContent") or "").strip()),
+                    )
+        else:
+            _add_spec(
+                p_val,
+                args.get("symbol"),
+                args.get("StartLine") or args.get("start_line"),
+                args.get("EndLine") or args.get("end_line"),
+                kind="edit",
+                has_target_text=bool(str(args.get("TargetContent") or args.get("target") or "").strip()),
+            )
     elif t_low in ("fb_refs", "fb_impact"):
-        _add_p(args.get("path") or args.get("file_path"))
-        _add_s(args.get("symbol"))
+        p_val = args.get("path") or args.get("file_path")
+        if args.get("symbol") or p_val:
+            _add_spec(p_val, args.get("symbol"), kind="symbol_nav")
         sym_list = args.get("symbols")
         if isinstance(sym_list, Sequence) and not isinstance(sym_list, (str, bytes)):
             for s_item in sym_list:
-                _add_s(s_item)
-    elif t_low in ("get_code_snippet", "get_file_outline", "trace_path"):
-        _add_p(args.get("file_path") or args.get("path"))
-        _add_s(args.get("qualified_name") or args.get("function_name") or args.get("symbol"))
-    elif t_low in ("view_file", "view_file_outline", "view_code_item", "read_file", "read_file_outline"):
-        _add_p(args.get("AbsolutePath") or args.get("File") or args.get("path") or args.get("file_path"))
-        _add_s(args.get("NodePaths") or args.get("symbol"))
+                _add_spec(p_val, s_item, kind="symbol_nav")
+    elif t_low in ("get_code_snippet", "trace_path"):
+        _add_spec(
+            args.get("file_path") or args.get("path"),
+            args.get("qualified_name") or args.get("function_name") or args.get("symbol"),
+            kind="read" if t_low == "get_code_snippet" else "symbol_nav",
+        )
+    elif t_low in ("get_file_outline", "view_file_outline", "read_file_outline"):
+        _add_spec(
+            args.get("AbsolutePath") or args.get("File") or args.get("file_path") or args.get("path"),
+            kind="outline",
+        )
+    elif t_low in ("view_file", "view_code_item", "read_file"):
+        p_val = args.get("AbsolutePath") or args.get("File") or args.get("path") or args.get("file_path")
+        s_val = args.get("StartLine") or args.get("start_line")
+        e_val = args.get("EndLine") or args.get("end_line")
+        node_paths = args.get("NodePaths")
+        if isinstance(node_paths, Sequence) and not isinstance(node_paths, (str, bytes)) and node_paths:
+            for np_item in node_paths:
+                _add_spec(p_val, np_item, s_val, e_val, kind="read")
+        else:
+            _add_spec(p_val, node_paths or args.get("symbol"), s_val, e_val, kind="read")
     elif t_low in ("fb_batch_search", "fb_search", "grep_search", "find_by_name"):
-        _add_p(args.get("SearchPath") or args.get("SearchDirectory") or args.get("path"))
+        _add_spec(args.get("SearchPath") or args.get("SearchDirectory") or args.get("path"), kind="search")
         qs = args.get("queries")
         if isinstance(qs, Sequence) and not isinstance(qs, (str, bytes)):
             for q in qs:
                 if isinstance(q, Mapping):
-                    _add_p(q.get("path"))
+                    _add_spec(q.get("path"), kind="search")
+    return specs
+
+
+def _extract_tool_read_hints(tool_name: str, args: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
+    """Extract normalized (paths, symbols) consumed by a PreToolUse/PostToolUse read or edit call."""
+    paths: list[str] = []
+    syms: list[str] = []
+    for sp in _extract_tool_usage_specs(tool_name, args):
+        p = str(sp.get("path") or "")
+        s = str(sp.get("symbol") or "")
+        if p and p not in paths:
+            paths.append(p)
+        if s and s not in syms:
+            syms.append(s)
     return paths, syms
+
+
+def _match_usage_spec_to_target(
+    call_spec: Mapping[str, Any],
+    target_spec: Mapping[str, Any],
+) -> tuple[bool, str, list[str]]:
+    """D8: Determine whether a single observed tool call spec genuinely consumed a Head-Shot target.
+
+    Requires symbol match or overlapping line range whenever target coordinates exist;
+    pure search/outline calls and non-overlapping ranges on the same file do NOT count as USED.
+    """
+    kind = str(call_spec.get("kind") or "read").strip().lower()
+    if kind in ("search", "outline"):
+        return False, "", []
+
+    c_path = str(call_spec.get("path") or "")
+    t_path = str(target_spec.get("path") or "")
+    path_ok = _usage_paths_match(c_path, t_path) if (c_path and t_path) else False
+    if c_path and t_path and not path_ok:
+        return False, "", []
+
+    c_sym = str(call_spec.get("symbol") or "").strip().lower()
+    t_syms = [str(s).strip().lower() for s in (target_spec.get("symbols") or []) if str(s or "").strip()]
+    c_s, c_e = _parse_usage_line_range(call_spec.get("start_line"), call_spec.get("end_line"))
+    t_s, t_e = _parse_usage_line_range(target_spec.get("start_line"), target_spec.get("end_line"))
+
+    # 1) Explicit symbol match
+    if c_sym and t_syms:
+        c_leaf = c_sym.rsplit(".", 1)[-1]
+        sym_hit = next((ts for ts in t_syms if c_sym == ts or c_leaf == ts or c_sym.endswith("." + ts)), "")
+        if sym_hit:
+            labels = [x for x in (t_path, sym_hit) if x]
+            return True, "symbol", labels
+        # Caller explicitly targeted a DIFFERENT symbol in the same file -> not USED unless range overlaps
+        if not (path_ok and c_s > 0 and t_s > 0 and c_s <= t_e and c_e >= t_s):
+            return False, "", []
+
+    # 2) Explicit line-range overlap on matching path
+    if path_ok and c_s > 0 and t_s > 0:
+        if c_s <= t_e and c_e >= t_s:
+            labels = [x for x in (t_path, f"{t_path}:L{t_s}-L{t_e}") if x]
+            return True, "range", labels
+        return False, "", []
+
+    # 3) Path-only call (no symbol, no line range): allowed only for whole-file targets or text-targeted edits
+    if path_ok and not c_sym and c_s == 0:
+        if t_s == 0 and not t_syms:
+            return True, "path", [t_path]
+        if kind == "edit" and (bool(call_spec.get("has_target_text")) or t_s == 0):
+            return True, "edit_path", [t_path]
+        return False, "", []
+
+    return False, "", []
 
 def _usage_paths_match(read_p: str, target_p: str) -> bool:
     if not read_p or not target_p:
@@ -5769,6 +5948,7 @@ def _append_pack_usage_event(
     pack_used: bool,
     used_targets: Sequence[str],
     calls_checked: int,
+    match_basis: str = "",
     workspace: Path | str | None = None,
     data_dir: Path | str | None = None,
 ) -> None:
@@ -5787,6 +5967,7 @@ def _append_pack_usage_event(
             "workspace_path": ws_disp[:240],
             "pack_used": bool(pack_used),
             "pack_usage_status": "used" if pack_used else "miss",
+            "pack_usage_match_basis": str(match_basis or "")[:32],
             "pack_used_targets": [str(x)[:160] for x in list(used_targets or ())[:5]],
             "pack_calls_checked": max(0, int(calls_checked or 0)),
         }
@@ -5814,6 +5995,7 @@ def record_headshot_pack_pending(
         return
     t_paths: list[str] = []
     t_syms: list[str] = []
+    t_specs: list[dict[str, Any]] = []
     for t in (targets or ()):
         if not isinstance(t, Mapping):
             continue
@@ -5821,12 +6003,27 @@ def record_headshot_pack_pending(
         if p and p not in t_paths:
             t_paths.append(p)
         q = str(t.get("qualname") or t.get("symbol") or "").strip().lower()
+        syms_for_t: list[str] = []
         if q:
+            syms_for_t.append(q)
             if q not in t_syms:
                 t_syms.append(q)
             leaf = q.rsplit(".", 1)[-1]
+            if leaf and leaf not in syms_for_t:
+                syms_for_t.append(leaf)
             if leaf and leaf not in t_syms:
                 t_syms.append(leaf)
+        s_ln, e_ln = _parse_usage_line_range(t.get("start_line"), t.get("end_line"))
+        if p:
+            t_specs.append(
+                {
+                    "path": p,
+                    "symbols": syms_for_t,
+                    "start_line": s_ln,
+                    "end_line": e_ln,
+                    "mode": str(t.get("mode") or "").strip().lower(),
+                }
+            )
     if not t_paths:
         return
     try:
@@ -5857,6 +6054,7 @@ def record_headshot_pack_pending(
                 "workspace": str(workspace or ""),
                 "target_paths": t_paths[:10],
                 "target_symbols": t_syms[:16],
+                "target_specs": t_specs[:10],
                 "calls_observed": 0,
                 "max_calls": max(1, min(10, int(max_calls or _USAGE_DEFAULT_MAX_CALLS))),
                 "used": None,
@@ -5901,10 +6099,14 @@ def observe_headshot_tool_usage(
         lock_path = ddir / _USAGE_STATE_LOCK
         if not state_path.is_file():
             return None
-        read_paths, read_syms = _extract_tool_read_hints(t_low, args)
+        call_specs = _extract_tool_usage_specs(t_low, args)
         ws_norm = _norm_usage_path(str(workspace or "")) if workspace else ""
         phase = str(hook_phase or "").strip().lower()
-        call_fp = f"{t_low}|{'|'.join(read_paths[:4])}|{'|'.join(read_syms[:4])}"
+        fp_parts = [
+            f"{sp['path']}:{sp['symbol']}:{sp['start_line']}-{sp['end_line']}:{sp['kind']}"
+            for sp in call_specs[:4]
+        ]
+        call_fp = f"{t_low}|{'|'.join(fp_parts)}"
         now_ts = time.time()
         emit_rec: dict[str, Any] | None = None
         resolved_sid = sid_s
@@ -5947,8 +6149,16 @@ def observe_headshot_tool_usage(
                 and (now_ts - float(entry.get("last_call_ts") or 0.0)) < 5.0
             ):
                 return None
-            t_paths = [str(p) for p in (entry.get("target_paths") or []) if p]
-            t_syms = [str(s) for s in (entry.get("target_symbols") or []) if s]
+            raw_specs = entry.get("target_specs")
+            if isinstance(raw_specs, list) and raw_specs:
+                t_specs = [sp for sp in raw_specs if isinstance(sp, Mapping) and str(sp.get("path") or "").strip()]
+            else:
+                t_paths = [str(p) for p in (entry.get("target_paths") or []) if p]
+                t_syms = [str(s) for s in (entry.get("target_symbols") or []) if s]
+                t_specs = [
+                    {"path": tp, "symbols": t_syms if len(t_paths) == 1 else [], "start_line": 0, "end_line": 0, "mode": ""}
+                    for tp in t_paths
+                ]
             calls = int(entry.get("calls_observed") or 0) + 1
             entry["calls_observed"] = calls
             entry["last_phase"] = phase
@@ -5957,23 +6167,26 @@ def observe_headshot_tool_usage(
             max_calls = max(1, int(entry.get("max_calls") or _USAGE_DEFAULT_MAX_CALLS))
 
             matched: list[str] = []
-            for rp in read_paths:
-                for tp in t_paths:
-                    if _usage_paths_match(rp, tp) and tp not in matched:
-                        matched.append(tp)
-            for rs in read_syms:
-                rs_leaf = rs.rsplit(".", 1)[-1]
-                for ts in t_syms:
-                    if (rs == ts or rs_leaf == ts or rs.endswith("." + ts)) and ts not in matched:
-                        matched.append(ts)
+            match_basis = ""
+            for cs in call_specs:
+                for ts in t_specs:
+                    ok, basis, labels = _match_usage_spec_to_target(cs, ts)
+                    if ok:
+                        if not match_basis:
+                            match_basis = basis
+                        for lbl in labels:
+                            if lbl and lbl not in matched:
+                                matched.append(lbl)
 
             if matched:
                 entry["used"] = True
                 entry["used_targets"] = matched[:5]
+                entry["match_basis"] = match_basis
                 emit_rec = {
                     "pack_hash": str(entry.get("pack_hash") or ""),
                     "pack_used": True,
                     "used_targets": matched[:5],
+                    "match_basis": match_basis,
                     "calls_checked": calls,
                     "workspace": entry.get("workspace"),
                 }
@@ -5997,6 +6210,7 @@ def observe_headshot_tool_usage(
                 pack_used=emit_rec["pack_used"],
                 used_targets=emit_rec["used_targets"],
                 calls_checked=emit_rec["calls_checked"],
+                match_basis=str(emit_rec.get("match_basis") or ""),
                 workspace=emit_rec["workspace"],
                 data_dir=ddir,
             )

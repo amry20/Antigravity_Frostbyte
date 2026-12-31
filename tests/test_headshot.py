@@ -4292,3 +4292,381 @@ def test_d6_pack_used_counts_fb_apply_edits_and_edit_tools(
         {"TargetFile": "src/frostbyte/headshot.py"},
     )
     assert "src/frostbyte/headshot.py" in p_rep
+
+
+def test_d7_search_ranking_relevance_dominates_size_and_helper_tiebreakers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D7: Search candidate ranking MUST put relevance score first; size/helper/src are tie-breakers only."""
+    repo = tmp_path / "repo_d7"
+    (repo / "src" / "frostbyte" / "byom").mkdir(parents=True)
+
+    small_high_code = (
+        "def handle_jwt_expiry(token: str) -> bool:\n"
+        "    if not token:\n"
+        "        return False\n"
+        "    parts = token.split('.')\n"
+        "    if len(parts) != 3:\n"
+        "        return False\n"
+        "    return parts[2] != 'expired'\n"
+    )
+    big_low_code = (
+        "def run_big_orchestrator(payload: dict) -> dict:\n"
+        + "".join(f"    step_{i} = payload.get('k{i}', {i})\n" for i in range(1, 60))
+        + "    return {'ok': True, 'last': step_59}\n"
+    )
+    tie_helper_code = (
+        "def _get_cache_entry(key: str):\n"
+        "    if not key:\n"
+        "        return None\n"
+        "    cleaned = key.strip().lower()\n"
+        "    if not cleaned:\n"
+        "        return None\n"
+        "    return {'key': cleaned}\n"
+    )
+    tie_main_code = (
+        "def process_cache_sync(items: list) -> int:\n"
+        + "".join(f"    acc_{i} = len(items) + {i}\n" for i in range(1, 32))
+        + "    return acc_31\n"
+    )
+    (repo / "src" / "frostbyte" / "byom" / "jwt_check.py").write_text(small_high_code, encoding="utf-8")
+    (repo / "src" / "frostbyte" / "byom" / "orchestrator.py").write_text(big_low_code, encoding="utf-8")
+    (repo / "src" / "frostbyte" / "byom" / "cache_helper.py").write_text(tie_helper_code, encoding="utf-8")
+    (repo / "src" / "frostbyte" / "byom" / "cache_sync.py").write_text(tie_main_code, encoding="utf-8")
+
+    monkeypatch.setattr(headshot.cbm_bridge, "find_cbm_db", lambda _root: (tmp_path / "fake.db", "fake_proj"))
+    monkeypatch.setattr(headshot.cbm_bridge, "query_cbm_symbols", lambda *_a, **_k: [])
+
+    # 1) High-score small function (7 lines, score=18.5) MUST beat low-score giant function (61 lines, score=4.2)
+    def _fake_cands_relevance(*_a: object, **_k: object) -> list[dict[str, object]]:
+        return [
+            {
+                "path": "src/frostbyte/byom/orchestrator.py",
+                "qualname": "run_big_orchestrator",
+                "start_line": 1,
+                "end_line": 61,
+                "score": 4.2,
+            },
+            {
+                "path": "src/frostbyte/byom/jwt_check.py",
+                "qualname": "handle_jwt_expiry",
+                "start_line": 1,
+                "end_line": 7,
+                "score": 18.5,
+            },
+        ]
+
+    monkeypatch.setattr(headshot.cbm_bridge, "query_cbm_inferred_candidates", _fake_cands_relevance)
+    verified, _, _ = headshot._resolve_search_queries_to_targets(
+        repo,
+        ["jwt expiry"],
+        prompt_text="fix bug handle_jwt_expiry pada byom",
+        max_items=1,
+    )
+    assert len(verified) == 1
+    assert verified[0]["path"] == "src/frostbyte/byom/jwt_check.py"
+    assert verified[0]["qualname"] == "handle_jwt_expiry"
+
+    # 2) Equal relevance score: substantial non-helper wins tie-breaker over small _get_* helper
+    def _fake_cands_tie(*_a: object, **_k: object) -> list[dict[str, object]]:
+        return [
+            {
+                "path": "src/frostbyte/byom/cache_helper.py",
+                "qualname": "_get_cache_entry",
+                "start_line": 1,
+                "end_line": 7,
+                "score": 10.0,
+            },
+            {
+                "path": "src/frostbyte/byom/cache_sync.py",
+                "qualname": "process_cache_sync",
+                "start_line": 1,
+                "end_line": 33,
+                "score": 10.0,
+            },
+        ]
+
+    monkeypatch.setattr(headshot.cbm_bridge, "query_cbm_inferred_candidates", _fake_cands_tie)
+    verified_tie, _, _ = headshot._resolve_search_queries_to_targets(
+        repo,
+        ["cache sync"],
+        prompt_text="audit cache sync pada byom",
+        max_items=1,
+    )
+    assert len(verified_tie) == 1
+    assert verified_tie[0]["path"] == "src/frostbyte/byom/cache_sync.py"
+    assert verified_tie[0]["qualname"] == "process_cache_sync"
+
+
+def test_d8_pack_used_requires_relevant_range_or_symbol_not_path_only(
+    tmp_path: Path,
+) -> None:
+    """D8: USED telemetry MUST require relevant symbol or overlapping line range, not bare path coincidence."""
+    ddir = tmp_path / "usage_d8"
+    ddir.mkdir(parents=True)
+    ws = tmp_path / "ws_d8"
+    ws.mkdir(parents=True)
+
+    # A) Negative controls on symbol+range target: wrong range, wrong symbol, outline, search, wrong edit range -> MISS
+    headshot.record_headshot_pack_pending(
+        sid="sid-d8-neg",
+        pack_hash="hash-d8-neg",
+        targets=[
+            {
+                "path": "src/frostbyte/headshot.py",
+                "qualname": "_resolve_search_queries_to_targets",
+                "start_line": 3240,
+                "end_line": 3377,
+                "mode": "symbol",
+            }
+        ],
+        workspace=ws,
+        max_calls=6,
+        data_dir=ddir,
+    )
+    neg_calls = [
+        ("fb_read_slices", {"requests": [{"path": "src/frostbyte/headshot.py", "start_line": 1, "end_line": 80}]}),
+        ("fb_read_slices", {"requests": [{"path": "src/frostbyte/headshot.py", "symbol": "build_headshot_pack"}]}),
+        ("fb_read_slices", {"requests": [{"path": "src/frostbyte/headshot.py"}]}),
+        ("fb_read_slices", {"requests": [{"path": "src/frostbyte/headshot.py", "outline": True}]}),
+        ("fb_batch_search", {"queries": [{"path": "src/frostbyte/headshot.py", "pattern": "score"}]}),
+        (
+            "fb_apply_edits",
+            {"edits": [{"path": "src/frostbyte/headshot.py", "start_line": 10, "end_line": 20, "replacement": "x=1\n"}]},
+        ),
+    ]
+    last_obs = None
+    for idx, (tname, targs) in enumerate(neg_calls):
+        obs = headshot.observe_headshot_tool_usage(
+            sid="sid-d8-neg",
+            tool_name=tname,
+            args=targs,
+            workspace=ws,
+            hook_phase="pre",
+            data_dir=ddir,
+        )
+        last_obs = obs
+        if idx < len(neg_calls) - 1:
+            assert obs is None, f"Call #{idx + 1} ({tname}) must NOT mark pack_used=True"
+    assert last_obs is not None and last_obs["pack_used"] is False
+
+    # B) Negative & positive control on tail target (Reviewer Chat.md L32-L61)
+    headshot.record_headshot_pack_pending(
+        sid="sid-d8-tail",
+        pack_hash="hash-d8-tail",
+        targets=[{"path": "Reviewer Chat.md", "start_line": 32, "end_line": 61, "mode": "tail"}],
+        workspace=ws,
+        max_calls=3,
+        data_dir=ddir,
+    )
+    obs_wrong_range = headshot.observe_headshot_tool_usage(
+        sid="sid-d8-tail",
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "Reviewer Chat.md", "start_line": 1, "end_line": 20}]},
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_wrong_range is None
+    obs_hit_tail = headshot.observe_headshot_tool_usage(
+        sid="sid-d8-tail",
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "Reviewer Chat.md", "start_line": 32, "end_line": 61}]},
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_hit_tail is not None and obs_hit_tail["pack_used"] is True
+    assert obs_hit_tail.get("match_basis") == "range"
+
+    # C) Positive: overlapping fb_apply_edits line range marks USED
+    headshot.record_headshot_pack_pending(
+        sid="sid-d8-edit-range",
+        pack_hash="hash-d8-edit-range",
+        targets=[
+            {
+                "path": "src/frostbyte/headshot.py",
+                "qualname": "_resolve_search_queries_to_targets",
+                "start_line": 3240,
+                "end_line": 3377,
+                "mode": "symbol",
+            }
+        ],
+        workspace=ws,
+        data_dir=ddir,
+    )
+    obs_edit_range = headshot.observe_headshot_tool_usage(
+        sid="sid-d8-edit-range",
+        tool_name="fb_apply_edits",
+        args={"edits": [{"path": "src/frostbyte/headshot.py", "start_line": 3284, "end_line": 3294, "replacement": "# ok\n"}]},
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_edit_range is not None and obs_edit_range["pack_used"] is True
+    assert obs_edit_range.get("match_basis") == "range"
+
+    # D) Positive: pathless get_code_snippet with matching qualified_name marks USED via symbol
+    headshot.record_headshot_pack_pending(
+        sid="sid-d8-sym",
+        pack_hash="hash-d8-sym",
+        targets=[
+            {
+                "path": "src/frostbyte/headshot.py",
+                "qualname": "_resolve_search_queries_to_targets",
+                "start_line": 3240,
+                "end_line": 3377,
+                "mode": "symbol",
+            }
+        ],
+        workspace=ws,
+        data_dir=ddir,
+    )
+    obs_sym = headshot.observe_headshot_tool_usage(
+        sid="sid-d8-sym",
+        tool_name="get_code_snippet",
+        args={"qualified_name": "frostbyte.headshot._resolve_search_queries_to_targets"},
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_sym is not None and obs_sym["pack_used"] is True
+    assert obs_sym.get("match_basis") == "symbol"
+
+    # E) Positive: fb_apply_edits with target text (no range/symbol) marks USED via edit_path
+    headshot.record_headshot_pack_pending(
+        sid="sid-d8-edit-target",
+        pack_hash="hash-d8-edit-target",
+        targets=[
+            {
+                "path": "src/frostbyte/headshot.py",
+                "qualname": "_resolve_search_queries_to_targets",
+                "start_line": 3240,
+                "end_line": 3377,
+                "mode": "symbol",
+            }
+        ],
+        workspace=ws,
+        data_dir=ddir,
+    )
+    obs_edit_target = headshot.observe_headshot_tool_usage(
+        sid="sid-d8-edit-target",
+        tool_name="fb_apply_edits",
+        args={"edits": [{"path": "src/frostbyte/headshot.py", "target": "ranked.sort()", "replacement": "ranked.sort()\n"}]},
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_edit_target is not None and obs_edit_target["pack_used"] is True
+    assert obs_edit_target.get("match_basis") == "edit_path"
+
+
+def test_d3_false_abstain_gate_code_eval_and_fresh_prompt_matrix(
+    tmp_path: Path,
+) -> None:
+    """D3 hardening: code-work signals outside quotes MUST override meta/eval words; fresh non-code prompts still abstain."""
+    # 1) Anti-false-abstain negative tests (5 real code audit/evaluation prompts MUST NOT abstain)
+    legit_code_eval_prompts = [
+        "tolong evaluasi arsitektur byom, ada bug tidak?",
+        "menurutmu di mana kode yang menyebabkan traceback timeout di translator?",
+        "beri rekomendasi perbaikan error di gateway.py",
+        "pendapatmu tentang audit keamanan supervisor.py, tolong cek kode apakah ada race condition",
+        "tolong evaluasi implementasi headshot.py, apakah ada bug di ranking?",
+        "halo, tolong cek kenapa src/frostbyte/byom/gateway.py timeout",
+    ]
+    for p in legit_code_eval_prompts:
+        assert headshot._detect_non_code_abstain_reason(p) == "", f"False abstain on legitimate code prompt: {p!r}"
+
+    # Verify end-to-end build_headshot_pack does NOT abstain on 'tolong evaluasi arsitektur byom, ada bug tidak?'
+    repo = tmp_path / "repo_eval_ok"
+    (repo / "src" / "frostbyte" / "byom").mkdir(parents=True)
+    (repo / "src" / "frostbyte" / "byom" / "gateway.py").write_text(
+        "def make_byom_handler():\n" + "    x = 1\n" * 25 + "    return x\n",
+        encoding="utf-8",
+    )
+    pk_eval = headshot.build_headshot_pack(
+        "tolong evaluasi arsitektur byom, ada bug tidak?",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_k: {
+            "action": "read",
+            "targets": [{"path": "src/frostbyte/byom/gateway.py", "symbol": "make_byom_handler", "mode": "symbol", "reason": "byom arch"}],
+            "reason": "byom audit",
+        },
+        tier2_cache_dir=tmp_path / "cache_eval_ok",
+    )
+    assert pk_eval.inferred_telemetry.get("abstained") is not True
+    assert len(pk_eval.targets) == 1
+    assert pk_eval.targets[0]["path"] == "src/frostbyte/byom/gateway.py"
+
+    # 2) Fresh non-code / meta / quoted-example prompts (beyond P3/P4) MUST still abstain
+    fresh_abstain_cases = [
+        (
+            'Saya butuh second opinion metodologi uji. Contoh prompt: "audit src/frostbyte/supervisor.py::run_supervisor dan src/frostbyte/cie_wake.py::scan_and_wake". Bagaimana evaluasinya?',
+            "meta_second_opinion",
+        ),
+        (
+            'Explain the example "fix src/app.py:10" in this evaluation rubric',
+            "meta_second_opinion",
+        ),
+        (
+            "menurutmu metodologi A/B testing mana yang lebih objektif untuk benchmark ini?",
+            "meta_second_opinion",
+        ),
+        (
+            "kalau saya typo di prompt, apakah sistem auto-correct mencatat ke log?",
+            "meta_log_behavior_question",
+        ),
+        (
+            "kamu paham maksud pertanyaanku tadi?",
+            "meta_conversational_check",
+        ),
+        (
+            "terima kasih banyak ya, sudah jelas",
+            "meta_conversational_check",
+        ),
+        (
+            "do you understand what I meant earlier?",
+            "meta_conversational_check",
+        ),
+    ]
+    for p, expected_reason in fresh_abstain_cases:
+        got = headshot._detect_non_code_abstain_reason(p)
+        assert got == expected_reason, f"Expected {expected_reason!r} for {p!r}, got {got!r}"
+
+
+def test_d4_trivial_helper_force_include_when_explicitly_named(tmp_path: Path) -> None:
+    """D4 note: small get_*/is_* helper <=20L MUST be accepted when explicitly named in prompt, rejected otherwise."""
+    repo = tmp_path / "repo_helper_fi"
+    (repo / "src" / "frostbyte" / "byom").mkdir(parents=True)
+    (repo / "src" / "frostbyte" / "byom" / "routes.py").write_text(
+        "def get_active_route(routes: dict, model: str) -> str:\n"
+        "    if not model:\n"
+        "        return 'default'\n"
+        "    return str(routes.get(model, 'default'))\n",
+        encoding="utf-8",
+    )
+
+    # 1) Explicitly named in prompt -> force-included (NOT rejected)
+    assert headshot._is_trivial_llm_helper_symbol("get_active_route", 4, "cek perilaku get_active_route pada byom") is False
+    v_pos, _, _ = headshot._verify_llm_router_targets(
+        repo,
+        [{"path": "src/frostbyte/byom/routes.py", "symbol": "get_active_route", "mode": "symbol", "reason": "named"}],
+        prompt_text="cek perilaku get_active_route pada byom",
+        max_items=3,
+    )
+    assert len(v_pos) == 1
+    assert v_pos[0]["qualname"] == "get_active_route"
+
+    # 2) Not named in prompt -> rejected as low_value_helper
+    rel_rej: list[str] = []
+    assert headshot._is_trivial_llm_helper_symbol("get_active_route", 4, "audit arsitektur byom") is True
+    v_neg, _, _ = headshot._verify_llm_router_targets(
+        repo,
+        [{"path": "src/frostbyte/byom/routes.py", "symbol": "get_active_route", "mode": "symbol", "reason": "byom"}],
+        prompt_text="audit arsitektur byom",
+        max_items=3,
+        relevance_rejected_out=rel_rej,
+    )
+    assert v_neg == []
+    assert any(r.startswith("low_value_helper:") for r in rel_rej)
