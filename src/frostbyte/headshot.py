@@ -577,10 +577,21 @@ def _has_code_intent(text: str, inferred_keywords: Sequence[str]) -> bool:
     if _CODE_INTENT_ACTION_RE.search(text):
         return True
     return False
-def headshot_enabled() -> bool:
-    """Return True unless explicitly disabled via ``FROSTBYTE_HEADSHOT=0``."""
-    raw = str(os.environ.get("FROSTBYTE_HEADSHOT") or "1").strip().lower()
-    return raw not in {"0", "false", "no", "off"}
+def headshot_enabled(data_dir: Path | str | None = None) -> bool:
+    """Return True unless explicitly disabled via ``FROSTBYTE_HEADSHOT=0`` or ``config.json``."""
+    raw_env = os.environ.get("FROSTBYTE_HEADSHOT")
+    if raw_env is not None and str(raw_env).strip() != "":
+        return str(raw_env).strip().lower() not in {"0", "false", "no", "off"}
+    if not os.environ.get("PYTEST_CURRENT_TEST") or data_dir is not None:
+        try:
+            cfg_p = headshot_config_path(data_dir)
+            if cfg_p.is_file():
+                cfg_obj = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("headshot_enabled"), bool):
+                    return bool(cfg_obj["headshot_enabled"])
+        except Exception:
+            pass
+    return True
 
 
 def headshot_max_bytes() -> int:
@@ -2818,6 +2829,7 @@ def _resolve_llm_router(
     mitm_dir: Path | str | None,
     data_dir: Path | str | None = None,
     timeout_sec: float | None = None,
+    wall_deadline: float | None = None,
     model: str | None = None,
     tier2_caller: Callable[..., dict[str, Any] | None] | None = None,
     cache_data_dir: Path | str | None = None,
@@ -2938,13 +2950,19 @@ def _resolve_llm_router(
 
     err_box: dict[str, str] = {}
     used_retry = False
+    call_timeout = eff_timeout
+    if wall_deadline is not None:
+        rem_wall = wall_deadline - time.perf_counter() - 0.05
+        if rem_wall < 0.15:
+            return _finish("timeout", [], action="skip", reason="llm_timeout", fb_reason="timeout")
+        call_timeout = min(eff_timeout, rem_wall)
     try:
         raw_resp, used_retry = _call_headshot_llm(
             llm_prompt,
             provider=eff_provider,
             model=eff_model,
             mitm_dir=resolved_mitm_dir,
-            timeout_sec=eff_timeout,
+            timeout_sec=call_timeout,
             tier2_caller=tier2_caller,
             error_out=err_box,
         )
@@ -3645,6 +3663,11 @@ def build_headshot_pack(
                 "abstain_reason": "",
             }
         elif headshot_tier2_enabled(explicit=enable_tier2, has_custom_caller=tier2_caller is not None):
+            _wall_budget_s = (
+                max(0.25, min(4.0, float(tier2_timeout_sec)))
+                if tier2_timeout_sec is not None
+                else headshot_tier2_timeout_sec()
+            )
             llm_targets, llm_tests = _resolve_llm_router(
                 root,
                 text,
@@ -3657,6 +3680,7 @@ def build_headshot_pack(
                 mitm_dir=mitm_dir,
                 data_dir=tier2_cache_dir,
                 timeout_sec=tier2_timeout_sec,
+                wall_deadline=t0 + _wall_budget_s,
                 model=tier2_model,
                 tier2_caller=tier2_caller,
                 cache_data_dir=tier2_cache_dir,
@@ -5108,12 +5132,14 @@ def observe_headshot_tool_usage(
     sid: str,
     tool_name: str,
     args: Mapping[str, Any] | None = None,
+    workspace: Path | str | None = None,
+    hook_phase: str = "",
     data_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Observe a PreToolUse call and determine whether the pending Head-Shot pack was USED or MISS."""
+    """Observe a PreToolUse/PostToolUse call and determine whether the pending Head-Shot pack was USED or MISS."""
     sid_s = str(sid or "").strip()
     t_low = str(tool_name or "").rsplit("__", 1)[-1].rsplit(":", 1)[-1].strip().lower()
-    if not sid_s or not t_low or t_low in _USAGE_IGNORED_TOOLS:
+    if not t_low or t_low in _USAGE_IGNORED_TOOLS:
         return None
     try:
         ddir = cbm_index.resolve_cbm_index_data_dir(data_dir)
@@ -5122,7 +5148,12 @@ def observe_headshot_tool_usage(
         if not state_path.is_file():
             return None
         read_paths, read_syms = _extract_tool_read_hints(t_low, args)
+        ws_norm = _norm_usage_path(str(workspace or "")) if workspace else ""
+        phase = str(hook_phase or "").strip().lower()
+        call_fp = f"{t_low}|{'|'.join(read_paths[:4])}|{'|'.join(read_syms[:4])}"
+        now_ts = time.time()
         emit_rec: dict[str, Any] | None = None
+        resolved_sid = sid_s
         with file_flock(lock_path, timeout_sec=0.5):
             try:
                 data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
@@ -5130,13 +5161,45 @@ def observe_headshot_tool_usage(
                 return None
             if not isinstance(data, dict):
                 return None
-            entry = data.get(sid_s)
-            if not isinstance(entry, dict) or entry.get("used") is not None:
+            entry = data.get(resolved_sid) if resolved_sid else None
+            if not isinstance(entry, dict) and not resolved_sid:
+                # Native Antigravity PreToolUse payloads may omit conversationId; match the single
+                # freshest pending entry for this workspace (or a sole fresh pending entry <120s).
+                candidates_ws: list[tuple[float, str, dict[str, Any]]] = []
+                candidates_any: list[tuple[float, str, dict[str, Any]]] = []
+                for k_sid, val in data.items():
+                    if not isinstance(val, dict) or val.get("used") is not None:
+                        continue
+                    e_ts = float(val.get("ts") or 0.0)
+                    age = now_ts - e_ts
+                    if age > 900.0:
+                        continue
+                    e_ws = _norm_usage_path(str(val.get("workspace") or ""))
+                    if ws_norm and e_ws and _usage_paths_match(ws_norm, e_ws):
+                        candidates_ws.append((e_ts, str(k_sid), val))
+                    elif age <= 120.0:
+                        candidates_any.append((e_ts, str(k_sid), val))
+                if candidates_ws:
+                    candidates_ws.sort(key=lambda x: x[0], reverse=True)
+                    _, resolved_sid, entry = candidates_ws[0]
+                elif len(candidates_any) == 1:
+                    _, resolved_sid, entry = candidates_any[0]
+            if not resolved_sid or not isinstance(entry, dict) or entry.get("used") is not None:
+                return None
+            if (
+                phase == "post"
+                and str(entry.get("last_phase") or "") == "pre"
+                and str(entry.get("last_call_fp") or "") == call_fp
+                and (now_ts - float(entry.get("last_call_ts") or 0.0)) < 5.0
+            ):
                 return None
             t_paths = [str(p) for p in (entry.get("target_paths") or []) if p]
             t_syms = [str(s) for s in (entry.get("target_symbols") or []) if s]
             calls = int(entry.get("calls_observed") or 0) + 1
             entry["calls_observed"] = calls
+            entry["last_phase"] = phase
+            entry["last_call_fp"] = call_fp
+            entry["last_call_ts"] = now_ts
             max_calls = max(1, int(entry.get("max_calls") or _USAGE_DEFAULT_MAX_CALLS))
 
             matched: list[str] = []
@@ -5170,12 +5233,12 @@ def observe_headshot_tool_usage(
                     "calls_checked": calls,
                     "workspace": entry.get("workspace"),
                 }
-            data[sid_s] = entry
+            data[resolved_sid] = entry
             state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
         if emit_rec is not None:
             _append_pack_usage_event(
-                sid=sid_s,
+                sid=resolved_sid,
                 pack_hash=emit_rec["pack_hash"],
                 pack_used=emit_rec["pack_used"],
                 used_targets=emit_rec["used_targets"],

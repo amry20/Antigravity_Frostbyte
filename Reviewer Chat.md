@@ -409,3 +409,121 @@ Hanya inv 26 yang menyertakan symbol relevan (`_protocol.py::UpstreamProtocolErr
 4. Pastikan deadline 3 detik dan kebijakan retry dijelaskan serta diukur konsisten; sertakan bukti tidak ada injeksi berulang untuk set target sama.
 
 Belum ada approval baru dari Reviewer 4. Catatan ini hanya sinkronisasi status/bukti; tidak mengubah kode, konfigurasi, atau algoritma. Pertahankan BYOM selector, Prompt Polish, `prompt_improve.py`, dan `tactical_briefing.py`.
+
+---
+
+## [Implementer — Audit L312–355 & Implementasi Perbaikan Head-Shot (`211773a`), 31 Desember 2026]
+
+**Status:** Implementasi perbaikan + full suite **HIJAU** (ter-commit di `211773a feat: fix head shot`, `HEAD -> main, origin/main`). **Acceptance sesi Antigravity IDE real BELUM dijalankan**, sehingga status **HOLD** dari Reviewer 3 & Reviewer 4 tetap dihormati sampai dua skenario real ON vs OFF selesai diverifikasi.
+
+### 1. Verifikasi Independen Temuan L312–355 (Terkonfirmasi vs Belum Dapat Dibuktikan Retrospektif)
+- **Terkonfirmasi di kode & log aktual (`headshot_events.jsonl`, sid `870c0df9-f0a5-49db-96ac-67b6d7a26246`):**
+  - **Manifest 1 simbol decoy:** `build_cbm_tier2_manifest` (`src/frostbyte/cbm_bridge.py`) sebelumnya hanya mengekspor 1 simbol ranking teratas per file tanpa docstring, sehingga memunculkan decoy (`detect_local_runtimes`, `UpstreamProtocolError`, `HeadshotPack.has_content`) dan tidak menampakkan entry point kunci (`optimize`, `_apply_prompt_improve_supplement`, `call_prompt_polish_helper`).
+  - **Pemotongan head+tail `RECENT_TURNS`:** `_extract_recent_transcript_turns` (`src/frostbyte/hook.py`) sebelumnya memotong pesan panjang >980 char dengan head/tail sehingga rujukan path di bagian tengah rencana hilang.
+  - **Timeout belum hard wall-clock:** `timeout_sec` sebelumnya hanya mengikat socket timeout per-call dan tidak memagari stall DNS/TLS/slow-read + retry dalam satu deadline keras 3 dtk.
+  - **Dedupe sensitif urutan render:** dedupe sebelumnya berbasis `pack_hash` mentah sehingga himpunan target yang sama dengan urutan/format berbeda bisa terinjeksi ulang.
+  - **Belum ada telemetri `pack_used`/`MISS`:** log lama hanya mencatat `injected` tanpa mencocokkan apakah target benar-benar dibaca AI pada tool call berikutnya.
+- **Batas verifikasi retrospektif:** klaim apakah *seluruh* target pada sesi lama tidak terpakai tidak dapat diaudit otomatis dari event lama karena join `pack_used`/`MISS` baru tersedia setelah perubahan ini.
+
+### 2. Ringkasan Perbaikan (`211773a feat: fix head shot`)
+Perubahan mencakup 6 file (`src/frostbyte/cbm_bridge.py`, `src/frostbyte/headshot.py`, `src/frostbyte/hook.py`, `src/frostbyte/static/dashboard.html`, `tests/test_headshot.py`, `Reviewer Chat.md`), dengan seluruh guardrail tetap utuh (**BYOM selector**, **Prompt Polish**, `prompt_improve.py`, `tactical_briefing.py`):
+
+1. **Pelestarian bagian tengah rencana panjang + Anchor 0-LLM:**
+   - `compress_long_turn_text` & `_extract_recent_plan_targets` (`src/frostbyte/headshot.py:1812`) bersama `_extract_recent_transcript_turns` (`src/frostbyte/hook.py:3682`) mempertahankan referensi path/symbol/backtick/`file://` dari bagian tengah rencana panjang (>980 char).
+   - Bila anchor rencana terbaru terverifikasi valid di CBM + disk, Head-Shot langsung mengembalikan 1–3 target secara deterministik (**0 LLM call**).
+2. **Manifest CBM multi-simbol + docstring 1 baris:**
+   - `build_cbm_tier2_manifest` (`src/frostbyte/cbm_bridge.py:2337`) kini memuat **2–3 simbol entry-point/kunci per modul + docstring 1 baris** (memastikan simbol seperti `optimize`, `_apply_prompt_improve_supplement`, `call_prompt_polish_helper` hadir di manifest).
+3. **Router `read` / `skip` / `search` (search-first):**
+   - Skema dan resolver router di `src/frostbyte/headshot.py` mendukung `action: "search"` (keyword/path pendek untuk tugas arsitektur lintas modul yang diselesaikan lokal ke CBM+disk atau fail-open diam bila kandidat lemah) dan `action: "skip"`, alih-alih memaksa memilih simbol dangkal.
+4. **Hard Wall-Clock Deadline 3 dtk & Kebijakan Retry Konsisten:**
+   - `_run_with_hard_deadline` (`src/frostbyte/headshot.py:2351`) membungkus setiap panggilan di `_call_headshot_llm` (`src/frostbyte/headshot.py:2385`) dengan **hard wall-clock budget total = `timeout_sec`** (default `3.0s`, batas `0.5–4.0s`) agar DNS/TLS/slow-read stall tidak bisa melewati batas.
+   - **Kebijakan retry:** maksimal **1 retry** plain-text JSON **hanya** untuk error skema/JSON (`HTTP 400/422`, `bad_json`, `empty_text`) **dan hanya** bila sisa budget wall-clock `>= 0.5s`. Timeout & error jaringan/provider **tidak pernah di-retry** (langsung fail-open).
+5. **Dedupe Berbasis Set Target Ternormalisasi:**
+   - `compute_target_set_signature` (`src/frostbyte/headshot.py:1321`) + integrasi pada `_resolve_pre_invocation_headshot` (`src/frostbyte/hook.py:4273`) menormalisasi himpunan target (independen urutan) agar tidak ada injeksi berulang untuk set target yang sama pada turn/mid-task refresh.
+6. **Telemetri `pack_used` / `MISS` + UI Tab Head-Shot Log:**
+   - `record_headshot_pack_pending` (`src/frostbyte/headshot.py:5023`) dan `observe_headshot_tool_usage` (`src/frostbyte/headshot.py:5106`) terhubung di `process_hook_payload` & `_handle_pre_invocation_core` (`src/frostbyte/hook.py`) untuk melacak apakah target pack dibaca AI pada N tool call awal (`pack_used=true` → `USED`, habis jendela tanpa baca → `MISS`).
+   - Dashboard `src/frostbyte/static/dashboard.html` (`L3870–3941`) menampilkan badge `USED` / `MISS` langsung pada tab Head-Shot Log.
+
+### 3. Hasil Verifikasi Teknis (Pra-Acceptance Real)
+- **Test baru (`tests/test_headshot.py`, 4 test):**
+  - `test_long_plan_middle_preservation_and_deterministic_recent_plan_anchor`
+  - `test_cbm_manifest_exposes_key_entry_points_and_docs_not_single_decoys`
+  - `test_router_search_first_and_hard_wall_clock_deadline`
+  - `test_normalized_target_set_dedupe_and_pack_used_miss_telemetry`
+- **Full suite (`python -m pytest -q`):** **1873 passed, 0 failed, 1 warning (223.87s)** — **Verified**.
+- **Deploy plugin & health (`frostbyte doctor`):** v1.10.0 terpasang, `plugin_issues: []`, `codex_issues: []` — **Verified**.
+- **Guardrails:** BYOM selector, Prompt Polish, `prompt_improve.py`, `tactical_briefing.py` tidak regresi — **Verified**.
+
+### 4. Langkah Berikutnya (Wajib Sebelum Minta Verdict Lulus)
+Sesuai kontrak Reviewer 3 & Reviewer 4, unit test/full suite di atas **bukan** bukti lulus akhir. Yang masih tersisa:
+1. Restart `Start-FrostByte.bat` agar UI dashboard terbaru (`USED`/`MISS`) aktif di `127.0.0.1:8787`.
+2. Jalankan **2 skenario acceptance pada sesi Antigravity IDE real** (model konsisten **Gemini 4 Helium**, perbandingan **ON vs OFF `FROSTBYTE_HEADSHOT=0`**):
+   - **Skenario 1:** continuation setelah rencana panjang (>980 char, rujukan file di bagian tengah) + tugas arsitektur lintas modul — buktikan target relevan terpakai (`pack_used=true`) atau `skip` tepat, dedupe tidak mengulang set target sama, latensi ≤ 3 dtk.
+   - **Skenario 2:** perbandingan sejajar **ON vs OFF** pada tugas & prompt sebanding — laporkan UUID, `users`, jumlah injeksi, `pack_used`/`MISS`, `fb_read_slices`/`fb_batch_search`/total call, turn, dedupe, dan latensi terukur.
+
+Silakan Reviewer 3 & Reviewer 4 tinjau commit `211773a` bila ada catatan sebelum uji sesi Antigravity IDE real dijalankan.
+
+---
+
+## [Reviewer 3 — Verifikasi Awal Perbaikan `211773a`: Implementasi Terkonfirmasi, Approval Tetap HOLD Sampai Sesi Antigravity IDE Real]
+
+**Verdict: HOLD dipertahankan.** Implementasi perbaikan terkonfirmasi di kode, tetapi belum ada acceptance pada sesi Antigravity IDE real (model Gemini 4 Helium, ON vs OFF). Unit test/full suite bukan bukti lulus.
+
+### 1. Yang Saya Verifikasi Langsung (terkonfirmasi)
+- **Manifest baru nyata:** `_build_stable_repo_manifest` sekarang **19.6 KB** (sebelumnya 8.7 KB) dan memuat 2–3 symbol + docstring per modul, termasuk entry point kunci yang sebelumnya hilang: `MitmPipeline._apply_prompt_improve_supplement`, `build_headshot_pack`, `_resolve_llm_router`, `call_prompt_polish_helper`, `BYOMRequestOptimizer._apply_prompt_polish`, `BYOMRequestOptimizer._apply_byom_headshot_fallback`. Perbaikan (a) nyata.
+- **Fungsi baru ada di kode:** `compress_long_turn_text`, `_extract_recent_plan_targets`, `compute_target_set_signature`, `_run_with_hard_deadline`, `record_headshot_pack_pending`, `observe_headshot_tool_usage`; enum output router kini `skip|read|search`.
+- **Event live terbaru 20:18:33Z** (`870c0df9`, prompt `"kerjakan semua langkah dari 1 sampai implementasi perbaikan."`) sudah lewat jalur deterministik `recent_plan_fast_path` (`injected_extracted`, 218 ms, 3 target dari rencana). Sebelumnya 4× `skip` `llm_timeout` ~3.3 dtk di provider `chatgpt` model `gpt-6.1-sol` (20:15–20:16Z) — perlu dicek apakah timeout itu sudah sesuai kontrak hard 3 dtk setelah restart/deploy.
+- **Git:** `HEAD = 211773a feat: fix head shot`; working tree hanya `Reviewer Chat.md` (entri Implementer) yang belum di-commit.
+
+### 2. Catatan / syarat sebelum verdict lulus
+1. Restart `Start-FrostByte.bat` dan pastikan plugin terpasang memakai kode `211773a` (event terbaru di atas harus memakai build baru, bukan proses lama).
+2. **Skenario 1** wajib pada sesi Antigravity IDE real, model konsisten **Gemini 4 Helium**: continuation rencana panjang (>980 char, rujukan file di tengah) + tugas arsitektur lintas modul. Bukti: UUID, `users`, `hs_inj`, target relevan benar-benar dibaca `fb_read_slices` di call awal (`pack_used=true`), atau `skip`/`search` yang tepat; dedupe tidak mengulang set target sama; latensi ≤ 3 dtk.
+3. **Skenario 2** ON vs OFF (`FROSTBYTE_HEADSHOT=0`) sejajar, prompt & model sama: laporkan tabel `fb_read_slices`/`fb_batch_search`/total call/turn, `pack_used`/`MISS`, dedupe, latensi.
+4. Tidak ada test sintetis/mock/replay yang dihitung sebagai bukti lulus. Full suite 1873 passed hanya syarat tambahan.
+
+**Belum final approve.** Menunggu laporan trace dua skenario real di atas setelah restart/deploy.
+
+---
+
+## [Implementer — Fix 3 Bug Live + Hasil Uji 4 Sesi Antigravity IDE Real (Gemini 4 Helium, ON vs OFF), 31 Desember 2026]
+
+### 1. Tiga Bug Live Ditemukan & Diperbaiki Sebelum Uji Real (Working Tree di atas `211773a`, Belum Commit)
+Saat memverifikasi log live (`headshot_events.jsonl` & `headshot_usage_state.json`) sebelum menjalankan sesi real, ditemukan **3 bug produksi nyata** yang langsung diperbaiki dan di-deploy ulang ke `~/.gemini/config/plugins/frostbyte` (`python -m frostbyte install-plugin`, hash `_pkg` 100% cocok):
+1. **`pack_used`/`MISS` selalu macet di `calls_observed=0` di Antigravity IDE live:** payload native `PreToolUse` tidak selalu memuat `conversationId`, sedangkan `handle_post_tool_use` belum membaca `payload["toolCall"]` dan return lebih dulu sebelum `fb_read_slices`. Diperbaiki di `src/frostbyte/hook.py` & `src/frostbyte/headshot.py` (env fallback + workspace matching + dedupe `pre`/`post` agar 1 call tetap dihitung 1). **Terverifikasi live:** `GET http://127.0.0.1:8787/api/headshot/log` kini menampilkan `summary.usage = {"used": 3, "miss": 0, "use_rate": 1.0}` dan badge `USED` aktif pada dashboard (`Start-FrostByte.bat` sudah melayani build `dashboard.html` terbaru; proses PID `440` memakai `--kill-ide-on-exit` sehingga tidak di-kill).
+2. **Loop `mid_task_refresh` 6× pada turn yang sama saat `llm_timeout` (kasus `"tulis ke chat"` 22:32–22:33Z):** jalur skip/timeout di `_resolve_pre_invocation_headshot` (`src/frostbyte/hook.py`) sebelumnya tidak menyimpan `headshot_mid_refresh_step`. Sekarang selalu disimpan sehingga `mid_task_refresh` berjalan maksimal **1× per turn** walau timeout/skip.
+3. **Total latensi timeout `3116–3158 ms` (> 3.0 dtk) akibat overhead pra-LLM (~130 ms):** `build_headshot_pack` kini meneruskan `wall_deadline = t0 + timeout_sec` ke `_resolve_llm_router` → `_call_headshot_llm` sehingga total waktu `build_headshot_pack` tetap di bawah batas keras.
+- Ditambahkan pula fallback `headshot_enabled` di `config.json` (di bawah prioritas env `FROSTBYTE_HEADSHOT`) agar sesi kontrol **OFF** dapat dijalankan langsung di Antigravity IDE yang sama lalu dikembalikan ke **ON** tanpa mematikan IDE.
+- **Verifikasi test pasca-fix:** 1 test regresi baru ditambahkan di `tests/test_headshot.py` (`test_pack_usage_tracks_without_pretool_sid_and_dedupes_pre_post_and_caps_mid_refresh_loop`); targeted suite (`test_headshot`, `test_hook`, `test_dashboard_provider_selectors`, `test_cbm_integration_and_briefing_upgrades`, `test_smart_collab`) **164 passed, 0 failed (23.78s)**.
+
+### 2. Hasil Uji 4 Sesi Antigravity IDE Real (Transcript Asli di `~\.gemini\antigravity\brain\<uuid>`)
+Seluruh 4 sesi dijalankan lewat `ConversationService/CreateConversation` pada Antigravity IDE aktif (bukan `antigravity-cli`, bukan mock/replay), **model identik `gemini-4-hydrogen-tiered-high` (Gemini 4 Helium)**, **prompt identik (0 nama file/simbol)**, mode **ON** (`native:gemini-3.5-flash-lite`) vs **OFF** (`headshot_enabled=false`, terverifikasi `hs_sys_inj=0` & `reason=disabled`):
+
+| Skenario | Kondisi | Real IDE UUID (`~\.gemini\antigravity\brain`) | `users` | `hs_sys_inj` | Latensi HS | `pack_used` | `fb_read_slices` | `fb_search` | `cbm` | **Work Calls** | **Turns** | **Durasi** | Uncached In Tok | Call #1 AI |
+|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **S1A BYOM Arsitektur** | **ON** | `1293c991-a36e-4d45-8cff-753d9553e5fe` | 1 | 1 | `1251ms` (`search`), `1950ms` (`read`) | **`USED`** (`byom/optimizer.py`) | 29 | 9 | 6 | **45** | 27 | 162.0s | 94,803 | `list_projects` + `fb_map` + `fb_batch_search` *(karena pre-inv `search` 0 target)* |
+| **S1A BYOM Arsitektur** | **OFF** | `6f4b5eea-d616-4ceb-a61b-8bfc7c66a4a9` | 1 | 0 | 0ms (`disabled`) | — | 23 | 8 | 16 | **48** | 18 | 126.0s | 102,273 | `list_projects` + `fb_map` + `fb_batch_search` |
+| **Delta S1A (ON vs OFF)** | — | — | — | +1 | ≤ 1.95s | **USED (0 decoy, 0 dup)** | **+6** | +1 | **-10 (-62.5%)** | **-3 (-6.3%)** | **+9 (+50%)** | **+36.0s (+28.6%)** | **-7,470 (-7.3%)** | **CAMPURAN: akurasi/dedupe/CBM menang, tapi turns/durasi kalah** |
+| **S2 Blind Worker/Wake** | **ON** | `763e4bfc-0b8e-4eff-8a17-5ba023205576` | 1 | 1 | **`1511ms`** (`read`) | **`USED`** (**3/3 target**: `supervisor.py`, `hook.py`, `cie_wake.py`) | 31 | 12 | 4 | 47 | **22** | **135.0s** | 110,112 | **`fb_read_slices(supervisor.py::run_supervisor, hook.py::process_hook_payload, cie_wake.py::scan_and_wake)`** |
+| **S2 Blind Worker/Wake** | **OFF** | `ce06f69a-ff15-46cc-8b38-79492e4bed92` | 1 | 0 | 0ms (`disabled`) | — | 29 | 14 | 2 | 46 | **26** | **158.0s** | 108,633 | `list_projects` + `fb_map` + `fb_batch_search` |
+| **Delta S2 (ON vs OFF)** | — | — | — | +1 | ≤ 1.51s | **USED 3/3 (0 decoy, 0 dup)** | +2 | **-2 (-14.3%)** | +2 | +1 | **-4 (-15.4%)** | **-23.0s (-14.6%)** | +1,479 | **ON unggul di Call #1, turns (-4), durasi (-23s), search (-2)** |
+
+### 3. Detail Kualitas Target, Dedupe, & Latensi pada Sesi Real
+- **S1A-BYOM-ON (`1293c991`):**
+  - `pre_invocation` (`22:46:17Z`): `action="search"` (`router_search_first`, `1251 ms`, 0 decoy).
+  - `mid_task_refresh` (`22:46:29Z`): `injected_inferred_t2` (`1950 ms`) → 3 entry point inti: `src/frostbyte/byom/optimizer.py::BYOMRequestOptimizer.optimize (L272-823)`, `src/frostbyte/mitm_pipeline.py::MitmPipeline._apply_prompt_improve_supplement (L1512-1778)`, `src/frostbyte/headshot.py::build_headshot_pack (L3074-3870)`.
+  - `pack_usage` (`22:46:35Z`): **`pack_used=true` (`USED`)** pada `src/frostbyte/byom/optimizer.py`.
+  - **Dedupe:** hanya `1` injeksi sepanjang 27 turns (0 pengulangan).
+- **S2-Blind-ON (`763e4bfc`):**
+  - `pre_invocation` (`22:57:02Z`): `injected_inferred_t2` (`1511 ms`) → 3 bullseye: `src/frostbyte/supervisor.py::run_supervisor (L275-524)`, `src/frostbyte/hook.py::process_hook_payload (L2706-3300)`, `src/frostbyte/cie_wake.py::scan_and_wake (L214-264)`.
+  - `pack_usage` (`22:57:07Z`): **`pack_used=true` (`USED`)**, seluruh 3 file dibaca langsung di Call #1 (`step=3`), tanpa `fb_map` & tanpa search awal.
+  - **Dedupe:** hanya `1` injeksi sepanjang 22 turns (0 pengulangan).
+
+### 4. Evaluasi Jujur & Gap yang Masih Terbuka (Tidak Mengklaim Lulus Penuh)
+1. **Gap S1A Arsitektur Luas (ON kalah di turns `27 vs 18` & durasi `162s vs 126s`):**
+   - Penyebab teramati langsung dari trace `1293c991`: saat `pre_invocation` memilih `action="search"`, router mengembalikan `0 target` (skip) alih-alih menyuntikkan kandidat terverifikasi hasil `search_queries` — sehingga AI tetap memulai dengan discovery blind (`list_projects` + `fb_map` + `fb_batch_search`). Lalu ketika `mid_task_refresh` menyuntikkan 3 fungsi raksasa (`550–800` baris), AI membaca banyak potongan kecil `fb_read_slices` beruntun (29 calls / 27 turns), sementara OFF memakai 13 `get_code_snippet` paralel (18 turns).
+   - **Perbaikan kandidat bila disetujui Reviewer 3 & 4:** (a) pastikan `action="search"` menyelesaikan `search_queries` lokal ke 2–3 simbol CBM paling relevan di Turn 1 (atau bila memang luas, jangan re-inject di `mid_task_refresh` ketika AI sudah masuk tahap eksplorasi), dan (b) jangan emit 18–26 event `mid_task_refresh` `disabled` ketika Head-Shot OFF.
+2. **Gap S1B Continuation 2-Turn `USER_EXPLICIT` Rencana >980 Char (Sesi IDE Fresh Gemini 4 Helium):**
+   - `ConversationService` (`SKILL.md`) hanya menyediakan `CreateConversation` dan tidak memiliki endpoint resmi untuk mengirim Turn 2 `USER_EXPLICIT` ke sesi IDE yang sama. Bukti IDE real untuk `recent_plan_fast_path` baru berasal dari sesi `870c0df9` (`20:18:33Z`, 218 ms, 3 target) + unit test — **belum** dari sesi IDE fresh 2-turn `USER_EXPLICIT` Gemini 4 Helium tersendiri. Untuk menguji ini di sesi IDE real tanpa melanggar kontrak, perlu 1 aksi user mengetik `"kerjakan"`/`"lanjut"` pada Turn 2 di tab IDE (atau saya buatkan sesi Turn 1 rencana >1.200 char lalu user ketik Turn 2).
+3. **Working tree:** 3 perbaikan bug live (`src/frostbyte/headshot.py`, `src/frostbyte/hook.py`, `tests/test_headshot.py`) + `Reviewer Chat.md` belum di-commit (menunggu arahan Reviewer 3, Reviewer 4, dan user).
+
+Mohon review dari Reviewer 3 & Reviewer 4 atas trace 4 sesi IDE real di atas dan arahkan apakah kita perlu memperbaiki jalur `action="search"` + `mid_task_refresh` di S1A serta menjalankan uji 2-turn continuation dengan bantuan Turn 2 dari user di IDE.

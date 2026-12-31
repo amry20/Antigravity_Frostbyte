@@ -3214,3 +3214,134 @@ def test_normalized_target_set_dedupe_and_pack_used_miss_telemetry(
     assert len(log_miss["events"]) == 1
     assert log_miss["events"][0]["sid"] == "sid-miss-2"
     assert log_miss["events"][0]["pack_used"] is False
+
+
+def test_pack_usage_tracks_without_pretool_sid_and_dedupes_pre_post_and_caps_mid_refresh_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live regressions: PreToolUse without sid + PostToolUse fb_read_slices + mid_task_refresh skip cap."""
+    from frostbyte import collab_blackboard, hook
+    from frostbyte.config import Config
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True, exist_ok=True)
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "target.py").write_text("def handle_req():\n    return 1\n", encoding="utf-8")
+    ddir = tmp_path / "data"
+    cdir = tmp_path / "collab"
+    ddir.mkdir(parents=True, exist_ok=True)
+    cdir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+
+    # 1. Inject pack for sid-live-1
+    r1, _, ph1 = hook._resolve_pre_invocation_headshot(
+        prompt="Inspect handle_req in src/target.py",
+        ws_cwd=repo,
+        rid="sid-live-1",
+        cdir=cdir,
+        prev_board={},
+        is_followup_msg=False,
+        primary_goal_now="Inspect handle_req",
+        prev_primary="",
+        user_step="1",
+        explicit_cwd=True,
+        is_pytest=True,
+        invocation_num=0,
+        data_dir=ddir,
+    )
+    assert r1 and ph1
+
+    # 2. PreToolUse without conversationId (like native Antigravity) reading unrelated file +
+    #    immediate PostToolUse for the exact same call should only count as 1 call, NOT 2.
+    cfg = Config(data_dir=ddir)
+    hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "frostbyte",
+                    "ToolName": "fb_read_slices",
+                    "Arguments": {"requests": [{"path": "src/unrelated.py", "start_line": 1, "end_line": 10}]},
+                },
+            },
+        },
+        config=cfg,
+    )
+    hook.handle_post_tool_use(
+        {
+            "conversationId": "sid-live-1",
+            "toolName": "call_mcp_tool",
+            "toolInput": {
+                "ServerName": "frostbyte",
+                "ToolName": "fb_read_slices",
+                "Arguments": {"requests": [{"path": "src/unrelated.py", "start_line": 1, "end_line": 10}]},
+            },
+        },
+        config=cfg,
+    )
+    st = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st["sid-live-1"]["calls_observed"] == 1
+    assert st["sid-live-1"]["used"] is None
+
+    # 3. PostToolUse for fb_read_slices matching src/target.py marks pack_used=True even before fb_ early return
+    hook.handle_post_tool_use(
+        {
+            "conversationId": "sid-live-1",
+            "toolName": "call_mcp_tool",
+            "toolInput": {
+                "ServerName": "frostbyte",
+                "ToolName": "fb_read_slices",
+                "Arguments": {"requests": [{"path": "src/target.py", "symbol": "handle_req"}]},
+            },
+        },
+        config=cfg,
+    )
+    st2 = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))
+    assert st2["sid-live-1"]["used"] is True
+    assert st2["sid-live-1"]["calls_observed"] == 2
+
+    # 4. mid_task_refresh skip/timeout persists headshot_mid_refresh_step so it never loops in the same turn
+    r_mid, t_mid, _ = hook._resolve_pre_invocation_headshot(
+        prompt="tulis ke chat",
+        ws_cwd=repo,
+        rid="sid-mid-loop",
+        cdir=cdir,
+        prev_board={},
+        is_followup_msg=True,
+        primary_goal_now="tulis ke chat",
+        prev_primary="",
+        user_step="42",
+        explicit_cwd=True,
+        is_pytest=True,
+        mid_task_refresh=True,
+        invocation_num=1,
+        data_dir=ddir,
+    )
+    assert r_mid == ""
+    board_after = collab_blackboard.load_blackboard("sid-mid-loop", base_dir=cdir)
+    assert board_after.get("headshot_mid_refresh_step") == "42"
+
+    # 5. Total build_headshot_pack wall-clock deadline stays <= timeout_sec even on hanging caller
+    def _hang_caller(prompt_text: str, *, model: str, timeout_sec: float):
+        time.sleep(2.5)
+        return {"action": "skip", "targets": [], "reason": "late"}
+
+    t0 = time.perf_counter()
+    pk = headshot.build_headshot_pack(
+        "kenapa worker tidak bangun?",
+        repo,
+        sid="sid-wall",
+        explicit_workspace=True,
+        auto_index_cbm=False,
+        enable_tier2=True,
+        tier2_timeout_sec=0.4,
+        tier2_caller=_hang_caller,
+        tier2_cache_dir=ddir,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert not pk.has_content
+    assert pk.latency_ms <= 500
+    assert elapsed_ms < 650.0

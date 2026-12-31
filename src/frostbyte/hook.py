@@ -222,6 +222,12 @@ def _valid_session_id(payload: dict[str, Any]) -> str:
                 tc.get("sessionId") or tc.get("session_id") or tc.get("conversationId")
                 or tc.get("conversation_id") or tc.get("chatId") or tc.get("chat_id") or ""
             ).strip()
+    if not conv_id:
+        conv_id = str(
+            os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or os.environ.get("CLAUDE_CONVERSATION_ID")
+            or ""
+        ).strip()
     return conv_id if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", conv_id) else ""
 
 
@@ -2727,14 +2733,17 @@ def process_hook_payload(
     sid = _valid_session_id(payload)
     raw_step = payload.get("stepIdx")
     step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
-    if sid and tool_name:
+    if tool_name:
         try:
             from . import headshot as _hs_usage
 
+            _ws_pre = _extract_workspace_cwd(payload)
             _hs_usage.observe_headshot_tool_usage(
                 sid=sid,
                 tool_name=tool_name,
                 args=args,
+                workspace=_ws_pre,
+                hook_phase="pre",
                 data_dir=cfg.data_dir,
             )
         except Exception:
@@ -4239,6 +4248,17 @@ def _resolve_pre_invocation_headshot(
                 inf_t_val=inf_t,
                 skipped_reason_val=skip_rsn,
             )
+            if mid_task_refresh and rid:
+                try:
+                    skip_upd: dict[str, Any] = {}
+                    if user_step:
+                        skip_upd["headshot_mid_refresh_step"] = str(user_step)
+                    if cur_diff_sig:
+                        skip_upd["headshot_last_diff_sig"] = cur_diff_sig
+                    if skip_upd:
+                        collab_blackboard.update_blackboard(rid, skip_upd, base_dir=cdir)
+                except Exception:
+                    pass
             return "", telem, ""
 
         rendered = pack_obj.rendered
@@ -6299,10 +6319,35 @@ def handle_post_tool_use(
             return {}
         tool_name = str(payload.get("tool_name") or payload.get("toolName") or "").strip()
         tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
+        if not tool_name:
+            _tc_post = payload.get("toolCall")
+            if isinstance(_tc_post, dict):
+                tool_name = str(_tc_post.get("name") or "").strip()
+                if not tool_input and isinstance(_tc_post.get("args"), dict):
+                    tool_input = _tc_post.get("args") or {}
         if not isinstance(tool_input, dict):
             tool_input = {}
         eff_tool_name, eff_tool_input = _mcp_inner_tool_and_args(tool_name, tool_input)
         short_tool = (eff_tool_name or tool_name).rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
+        if short_tool:
+            try:
+                from . import headshot as _hs_post_usage
+
+                _post_conv = _extract_conversation_id(payload)
+                _post_sid = "" if _post_conv == "default" else _post_conv
+                if not _post_sid:
+                    _post_sid = str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+                _ws_post = _extract_workspace_cwd(payload)
+                _hs_post_usage.observe_headshot_tool_usage(
+                    sid=_post_sid,
+                    tool_name=short_tool,
+                    args=eff_tool_input,
+                    workspace=_ws_post,
+                    hook_phase="post",
+                    data_dir=cfg.data_dir,
+                )
+            except Exception:
+                pass
         if not short_tool or short_tool.startswith(("fb_", "ctx_")):
             return {}
         raw_resp = payload.get("tool_response")
