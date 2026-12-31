@@ -8,6 +8,7 @@ synthesis escalation is opt-in inside debate_providers) / helper_direct.
 from __future__ import annotations
 
 import ast
+import http.client
 import json
 import os
 import re
@@ -273,36 +274,161 @@ _ROUTER_RESPONSE_SCHEMA: dict[str, Any] = {
 _FALLBACK_HUB_UA = "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64)"
 
 
+def build_phase_tracked_opener(
+    *,
+    connect_timeout_sec: float | None = None,
+    read_timeout_sec: float | None = None,
+) -> urllib.request.OpenerDirector:
+    """Build a no-proxy urllib opener that signals once TCP/TLS connect succeeds."""
+    connected_evt = threading.Event()
+    phase_evt = threading.Event()
+    conn_t = max(0.3, float(connect_timeout_sec)) if connect_timeout_sec is not None else None
+    read_t = max(0.3, float(read_timeout_sec)) if read_timeout_sec is not None else None
+
+    class _TrackedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            orig_t = self.timeout
+            if conn_t is not None:
+                self.timeout = conn_t
+            try:
+                super().connect()
+            finally:
+                self.timeout = orig_t
+            if self.sock is not None and read_t is not None:
+                try:
+                    self.sock.settimeout(read_t)
+                except OSError:
+                    pass
+            connected_evt.set()
+            phase_evt.set()
+
+    class _TrackedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            orig_t = self.timeout
+            if conn_t is not None:
+                self.timeout = conn_t
+            try:
+                super().connect()
+            finally:
+                self.timeout = orig_t
+            if self.sock is not None and read_t is not None:
+                try:
+                    self.sock.settimeout(read_t)
+                except OSError:
+                    pass
+            connected_evt.set()
+            phase_evt.set()
+
+    class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request):  # type: ignore[override]
+            return self.do_open(_TrackedHTTPConnection, req)
+
+    class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request):  # type: ignore[override]
+            return self.do_open(_TrackedHTTPSConnection, req, context=self._context)
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _TrackedHTTPHandler(),
+        _TrackedHTTPSHandler(),
+    )
+    try:
+        setattr(opener, "_fb_connected_evt", connected_evt)
+        setattr(opener, "_fb_phase_evt", phase_evt)
+    except Exception:
+        pass
+    return opener
+
+
 def _open_url_with_hard_deadline(
     opener: urllib.request.OpenerDirector,
     req: urllib.request.Request,
     timeout_sec: float,
+    *,
+    connect_timeout_sec: float | None = None,
+    max_timeout_sec: float | None = None,
+    status_out: dict[str, Any] | None = None,
 ) -> bytes:
-    """Execute ``opener.open(req)`` + ``resp.read()`` under a true wall-clock deadline.
+    """Execute opener.open(req)+read() under a 2-phase wall-clock deadline.
 
-    Python's ``socket.create_connection`` applies ``timeout`` *per resolved IP* (e.g.
-    16 AAAA+A records on ``daily-cloudcode-pa.googleapis.com`` -> 16 * 2.8s = 44.8s),
-    which exceeds Antigravity's 12s PreInvocation hook timeout and orphans the hook.
-    Running the blocking I/O on a daemon thread guarantees wall-clock return within
-    ``timeout_sec``.
+    Phase 1 (connect_timeout_sec): fast fail if server offline/unreachable.
+    Phase 2 (timeout_sec): soft processing window (e.g. 9s).
+    Phase 3 (max_timeout_sec): auto-extend (e.g. up to 30s) ONLY when connected.
     """
-    eff = max(0.3, float(timeout_sec))
+    soft_s = max(0.3, float(timeout_sec))
+    hard_max_s = max(soft_s, float(max_timeout_sec)) if max_timeout_sec is not None else soft_s
+    conn_s = (
+        min(soft_s, max(0.3, float(connect_timeout_sec)))
+        if connect_timeout_sec is not None
+        else soft_s
+    )
+    connected_evt = getattr(opener, "_fb_connected_evt", None)
+    phase_evt = getattr(opener, "_fb_phase_evt", None)
+    has_phase_tracking = isinstance(connected_evt, threading.Event) and isinstance(phase_evt, threading.Event)
+
+    if status_out is not None:
+        status_out.setdefault("connected", False)
+        status_out.setdefault("extended", False)
+        status_out.setdefault("phase", "connecting")
+
     box: dict[str, Any] = {"raw": b"", "exc": None}
-    evt = threading.Event()
+    done_evt = threading.Event()
+    t0 = time.monotonic()
 
     def _worker() -> None:
         try:
-            with opener.open(req, timeout=eff) as resp:
+            with opener.open(req, timeout=hard_max_s) as resp:
                 box["raw"] = resp.read()
         except Exception as exc:  # pragma: no cover - propagated to caller
             box["exc"] = exc
         finally:
-            evt.set()
+            done_evt.set()
+            if has_phase_tracking and phase_evt is not None:
+                phase_evt.set()
 
     th = threading.Thread(target=_worker, name="fb-helper-http", daemon=True)
     th.start()
-    if not evt.wait(timeout=eff):
+
+    if has_phase_tracking and connected_evt is not None and phase_evt is not None and conn_s < hard_max_s:
+        rem_conn = (t0 + conn_s) - time.monotonic()
+        if rem_conn > 0 and not done_evt.is_set() and not connected_evt.is_set():
+            phase_evt.wait(timeout=rem_conn)
+        if not done_evt.is_set() and not connected_evt.is_set():
+            if status_out is not None:
+                status_out["connected"] = False
+                status_out["extended"] = False
+                status_out["phase"] = "connect_timeout"
+            raise TimeoutError("helper_connect_timeout")
+        if connected_evt.is_set() and status_out is not None:
+            status_out["connected"] = True
+            status_out["phase"] = "connected"
+
+    rem_soft = (t0 + soft_s) - time.monotonic()
+    if rem_soft > 0 and not done_evt.is_set():
+        done_evt.wait(timeout=rem_soft)
+
+    if not done_evt.is_set():
+        is_connected = bool(has_phase_tracking and connected_evt is not None and connected_evt.is_set())
+        if hard_max_s > soft_s and is_connected:
+            if status_out is not None:
+                status_out["connected"] = True
+                status_out["extended"] = True
+                status_out["phase"] = "extended"
+                status_out["extended_deadline_sec"] = hard_max_s
+            rem_ext = (t0 + hard_max_s) - time.monotonic()
+            if rem_ext > 0:
+                done_evt.wait(timeout=rem_ext)
+
+    if not done_evt.is_set():
+        if status_out is not None:
+            status_out["phase"] = "hard_deadline"
         raise TimeoutError("helper_hard_deadline")
+
+    if status_out is not None:
+        if has_phase_tracking and connected_evt is not None and connected_evt.is_set():
+            status_out["connected"] = True
+        if box["exc"] is None and not status_out.get("extended"):
+            status_out["phase"] = "completed"
     if box["exc"] is not None:
         raise box["exc"]
     return bytes(box["raw"] or b"")
@@ -313,6 +439,9 @@ def call_helper_llm_json(
     *,
     mitm_dir: Path | None,
     timeout_sec: float = DEFAULT_HELPER_TIMEOUT_SEC,
+    connect_timeout_sec: float | None = None,
+    max_timeout_sec: float | None = None,
+    status_out: dict[str, Any] | None = None,
     helper_model: str = DEFAULT_HELPER_ROUTER_MODEL,
     max_tokens: int = 512,
     response_schema: dict[str, Any] | None = None,
@@ -384,31 +513,62 @@ def call_helper_llm_json(
         headers["X-Goog-Api-Client"] = str(auth["x_goog_api_client"])
 
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     eff_timeout = max(0.3, float(timeout_sec))
-    deadline = time.monotonic() + eff_timeout
+    eff_max = max(eff_timeout, float(max_timeout_sec)) if max_timeout_sec is not None else eff_timeout
+    eff_connect = (
+        min(eff_timeout, max(0.3, float(connect_timeout_sec)))
+        if connect_timeout_sec is not None
+        else None
+    )
+    opener = (
+        build_phase_tracked_opener(connect_timeout_sec=eff_connect, read_timeout_sec=eff_max)
+        if (connect_timeout_sec is not None or max_timeout_sec is not None)
+        else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    )
+    deadline = time.monotonic() + eff_max
     raw = b""
     try:
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
-        raw = _open_url_with_hard_deadline(opener, req, eff_timeout)
+        raw = _open_url_with_hard_deadline(
+            opener,
+            req,
+            eff_timeout,
+            connect_timeout_sec=eff_connect,
+            max_timeout_sec=eff_max,
+            status_out=status_out,
+        )
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
             err_body = exc.read(512).decode("utf-8", errors="replace")
         except Exception:
             pass
-        # Defense-in-depth: retry once with hub User-Agent if cached UA caused 403 #3501
         rem = deadline - time.monotonic()
         if exc.code == 403 and headers.get("User-Agent") != _FALLBACK_HUB_UA and rem >= 0.25:
             headers["User-Agent"] = _FALLBACK_HUB_UA
             try:
+                opener2 = (
+                    build_phase_tracked_opener(
+                        connect_timeout_sec=min(rem, eff_connect) if eff_connect is not None else None,
+                        read_timeout_sec=rem,
+                    )
+                    if (connect_timeout_sec is not None or max_timeout_sec is not None)
+                    else opener
+                )
                 req2 = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
-                raw = _open_url_with_hard_deadline(opener, req2, rem)
+                raw = _open_url_with_hard_deadline(
+                    opener2,
+                    req2,
+                    min(eff_timeout, rem),
+                    connect_timeout_sec=min(rem, eff_connect) if eff_connect is not None else None,
+                    max_timeout_sec=rem,
+                    status_out=status_out,
+                )
             except urllib.error.HTTPError as exc2:
                 _fail(f"http_{exc2.code}")
                 return None
-            except TimeoutError:
-                _fail("timeout")
+            except TimeoutError as exc2:
+                _fail("connect_timeout" if "connect_timeout" in str(exc2) else "timeout")
                 return None
             except (OSError, urllib.error.URLError, ValueError):
                 _fail("retry_net_error")
@@ -417,8 +577,8 @@ def call_helper_llm_json(
             tag = f"http_{exc.code}_3501" if (exc.code == 403 and "3501" in err_body) else f"http_{exc.code}"
             _fail(tag)
             return None
-    except TimeoutError:
-        _fail("timeout")
+    except TimeoutError as exc:
+        _fail("connect_timeout" if "connect_timeout" in str(exc) else "timeout")
         return None
     except urllib.error.URLError as exc:
         _fail("timeout" if "timed out" in str(exc.reason).lower() else "url_error")

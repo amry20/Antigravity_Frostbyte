@@ -3733,3 +3733,202 @@ def test_pre_invocation_never_marks_blackboard_injected_when_undelivered(tmp_pat
     b3 = collab_blackboard.load_blackboard("sid-delivered-ok", base_dir=cdir)
     assert bool(b3.get("headshot_injected_hash"))
     assert "sid-delivered-ok" in _read_usage()
+
+
+def test_dynamic_timeout_defaults_clamps_and_hook_alignment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify synchronized 9s soft / 4s connect / 30s auto-extend / 32s delivery / 35s hook ceilings."""
+    from frostbyte import hook, plugin_installer
+
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_LLM_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_TIER2_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_LLM_CONNECT_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("FROSTBYTE_PRE_INVOCATION_BUDGET_SEC", raising=False)
+
+    assert headshot.headshot_tier2_timeout_sec() == 9.0
+    assert headshot.headshot_tier2_max_timeout_sec() == 30.0
+    assert headshot.headshot_tier2_connect_timeout_sec() == 4.0
+    assert hook._pre_invocation_delivery_budget_sec() == 32.0
+
+    # Clamp checks
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_TIMEOUT_SEC", "15.0")
+    assert headshot.headshot_tier2_timeout_sec() == 9.5
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_TIMEOUT_SEC", "7.5")
+    assert headshot.headshot_tier2_timeout_sec() == 7.5
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC", "60.0")
+    assert headshot.headshot_tier2_max_timeout_sec(7.5) == 30.0
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC", "5.0")
+    assert headshot.headshot_tier2_max_timeout_sec(7.5) == 7.5
+
+    # Antigravity PreInvocation hook registration timeout = 35s (> 32s delivery > 30s LLM max)
+    hooks_file = tmp_path / "hooks.json"
+    plugin_installer.install_antigravity_pre_invocation_hook(hooks_path=hooks_file, plugin_dir=tmp_path / "plugin")
+    parsed = json.loads(hooks_file.read_text(encoding="utf-8"))
+    assert parsed["frostbyte-pre-invocation"]["PreInvocation"][0]["timeout"] == 35
+
+
+def test_dynamic_two_phase_timeout_auto_extends_when_connected_and_caps_at_max() -> None:
+    """Real localhost HTTP test: slow connected server auto-extends past soft deadline and succeeds,
+    while a hung connected server aborts at hard max_timeout_sec."""
+    import http.server
+    import threading
+    import time as _time
+    import urllib.request
+    from frostbyte import smart_router
+
+    delay_box = {"sleep_s": 0.75}
+    stop_wait = threading.Event()
+
+    class _SlowHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            stop_wait.wait(timeout=float(delay_box["sleep_s"]))
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Case 1: Server accepts TCP immediately, takes 0.75s > soft 0.4s -> auto-extends up to 2.0s & succeeds
+        delay_box["sleep_s"] = 0.75
+        meta1: dict[str, object] = {}
+        opener1 = smart_router.build_phase_tracked_opener(connect_timeout_sec=0.35, read_timeout_sec=2.0)
+        req1 = urllib.request.Request(f"http://127.0.0.1:{port}/test", data=b"{}", method="POST")
+        raw = smart_router._open_url_with_hard_deadline(
+            opener1,
+            req1,
+            0.4,
+            connect_timeout_sec=0.35,
+            max_timeout_sec=2.0,
+            status_out=meta1,
+        )
+        assert raw == b'{"ok":true}'
+        assert meta1.get("connected") is True
+        assert meta1.get("extended") is True
+        assert meta1.get("phase") == "extended"
+
+        # Case 2: Connected server hangs 4.0s > max 0.9s -> extends past 0.35s, then aborts at ~0.9s
+        delay_box["sleep_s"] = 4.0
+        meta2: dict[str, object] = {}
+        opener2 = smart_router.build_phase_tracked_opener(connect_timeout_sec=0.35, read_timeout_sec=0.9)
+        req2 = urllib.request.Request(f"http://127.0.0.1:{port}/test", data=b"{}", method="POST")
+        t0 = _time.monotonic()
+        with pytest.raises(TimeoutError, match="helper_hard_deadline"):
+            smart_router._open_url_with_hard_deadline(
+                opener2,
+                req2,
+                0.35,
+                connect_timeout_sec=0.35,
+                max_timeout_sec=0.9,
+                status_out=meta2,
+            )
+        dt = _time.monotonic() - t0
+        assert 0.75 <= dt < 1.8, f"expected hard cap ~0.9s, got {dt:.2f}s"
+        assert meta2.get("connected") is True
+        assert meta2.get("extended") is True
+    finally:
+        stop_wait.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_dynamic_two_phase_timeout_fast_fails_when_not_connected() -> None:
+    """Offline / unconnected stall MUST fail fast at connect_timeout_sec without extending to max."""
+    import threading
+    import time as _time
+    import urllib.request
+    from frostbyte import smart_router
+
+    release = threading.Event()
+
+    class _NeverConnectOpener:
+        def __init__(self) -> None:
+            self._fb_connected_evt = threading.Event()
+            self._fb_phase_evt = threading.Event()
+
+        def open(self, _req: object, timeout: float = 0.0) -> object:
+            release.wait(timeout=5.0)
+            raise TimeoutError("never connected")
+
+    meta: dict[str, object] = {}
+    opener = _NeverConnectOpener()
+    req = urllib.request.Request("http://127.0.0.1:9/offline", data=b"{}", method="POST")
+    t0 = _time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="helper_connect_timeout"):
+            smart_router._open_url_with_hard_deadline(
+                opener,  # type: ignore[arg-type]
+                req,
+                1.5,
+                connect_timeout_sec=0.35,
+                max_timeout_sec=5.0,
+                status_out=meta,
+            )
+    finally:
+        release.set()
+    dt = _time.monotonic() - t0
+    assert dt < 1.0, f"unconnected stall must abort at ~0.35s, took {dt:.2f}s"
+    assert meta.get("connected") is False
+    assert meta.get("extended") is False
+    assert meta.get("phase") == "connect_timeout"
+
+
+def test_resolve_llm_router_forwards_headshot_timeouts_and_records_extended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Head-Shot must forward its soft/connect/max timeouts (not fall back to smart_router 2.8s default)."""
+    from frostbyte import smart_router
+
+    repo = tmp_path / "repo_fwd"
+    (repo / "src" / "app").mkdir(parents=True)
+    (repo / "src" / "app" / "core.py").write_text("def run_core():\n    return 1\n", encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    def _fake_helper(prompt_text: str, **kw: object) -> dict[str, object]:
+        captured.update(kw)
+        st = kw.get("status_out")
+        if isinstance(st, dict):
+            st["connected"] = True
+            st["extended"] = True
+            st["phase"] = "extended"
+        return {
+            "action": "read",
+            "targets": [{"path": "src/app/core.py", "symbol": "run_core", "mode": "symbol", "reason": "core"}],
+            "reason": "matched core",
+        }
+
+    monkeypatch.setattr(smart_router, "call_helper_llm_json", _fake_helper)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_LLM_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("FROSTBYTE_HEADSHOT_LLM_CONNECT_TIMEOUT_SEC", raising=False)
+
+    ddir = tmp_path / "data_fwd"
+    ddir.mkdir(parents=True)
+    pk = headshot.build_headshot_pack(
+        "kenapa proses inti gagal berjalan?",
+        repo,
+        sid="sid-fwd-timeout",
+        explicit_workspace=True,
+        auto_index_cbm=False,
+        enable_tier2=True,
+        tier2_cache_dir=ddir,
+    )
+    assert pk.has_content
+    assert float(captured["timeout_sec"]) >= 8.5, f"expected ~9.0s soft timeout, got {captured.get('timeout_sec')}"
+    assert float(captured["max_timeout_sec"]) >= 29.0, f"expected ~30.0s max timeout, got {captured.get('max_timeout_sec')}"
+    assert float(captured["connect_timeout_sec"]) == pytest.approx(4.0, abs=0.2)
+    assert pk.inferred_telemetry.get("tier2_timeout_extended") is True
+    assert pk.inferred_telemetry.get("tier2_connect_phase") == "extended"

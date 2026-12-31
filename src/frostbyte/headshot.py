@@ -54,7 +54,10 @@ _DEFAULT_DEADLINE_MS = 300.0
 _DEDUPE_TTL_S = 180.0
 _TIER2_CACHE_TTL_S = 1800.0
 _TIER2_CACHE_MAX_ENTRIES = 256
-_TIER2_DEFAULT_TIMEOUT_S = 3.0
+_TIER2_DEFAULT_TIMEOUT_S = 9.0
+_TIER2_CONFIG_MAX_TIMEOUT_S = 9.5
+_TIER2_CONNECT_TIMEOUT_S = 4.0
+_TIER2_MAX_EXTENDED_TIMEOUT_S = 30.0
 HEADSHOT_CONFIG_FILENAME = "config.json"
 HEADSHOT_NATIVE_PROVIDER = "native"
 HEADSHOT_DEFAULT_MODEL = smart_router.DEFAULT_HELPER_ROUTER_MODEL
@@ -894,7 +897,29 @@ def headshot_tier2_timeout_sec() -> float:
         val = float(raw) if raw else _TIER2_DEFAULT_TIMEOUT_S
     except ValueError:
         val = _TIER2_DEFAULT_TIMEOUT_S
-    return max(0.5, min(4.0, val))
+    return max(0.5, min(_TIER2_CONFIG_MAX_TIMEOUT_S, val))
+
+
+def headshot_tier2_max_timeout_sec(soft_timeout_sec: float | None = None) -> float:
+    """Hard ceiling for dynamic auto-extend once the helper LLM is connected (default 30s)."""
+    soft = float(soft_timeout_sec) if soft_timeout_sec is not None else headshot_tier2_timeout_sec()
+    raw = str(os.environ.get("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC") or "").strip()
+    try:
+        val = float(raw) if raw else _TIER2_MAX_EXTENDED_TIMEOUT_S
+    except ValueError:
+        val = _TIER2_MAX_EXTENDED_TIMEOUT_S
+    return max(soft, min(_TIER2_MAX_EXTENDED_TIMEOUT_S, val))
+
+
+def headshot_tier2_connect_timeout_sec(soft_timeout_sec: float | None = None) -> float:
+    """Fast-fail connect deadline so offline/unreachable servers abort in <=4s."""
+    soft = float(soft_timeout_sec) if soft_timeout_sec is not None else headshot_tier2_timeout_sec()
+    raw = str(os.environ.get("FROSTBYTE_HEADSHOT_LLM_CONNECT_TIMEOUT_SEC") or "").strip()
+    try:
+        val = float(raw) if raw else _TIER2_CONNECT_TIMEOUT_S
+    except ValueError:
+        val = _TIER2_CONNECT_TIMEOUT_S
+    return max(0.5, min(soft, 8.0, val))
 
 
 @dataclass
@@ -2305,6 +2330,9 @@ def _call_byom_headshot_json(
     model: str,
     mitm_dir: Path | None,
     timeout_sec: float = _TIER2_DEFAULT_TIMEOUT_S,
+    connect_timeout_sec: float | None = None,
+    max_timeout_sec: float | None = None,
+    status_out: dict[str, Any] | None = None,
     max_tokens: int = 512,
     response_schema: dict[str, Any] | None = None,
     error_out: dict[str, str] | None = None,
@@ -2357,15 +2385,24 @@ def _call_byom_headshot_json(
         },
         method="POST",
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    eff_soft = max(0.3, float(timeout_sec))
+    eff_max = max(eff_soft, float(max_timeout_sec)) if max_timeout_sec is not None else eff_soft
+    eff_conn = min(eff_soft, max(0.3, float(connect_timeout_sec))) if connect_timeout_sec is not None else None
+    opener = smart_router.build_phase_tracked_opener(connect_timeout_sec=eff_conn, read_timeout_sec=eff_max)
     try:
-        with opener.open(req, timeout=max(0.25, float(timeout_sec))) as resp:
-            raw = resp.read()
+        raw = smart_router._open_url_with_hard_deadline(
+            opener,
+            req,
+            eff_soft,
+            connect_timeout_sec=eff_conn,
+            max_timeout_sec=eff_max,
+            status_out=status_out,
+        )
     except urllib.error.HTTPError as exc:
         _fail(f"http_{exc.code}")
         return None
-    except TimeoutError:
-        _fail("timeout")
+    except TimeoutError as exc:
+        _fail("connect_timeout" if "connect_timeout" in str(exc) else "timeout")
         return None
     except urllib.error.URLError as exc:
         _fail("timeout" if "timed out" in str(getattr(exc, "reason", exc) or "").lower() else "byom_unavailable")
@@ -2442,30 +2479,36 @@ def _call_headshot_llm(
     model: str,
     mitm_dir: Path | None,
     timeout_sec: float,
+    connect_timeout_sec: float | None = None,
+    max_timeout_sec: float | None = None,
+    status_out: dict[str, Any] | None = None,
     tier2_caller: Callable[..., dict[str, Any] | None] | None,
     error_out: dict[str, str],
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Execute Head-Shot LLM call under a true hard wall-clock deadline.
+    """Execute Head-Shot LLM call under a 2-phase dynamic wall-clock deadline.
 
-    Timeout & retry policy:
-    - Hard total wall-clock budget = ``timeout_sec`` (default 3.0s, bounded 0.5-4.0s).
-    - Every attempt runs inside ``_run_with_hard_deadline`` so DNS/TLS/slow-read stalls
-      cannot exceed the wall-clock budget.
-    - At most 1 plain-text JSON retry is permitted ONLY for schema/JSON errors (HTTP 400/422,
-      bad_json, empty_text) AND ONLY if >= 0.5s wall-clock budget remains.
-    - Timeouts and network/provider errors are NEVER retried (immediate fail-open).
+    - Soft target = ``timeout_sec`` (default 9.0s, clamped 0.5-9.5s).
+    - Connect fast-fail = ``connect_timeout_sec`` (default 4.0s).
+    - Auto-extend = up to ``max_timeout_sec`` (default 30.0s) ONLY when connected & processing.
+    - At most 1 plain-text retry ONLY for schema/JSON errors AND >= 0.5s remaining.
     """
-    eff_budget = max(0.1, float(timeout_sec))
-    deadline = time.perf_counter() + eff_budget
+    eff_soft = max(0.1, float(timeout_sec))
+    eff_max = max(eff_soft, float(max_timeout_sec)) if max_timeout_sec is not None else eff_soft
+    eff_conn = (
+        min(eff_soft, max(0.3, float(connect_timeout_sec)))
+        if connect_timeout_sec is not None
+        else None
+    )
+    deadline_max = time.perf_counter() + eff_max
 
-    def _rem() -> float:
-        return max(0.0, deadline - time.perf_counter())
+    def _rem_max() -> float:
+        return max(0.0, deadline_max - time.perf_counter())
 
     plain_suffix = "\n\nRespond ONLY with a single raw JSON object. No markdown fences or prose."
 
     if tier2_caller is not None:
         m_arg = f"{provider}:{model}" if provider != HEADSHOT_NATIVE_PROVIDER else model
-        rem1 = _rem()
+        rem1 = _rem_max()
         if rem1 <= 0.02:
             error_out["error"] = "timeout"
             return None, False
@@ -2473,7 +2516,7 @@ def _call_headshot_llm(
             lambda: tier2_caller(
                 llm_prompt,
                 mitm_dir=mitm_dir,
-                timeout_sec=max(0.05, rem1),
+                timeout_sec=max(0.05, min(eff_soft, rem1)),
                 helper_model=m_arg,
                 max_tokens=512,
                 response_schema=_TIER2_RESPONSE_SCHEMA,
@@ -2485,14 +2528,14 @@ def _call_headshot_llm(
         )
         if to1:
             return None, False
-        if resp is None and _is_retryable_schema_error(error_out.get("error", "")) and _rem() >= 0.5:
+        if resp is None and _is_retryable_schema_error(error_out.get("error", "")) and _rem_max() >= 0.5:
             r_err: dict[str, str] = {}
-            rem2 = _rem()
+            rem2 = _rem_max()
             r_resp, to2 = _run_with_hard_deadline(
                 lambda: tier2_caller(
                     llm_prompt + plain_suffix,
                     mitm_dir=mitm_dir,
-                    timeout_sec=max(0.05, rem2),
+                    timeout_sec=max(0.05, min(eff_soft, rem2)),
                     helper_model=m_arg,
                     max_tokens=512,
                     response_schema=None,
@@ -2517,43 +2560,51 @@ def _call_headshot_llm(
         return (dict(resp) if isinstance(resp, Mapping) else None), False
 
     if provider != HEADSHOT_NATIVE_PROVIDER:
-        rem1 = _rem()
-        if rem1 <= 0.02:
+        rem1_max = _rem_max()
+        if rem1_max <= 0.02:
             error_out["error"] = "timeout"
             return None, False
+        rem1_soft = min(eff_soft, rem1_max)
         resp, to1 = _run_with_hard_deadline(
             lambda: _call_byom_headshot_json(
                 llm_prompt,
                 provider=provider,
                 model=model,
                 mitm_dir=mitm_dir,
-                timeout_sec=max(0.25, rem1),
+                timeout_sec=max(0.25, rem1_soft),
+                connect_timeout_sec=min(rem1_soft, eff_conn) if eff_conn is not None else None,
+                max_timeout_sec=max(0.25, rem1_max),
+                status_out=status_out,
                 max_tokens=512,
                 response_schema=_TIER2_RESPONSE_SCHEMA,
                 error_out=error_out,
                 plain_text=False,
             ),
-            rem1,
+            rem1_max + 0.15,
             error_out,
         )
         if to1:
             return None, False
-        if resp is None and _is_retryable_schema_error(error_out.get("error", "")) and _rem() >= 0.5:
+        if resp is None and _is_retryable_schema_error(error_out.get("error", "")) and _rem_max() >= 0.5:
             r_err = {}
-            rem2 = _rem()
+            rem2_max = _rem_max()
+            rem2_soft = min(eff_soft, rem2_max)
             resp2, to2 = _run_with_hard_deadline(
                 lambda: _call_byom_headshot_json(
                     llm_prompt + plain_suffix,
                     provider=provider,
                     model=model,
                     mitm_dir=mitm_dir,
-                    timeout_sec=max(0.25, rem2),
+                    timeout_sec=max(0.25, rem2_soft),
+                    connect_timeout_sec=min(rem2_soft, eff_conn) if eff_conn is not None else None,
+                    max_timeout_sec=max(0.25, rem2_max),
+                    status_out=status_out,
                     max_tokens=512,
                     response_schema=None,
                     error_out=r_err,
                     plain_text=True,
                 ),
-                rem2,
+                rem2_max + 0.15,
                 r_err,
             )
             if to2:
@@ -2566,34 +2617,42 @@ def _call_headshot_llm(
             return None, True
         return resp, False
 
-    rem1 = _rem()
-    if rem1 <= 0.02:
+    rem1_max = _rem_max()
+    if rem1_max <= 0.02:
         error_out["error"] = "timeout"
         return None, False
+    rem1_soft = min(eff_soft, rem1_max)
     resp, to1 = _run_with_hard_deadline(
         lambda: smart_router.call_helper_llm_json(
             llm_prompt,
             mitm_dir=mitm_dir,
-            timeout_sec=max(0.25, rem1),
+            timeout_sec=max(0.25, rem1_soft),
+            connect_timeout_sec=min(rem1_soft, eff_conn) if eff_conn is not None else None,
+            max_timeout_sec=max(0.25, rem1_max),
+            status_out=status_out,
             helper_model=model,
             max_tokens=512,
             response_schema=_TIER2_RESPONSE_SCHEMA,
             error_out=error_out,
             thinking_level="MINIMAL",
         ),
-        rem1,
+        rem1_max + 0.15,
         error_out,
     )
     if to1:
         return None, False
-    if resp is None and _is_retryable_schema_error(error_out.get("error", "")) and _rem() >= 0.5:
+    if resp is None and _is_retryable_schema_error(error_out.get("error", "")) and _rem_max() >= 0.5:
         r_err = {}
-        rem2 = _rem()
+        rem2_max = _rem_max()
+        rem2_soft = min(eff_soft, rem2_max)
         raw_txt_resp, to2 = _run_with_hard_deadline(
             lambda: smart_router.call_helper_llm_json(
                 llm_prompt + plain_suffix,
                 mitm_dir=mitm_dir,
-                timeout_sec=max(0.25, rem2),
+                timeout_sec=max(0.25, rem2_soft),
+                connect_timeout_sec=min(rem2_soft, eff_conn) if eff_conn is not None else None,
+                max_timeout_sec=max(0.25, rem2_max),
+                status_out=status_out,
                 helper_model=model,
                 max_tokens=512,
                 response_schema=None,
@@ -2601,7 +2660,7 @@ def _call_headshot_llm(
                 thinking_level="MINIMAL",
                 raw_text=True,
             ),
-            rem2,
+            rem2_max + 0.15,
             r_err,
         )
         if to2:
@@ -3031,6 +3090,8 @@ def _resolve_llm_router(
     mitm_dir: Path | str | None,
     data_dir: Path | str | None = None,
     timeout_sec: float | None = None,
+    connect_timeout_sec: float | None = None,
+    max_timeout_sec: float | None = None,
     wall_deadline: float | None = None,
     model: str | None = None,
     tier2_caller: Callable[..., dict[str, Any] | None] | None = None,
@@ -3047,7 +3108,23 @@ def _resolve_llm_router(
     eff_provider = str(model_cfg["provider"])
     eff_model = str(model_cfg["model"])
     fallback_reason = str(model_cfg.get("fallback_reason") or "")
-    eff_timeout = max(0.25, min(4.0, float(timeout_sec))) if timeout_sec is not None else headshot_tier2_timeout_sec()
+    eff_timeout = (
+        max(0.25, min(_TIER2_CONFIG_MAX_TIMEOUT_S, float(timeout_sec)))
+        if timeout_sec is not None
+        else headshot_tier2_timeout_sec()
+    )
+    if max_timeout_sec is not None:
+        eff_max_timeout = max(eff_timeout, min(_TIER2_MAX_EXTENDED_TIMEOUT_S, float(max_timeout_sec)))
+    elif timeout_sec is None:
+        eff_max_timeout = headshot_tier2_max_timeout_sec(eff_timeout)
+    else:
+        eff_max_timeout = eff_timeout
+    if connect_timeout_sec is not None:
+        eff_connect_timeout = max(0.3, min(eff_timeout, float(connect_timeout_sec)))
+    elif timeout_sec is None:
+        eff_connect_timeout = headshot_tier2_connect_timeout_sec(eff_timeout)
+    else:
+        eff_connect_timeout = min(eff_timeout, _TIER2_CONNECT_TIMEOUT_S)
 
     inferred_telemetry.update(
         {
@@ -3061,6 +3138,8 @@ def _resolve_llm_router(
             "tier2_reason": "",
             "tier2_accepted": 0,
             "tier2_rejected": 0,
+            "tier2_timeout_extended": False,
+            "tier2_connect_phase": "",
         }
     )
 
@@ -3157,6 +3236,8 @@ def _resolve_llm_router(
         "- For cross-module architectural / audit / integration tasks: if 2-3 core orchestrator/entry-point symbols covering the requested subsystems ARE clearly visible in REPO_MANIFEST (e.g. optimizer, pipeline, gateway, translator entry points), select those 2-3 core symbols directly with action='read' (FrostByte automatically renders large symbols compactly via skeleton=true). Use action='search' (with 2-3 concrete search_queries covering the key subsystems) ONLY when the relevant entry-point symbols are NOT clearly visible in REPO_MANIFEST. NEVER pick tiny 2-10 line utility helpers, getters, or DTO classes!\n"
         "- If the user asks to read/check a chat or workspace coordination markdown file listed in WORKSPACE_FILES, "
         "select ONLY that single file with mode='tail' (no unrelated code/test files). If no matching file is in WORKSPACE_FILES, return action='skip'.\n"
+        "- NEVER select a chat/log/coordination markdown file (such as Reviewer Chat.md) merely because it appears in ACTIVE_DIFF or WORKSPACE_FILES when the user did NOT explicitly ask to read/check chat or that document. "
+        "For second-opinion / evaluation-design advice, or questions asking about log/feature behavior without asking to inspect or edit code, return action='skip'.\n"
         "- If the user gives a continuation ('kerjakan', 'ya', 'lanjut', 'next') and RECENT_TURNS describe a concrete implementation/debugging/verification plan or proposed next steps referencing code/modules, "
         "or ACTIVE_DIFF shows concrete work in progress, select 1-3 directly relevant src/ files and core entry-point symbols (do NOT include .md docs unless explicitly needed).\n"
         "- For blind/conceptual bug-investigation, code-tracing, or implementation tasks (Indonesian or English, e.g. 'kenapa worker macet tidak mau bangun?'), "
@@ -3171,13 +3252,16 @@ def _resolve_llm_router(
     llm_prompt = _clip_utf8_with_marker(llm_prompt, _HEADSHOT_MAX_TOTAL_INPUT_BYTES)
 
     err_box: dict[str, str] = {}
+    call_meta: dict[str, Any] = {}
     used_retry = False
     call_timeout = eff_timeout
+    call_max_timeout = eff_max_timeout
     if wall_deadline is not None:
         rem_wall = wall_deadline - time.perf_counter() - 0.05
         if rem_wall < 0.15:
             return _finish("timeout", [], action="skip", reason="llm_timeout", fb_reason="timeout")
-        call_timeout = min(eff_timeout, rem_wall)
+        call_max_timeout = min(eff_max_timeout, rem_wall)
+        call_timeout = min(eff_timeout, call_max_timeout)
     try:
         raw_resp, used_retry = _call_headshot_llm(
             llm_prompt,
@@ -3185,15 +3269,25 @@ def _resolve_llm_router(
             model=eff_model,
             mitm_dir=resolved_mitm_dir,
             timeout_sec=call_timeout,
+            connect_timeout_sec=min(call_timeout, eff_connect_timeout),
+            max_timeout_sec=call_max_timeout,
+            status_out=call_meta,
             tier2_caller=tier2_caller,
             error_out=err_box,
         )
     except TimeoutError:
+        inferred_telemetry["tier2_timeout_extended"] = bool(call_meta.get("extended"))
+        inferred_telemetry["tier2_connect_phase"] = str(call_meta.get("phase") or "timeout")
         return _finish("timeout", [], action="skip", reason="llm_timeout", fb_reason="timeout")
     except Exception as exc:
+        inferred_telemetry["tier2_timeout_extended"] = bool(call_meta.get("extended"))
+        inferred_telemetry["tier2_connect_phase"] = str(call_meta.get("phase") or "")
         if "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower():
             return _finish("timeout", [], action="skip", reason="llm_timeout", fb_reason="timeout")
         return _finish("error", [], action="skip", reason="llm_exception", fb_reason="provider_error")
+
+    inferred_telemetry["tier2_timeout_extended"] = bool(call_meta.get("extended"))
+    inferred_telemetry["tier2_connect_phase"] = str(call_meta.get("phase") or "")
 
     if raw_resp is None:
         err_code = str(err_box.get("error") or "").strip().lower()
@@ -3353,6 +3447,8 @@ def build_headshot_pack(
     mitm_dir: Path | str | None = None,
     enable_tier2: bool | None = None,
     tier2_timeout_sec: float | None = None,
+    tier2_connect_timeout_sec: float | None = None,
+    tier2_max_timeout_sec: float | None = None,
     tier2_model: str | None = None,
     tier2_caller: Callable[..., dict[str, Any] | None] | None = None,
     tier2_cache_dir: Path | str | None = None,
@@ -3927,11 +4023,17 @@ def build_headshot_pack(
                 "abstain_reason": "",
             }
         elif headshot_tier2_enabled(explicit=enable_tier2, has_custom_caller=tier2_caller is not None):
-            _wall_budget_s = (
-                max(0.25, min(4.0, float(tier2_timeout_sec)))
+            _soft_budget_s = (
+                max(0.25, min(_TIER2_CONFIG_MAX_TIMEOUT_S, float(tier2_timeout_sec)))
                 if tier2_timeout_sec is not None
                 else headshot_tier2_timeout_sec()
             )
+            if tier2_max_timeout_sec is not None:
+                _wall_budget_s = max(_soft_budget_s, min(_TIER2_MAX_EXTENDED_TIMEOUT_S, float(tier2_max_timeout_sec)))
+            elif tier2_timeout_sec is None:
+                _wall_budget_s = headshot_tier2_max_timeout_sec(_soft_budget_s)
+            else:
+                _wall_budget_s = _soft_budget_s
             llm_targets, llm_tests = _resolve_llm_router(
                 root,
                 text,
@@ -3944,6 +4046,8 @@ def build_headshot_pack(
                 mitm_dir=mitm_dir,
                 data_dir=tier2_cache_dir,
                 timeout_sec=tier2_timeout_sec,
+                connect_timeout_sec=tier2_connect_timeout_sec,
+                max_timeout_sec=tier2_max_timeout_sec,
                 wall_deadline=t0 + _wall_budget_s,
                 model=tier2_model,
                 tier2_caller=tier2_caller,

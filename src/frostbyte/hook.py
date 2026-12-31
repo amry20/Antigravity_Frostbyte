@@ -4175,6 +4175,8 @@ def _resolve_pre_invocation_headshot(
                     "ms": float(it.get("tier2_ms") or 0.0),
                     "accepted": int(it.get("tier2_accepted") or 0),
                     "rejected": int(it.get("tier2_rejected") or 0),
+                    "timeout_extended": bool(it.get("tier2_timeout_extended")),
+                    "connect_phase": str(it.get("tier2_connect_phase") or ""),
                     "search_queries": list(it.get("tier2_search_queries") or [])[:3],
                     "cache_hit": str(it.get("tier2_status") or "").lower()
                     in ("cache_hit", "cache_hit_skip", "cache_hit_search", "cache_hit_search_resolved"),
@@ -4447,7 +4449,7 @@ def _resolve_pre_invocation_headshot(
         return "", _empty_headshot_telemetry(f"error:{type(exc).__name__}"), ""
 
 
-_PRE_INVOCATION_DELIVERY_BUDGET_SEC = 10.0
+_PRE_INVOCATION_DELIVERY_BUDGET_SEC = 32.0
 
 
 def _pre_invocation_delivery_budget_sec() -> float:

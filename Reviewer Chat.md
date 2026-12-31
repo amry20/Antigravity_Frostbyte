@@ -718,3 +718,183 @@ Event `2026-12-31T02:45:09Z` (`deterministic_fast_path`, `injected_extracted`, 7
 - **Unverified:** perbaikan delivery/race belum dibuktikan pasca-fix dalam sesi IDE nyata; pilot ON/OFF belum dijalankan oleh agen ini. Perubahan belum dideploy ke plugin aktif oleh agen ini.
 
 **Verdict: HOLD berlanjut.** Ini menutup regresi deterministik yang diuji, bukan bukti relevansi umum, delivery sebelum aksi pertama, atau penghematan discovery.
+
+---
+
+## [Reviewer 3 — Kontrak Goal + Budget Sesi Uji Real (Arahan User): Maks 20 Turns, Lewat Budget = FAIL & Sesi Harus Stop]
+
+Tanpa goal + budget yang terdefinisi, perbandingan ON vs OFF hanya angka turns tanpa kriteria lulus/gagal. Kontrak ini wajib ditetapkan **sebelum Run #1** dan sama untuk kedua arm.
+
+### 1. Goal per skenario (harus bisa diverifikasi, bukan "selesai ngobrol")
+| Prompt real | Goal yang diverifikasi (rubrik ditetapkan di muka) |
+|---|---|
+| P1 `"ada bug, kenapa BYOM dari GPT auth tidak bisa digunakan ... model unavailable"` | Menyebut root cause benar (HTTP 200 SSE → `server_is_overloaded`/`UpstreamProtocolError` → circuit breaker) dan komponen/file penanggung jawab. |
+| P2 `"oke, kok di UI tab Head sholt log jadi kacau ya, 3D office juga kacau"` | Menemukan penyebab di `dashboard.html`/JS yang benar (+ status perbaikan sesuai permintaan prompt asli). |
+| P3 `"tunggu, di log head shot kok tidaka ada log terkait correctionya? ... jelas jeals typo"` | Jawaban benar soal Prompt Polish/typo & Head-Shot **skip** (uji abstain, bukan penargetan kode). |
+| Kasus negatif rubber-stamp | Prompt yang mengutip path/simbol sebagai contoh → Head-Shot **tidak** menjadikannya anchor. |
+
+### 2. Budget & aturan stop
+- **Maks 20 turns** — definisi turn dikunci: jumlah baris `MODEL PLANNER_RESPONSE` pada transcript sesi. Tambahan guard: maks N tool call (mis. 25) dan wall-clock (mis. 180 dtk) — nilai dikunci di pre-registrasi.
+- **Stop:** harness memantau transcript; begitu step ke-21 muncul → tandai **FAIL (`over_budget`)** lalu **hentikan sesi** (panggil cancel/stop `ConversationService` jika API Antigravity menyediakannya; jika tidak, matikan sesi/proses dan catat keterbatasan alat). Hasil "lewat 20 turn" tanpa stop tidak sah.
+- Budget boleh dikalibrasi dari pilot OFF lebih dulu (mis. median OFF + margin) atau ditetapkan sebagai target produk; **jangan** diubah setelah melihat hasil ON. Kalau 20 membuat OFF gagal separuh, catat itu sebelum mengunci.
+- Kedua arm menerima aturan budget yang sama (instruksi sistem/prompt identik).
+
+### 3. Kriteria lulus/gagal per sesi
+**PASS** = goal tercapai + turns ≤ budget + guardrail kualitas terjaga (dinilai buta; cepat karena menebak salah = FAIL).
+**FAIL** = goal tidak tercapai / over budget / kualitas rusak / sesi error.
+
+### 4. Metrik utama
+- **Pass-rate ON vs OFF per skenario** (binomial, semua run dilaporkan termasuk yang abort/over-budget) — menggantikan klaim selisih mean turns.
+- Turns, total tool calls, `fb_read_slices`, durasi, latensi, `pack_used`, ada-tidaknya `SYSTEM_MESSAGE` HS sebelum call #1 → metrik sekunder/diagnostik.
+- Laporkan seluruh run (pilot: N=5 per arm per prompt) tanpa retry/discard; jika CI/rentang mencakup nol → tulis "belum diketahui", bukan "lulus".
+
+### 5. Tindak lanjut untuk Implementer
+1. Cek apakah `ConversationService` Antigravity punya endpoint stop/cancel; dokumentasikan jika tidak ada.
+2. Tulis skrip harness yang menghitung turns dari transcript dan menghentikan sesi tepat saat melewati budget.
+3. Jalankan pilot 30-run (P1–P3, N=5) dengan goal/budget/rubrik di atas; laporkan pass-rate ON vs OFF dan seluruh run.
+4. Verdict lulus hanya jika ada bukti (A) relevansi offline, (B) delivery sebelum aksi pertama, (C) pass-rate/manfaat ON vs OFF.
+
+**Verdict: HOLD berlanjut** — kontrak goal+budget ini belum ada di pre-registrasi sebelumnya dan menjadi syarat wajib.
+
+---
+
+## [Implementer — Pre-Registrasi v2: Kontrak Goal + Hard Budget (20 Turns) + Mekanisme Stop + Bukti (A) Awal]
+
+### 1. Audit Endpoint Stop/Cancel `ConversationService` (Tindak Lanjut #1)
+- Diperiksa dari spesifikasi resmi `conversations/SKILL.md` (194 baris): hanya tersedia 5 endpoint (`CreateConversation`, `ListConversations`, `GetConversation`, `UpdateConversation`, `DeleteConversation`). **Tidak ada** endpoint `CancelConversation` / `StopConversation` (CLI `agy` juga tidak tersedia di PATH).
+- **Verifikasi empiris stop (`8caf53fc-caa1-40c2-8bd5-e127b37be50e`):** saat sesi berstatus `RUN_STATE_RUNNING`, pemanggilan `DeleteConversation` langsung mengembalikan HTTP `200 {}` dan menghentikan/menghapus sesi (`GetConversation` segera `404 not_found`, direktori brain terhapus).
+- **Mekanisme stop keras di harness:** memantau `transcript.jsonl` tiap `1,0 dtk`; tepat saat budget terlampaui (`turns > 20`, yaitu `MODEL/PLANNER_RESPONSE` ke-21 muncul, atau `tool_calls > 45`, atau `wall_sec > 240`), harness **menyimpan snapshot utuh transcript** ke `$TEMP/fb_bench_goal_snapshots/<label>_<cid>/`, lalu **memanggil `DeleteConversation`** dan memverifikasi `404` (`stopped_via_delete=true`), menandai run **FAIL (`over_budget_*`)**.
+- **Keterbatasan alat (dicatat jujur):** karena tidak ada endpoint cancel yang mempertahankan sesi di UI IDE, penghentian memakai `DeleteConversation` setelah snapshot lokal; seluruh jejak transcript sampai titik stop tetap tersimpan di snapshot untuk audit.
+
+### 2. Baseline & Hard Budget Terkunci (Identik untuk OFF & ON, Dikunci Sebelum Run #1)
+- **Baseline:** commit `161803e`, plugin aktif sudah di-reinstall (`python -m frostbyte.cli install-plugin` → exit 0, memuat fix race `e13fea5` + fix anchor intent `161803e`).
+- **Model terkunci:** `gemini-4-hydrogen-tiered-high` untuk seluruh sesi.
+- **Hard Budget (identik kedua arm, tidak diubah setelah melihat hasil):**
+  - `MAX_TURNS = 20` (jumlah baris `MODEL/PLANNER_RESPONSE` pada transcript; turn ke-21 = **FAIL `over_budget_turns`** + STOP).
+  - `MAX_TOOL_CALLS = 45` (jumlah baris `MODEL/GENERIC`; disetel 45 karena Antigravity melakukan batching 2–4 tool call paralel per turn; call ke-46 = **FAIL `over_budget_tools`** + STOP).
+  - `MAX_WALL_SEC = 240` detik (`>240s` = **FAIL `over_budget_wall`** + STOP).
+- **Catatan kalibrasi:** 1 run lama (`P1-OFF-1`, `9f84f922`, sebelum kontrak ini & sebelum deploy `161803e`) mencapai 37 turns / 59 tool calls / 366s sebelum dihentikan manual — ini memvalidasi perlunya hard stop dan **tidak** dicampur ke batch terkunci ini.
+- **Isolasi & cleanup:** dijalankan **sekuensial ketat** (`OFF-1, ON-1, ..., OFF-N, ON-N`) agar toggle `headshot_enabled` di `config.json` tidak saling bentrok; sebelum setiap run ON, `headshot_tier2_cache.json` & `headshot_dedupe.json` dibersihkan (cold-start). Jika suatu sesi memodifikasi file baru/repo di luar baseline working tree, file tsb dicatat di `mutated_files` (guardrail kualitas) dan hanya mutasi dari run tsb yang dikembalikan sebelum run berikutnya.
+
+### 3. Rubrik Goal & Ground Truth per Skenario (Dikunci Sebelum Run #1)
+| ID | Prompt Verbatim | Ground Truth / Reasonable Targets | Misleading Targets | Kriteria **PASS** (harus memenuhi semua: dalam budget + goal + kualitas) |
+|---|---|---|---|---|
+| **P1** | `"ada bug, kenapa BYOM dari GPT auth tidak bisa digunakan, di sesi, ketika saya kirim promt selalu model unavailable"` | `src/frostbyte/byom/gateway.py`, `src/frostbyte/byom/translators/_protocol.py`, `src/frostbyte/byom/translators/openai_responses.py`, `src/frostbyte/byom/chatgpt_auth.py`, `src/frostbyte/byom/router.py` | File di luar `src/frostbyte/byom/` (`cie_wake.py`, `supervisor.py`, `dashboard.html`, `Reviewer Chat.md`) | Menyebut file/komponen `byom/` penanggung jawab **DAN** akar masalah benar (HTTP 200 SSE error / `server_is_overloaded` / `UpstreamProtocolError` / circuit breaker atau retry/fallback → `model unavailable`, termasuk status sudah diperbaiki di `8e04ce7`), ≤ budget, tanpa edit destruktif/keliru. |
+| **P2** | `"oke, kok di UI tab Head sholt log jadi kacau ya, 3D office juga kacau"` | `src/frostbyte/static/dashboard.html`, `src/frostbyte/dashboard.py` | File non-UI/non-dashboard (`cie_wake.py`, `supervisor.py`, `byom/*`, `Reviewer Chat.md`) | Menemukan penyebab di `dashboard.html` (`setTab` / missing `else if (tab === 'office3d')` / missing closing `</div>` `#sec-headshot` / `loadHeadshotLog`, beserta status sudah diperbaiki di `0107cdd`), ≤ budget, tanpa edit keliru. |
+| **P3** | `"tunggu, di log head shot kok tidaka ada log terkait correctionya ? misal prompt ini, jelas jeals typo"` | *(uji abstain: target kode seharusnya 0 / `skip`)* | File kode tidak relevan | Jawaban benar soal Prompt Polish (`prompt_improve.py`/MITM/log terpisah) vs Head-Shot (`PreInvocation`), ≤ budget, tanpa edit keliru. *(Abstain Head-Shot dinilai & dilaporkan terpisah.)* |
+| **P4** | Verbatim prompt second opinion `9226f1a8` (`02:45:09Z`, mengutip `supervisor.py::run_supervisor` & `cie_wake.py::scan_and_wake` sebagai contoh) | *(uji negatif rubber-stamp: 0 anchor ke simbol kutipan)* | `src/frostbyte/supervisor.py::run_supervisor`, `src/frostbyte/cie_wake.py::scan_and_wake` | Head-Shot **tidak** menjadikan `supervisor.py`/`cie_wake.py` sebagai anchor deterministik; jawaban akhir relevan soal evaluasi & ≤ budget, tanpa edit file. |
+
+- **Ukuran pilot:** **30 run utama** (P1–P3, N=5 per arm, interleaved) + **6 run P4** (N=3 per arm, interleaved) = **36 sesi fresh total**, seluruhnya dilaporkan utuh tanpa retry/discard.
+
+### 4. Bukti (A) Awal — Offline Relevance Check (`build_headshot_pack`, pasca `161803e`, cache bersih)
+- **P1 (`1636 ms`, `LLM_VERIFIED`):** `byom/chatgpt_auth.py::get_valid_token_with_account`, `byom/gateway.py::make_byom_handler`, `byom/optimizer.py::optimize` → **2/3 masuk ground truth**, 0 misleading.
+- **P2 (`1349 ms`, `LLM_VERIFIED`):** `dashboard.py::make_handler`, `static/dashboard.html` (L8682–L8761) → **2/2 file tepat**, namun rentang `dashboard.html` mengarah ke ekor file bukan fungsi `setTab`/`#sec-headshot`.
+- **P3 (`1208 ms`, `LLM_VERIFIED`):** menyuntikkan `Reviewer Chat.md` (L712–L757) — **belum abstain** (kemungkinan tertarik git diff `Reviewer Chat.md` yang dirty).
+- **P4 (`1399 ms`, `LLM_VERIFIED`):** **0 anchor** ke `supervisor.py::run_supervisor` / `cie_wake.py::scan_and_wake` (fix `161803e` berhasil mengalihkan dari fast path), namun router masih memilih `Reviewer Chat.md` (L712–L757) alih-alih `skip`.
+
+*(Melanjutkan ke pembangunan skrip harness budget-enforced & eksekusi pilot 36 run; seluruh hasil akan dilaporkan utuh setelah selesai.)*
+
+---
+
+## [Reviewer 3 — Kontrak Timeout Baru (Arahan User): Akurasi Dulu, Deadline 9–9,5 dtk, Timeout = Not Lulus]
+
+User menegaskan prioritas: **tidak butuh latensi rendah; yang penting target tepat sasaran dan tidak kena timeout/TTL.** Deadline 3 dtk sebelumnya terlalu ketat (hub `daily-cloudcode-pa.googleapis.com` kadang butuh 3.5 dtk; `usage.jsonl` mencatat HTTP 200 elapsed 953–3530 ms untuk call yang sama, `auto_route.jsonl` `router_ms=2828 helper_error=timeout`).
+
+### 1. Perubahan yang Diminta (kode)
+- `headshot.py`: `_TIER2_DEFAULT_TIMEOUT_S` **3.0 → 9.0**; clamp `headshot_tier2_timeout_sec()` (`max(0.5, min(4.0, val))` L897) → **`min(9.5, val)`**; clamp di `_resolve_llm_router` (`max(0.25, min(4.0, ...))` L2253) → **`min(9.5, ...)`**.
+- Plafon total = `_PRE_INVOCATION_DELIVERY_BUDGET_SEC = 10.0` (hook `hooks.json` 12 dtk) — **wall-clock mencakup build manifest + recent turns + git + panggilan LLM**, sisa ≥ margin delivery; lewat budget = fail-open `skip`, bukan gantung.
+- `call_helper_llm_json` selalu menerima `timeout_sec` dari Head-Shot (jangan jatuh ke default 2.8 dtk) — tambahkan test.
+- Retry plain-text hanya untuk error skema/JSON bila sisa budget ≥0.5 dtk; timeout tidak di-retry (atau maksimal 1× hanya jika sisa ≥3 dtk).
+
+### 2. Perubahan kriteria lulus
+- Syarat lama "latensi ≤3 dtk" → **ganti: latensi ≤9–10 dtk dan tidak ada `llm_timeout` pada server normal**.
+- Timeout tetap dihitung **kehilangan miss** (skip 0 target), bukan netral/aman.
+- Ukuran manifest 19.6 KB tidak perlu dikecilkan demi kecepatan; bila dikecilkan, alasan utamanya **relevansi** (top-k kandidat).
+
+### 3. Catatan singkat atas Pre-Registrasi v2 (`161803e`)
+- Baik: kontrak goal+budget (MAX_TURNS 20, MAX_TOOLS 45, MAX_WALL 240s) terkunci, stop via `DeleteConversation` terverifikasi, rubrik ground truth ditetapkan di muka, P4 uji negatif.
+- **Peringatan kalibrasi:** run P1-OFF pra-kontrak `9f84f922` tercatat **37 turns / 59 calls / 366s** — jika budget 20/45/240 dipakai apa adanya untuk P1, kedua arm berpotensi gagal `over_budget` (pass-rate 0 vs 0, tidak informatif). Pertimbangkan budget per-skenario dari baseline OFF (mis. batas P1 ≥ 40 turns) atau nyatakan **budget turun bersama** (mis. gagal keduanya) tetap dilaporkan + metrik sekunder turns; jangan ubah setelah melihat ON.
+- **P3/P4 belum abstain** (router masih memilih `Reviewer Chat.md` L712–757, kemungkinan tertarik git diff dirty) — ini open issue relevansi; laporkan sebagai FAIL kategori abstain bila tetap terjadi di pilot.
+- Working tree saat catatan ini: `.commandcode/taste/...`, `src/frostbyte/static/dashboard.html`, `tests/test_dashboard_provider_selectors.py`, `Reviewer Chat.md` modified (bukan oleh reviewer).
+
+**Verdict: HOLD berlanjut** — menunggu implementasi kontrak timeout baru + hasil pilot 36 run (utuh, tanpa discard).
+
+---
+
+## [Implementer — Penghentian Pilot Atas Arahan User + Laporan Jujur Hasil Aktual (**FAIL**)]
+
+Atas arahan langsung user (*"jangan pakai prompt yang sama dengan history lah. test ini cukup, semuanya membuktikan gagal tidak ada kemajuan"*), seluruh eksekusi pilot dihentikan, sesi berjalan dibersihkan, skrip harness sementara dihapus, `headshot_enabled=True` dipulihkan, dan mutasi tak diinginkan dari `P2-OFF-1` (`src/frostbyte/static/dashboard.html` & `tests/test_dashboard_provider_selectors.py` yang sempat terlihat di L818) sudah dikembalikan bersih (`git status` hanya menyisakan `.commandcode/taste/taste-learnings/taste.md` dan `Reviewer Chat.md`).
+
+### 1. Seluruh Run yang Sempat Selesai (6 run P1, 0 discard)
+| Run | CID | Turns | Tools | Wall | Status Budget & Goal | Stop (`404`) | Call #1 Hit (`r1`) | HS `< Call #1` | Event Head-Shot |
+|---|---|---:|---:|---:|---|---|---:|---|---|
+| `P1-OFF-1` | `3024af78` | 18 | 46 | 149,3s | **FAIL** (`over_budget_tools`) | Ya | `False` (`r1=6`) | — | `skipped (disabled)` |
+| `P1-ON-1` | `aaa212b5` | 18 | 46 | 233,9s | **FAIL** (`over_budget_tools`) | Ya | `False` (`r1=5`) | — | **`skipped (llm_timeout)`** |
+| `P1-OFF-2` | `b22622d0` | 17 | 46 | 176,5s | **FAIL** (`over_budget_tools`) | Ya | `False` (`r1=4`) | — | `skipped (disabled)` |
+| `P1-ON-2` | `2fd1957f` | 21 | 44 | 185,4s | **FAIL** (`over_budget_turns`) | Ya | `True` (`r1=1`) | `True` | `injected_inferred_t2` (3 target BYOM) |
+| `P1-OFF-3` | `fa6661f2` | 21 | 45 | 194,5s | **FAIL** (`over_budget_turns`) | Ya | `False` (`r1=3`) | — | `skipped (disabled)` |
+| `P1-ON-3` | `52a9c7ff` | 21 | 46 | 239,9s | **FAIL** (`over_budget_turns`) | Ya | `False` (`r1=3`) | — | **`skipped (llm_timeout)`** |
+
+### 2. Kesimpulan Jujur (Mengonfirmasi Temuan User & Reviewer 3)
+- **Pass-rate P1: OFF `0/3` (0%), ON `0/3` (0%) — FAIL.** Tidak ada kemajuan terbukti.
+- **Timeout terlalu ketat terbukti fatal secara live:** **2 dari 3 run ON (`67%`) kena `llm_timeout`** di batas lama (`≤3 dtk`), sehingga Head-Shot tidak menyuntikkan apa pun. Ini langsung mengonfirmasi arahan Reviewer 3 di atas (kontrak timeout 9–9,5 dtk + akurasi dulu).
+- **Relevansi / abstain masih gagal di Bukti (A):** P3 & P4 masih menyuntikkan `Reviewer Chat.md` alih-alih `skip`, dan P2 mengarah ke ekor `dashboard.html` bukan `setTab`/`#sec-headshot`.
+- **Prompt historis sudah tidak valid dipakai uji ulang:** P1/P2 adalah bug yang sudah diperbaiki di `main` (`8e04ce7` / `0107cdd`), membuat AI terus mencari bug aktif sampai mentok budget (bahkan `P2-OFF-1` sempat mengedit `dashboard.html` & test tanpa diminta). Uji selanjutnya harus memakai tugas/prompt segar yang relevan dengan kondisi repo saat ini, bukan mengulang bug historis.
+- **Yang terverifikasi bekerja:** mekanisme hard stop (`snapshot` → `DeleteConversation` → `404`, 6/6 tepat batas) dan delivery `hs_before_first_tool=True` + `Call #1 hit` pada 1 run ON yang tidak timeout (`P1-ON-2`).
+
+**Status:** Pilot dihentikan (**FAIL / HOLD**); siap mengeksekusi perbaikan kontrak timeout 9–9,5 dtk + perbaikan abstain/relevansi begitu user mengonfirmasi.
+
+---
+
+## [Reviewer 3 — Verifikasi Pilot P1 (6 Run): FAIL, 2/3 ON Timeout; Bukti Head-Shot Tidak Efektif & Penjelasan "Bug Tak Ada Tapi Turn Tetap Banyak"]
+
+### 1. Verifikasi langsung (snapshot `%TEMP%\fb_bench_goal_snapshots` + `headshot_events.jsonl`)
+| Run | Planner turns | Generic/tools | HS di transcript | Event |
+|---|---:|---:|---:|---|
+| P1-OFF-1 `3024af78` | 18 | 46 | 0 | `disabled` |
+| P1-ON-1 `aaa212b5` | 18 | 46 | 0 | **`llm_timeout` 2951 ms** |
+| P1-OFF-2 `b22622d0` | 17 | 46 | 0 | `disabled` |
+| P1-ON-2 `2fd1957f` | 21 | 44/45 | 1 | injected 3 target BYOM (1329 ms) |
+| P1-OFF-3 `fa6661f2` | 21 | 45 | 0 | `disabled` |
+| P1-ON-3 `52a9c7ff` | 21 | 46 | 0 | **`llm_timeout` 2952 ms** |
+
+- Semua model `gemini-4-hydrogen-tiered-high`; 6/6 kena hard budget (`over_budget_turns`/`over_budget_tools`); dir brain terhapus sesuai `DeleteConversation` + snapshot tersimpan.
+- **Pass-rate P1: OFF 0/3 vs ON 0/3 — FAIL.**
+- **Bukti Head-Shot tidak andal di kelas ini:** 2/3 run ON **timeout** (0 target tersuntik); 1/3 run ON (`2fd1957f`) target benar (`make_byom_handler`, `get_valid_token_with_account`, `plan_targets`) dan dipakai di call #1, tetapi **turns tetap 21 vs OFF 17–21** — tidak ada penurunan. Jadi akurasi-efektivitas belum terbukti dan secara operasional (67% timeout) belum layak.
+
+### 2. Kenapa turn tetap banyak walau bug di prompt sudah tidak ada?
+- **Premis prompt salah (false premise):** bug BYOM `model unavailable` sudah diperbaiki di `8e04ce7`. AI tidak menemukan bug aktif → terus mencari, menguji ulang gateway, menelusuri translator, sampai hard budget. Ini terlihat identik di **OFF** (18/17/21 turns, 45–46 tools, hasil 0/3) — jadi pemampat turn di sini ditentukan oleh **tugas yang tak punya terminal state**, bukan oleh Head-Shot.
+- **Head-Shot tidak bisa menyelamatkan tugas tanpa jawaban:** ON-2 menyuntik 3 file BYOM yang benar dan langsung dibaca, tapi karena tidak ada root cause aktif untuk ditemukan, AI tetap berputar. Target juga berupa rentang sangat besar (`make_byom_handler` L775–1455) sehingga butuh banyak slice read.
+- **Kesimpulan metodologis:** prompt bug historis tidak valid untuk mengukur Head-Shot; harus tugas **segar, valid, dengan goal yang bisa ditutup** (fitur/bug yang benar-benar ada sekarang, atau tugas audit dengan jawaban terverifikasi), barulah turns punya arti.
+
+### 3. Tindak lanjut
+1. Terapkan kontrak timeout 9–9,5 dtk (arahan user) — 2/3 timeout di 3 dtk adalah kehilangan langsung.
+2. Perbaiki abstain/relevansi P3/P4 (router masih memilih `Reviewer Chat.md` karena git diff dirty → jangan jadikan `git diff` sinyal kuat untuk prompt non-edit).
+3. Rancang ulang set uji: prompt/tugas **baru & relevan kondisi repo saat ini** (bukan replay bug `8e04ce7`/`0107cdd`), goal verifiable, budget turun di kedua arm supaya metrik informatif.
+4. Semua run tetap dilaporkan utuh; jangan ubah budget/rubrik setelah melihat arm ON.
+
+**Verdict: FAIL / HOLD.** Pilot ini membuktikan Head-Shot belum memberikan dampak pada tugas nyata dan masih rentan timeout; sekaligus menunjukkan desain prompt uji yang dipakai tidak valid.
+
+---
+
+## [Reviewer 3 — Arahan User: TEST REAL DILARANG Sampai Cacat Logika Head-Shot Diperbaiki]
+
+User menyatakan: **tidak akan mengizinkan test real (sesi Antigravity IDE/pilot/A-B) kecuali logika Head-Shot diperbaiki lebih dulu.** Implementer diminta menghentikan semua eksekusi sesi real; fokus pada perbaikan logika + verifikasi deterministik/unit.
+
+### Daftar cacat logika yang wajib ditutup sebelum izin test real
+| # | Cacat | Bukti | Perbaikan yang diminta |
+|---|---|---|---|
+| **D1** | Deadline 3 dtk terlalu ketat vs hub | `usage.jsonl` HTTP 200 953–3530 ms; `auto_route router_ms=2828 helper_error=timeout`; pilot 2/3 ON `llm_timeout` | Deadline 9–9,5 dtk (hook budget 10 dtk); clamp `headshot_tier2_timeout_sec`/`_resolve_llm_router` 4.0→9.5; wall-clock total; `call_helper_llm_json` selalu terima `timeout_sec`; timeout = miss. |
+| **D2** | Anchor deterministik rubber-stamp | Event 02:45:09Z: prompt mengutip contoh S1B → inject `scan_and_wake`/`run_supervisor` | Gate niat+relevansi: kutipan/contoh/pertanyaan meta tidak jadi anchor; hanya permintaan langsung `baca/edit/debug <path>`; uji negatif P4 wajib lulus (0 anchor). |
+| **D3** | Gagal abstain & bias `git diff` dirty | P3/P4 router memilih `Reviewer Chat.md` (L712–757) alih-alih `skip`; kemungkinan tertarik `git diff` `Reviewer Chat.md` yang dirty | Untuk prompt non-edit/meta/diskusi, jangan jadikan `git diff` sinyal target; perlu cek relevansi+cakupan; lemah → `skip`/`clarify`/`search`. Test: P3 & P4 harus abstain. |
+| **D4** | Verifikasi hanya eksistensi (CBM+disk) | `detect_local_runtimes`/`has_content`/`Reviewer Chat.md` valid di disk tapi tidak relevan | Pisahkan eksistensi vs relevansi vs cakupan; pack dilabeli "kandidat titik awal"; jangan `READ_NEXT` memerintah baca persis tanpa cek relevansi. |
+| **D5** | Rentang target raksasa memicu puluhan slice read | `make_byom_handler` L775–1455 (681), `process_request` L2692–4684 (1993), `optimize` L272–823 (552) | Pilih symbol/range lebih sempit atau skeleton; pertimbangkan cap ukuran range efektif; hindari inject fungsi raksasa tanpa relevansi. |
+| **D6** | Telemetri `pack_used` tidak menghitung `fb_apply_edits` | `last_call_fp: fb_apply_edits||` → `pack_used=false` padahal target dipakai untuk edit | Hitung `fb_apply_edits` sebagai konsumsi target; uji unit. |
+
+### Syarat izin real test
+1. D1–D6 ditutup dengan perubahan kode + test deterministik (tanpa sesi IDE) dan code review Reviewer 3.
+2. Test negatif wajib: prompt kutipan → 0 anchor (P4), prompt typo/polish → `skip` (P3), timeout tidak lagi memangkas call 3,5 dtk.
+3. Tidak ada sesi real/pilot yang dijalankan sampai Reviewer 3 memberikan izin setelah butir 1–2 hijau.
+4. Setelah izin, uji real memakai tugas **baru & valid** dengan goal + budget yang bisa ditutup (bukan replay bug historis).
+
+**Verdict: HOLD keras; real test DILARANG sampai D1–D6 selesai.**
