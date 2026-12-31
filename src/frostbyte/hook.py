@@ -4174,7 +4174,9 @@ def _resolve_pre_invocation_headshot(
                     "ms": float(it.get("tier2_ms") or 0.0),
                     "accepted": int(it.get("tier2_accepted") or 0),
                     "rejected": int(it.get("tier2_rejected") or 0),
-                    "cache_hit": str(it.get("tier2_status") or "").lower() in ("cache_hit", "cache_hit_skip"),
+                    "search_queries": list(it.get("tier2_search_queries") or [])[:3],
+                    "cache_hit": str(it.get("tier2_status") or "").lower()
+                    in ("cache_hit", "cache_hit_skip", "cache_hit_search", "cache_hit_search_resolved"),
                 },
                 rendered=rendered_val,
                 data_dir=data_dir,
@@ -4186,7 +4188,8 @@ def _resolve_pre_invocation_headshot(
         from . import cbm_bridge, collab_blackboard, headshot
 
         if not headshot.headshot_enabled():
-            _emit_hs_event(injected=False, skipped_reason_val="disabled")
+            if not mid_task_refresh:
+                _emit_hs_event(injected=False, skipped_reason_val="disabled")
             return "", _empty_headshot_telemetry("disabled"), ""
         if not explicit_cwd:
             _emit_hs_event(injected=False, skipped_reason_val="implicit_cwd")
@@ -4248,15 +4251,14 @@ def _resolve_pre_invocation_headshot(
                 inf_t_val=inf_t,
                 skipped_reason_val=skip_rsn,
             )
-            if mid_task_refresh and rid:
+            if rid:
                 try:
-                    skip_upd: dict[str, Any] = {}
-                    if user_step:
+                    skip_upd: dict[str, Any] = {
+                        "headshot_last_diff_sig": cur_diff_sig or "__clean__",
+                    }
+                    if mid_task_refresh and user_step:
                         skip_upd["headshot_mid_refresh_step"] = str(user_step)
-                    if cur_diff_sig:
-                        skip_upd["headshot_last_diff_sig"] = cur_diff_sig
-                    if skip_upd:
-                        collab_blackboard.update_blackboard(rid, skip_upd, base_dir=cdir)
+                    collab_blackboard.update_blackboard(rid, skip_upd, base_dir=cdir)
                 except Exception:
                     pass
             return "", telem, ""
@@ -4377,7 +4379,7 @@ def _resolve_pre_invocation_headshot(
             "headshot_injected_target_sig": target_set_sig,
             "headshot_injected_paths": cur_target_paths[:10],
             "headshot_injected_prompt_hash": prompt_hash,
-            "headshot_last_diff_sig": cur_diff_sig,
+            "headshot_last_diff_sig": cur_diff_sig or "__clean__",
             # Written strictly as isolated telemetry metadata (NEVER read by resolver for carry-over)
             "last_headshot_pack": pack_obj.to_board_record(str(ws_cwd), prompt_hash),
         }
@@ -4797,6 +4799,9 @@ def _handle_pre_invocation_core(
                         }
                         from . import headshot as _hs_fup
 
+                        if not _hs_fup.headshot_enabled():
+                            return {}
+
                         cur_mod_paths = [
                             str(f).replace("\\", "/").lstrip("./").lower()
                             for f in (sctx_fup.get("modified_files") or [])
@@ -4809,10 +4814,12 @@ def _handle_pre_invocation_core(
                         )
                         prev_mid_step = str(board.get("headshot_mid_refresh_step") or "")
                         mid_already_ran_for_turn = bool(user_step and prev_mid_step == str(user_step))
+                        cur_diff_norm = cur_diff_fup or "__clean__"
                         if (
                             not mid_already_ran_for_turn
+                            and bool(prev_diff_fup)
                             and cur_diff_fup
-                            and cur_diff_fup != prev_diff_fup
+                            and cur_diff_norm != prev_diff_fup
                             and (has_uncovered_mod or prev_hs_stale)
                         ):
                             hs_blk_f, hs_tel_f, hs_hash_f = _resolve_pre_invocation_headshot(

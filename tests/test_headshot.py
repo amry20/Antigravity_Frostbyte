@@ -3345,3 +3345,219 @@ def test_pack_usage_tracks_without_pretool_sid_and_dedupes_pre_post_and_caps_mid
     assert not pk.has_content
     assert pk.latency_ms <= 500
     assert elapsed_ms < 650.0
+
+
+def test_action_search_resolves_cbm_targets_in_turn1_and_caps_large_read_next_and_suppresses_off_spam(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reviewer 3 S1A + OFF spam fixes:
+    1. action='search' resolves search_queries locally via CBM to 2-3 verified targets in Turn 1.
+    2. Large symbols (>160L) emit skeleton=True in READ_NEXT instead of raw 550-800L symbol reads.
+    3. Head-Shot OFF suppresses mid_task_refresh disabled event spam (0 mid_task_refresh events).
+    4. pre_invocation skip/search persists headshot_last_diff_sig so read-only dirty repo does not
+       falsely trigger mid_task_refresh.
+    """
+    from frostbyte import cbm_bridge, collab_blackboard, hook
+
+    repo = tmp_path / "repo_s1a"
+    (repo / "src" / "byom").mkdir(parents=True)
+    # Large function (220 lines) to trigger READ_NEXT skeleton cap
+    big_body = "\n".join([f"        x_{i} = {i}" for i in range(210)])
+    (repo / "src" / "byom" / "optimizer.py").write_text(
+        f"class BYOMRequestOptimizer:\n"
+        f"    def optimize(self, payload):\n"
+        f"{big_body}\n"
+        f"        return payload\n",
+        encoding="utf-8",
+    )
+    # Small function (14 lines) stays normal symbol read
+    small_body = "\n".join([f"    y_{i} = {i}" for i in range(10)])
+    (repo / "src" / "byom" / "gateway.py").write_text(
+        f"def create_byom_server(cfg):\n{small_body}\n    return cfg\n",
+        encoding="utf-8",
+    )
+    # Second medium function (120 lines)
+    med_body = "\n".join([f"    z_{i} = {i}" for i in range(110)])
+    (repo / "src" / "prompt_improve.py").write_text(
+        f"def apply_prompt_polish(text):\n{med_body}\n    return text\n",
+        encoding="utf-8",
+    )
+
+    # 1. Mock CBM DB presence + query_cbm_inferred_candidates to verify local Turn-1 search resolution
+    monkeypatch.setattr(cbm_bridge, "find_cbm_db", lambda _cwd: (tmp_path / "fake.db", "repo_s1a"))
+
+    def _fake_inferred(_cwd, terms, *, limit=3, min_matched_terms=1, prompt_text="", telemetry_out=None):
+        q = " ".join(list(terms or []) + [str(prompt_text or "")]).lower()
+        if "optimizer" in q:
+            return [
+                {
+                    "path": "src/byom/optimizer.py",
+                    "qualname": "BYOMRequestOptimizer.optimize",
+                    "start_line": 2,
+                    "end_line": 213,
+                    "score": 90.0,
+                }
+            ]
+        if "polish" in q:
+            return [
+                {
+                    "path": "src/prompt_improve.py",
+                    "qualname": "apply_prompt_polish",
+                    "start_line": 1,
+                    "end_line": 112,
+                    "score": 85.0,
+                }
+            ]
+        if "gateway" in q:
+            return [
+                {
+                    "path": "src/byom/gateway.py",
+                    "qualname": "create_byom_server",
+                    "start_line": 1,
+                    "end_line": 12,
+                    "score": 80.0,
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(cbm_bridge, "query_cbm_inferred_candidates", _fake_inferred)
+
+    calls = 0
+
+    def _router_search(_prompt: str, **_kw: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        return {
+            "action": "search",
+            "targets": [],
+            "search_queries": ["byom optimizer", "prompt polish", "byom gateway"],
+            "reason": "broad cross-module BYOM architecture audit",
+        }
+
+    ddir = tmp_path / "data_s1a"
+    ddir.mkdir(parents=True)
+    pk1 = headshot.build_headshot_pack(
+        "Audit arsitektur lintas modul BYOM optimizer, prompt polish, dan gateway",
+        repo,
+        sid="sid-s1a-1",
+        explicit_workspace=True,
+        auto_index_cbm=False,
+        enable_tier2=True,
+        tier2_caller=_router_search,
+        tier2_cache_dir=ddir,
+    )
+    assert calls == 1
+    assert pk1.has_content
+    assert pk1.inferred_telemetry.get("tier2_status") == "search_resolved"
+    assert pk1.inferred_telemetry.get("tier2_action") == "read"
+    assert pk1.inferred_telemetry.get("tier2_search_queries") == [
+        "byom optimizer",
+        "prompt polish",
+        "byom gateway",
+    ]
+    assert len(pk1.targets) == 3
+
+    # 2. Large symbol (>160L) uses skeleton=True in READ_NEXT; small symbol uses normal symbol read
+    rn_by_path = {r["path"]: r for r in pk1.read_next_requests}
+    assert rn_by_path["src/byom/optimizer.py"].get("skeleton") is True
+    assert rn_by_path["src/byom/optimizer.py"].get("start_line") == 2
+    assert rn_by_path["src/byom/optimizer.py"].get("end_line") == 213
+    assert rn_by_path["src/byom/gateway.py"].get("symbol") == "create_byom_server"
+    assert "skeleton:true" in pk1.rendered
+
+    # Cache hit preserves resolved search targets without calling LLM again
+    pk2 = headshot.build_headshot_pack(
+        "Audit arsitektur lintas modul BYOM optimizer, prompt polish, dan gateway",
+        repo,
+        sid="sid-s1a-1",
+        explicit_workspace=True,
+        auto_index_cbm=False,
+        enable_tier2=True,
+        tier2_caller=_router_search,
+        tier2_cache_dir=ddir,
+    )
+    assert calls == 1
+    assert pk2.has_content
+    assert pk2.inferred_telemetry.get("tier2_status") == "cache_hit_search_resolved"
+    assert len(pk2.targets) == 3
+
+    # 3. Head-Shot OFF suppresses mid_task_refresh disabled event spam
+    cdir = tmp_path / "collab_s1a"
+    cdir.mkdir(parents=True)
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "0")
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    hook._resolve_pre_invocation_headshot(
+        prompt="Audit arsitektur BYOM",
+        ws_cwd=repo,
+        rid="sid-off-spam",
+        cdir=cdir,
+        prev_board={},
+        is_followup_msg=False,
+        primary_goal_now="Audit arsitektur BYOM",
+        prev_primary="",
+        user_step="1",
+        explicit_cwd=True,
+        is_pytest=True,
+        mid_task_refresh=False,
+        invocation_num=1,
+        data_dir=ddir,
+    )
+    for inv in range(2, 8):
+        hook._resolve_pre_invocation_headshot(
+            prompt="Audit arsitektur BYOM",
+            ws_cwd=repo,
+            rid="sid-off-spam",
+            cdir=cdir,
+            prev_board={},
+            is_followup_msg=True,
+            primary_goal_now="Audit arsitektur BYOM",
+            prev_primary="Audit arsitektur BYOM",
+            user_step="1",
+            explicit_cwd=True,
+            is_pytest=True,
+            mid_task_refresh=True,
+            invocation_num=inv,
+            data_dir=ddir,
+        )
+    ev_lines = [
+        json.loads(ln)
+        for ln in (ddir / "headshot_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    off_evs = [e for e in ev_lines if e.get("sid") == "sid-off-spam"]
+    assert len(off_evs) == 1
+    assert off_evs[0].get("event_type") == "pre_invocation"
+    assert not any(e.get("event_type") == "mid_task_refresh" for e in off_evs)
+
+    # 4. pre_invocation skip persists headshot_last_diff_sig (baseline) so dirty repo doesn't false-trigger mid_task_refresh
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setattr(
+        hook,
+        "_collect_headshot_session_context",
+        lambda **_kw: ({"modified_files": ["src/byom/optimizer.py"]}, "preexisting-dirty-sig"),
+    )
+    monkeypatch.setattr(
+        headshot,
+        "build_headshot_pack",
+        lambda *_a, **_kw: headshot.HeadshotPack(source="none", skipped_reason="router_search_first"),
+    )
+    r_pre, _, _ = hook._resolve_pre_invocation_headshot(
+        prompt="Audit arsitektur BYOM",
+        ws_cwd=repo,
+        rid="sid-dirty-baseline",
+        cdir=cdir,
+        prev_board={},
+        is_followup_msg=False,
+        primary_goal_now="Audit arsitektur BYOM",
+        prev_primary="",
+        user_step="1",
+        explicit_cwd=True,
+        is_pytest=True,
+        mid_task_refresh=False,
+        invocation_num=1,
+        data_dir=ddir,
+    )
+    assert r_pre == ""
+    b_dirty = collab_blackboard.load_blackboard("sid-dirty-baseline", base_dir=cdir)
+    assert b_dirty.get("headshot_last_diff_sig") == "preexisting-dirty-sig"

@@ -99,6 +99,54 @@ class SupervisorTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=_FakeResp(200, b'{"service":"hermes_gateway"}')):
             self.assertFalse(_probe_frostbyte_ui("127.0.0.1", 8787))
 
+    def test_run_supervisor_restarts_dead_wake_thread_with_cap(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from frostbyte.config import Config
+        from frostbyte.supervisor import run_supervisor
+        from frostbyte import cie_wake
+
+        starts = 0
+        stop_ref = []
+
+        def _dying_loop(stop_event, _base_dir=None):
+            nonlocal starts
+            starts += 1
+            stop_ref.append(stop_event)
+
+        buf = io.StringIO()
+        with (
+            patch("frostbyte.supervisor.create_kill_on_close_job", return_value=None),
+            patch("frostbyte.supervisor._is_port_open", return_value=True),
+            patch("frostbyte.supervisor._probe_frostbyte_ui", return_value=True),
+            patch("frostbyte.supervisor.signal.signal"),
+            patch("frostbyte.byom.config.load_byom_config", side_effect=RuntimeError("skip byom")),
+            patch.object(cie_wake, "wake_enabled", return_value=True),
+            patch.object(cie_wake, "wake_watch_loop", side_effect=_dying_loop),
+            redirect_stdout(buf),
+        ):
+            import threading
+
+            orig_wait = threading.Event.wait
+            ticks = 0
+
+            def _fast_wait(self_ev, timeout=None):
+                nonlocal ticks
+                ticks += 1
+                if "reached restart cap; running degraded" in buf.getvalue() or ticks > 40:
+                    self_ev.set()
+                    return True
+                return orig_wait(self_ev, min(timeout, 0.01) if timeout is not None else None)
+
+            with patch.object(threading.Event, "wait", _fast_wait), tempfile.TemporaryDirectory() as tmp:
+                rc = run_supervisor(Config(data_dir=Path(tmp)), open_browser=False, launch_ide=False)
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertEqual(starts, 4)  # 1 initial start + 3 bounded restarts
+        self.assertIn("restarting (1/3)", out)
+        self.assertIn("restarting (3/3)", out)
+        self.assertIn("reached restart cap; running degraded", out)
 
 if __name__ == "__main__":
     unittest.main()

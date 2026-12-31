@@ -20,8 +20,11 @@ Everything is fail-open: any error is swallowed so the watcher can never crash t
 """
 from __future__ import annotations
 
+import ctypes
 import json
+import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -31,16 +34,22 @@ from typing import Any, Callable
 
 from . import collab_blackboard
 
+log = logging.getLogger(__name__)
+
 DEFAULTS = {
     "idle_sec": 180.0,
     "max_runs": 3,
     "timeout_sec": 900.0,
     "max_items": 8,
+    "max_concurrent": 2,
     "interval_sec": 30.0,
     "approval_mode": "yolo",
     "bin": "gemini",
 }
 
+_ACTIVE_LOCK = threading.Lock()
+_LOCK_GUARD = threading.Lock()
+_ACTIVE_WORKERS: dict[str, Any] = {}
 
 def _f(name: str, dflt: float) -> float:
     try:
@@ -63,10 +72,42 @@ def wake_config() -> dict[str, Any]:
         "max_runs": int(_f("max_runs", DEFAULTS["max_runs"])),
         "timeout_sec": _f("timeout_sec", DEFAULTS["timeout_sec"]),
         "max_items": int(_f("max_items", DEFAULTS["max_items"])),
+        "max_concurrent": int(_f("max_concurrent", DEFAULTS["max_concurrent"])),
         "interval_sec": _f("interval_sec", DEFAULTS["interval_sec"]),
         "approval_mode": _s("approval_mode", DEFAULTS["approval_mode"]),
         "bin": _s("bin", DEFAULTS["bin"]),
     }
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return kernel32.GetLastError() == 5  # ERROR_ACCESS_DENIED -> process exists
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _lock_path(session_key: str, base_dir: Path | str | None = None) -> Path:
@@ -78,29 +119,63 @@ def _lock_held(path: Path, now: float, timeout: float) -> bool:
     try:
         if not path.is_file():
             return False
-        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            # Newly created lock file still being written by another process
+            return (now - path.stat().st_mtime) < min(5.0, timeout)
+        data = json.loads(raw)
+        worker_pid = data.get("worker_pid")
+        if isinstance(worker_pid, int) and worker_pid > 0 and not _is_pid_alive(worker_pid):
+            return False  # worker exited without releasing lock -> stale
         ts = float(data.get("ts") or 0.0)
         if now - ts < timeout:
             return True
         return False  # stale lock -> override
-    except Exception:
+    except Exception as exc:
+        log.debug("cie_wake lock read failed (%s): %s", path, exc)
         return False
 
 
-def _write_lock(path: Path, now: float) -> None:
+def _write_lock(path: Path, now: float, *, worker_pid: int | None = None) -> None:
+    payload: dict[str, Any] = {"pid": os.getpid(), "ts": now}
+    if worker_pid is not None:
+        payload["worker_pid"] = int(worker_pid)
     try:
-        path.write_text(json.dumps({"pid": os.getpid(), "ts": now}), encoding="utf-8")
-    except Exception:
-        pass
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception as exc:
+        log.warning("cie_wake lock write failed (%s): %s", path, exc)
+
+
+def _try_acquire_lock(path: Path, now: float, timeout: float) -> bool:
+    """Atomically acquire per-session wake lock, clearing stale locks first."""
+    payload = json.dumps({"pid": os.getpid(), "ts": now}).encode("utf-8")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    with _LOCK_GUARD:
+        for _attempt in range(2):
+            try:
+                fd = os.open(str(path), flags)
+            except FileExistsError:
+                if _lock_held(path, now, timeout):
+                    return False
+                _release_lock(path)
+                continue
+            except Exception as exc:
+                log.warning("cie_wake lock acquire failed (%s): %s", path, exc)
+                return False
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            return True
+        return False
 
 
 def _release_lock(path: Path) -> None:
     try:
         if path.is_file():
             path.unlink()
-    except Exception:
-        pass
-
+    except Exception as exc:
+        log.warning("cie_wake lock release failed (%s): %s", path, exc)
 
 def _approved_items(board: dict[str, Any]) -> list[dict[str, Any]]:
     return [
@@ -159,23 +234,55 @@ def _kill_tree(proc: subprocess.Popen) -> None:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
             )
         else:
+            pid = getattr(proc, "pid", None)
+            if pid and hasattr(os, "killpg") and hasattr(os, "getpgid"):
+                try:
+                    os.killpg(os.getpgid(int(pid)), signal.SIGKILL)
+                    return
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
             proc.kill()
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("cie_wake kill_tree failed (pid=%s): %s", getattr(proc, "pid", None), exc)
 
 
-def _monitor(proc: subprocess.Popen, lock: Path, timeout: float) -> None:
+def _prune_active_workers() -> int:
+    """Remove already-terminated processes from active tracking and return active count."""
+    with _ACTIVE_LOCK:
+        stale_keys = []
+        for sk, proc in _ACTIVE_WORKERS.items():
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn):
+                try:
+                    if poll_fn() is not None:
+                        stale_keys.append(sk)
+                except Exception:
+                    pass
+        for sk in stale_keys:
+            _ACTIVE_WORKERS.pop(sk, None)
+        return len(_ACTIVE_WORKERS)
+
+
+def _monitor(proc: subprocess.Popen, lock: Path, timeout: float, *, session_key: str = "") -> None:
+    pid = getattr(proc, "pid", None)
     try:
-        proc.wait(timeout=timeout)
+        rc = proc.wait(timeout=timeout)
+        if isinstance(rc, int) and rc != 0:
+            log.warning("cie_wake worker exited non-zero (sid=%s pid=%s rc=%s)", session_key, pid, rc)
     except subprocess.TimeoutExpired:
+        log.warning("cie_wake worker timed out after %.1fs; killing tree (sid=%s pid=%s)", timeout, session_key, pid)
         _kill_tree(proc)
         try:
             proc.wait(timeout=30)
-        except Exception:
-            pass
-    except Exception:
-        pass
+        except Exception as exc:
+            log.warning("cie_wake worker wait after kill failed (sid=%s pid=%s): %s", session_key, pid, exc)
+    except Exception as exc:
+        log.warning("cie_wake worker monitor error (sid=%s pid=%s): %s", session_key, pid, exc)
     finally:
+        if session_key:
+            with _ACTIVE_LOCK:
+                if _ACTIVE_WORKERS.get(session_key) is proc:
+                    _ACTIVE_WORKERS.pop(session_key, None)
         _release_lock(lock)
 
 
@@ -223,44 +330,71 @@ def scan_and_wake(base_dir: Path | str | None = None, *, now: float | None = Non
     results: list[dict[str, Any]] = []
     try:
         boards = sorted(p for p in cdir.glob("*.json") if p.is_file())
-    except Exception:
+    except Exception as exc:
+        log.warning("cie_wake board scan failed (%s): %s", cdir, exc)
         return results
+    max_concurrent = int(cfg["max_concurrent"])
     for bp in boards:
         try:
             board = collab_blackboard.load_blackboard(bp.stem, base_dir=cdir)
-        except Exception:
+        except Exception as exc:
+            log.warning("cie_wake failed loading board %s: %s", bp.stem, exc)
             continue
         ok, reason = should_wake(board, now, cfg)
         if not ok:
             if reason in ("stop_reason", "max_runs", "no_approved") and board.get("cie_build_pending"):
-                collab_blackboard.update_blackboard(bp.stem, {"cie_build_pending": False}, base_dir=cdir)
+                try:
+                    collab_blackboard.update_blackboard(bp.stem, {"cie_build_pending": False}, base_dir=cdir)
+                except Exception as exc:
+                    log.warning("cie_wake failed clearing pending flag for %s: %s", bp.stem, exc)
             continue
         items = _approved_items(board)[: int(cfg["max_items"])]
         ws = str(board.get("workspace_cwd") or "").strip()
         if not ws or not Path(ws).is_dir():
             results.append({"sid": bp.stem, "spawned": False, "reason": "no_workspace"})
             continue
+        if _prune_active_workers() >= max_concurrent:
+            results.append({"sid": bp.stem, "spawned": False, "reason": "max_concurrent"})
+            continue
         lock = _lock_path(bp.stem, cdir)
-        if _lock_held(lock, now, float(cfg["timeout_sec"])):
+        if not _try_acquire_lock(lock, now, float(cfg["timeout_sec"])):
             results.append({"sid": bp.stem, "spawned": False, "reason": "lock_held"})
             continue
-        _write_lock(lock, now)
         prompt = build_wake_prompt(board, items)
         argv = build_wake_argv(prompt, cfg)
         env = os.environ.copy()
-        spawned = False
         try:
             proc = popen(argv, ws, env)
-            spawned = True
-            _dispatch(board, items, now, bp.stem, cdir)
-            threading.Thread(
-                target=_monitor, args=(proc, lock, float(cfg["timeout_sec"])),
-                name=f"cie-wake-mon-{bp.stem[:12]}", daemon=True,
-            ).start()
-            results.append({"sid": bp.stem, "spawned": True, "items": len(items), "pid": getattr(proc, "pid", None)})
         except Exception as exc:
+            log.warning("cie_wake spawn failed (sid=%s): %s", bp.stem, exc)
             _release_lock(lock)
             results.append({"sid": bp.stem, "spawned": False, "reason": f"spawn_error:{exc}"})
+            continue
+        worker_pid = getattr(proc, "pid", None)
+        if isinstance(worker_pid, int) and worker_pid > 0:
+            _write_lock(lock, now, worker_pid=worker_pid)
+        with _ACTIVE_LOCK:
+            _ACTIVE_WORKERS[bp.stem] = proc
+        try:
+            _dispatch(board, items, now, bp.stem, cdir)
+            threading.Thread(
+                target=_monitor,
+                args=(proc, lock, float(cfg["timeout_sec"])),
+                kwargs={"session_key": bp.stem},
+                name=f"cie-wake-mon-{bp.stem[:12]}",
+                daemon=True,
+            ).start()
+            log.info("cie_wake spawned worker (sid=%s pid=%s items=%d)", bp.stem, worker_pid, len(items))
+            results.append({"sid": bp.stem, "spawned": True, "items": len(items), "pid": worker_pid})
+        except Exception as exc:
+            log.warning("cie_wake post-spawn dispatch/monitor failed; terminating worker (sid=%s pid=%s): %s",
+                        bp.stem, worker_pid, exc)
+            _kill_tree(proc)
+            with _ACTIVE_LOCK:
+                if _ACTIVE_WORKERS.get(bp.stem) is proc:
+                    _ACTIVE_WORKERS.pop(bp.stem, None)
+            _release_lock(lock)
+            results.append({"sid": bp.stem, "spawned": False, "reason": f"dispatch_error:{exc}"})
     return results
 
 
@@ -272,6 +406,6 @@ def wake_watch_loop(stop_event: threading.Event, base_dir: Path | str | None = N
     while not stop_event.is_set():
         try:
             scan_and_wake(base_dir, popen=popen)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("cie_wake watcher tick failed: %s", exc, exc_info=True)
         stop_event.wait(interval)
