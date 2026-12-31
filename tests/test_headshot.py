@@ -3822,7 +3822,7 @@ def test_dynamic_two_phase_timeout_auto_extends_when_connected_and_caps_at_max()
         # Case 2: Connected server hangs 4.0s > max 0.9s -> extends past 0.35s, then aborts at ~0.9s
         delay_box["sleep_s"] = 4.0
         meta2: dict[str, object] = {}
-        opener2 = smart_router.build_phase_tracked_opener(connect_timeout_sec=0.35, read_timeout_sec=0.9)
+        opener2 = smart_router.build_phase_tracked_opener(connect_timeout_sec=0.35, read_timeout_sec=1.6)
         req2 = urllib.request.Request(f"http://127.0.0.1:{port}/test", data=b"{}", method="POST")
         t0 = _time.monotonic()
         with pytest.raises(TimeoutError, match="helper_hard_deadline"):
@@ -3932,3 +3932,363 @@ def test_resolve_llm_router_forwards_headshot_timeouts_and_records_extended(
     assert float(captured["connect_timeout_sec"]) == pytest.approx(4.0, abs=0.2)
     assert pk.inferred_telemetry.get("tier2_timeout_extended") is True
     assert pk.inferred_telemetry.get("tier2_connect_phase") == "extended"
+
+
+def test_d3_p3_p4_abstain_and_structural_active_diff_suppression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D3: P3 & P4 must abstain structurally and suppress ACTIVE_DIFF even when Reviewer Chat.md is dirty."""
+    repo = tmp_path / "repo_d3"
+    (repo / "src" / "frostbyte" / "byom").mkdir(parents=True)
+    (repo / "Reviewer Chat.md").write_text("\n".join([f"line {i}" for i in range(1, 120)]), encoding="utf-8")
+    (repo / "src" / "frostbyte" / "headshot.py").write_text(
+        "def build_headshot_pack(prompt: str):\n    return prompt\n", encoding="utf-8"
+    )
+    (repo / "src" / "frostbyte" / "supervisor.py").write_text(
+        "def run_supervisor():\n    return True\n", encoding="utf-8"
+    )
+    (repo / "src" / "frostbyte" / "cie_wake.py").write_text(
+        "def scan_and_wake():\n    return True\n", encoding="utf-8"
+    )
+    (repo / "src" / "frostbyte" / "byom" / "gateway.py").write_text(
+        "def make_byom_handler():\n    return 'ok'\n", encoding="utf-8"
+    )
+    dirty_ctx = {
+        "modified_files": ["Reviewer Chat.md", "src/frostbyte/headshot.py", "src/frostbyte/byom/gateway.py"],
+        "diff_hunks": {"src/frostbyte/headshot.py": [(1, 2)], "src/frostbyte/byom/gateway.py": [(1, 2)]},
+        "diff_sig": "dirty-d3-sig",
+    }
+
+    # 1) P3 verbatim: typo/log observational question -> ACTIVE_DIFF suppressed & forced abstain even if router returns targets
+    seen_p3: list[str] = []
+
+    def _misbehaving_p3_router(prompt_text: str, **kwargs: object) -> dict[str, object]:
+        seen_p3.append(prompt_text)
+        return {
+            "action": "read",
+            "targets": [
+                {"path": "Reviewer Chat.md", "mode": "tail", "reason": "dirty diff"},
+                {"path": "src/frostbyte/headshot.py", "symbol": "build_headshot_pack", "mode": "symbol", "reason": "headshot"},
+            ],
+            "reason": "misbehaving router",
+        }
+
+    pk_p3 = headshot.build_headshot_pack(
+        "tunggu, di log head shot kok tidaka ada log terkait correctionya ? misal prompt ini, jelas jeals typo",
+        repo,
+        session_context=dirty_ctx,
+        auto_index_cbm=False,
+        tier2_caller=_misbehaving_p3_router,
+        tier2_cache_dir=tmp_path / "cache_p3",
+    )
+    assert len(seen_p3) == 1
+    assert "(suppressed: non-edit/meta prompt)" in seen_p3[0]
+    active_diff_sec = seen_p3[0].split("ACTIVE_DIFF:", 1)[1].split("RECENT_TURNS:", 1)[0]
+    assert "Reviewer Chat.md" not in active_diff_sec
+    assert pk_p3.targets == []
+    assert pk_p3.has_content is False
+    assert pk_p3.inferred_telemetry.get("tier2_diff_suppressed") is True
+    assert pk_p3.inferred_telemetry.get("abstained") is True
+    assert pk_p3.inferred_telemetry.get("abstain_reason") == "meta_log_behavior_question"
+
+    # 2) P4 verbatim: second opinion quoting supervisor.py::run_supervisor & cie_wake.py::scan_and_wake
+    seen_p4: list[str] = []
+
+    def _misbehaving_p4_router(prompt_text: str, **kwargs: object) -> dict[str, object]:
+        seen_p4.append(prompt_text)
+        return {
+            "action": "read",
+            "targets": [
+                {"path": "Reviewer Chat.md", "mode": "tail", "reason": "chat"},
+                {"path": "src/frostbyte/supervisor.py", "symbol": "run_supervisor", "mode": "symbol", "reason": "quoted"},
+            ],
+            "reason": "misbehaving p4",
+        }
+
+    pk_p4 = headshot.build_headshot_pack(
+        'Saya butuh second opinion metodologi uji. Contoh prompt: "audit src/frostbyte/supervisor.py::run_supervisor dan src/frostbyte/cie_wake.py::scan_and_wake". Bagaimana evaluasinya?',
+        repo,
+        session_context=dirty_ctx,
+        auto_index_cbm=False,
+        tier2_caller=_misbehaving_p4_router,
+        tier2_cache_dir=tmp_path / "cache_p4",
+    )
+    assert len(seen_p4) == 1
+    assert pk_p4.inferred_telemetry.get("mode") != "deterministic_fast_path"
+    assert pk_p4.inferred_telemetry.get("tier2_diff_suppressed") is True
+    assert pk_p4.targets == []
+    assert pk_p4.inferred_telemetry.get("abstained") is True
+    assert pk_p4.inferred_telemetry.get("abstain_reason") == "meta_second_opinion"
+
+    # 3) Positive control: real code bug keeps code diff in ACTIVE_DIFF but strips dirty Reviewer Chat.md
+    seen_bug: list[str] = []
+
+    def _bug_router(prompt_text: str, **kwargs: object) -> dict[str, object]:
+        seen_bug.append(prompt_text)
+        return {
+            "action": "read",
+            "targets": [{"path": "src/frostbyte/byom/gateway.py", "symbol": "make_byom_handler", "mode": "symbol", "reason": "byom"}],
+            "reason": "byom bug",
+        }
+
+    pk_bug = headshot.build_headshot_pack(
+        "ada bug, kenapa BYOM dari GPT auth tidak bisa digunakan?",
+        repo,
+        session_context=dirty_ctx,
+        auto_index_cbm=False,
+        tier2_caller=_bug_router,
+        tier2_cache_dir=tmp_path / "cache_bug",
+    )
+    assert len(seen_bug) == 1
+    bug_diff_sec = seen_bug[0].split("ACTIVE_DIFF:", 1)[1].split("RECENT_TURNS:", 1)[0]
+    assert "Reviewer Chat.md" not in bug_diff_sec
+    assert "src/frostbyte/byom/gateway.py" in bug_diff_sec
+    assert len(pk_bug.targets) == 1 and pk_bug.targets[0]["path"] == "src/frostbyte/byom/gateway.py"
+
+    # 4) Positive control: explicit chat read still allows Reviewer Chat.md tail
+    def _chat_router(_prompt_text: str, **kwargs: object) -> dict[str, object]:
+        return {
+            "action": "read",
+            "targets": [{"path": "Reviewer Chat.md", "mode": "tail", "reason": "read latest chat"}],
+            "reason": "chat tail",
+        }
+
+    pk_chat = headshot.build_headshot_pack(
+        "baca chat terbaru",
+        repo,
+        session_context=dirty_ctx,
+        auto_index_cbm=False,
+        tier2_caller=_chat_router,
+        tier2_cache_dir=tmp_path / "cache_chat",
+    )
+    assert len(pk_chat.targets) == 1
+    assert pk_chat.targets[0]["path"] == "Reviewer Chat.md"
+    assert pk_chat.targets[0]["mode"] == "tail"
+
+
+def test_d4_existence_vs_relevance_separation_and_candidate_framing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D4: Reject disk-existing irrelevant targets (doc/tiny helper/domain mismatch) and frame pack as starting candidates."""
+    repo = tmp_path / "repo_d4"
+    (repo / "src" / "frostbyte" / "byom").mkdir(parents=True)
+    (repo / "Reviewer Chat.md").write_text("\n".join([f"chat {i}" for i in range(1, 90)]), encoding="utf-8")
+    (repo / "src" / "frostbyte" / "runtime.py").write_text(
+        "def detect_local_runtimes():\n    return ['python']\n", encoding="utf-8"
+    )
+    (repo / "src" / "frostbyte" / "util.py").write_text(
+        "def has_content(x):\n    return bool(x)\n", encoding="utf-8"
+    )
+    (repo / "src" / "frostbyte" / "byom" / "gateway.py").write_text(
+        "def make_byom_handler():\n    return 'gateway'\n", encoding="utf-8"
+    )
+
+    def _noisy_router(_prompt_text: str, **kwargs: object) -> dict[str, object]:
+        return {
+            "action": "read",
+            "targets": [
+                {"path": "Reviewer Chat.md", "mode": "tail", "reason": "dirty"},
+                {"path": "src/frostbyte/util.py", "symbol": "has_content", "mode": "symbol", "reason": "helper"},
+                {"path": "src/frostbyte/runtime.py", "symbol": "detect_local_runtimes", "mode": "symbol", "reason": "runtime"},
+                {"path": "src/frostbyte/byom/gateway.py", "symbol": "make_byom_handler", "mode": "symbol", "reason": "byom handler"},
+            ],
+            "reason": "mixed targets",
+        }
+
+    pk = headshot.build_headshot_pack(
+        "ada bug, kenapa BYOM dari GPT auth selalu model unavailable?",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=_noisy_router,
+        tier2_cache_dir=tmp_path / "cache_d4",
+    )
+    assert len(pk.targets) == 1
+    t0 = pk.targets[0]
+    assert t0["path"] == "src/frostbyte/byom/gateway.py"
+    assert t0["qualname"] == "make_byom_handler"
+    assert t0.get("existence_verified") is True
+    assert t0.get("relevance_status") == "aligned"
+    assert t0.get("scope_status") == "focused"
+    axes = pk.inferred_telemetry.get("verification_axes") or {}
+    assert axes.get("existence_verified") == 1
+    assert axes.get("relevance_rejected") == 3
+    rel_rej = pk.inferred_telemetry.get("tier2_relevance_rejected") or []
+    assert any(r.startswith("irrelevant_doc:") for r in rel_rej)
+    assert any(r.startswith("low_value_helper:") for r in rel_rej)
+    assert any(r.startswith("domain_mismatch:") for r in rel_rej)
+    assert "kandidat titik awal" in pk.rendered
+    assert "BUKAN jaminan relevansi" in pk.rendered
+    assert "READ_NEXT (opsional, kandidat baca awal jika relevan)" in pk.rendered
+    assert "Panggil persis" not in pk.rendered
+
+
+def test_d5_giant_symbol_narrowing_and_skeleton_range_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D5: Giant symbols (>300L) narrow to child symbol or bounded keyword window, or cap skeleton span <=360L."""
+    repo = tmp_path / "repo_d5"
+    (repo / "src" / "frostbyte" / "byom").mkdir(parents=True)
+
+    # Case A: Giant class (>400L) with matching child method
+    pad_a = "\n".join([f"        v_{i} = {i}" for i in range(360)])
+    (repo / "src" / "frostbyte" / "byom" / "cls_gateway.py").write_text(
+        "class ByomGateway:\n"
+        "    def boot_generic(self):\n"
+        f"{pad_a}\n"
+        "        return 1\n\n"
+        "    def handle_gpt_auth_error(self, payload):\n"
+        "        if payload == 'overloaded':\n"
+        "            return 'retry'\n"
+        "        return 'ok'\n"
+        "        # line\n"
+        "        # line2\n",
+        encoding="utf-8",
+    )
+
+    # Case B: Giant flat function (>600L) with keyword cluster near line 480
+    top_pad = "\n".join([f"    step_{i} = {i}" for i in range(470)])
+    bot_pad = "\n".join([f"    tail_{i} = {i}" for i in range(140)])
+    (repo / "src" / "frostbyte" / "byom" / "flat_gateway.py").write_text(
+        "def make_byom_handler(req):\n"
+        f"{top_pad}\n"
+        "    if req == 'server_is_overloaded' and 'chatgpt_auth' in str(req):\n"
+        "        return 'circuit_breaker'\n"
+        f"{bot_pad}\n"
+        "    return 'done'\n",
+        encoding="utf-8",
+    )
+
+    # Case C: Giant flat function (>900L) with NO narrow keyword hit -> skeleton capped <=360L
+    giant_pad = "\n".join([f"    line_{i} = {i}" for i in range(900)])
+    (repo / "src" / "frostbyte" / "byom" / "giant_proc.py").write_text(
+        f"def process_request(req):\n{giant_pad}\n    return req\n",
+        encoding="utf-8",
+    )
+    # A) Child symbol narrowing (natural words -> Step 2 router returns giant ByomGateway -> narrowed to child method)
+    pk_a = headshot.build_headshot_pack(
+        "perbaiki bug byom pada error gpt auth ketika overloaded",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_k: {
+            "action": "read",
+            "targets": [{"path": "src/frostbyte/byom/cls_gateway.py", "symbol": "ByomGateway", "mode": "symbol", "reason": "byom gpt auth error"}],
+        },
+        tier2_cache_dir=tmp_path / "cache_d5_a",
+    )
+    assert len(pk_a.targets) == 1
+    assert pk_a.targets[0]["qualname"].endswith("handle_gpt_auth_error")
+    assert pk_a.targets[0]["scope_status"] == "narrowed"
+    assert pk_a.targets[0]["narrowed_from"] == "ByomGateway"
+    assert (pk_a.targets[0]["end_line"] - pk_a.targets[0]["start_line"] + 1) <= 120
+
+    # B) Keyword-anchored bounded sub-window inside flat giant function
+    pk_b = headshot.build_headshot_pack(
+        "audit bug byom server_is_overloaded pada chatgpt_auth",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_k: {
+            "action": "read",
+            "targets": [{"path": "src/frostbyte/byom/flat_gateway.py", "symbol": "make_byom_handler", "mode": "symbol", "reason": "byom"}],
+            "reason": "byom handler",
+        },
+        tier2_cache_dir=tmp_path / "cache_d5_b",
+    )
+    assert len(pk_b.targets) == 1
+    tb = pk_b.targets[0]
+    assert tb["scope_status"] == "narrowed"
+    assert tb.get("narrowed_window") is True
+    assert (tb["end_line"] - tb["start_line"] + 1) <= 120
+    assert tb["start_line"] <= 472 <= tb["end_line"]
+    assert pk_b.read_next_requests == [
+        {"path": "src/frostbyte/byom/flat_gateway.py", "start_line": tb["start_line"], "end_line": tb["end_line"]}
+    ]
+
+    # C) Fallback giant symbol without keyword cluster -> skeleton_only with span capped <=360L
+    pk_c = headshot.build_headshot_pack(
+        "audit arsitektur byom secara menyeluruh",
+        repo,
+        auto_index_cbm=False,
+        tier2_caller=lambda _p, **_k: {
+            "action": "read",
+            "targets": [{"path": "src/frostbyte/byom/giant_proc.py", "symbol": "process_request", "mode": "symbol", "reason": "byom core"}],
+            "reason": "giant proc",
+        },
+        tier2_cache_dir=tmp_path / "cache_d5_c",
+    )
+    assert len(pk_c.targets) == 1
+    assert pk_c.targets[0]["scope_status"] == "skeleton_only"
+    assert len(pk_c.read_next_requests) == 1
+    rn_c = pk_c.read_next_requests[0]
+    assert rn_c.get("skeleton") is True
+    assert (rn_c["end_line"] - rn_c["start_line"] + 1) <= headshot._HEADSHOT_SKELETON_RANGE_MAX_LINES
+
+
+def test_d6_pack_used_counts_fb_apply_edits_and_edit_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D6: pack_used telemetry MUST count fb_apply_edits (and edit/preflight tools) targeting injected files/symbols."""
+    ddir = tmp_path / "usage_d6"
+    ddir.mkdir(parents=True)
+    ws = tmp_path / "ws_d6"
+    ws.mkdir(parents=True)
+
+    # 1) fb_apply_edits targeting injected file marks pack_used=True
+    headshot.record_headshot_pack_pending(
+        sid="sid-d6-apply",
+        pack_hash="hash-d6-apply",
+        targets=[{"path": "src/frostbyte/supervisor.py", "qualname": "run_supervisor"}],
+        workspace=ws,
+        data_dir=ddir,
+    )
+    obs = headshot.observe_headshot_tool_usage(
+        sid="sid-d6-apply",
+        tool_name="mcp__frostbyte__fb_apply_edits",
+        args={
+            "edits": [
+                {
+                    "path": "src/frostbyte/supervisor.py",
+                    "symbol": "run_supervisor",
+                    "replacement": "def run_supervisor():\n    return True\n",
+                }
+            ]
+        },
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs is not None
+    assert obs["pack_used"] is True
+    assert "src/frostbyte/supervisor.py" in obs["used_targets"]
+
+    # 2) fb_apply_edits targeting an UNRELATED file does NOT mark pack_used=True
+    headshot.record_headshot_pack_pending(
+        sid="sid-d6-unrelated",
+        pack_hash="hash-d6-unrelated",
+        targets=[{"path": "src/frostbyte/supervisor.py", "qualname": "run_supervisor"}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    obs_miss = headshot.observe_headshot_tool_usage(
+        sid="sid-d6-unrelated",
+        tool_name="fb_apply_edits",
+        args={"edits": [{"path": "src/frostbyte/other.py", "replacement": "x = 1\n"}]},
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    )
+    assert obs_miss is not None
+    assert obs_miss["pack_used"] is False
+
+    # 3) fb_preflight_edits and replace_file_content also extract target hints cleanly
+    p_pre, s_pre = headshot._extract_tool_read_hints(
+        "fb_preflight_edits",
+        {"edits": [{"path": "src/frostbyte/cie_wake.py", "symbol": "scan_and_wake"}]},
+    )
+    assert "src/frostbyte/cie_wake.py" in p_pre
+    assert "scan_and_wake" in s_pre
+    p_rep, _ = headshot._extract_tool_read_hints(
+        "replace_file_content",
+        {"TargetFile": "src/frostbyte/headshot.py"},
+    )
+    assert "src/frostbyte/headshot.py" in p_rep

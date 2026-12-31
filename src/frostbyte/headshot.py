@@ -74,6 +74,9 @@ _HEADSHOT_TAIL_BYTE_FLOOR_LINES = 20
 _HEADSHOT_READ_NEXT_LIMIT = 3
 _HEADSHOT_READ_NEXT_SYMBOL_MAX_LINES = 160
 _HEADSHOT_READ_NEXT_BATCH_RAW_MAX_LINES = 240
+_HEADSHOT_GIANT_SYMBOL_MAX_LINES = 300
+_HEADSHOT_SKELETON_RANGE_MAX_LINES = 360
+_HEADSHOT_NARROW_WINDOW_LINES = 120
 _HEADSHOT_SKELETON_EXTS = frozenset(
     {
         ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
@@ -1095,22 +1098,29 @@ def _build_read_next_requests(
         if not path:
             continue
         if (t.get("explicit_line_range") or mode in ("tail", "lines")) and s_ln > 0 and e_ln >= s_ln:
-            end_cap = min(e_ln, s_ln + 119) if mode == "lines" else min(e_ln, s_ln + _HEADSHOT_TAIL_MAX_LINES - 1) if mode == "tail" else e_ln
+            end_cap = min(e_ln, s_ln + _HEADSHOT_NARROW_WINDOW_LINES - 1) if mode == "lines" else min(e_ln, s_ln + _HEADSHOT_TAIL_MAX_LINES - 1) if mode == "tail" else e_ln
             req: dict[str, Any] = {"path": path, "start_line": s_ln, "end_line": max(s_ln, end_cap)}
             key = (path, "", s_ln, req["end_line"])
             raw_lines_acc += max(1, req["end_line"] - s_ln + 1)
         elif qual:
             span = (e_ln - s_ln + 1) if (s_ln > 0 and e_ln >= s_ln) else 0
+            narrowed_window = bool(t.get("narrowed_window")) and s_ln > 0 and e_ln >= s_ln and span <= _HEADSHOT_NARROW_WINDOW_LINES
             over_cap = bool(
                 span > _HEADSHOT_READ_NEXT_SYMBOL_MAX_LINES
                 or (span > 80 and raw_lines_acc + span > _HEADSHOT_READ_NEXT_BATCH_RAW_MAX_LINES)
             )
-            if over_cap and s_ln > 0 and e_ln >= s_ln:
+            if narrowed_window:
+                end_cap = min(e_ln, s_ln + _HEADSHOT_NARROW_WINDOW_LINES - 1)
+                req = {"path": path, "start_line": s_ln, "end_line": max(s_ln, end_cap)}
+                key = (path, "", s_ln, req["end_line"])
+                raw_lines_acc += max(1, req["end_line"] - s_ln + 1)
+            elif over_cap and s_ln > 0 and e_ln >= s_ln:
                 if Path(path).suffix.lower() in _HEADSHOT_SKELETON_EXTS:
-                    req = {"path": path, "start_line": s_ln, "end_line": e_ln, "skeleton": True}
-                    key = (path, "skeleton", s_ln, e_ln)
+                    skel_end = min(e_ln, s_ln + _HEADSHOT_SKELETON_RANGE_MAX_LINES - 1) if span > _HEADSHOT_SKELETON_RANGE_MAX_LINES else e_ln
+                    req = {"path": path, "start_line": s_ln, "end_line": max(s_ln, skel_end), "skeleton": True}
+                    key = (path, "skeleton", s_ln, req["end_line"])
                 else:
-                    end_cap = min(e_ln, s_ln + 119)
+                    end_cap = min(e_ln, s_ln + _HEADSHOT_NARROW_WINDOW_LINES - 1)
                     req = {"path": path, "start_line": s_ln, "end_line": end_cap}
                     key = (path, "", s_ln, end_cap)
                     raw_lines_acc += max(1, end_cap - s_ln + 1)
@@ -1121,8 +1131,9 @@ def _build_read_next_requests(
         elif s_ln > 0 and e_ln >= s_ln:
             span = e_ln - s_ln + 1
             if span > _HEADSHOT_READ_NEXT_SYMBOL_MAX_LINES and Path(path).suffix.lower() in _HEADSHOT_SKELETON_EXTS:
-                req = {"path": path, "start_line": s_ln, "end_line": e_ln, "skeleton": True}
-                key = (path, "skeleton", s_ln, e_ln)
+                skel_end = min(e_ln, s_ln + _HEADSHOT_SKELETON_RANGE_MAX_LINES - 1) if span > _HEADSHOT_SKELETON_RANGE_MAX_LINES else e_ln
+                req = {"path": path, "start_line": s_ln, "end_line": max(s_ln, skel_end), "skeleton": True}
+                key = (path, "skeleton", s_ln, req["end_line"])
             else:
                 end_cap = min(e_ln, s_ln + 80)
                 req = {"path": path, "start_line": s_ln, "end_line": end_cap}
@@ -1200,22 +1211,27 @@ def _render_pack(
     """
     sid_part = f" | fb_sid={sid}" if sid else ""
     disclaimer_extracted = (
-        "NOTE: Koordinat terverifikasi disk & diukur muat dalam 1 batch `fb_read_slices` (non-eksklusif; abaikan bila tidak relevan). "
-        "Panggil persis `READ_NEXT` di atas lebih dulu (jangan perluas rentang baris ke L1-200 atau baca ulang bagian yang sama bila sudah cukup). "
+        "NOTE: Kandidat titik awal dengan koordinat eksplisit terverifikasi disk (non-eksklusif; cek relevansi & cakupan sebelum baca/edit). "
+        "Gunakan `READ_NEXT` di atas jika relevan dengan tugas. "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — panggil `fb_read_slices` di atas sebelum edit."
     )
     disclaimer_extracted_skel = (
-        "NOTE: Koordinat terverifikasi disk; simbol besar memakai `skeleton:true` agar muat utuh dalam 1 call `fb_read_slices` tanpa paginasi chunk. "
-        "Panggil persis `READ_NEXT` di atas lebih dulu, lalu baca raw slice hanya untuk baris sempit yang benar-benar akan diedit. "
+        "NOTE: Kandidat titik awal berukuran besar (eksistensi disk terverifikasi; rentang efektif dibatasi dengan `skeleton:true` untuk navigasi cepat). "
+        "Cek relevansi dengan tugas sebelum memanggil `READ_NEXT`, lalu baca raw slice sempit hanya untuk baris yang diperlukan. "
+        "Pack ini BELUM mengkredit Gate #1 (ReadTracker)."
+    )
+    disclaimer_llm = (
+        "NOTE: Kandidat titik awal hasil router (eksistensi disk/CBM terverifikasi, BUKAN jaminan relevansi/cakupan penuh). "
+        "Periksa kesesuaian dengan tugas sebelum memanggil `READ_NEXT`; abaikan atau cari sendiri jika tidak relevan. "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker)."
     )
     disclaimer_tail = (
-        "NOTE: Target ini adalah ekor (tail) file chat/log terbaru & diukur muat utuh dalam 1 call `fb_read_slices`. "
-        "Langsung panggil persis `start_line`..`end_line` pada `READ_NEXT` di atas — JANGAN baca mulai L1 dan jangan baca ulang rentang yang sama. "
+        "NOTE: Kandidat ekor (tail) file chat/log terbaru terverifikasi disk. "
+        "Jika memang sesuai tujuan, gunakan rentang `start_line`..`end_line` pada `READ_NEXT` di atas — JANGAN baca mulai L1. "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker)."
     )
     disclaimer_extracted_no_rn = (
-        "NOTE: Koordinat terverifikasi disk (non-eksklusif; abaikan bila tidak relevan). "
+        "NOTE: Koordinat terverifikasi disk (kandidat titik awal, non-eksklusif; cek relevansi & cakupan sebelum baca/edit). "
         "Pack ini BELUM mengkredit Gate #1 (ReadTracker) — baca target yang relevan sebelum edit."
     )
     disclaimer_inferred = (
@@ -1238,7 +1254,9 @@ def _render_pack(
             head_k = max(8, keep // 2)
             tail_k = max(8, keep - head_k)
             label = label[:head_k] + "…" + label[-tail_k:]
-        return f"- {label} {loc} [{tag}]".strip()
+        scope_st = str(item.get("scope_status") or "").strip()
+        scope_sfx = f" | scope={scope_st}" if scope_st in ("narrowed", "skeleton_only") else ""
+        return f"- {label} {loc} [{tag}{scope_sfx}]".strip()
 
     def _compose(
         cur_targets: list[dict[str, Any]],
@@ -1257,9 +1275,13 @@ def _render_pack(
         )
         header = f"{HEADSHOT_MARKER}{sid_part} | source={source} | {count_lbl}]"
         secs: list[str] = [header]
+        all_llm = bool(cur_targets) and all(str(t.get("confidence") or "") == "LLM_VERIFIED" for t in cur_targets)
         if cur_targets:
-            all_llm = all(str(t.get("confidence") or "") == "LLM_VERIFIED" for t in cur_targets)
-            t_lines = ["TARGETS [VERIFIED]:" if all_llm else "TARGETS [EXTRACTED]:"]
+            t_lines = [
+                "TARGETS [VERIFIED]: (kandidat titik awal — eksistensi terverifikasi, cek relevansi)"
+                if all_llm
+                else "TARGETS [EXTRACTED]: (kandidat titik awal — koordinat eksplisit terverifikasi)"
+            ]
             for t in cur_targets:
                 tag = "VERIFIED" if str(t.get("confidence") or "") == "LLM_VERIFIED" else "EXTRACTED"
                 t_lines.append(_fmt_item_line(t, tag, max_label_chars=max_label_chars))
@@ -1271,9 +1293,12 @@ def _render_pack(
             secs.append("\n".join(c_lines))
         if cur_read_next:
             req_json = json.dumps(cur_read_next, ensure_ascii=False, separators=(",", ":"))
-            secs.append(
-                f"READ_NEXT (prioritized first batch): fb_read_slices(requests={req_json})"
+            rn_label = (
+                "READ_NEXT (opsional, kandidat baca awal jika relevan)"
+                if all_llm
+                else "READ_NEXT (kandidat baca awal)"
             )
+            secs.append(f"{rn_label}: fb_read_slices(requests={req_json})")
         if cur_tests:
             ts_items = [
                 (
@@ -1296,6 +1321,8 @@ def _render_pack(
                 secs.append(disclaimer_tail)
             elif cur_read_next and has_skel:
                 secs.append(disclaimer_extracted_skel)
+            elif all_llm:
+                secs.append(disclaimer_llm)
             else:
                 secs.append(disclaimer_extracted if cur_read_next else disclaimer_extracted_no_rn)
         else:
@@ -1712,6 +1739,7 @@ def _build_diff_context_block(
     session_context: Mapping[str, Any] | None,
     *,
     max_chars: int = _HEADSHOT_MAX_DIFF_CHARS,
+    include_docs: bool = False,
 ) -> tuple[str, str]:
     """Summarize active git status/diff (paths + changed symbol names only; never full file bodies)."""
     mod_files: list[str] = []
@@ -1746,6 +1774,8 @@ def _build_diff_context_block(
         abs_p, norm_rel = _safe_contained_file(root, rel)
         if abs_p is None:
             continue
+        if not include_docs and (_is_doc_or_md_rel(norm_rel) or norm_rel.startswith(".commandcode/")):
+            continue
         changed_syms: list[str] = []
         for s_ln, _ in (diff_hunks.get(norm_rel) or diff_hunks.get(rel) or [])[:6]:
             if s_ln > 0:
@@ -1756,7 +1786,7 @@ def _build_diff_context_block(
         lines.append(f"- {norm_rel} (changed: {', '.join(changed_syms[:5])})" if changed_syms else f"- {norm_rel}")
 
     if not lines:
-        return "(no active git diff)", diff_sig
+        return "(no active git diff)", ("no_code_diff" if not include_docs else diff_sig)
     body, _ = smart_router.scrub_secrets("\n".join(lines))
     body = _clip_with_marker(body, max_chars)
     return body, (diff_sig or hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16])
@@ -2675,6 +2705,230 @@ def _call_headshot_llm(
         return None, True
     return resp, False
 
+_CHAT_OR_DOC_READ_RE = re.compile(
+    r"(?:\b(?:baca|cek|check|lihat|tampilkan|buka|read|open|show)\s+(?:ulang\s+)?(?:chat|chaat|caht|obrolan|reviewer|balasan|diskusi|catatan|memory|readme|dokumen)\b"
+    r"|\b(?:reviewer\s+chat|reviewer_chat|memory\.md|readme\.md|agents\.md)\b"
+    r"|^\s*(?:chat|cek\s+chat|baca\s+chat|lihat\s+chat)\s*[?!.]*\s*$)",
+    re.IGNORECASE,
+)
+
+_CODE_WORK_ACTION_RE = re.compile(
+    r"\b(?:fix|perbaiki|ubah|edit|implement|implementasi|refactor|tambah|hapus|trace|audit|debug|"
+    r"cek\s+kode|baca\s+file|lihat\s+kode|di\s*mana\s+(?:kode|file|fungsi|logika)|file\s+mana|fungsi\s+mana|"
+    r"bug|error|exception|traceback|crash|kacau|broken|unavailable|timeout|macet|stuck|gagal|"
+    r"tidak\s+(?:jalan|berjalan|bangun|bekerja|bisa\s+digunakan))\b",
+    re.IGNORECASE,
+)
+
+_CONTINUATION_PROMPT_RE = re.compile(
+    r"^\s*(?:kerjakan|lanjut|lanjutkan|ya|yes|ok|oke|next|gas|proceed|teruskan|langsung\s+kerjakan|fix\s+yang\s+tadi)\b",
+    re.IGNORECASE,
+)
+
+_DIFF_RELEVANT_PROMPT_RE = re.compile(
+    r"\b(?:diff|git|commit|patch|uncommitted|perubahan|yang\s+tadi|barusan|terakhir|"
+    r"kerjakan|lanjut|lanjutkan|teruskan|fix|perbaiki|ubah|edit|implement|refactor|tambah|hapus|"
+    r"bug|error|exception|crash|kacau|broken|unavailable|timeout|macet|stuck|gagal|review\s+diff)\b",
+    re.IGNORECASE,
+)
+
+_SECOND_OPINION_OR_EVAL_RE = re.compile(
+    r"(?:\b(?:second\s+opinion|metodologi|evaluasi|evaluasinya|rekomendasi|menurutmu|pendapatmu|"
+    r"contoh\s+prompt|in\s+this\s+evaluation|explain\s+the\s+example|dalam\s+log\s+tertulis)\b)",
+    re.IGNORECASE,
+)
+
+_META_LOG_TYPO_QUESTION_RE = re.compile(
+    r"(?:(?:\b(?:typo|auto[\s-]?correct|correction\w*|polisher|polish)\b.*?\b(?:log|kok|memang|kan|tidak\s+ada|tidaka\s+ada|misal\s+prompt)\b)"
+    r"|(?:\b(?:di\s+log|log\s+head\s*shot|head\s*shot\s+log)\b.*?\b(?:kok\s+tidak\w*\s+ada|correction\w*|typo|misal\s+prompt)\b)"
+    r"|(?:\b(?:ini\s+memang\s+dibuat\s+begini|kalau\s+saya\s+typo|misal\s+prompt\s+ini)\b))",
+    re.IGNORECASE,
+)
+
+_META_CONVERSATIONAL_CHECK_RE = re.compile(
+    r"(?:\b(?:kamu\s+paham|kenapa\s+diam|apa\s+p\d+\s*-\s*p\d+|bagaimana\s+hasilnya|"
+    r"berarti\s+ini\s+sudah\s+multi\s+bahasa|intinya\s+apa\s+yang|yakin\s+head\s*shoo?t)\b)",
+    re.IGNORECASE,
+)
+
+_NARROW_STOPWORDS = frozenset(
+    {
+        "yang", "tidak", "tidaka", "bisa", "dari", "untuk", "dengan", "pada", "atau", "juga", "sudah",
+        "belum", "karena", "ketika", "saat", "jika", "kalau", "kenapa", "mengapa", "bagaimana", "tunggu",
+        "misal", "prompt", "jelas", "saya", "kamu", "anda", "kita", "mereka", "this", "that", "with",
+        "from", "have", "what", "when", "where", "which", "about", "there", "their", "should", "would",
+        "could", "does", "into", "only", "just", "make", "need", "want", "check", "read", "code", "file",
+    }
+)
+
+_EXPLICIT_SUBSYSTEM_TOKENS = frozenset(
+    {
+        "byom", "gateway", "translator", "translators", "chatgpt_auth", "dashboard", "office3d",
+        "headshot", "supervisor", "cie_wake", "ledger", "mitm", "smart_router", "prompt_improve",
+        "cbm_bridge", "cbm_index", "plugin_installer", "subagent_lock", "budget_report",
+    }
+)
+
+
+def _is_chat_or_doc_read_prompt(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return False
+    return bool(_CHAT_OR_DOC_READ_RE.search(s))
+
+
+def _detect_non_code_abstain_reason(
+    prompt_text: str,
+    session_context: Mapping[str, Any] | None = None,
+) -> str:
+    """Structurally detect non-edit/meta/evaluation/log-behavior prompts that must abstain."""
+    s = str(prompt_text or "").strip()
+    if not s:
+        return ""
+    if _is_chat_or_doc_read_prompt(s):
+        return ""
+    if _SECOND_OPINION_OR_EVAL_RE.search(s):
+        has_direct_edit = bool(
+            re.search(r"\b(?:perbaiki|ubah|edit|implement|refactor|kerjakan|hapus|fix)\b", s, re.IGNORECASE)
+            and not _needs_anchor_intent_review(s)
+        )
+        if not has_direct_edit:
+            return "meta_second_opinion"
+    if _CONTINUATION_PROMPT_RE.match(s) and len(s) <= 80:
+        return ""
+    if _CODE_WORK_ACTION_RE.search(s):
+        return ""
+    if _META_LOG_TYPO_QUESTION_RE.search(s):
+        return "meta_log_behavior_question"
+    if _META_CONVERSATIONAL_CHECK_RE.search(s):
+        return "meta_conversational_check"
+    return ""
+
+
+def _should_include_active_diff(
+    prompt_text: str,
+    session_context: Mapping[str, Any] | None = None,
+) -> bool:
+    """Structurally decide whether ACTIVE_DIFF should be passed to the LLM router (D3)."""
+    s = str(prompt_text or "").strip()
+    if not s:
+        return False
+    if _detect_non_code_abstain_reason(s, session_context):
+        return False
+    if _is_chat_or_doc_read_prompt(s) and not re.search(r"\b(?:diff|perubahan|edit|fix|perbaiki|ubah)\b", s, re.IGNORECASE):
+        return False
+    if _CONTINUATION_PROMPT_RE.match(s):
+        return True
+    if _DIFF_RELEVANT_PROMPT_RE.search(s):
+        return True
+    return False
+
+
+def _is_trivial_llm_helper_symbol(qualname: str, span: int, prompt_low: str) -> bool:
+    """Reject tiny utility/predicate helpers (e.g. has_content, is_valid) unless explicitly named."""
+    qn = str(qualname or "").strip()
+    if not qn:
+        return False
+    leaf = qn.rsplit(".", 1)[-1].lower()
+    if leaf in prompt_low or qn.lower() in prompt_low:
+        return False
+    if leaf in _LOW_VALUE_SYMBOL_LEAVES:
+        return True
+    if span <= 20 and any(leaf.startswith(pref) for pref in ("has_", "is_", "get_", "set_", "to_", "as_", "_fmt_", "_norm_")):
+        return True
+    return False
+
+
+def _narrow_or_cap_giant_symbol_target(
+    abs_p: Path,
+    file_lines: Sequence[str],
+    resolved: dict[str, Any],
+    *,
+    prompt_text: str = "",
+    item_reason: str = "",
+) -> dict[str, Any]:
+    """D5: Narrow giant symbols (>300L) to a matching child symbol or bounded keyword window, or mark skeleton_only."""
+    s_ln = int(resolved.get("start_line") or 0)
+    e_ln = int(resolved.get("end_line") or 0)
+    span = (e_ln - s_ln + 1) if (s_ln > 0 and e_ln >= s_ln) else 0
+    resolved["full_start_line"] = s_ln
+    resolved["full_end_line"] = e_ln
+    resolved["full_span"] = span
+    if span <= _HEADSHOT_READ_NEXT_SYMBOL_MAX_LINES:
+        resolved["scope_status"] = "focused"
+        return resolved
+    if span <= _HEADSHOT_GIANT_SYMBOL_MAX_LINES:
+        resolved["scope_status"] = "skeleton_only"
+        return resolved
+
+    raw_toks = _split_ident_tokens(f"{prompt_text} {item_reason}")
+    q_toks = [t for t in dict.fromkeys(raw_toks) if len(t) >= 3 and t not in _NARROW_STOPWORDS]
+    strong_toks = [t for t in q_toks if len(t) >= 4]
+    orig_qn = str(resolved.get("qualname") or "")
+    norm_rel = str(resolved.get("path") or "")
+
+    try:
+        idx = get_or_build_index(abs_p)
+    except Exception:
+        idx = None
+    if idx is not None and idx.symbols and q_toks:
+        best_child = None
+        best_score = 0
+        for sym in idx.symbols:
+            cs = int(sym.start_line)
+            ce = min(len(file_lines), max(cs, int(sym.end_line)))
+            c_span = ce - cs + 1
+            if cs < s_ln or ce > e_ln or (cs == s_ln and ce == e_ln):
+                continue
+            if c_span < 3 or c_span > _HEADSHOT_GIANT_SYMBOL_MAX_LINES:
+                continue
+            sq = str(sym.qualname or "")
+            if not sq or _is_nested_private_test_symbol(norm_rel, sq) or _is_low_value_symbol(sq):
+                continue
+            stoks = set(_split_ident_tokens(sq))
+            matched = [t for t in q_toks if t in stoks or any(t in st for st in stoks if len(t) >= 4)]
+            strong_hits = [t for t in matched if len(t) >= 4]
+            if not strong_hits and len(matched) < 2:
+                continue
+            sc = len(strong_hits) * 4 + len(matched) * 2
+            if sc > best_score:
+                best_score = sc
+                best_child = (sq, cs, ce)
+        if best_child is not None:
+            csq, cs, ce = best_child
+            resolved["qualname"] = csq
+            resolved["start_line"] = cs
+            resolved["end_line"] = ce
+            resolved["narrowed_from"] = orig_qn
+            resolved["scope_status"] = "narrowed" if (ce - cs + 1) <= _HEADSHOT_READ_NEXT_SYMBOL_MAX_LINES else "skeleton_only"
+            return resolved
+
+    if strong_toks and file_lines:
+        lo_idx = max(0, s_ln - 1)
+        hi_idx = min(len(file_lines), e_ln)
+        best_ln = 0
+        best_hit_score = 0
+        for ln_no in range(lo_idx + 1, hi_idx + 1):
+            line_low = file_lines[ln_no - 1].lower()
+            matched_distinct = sum(1 for t in strong_toks if t in line_low)
+            if matched_distinct > best_hit_score:
+                best_hit_score = matched_distinct
+                best_ln = ln_no
+        if best_ln > 0 and best_hit_score >= 2:
+            win_s = max(s_ln, best_ln - 30)
+            win_e = min(e_ln, win_s + 119)
+            win_s = max(s_ln, win_e - 119)
+            resolved["start_line"] = win_s
+            resolved["end_line"] = win_e
+            resolved["narrowed_window"] = True
+            resolved["narrowed_from"] = orig_qn
+            resolved["scope_status"] = "narrowed"
+            return resolved
+
+    resolved["scope_status"] = "skeleton_only"
+    return resolved
+
+
 def _verify_llm_router_targets(
     root: Path,
     raw_targets: Sequence[Any],
@@ -2682,8 +2936,10 @@ def _verify_llm_router_targets(
     prompt_text: str = "",
     prompt_mentions_test: bool = False,
     max_items: int = 5,
+    recent_turns_text: str = "",
+    relevance_rejected_out: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Strictly verify LLM target choices against CBM + disk (zero hallucinations)."""
+    """Verify LLM target choices across existence (CBM+disk), relevance (D3/D4), and scope (D5)."""
     verified: list[dict[str, Any]] = []
     verified_tests: list[dict[str, Any]] = []
     seen: set[tuple[str, str, int, int]] = set()
@@ -2691,6 +2947,17 @@ def _verify_llm_router_targets(
     rejected = 0
     cap = max(1, min(5, int(max_items or 5)))
     prompt_low = str(prompt_text or "").lower()
+    chat_doc_intent = _is_chat_or_doc_read_prompt(prompt_text)
+    is_continuation = bool(_CONTINUATION_PROMPT_RE.match(str(prompt_text or "").strip()))
+    prompt_toks = set(_split_ident_tokens(prompt_text))
+    explicit_subsystems = prompt_toks & _EXPLICIT_SUBSYSTEM_TOKENS
+    turns_toks = set(_split_ident_tokens(recent_turns_text)) if (is_continuation and recent_turns_text) else set()
+
+    def _reject_relevance(code: str) -> None:
+        nonlocal rejected
+        rejected += 1
+        if relevance_rejected_out is not None:
+            relevance_rejected_out.append(code)
 
     for item in raw_targets[:8]:
         if len(verified) >= cap:
@@ -2761,8 +3028,10 @@ def _verify_llm_router_targets(
                 or rel_name_low in prompt_low
                 or (len(rel_stem_low) >= 4 and rel_stem_low in prompt_low)
             )
-            if mode_raw != "tail" and not explicitly_named:
-                rejected += 1
+            is_chat_doc = any(k in rel_name_low for k in ("chat", "reviewer", "memory", "notes"))
+            allow_tail_doc = mode_raw == "tail" and (explicitly_named or (chat_doc_intent and is_chat_doc))
+            if not explicitly_named and not allow_tail_doc:
+                _reject_relevance(f"irrelevant_doc:{norm_rel}")
                 continue
 
         if _is_test_rel(norm_rel) and not prompt_mentions_test:
@@ -2778,7 +3047,6 @@ def _verify_llm_router_targets(
             req_span = (e_req - s_req + 1) if (s_req > 0 and e_req >= s_req) else _HEADSHOT_TAIL_DEFAULT_LINES
             tail_n = max(_HEADSHOT_TAIL_MIN_LINES, min(_HEADSHOT_TAIL_MAX_LINES, req_span))
             s_ln = max(1, total_lines - tail_n + 1)
-            # Keep tail slice safely under fb_read_slices 6 KB single-slice cap so 1 read fetches it completely without [PARTIAL].
             byte_budget = _HEADSHOT_TAIL_MAX_BYTES
             floor_s_ln = max(s_ln, total_lines - _HEADSHOT_TAIL_BYTE_FLOOR_LINES + 1)
             if s_ln < floor_s_ln:
@@ -2799,6 +3067,9 @@ def _verify_llm_router_targets(
                 "mode": "tail",
                 "explicit_line_range": True,
                 "confidence": "LLM_VERIFIED",
+                "existence_verified": True,
+                "relevance_status": "direct",
+                "scope_status": "focused",
                 "reason": item_reason or "llm_tail_verified",
                 "via": "disk_llm_tail",
             }
@@ -2818,6 +3089,9 @@ def _verify_llm_router_targets(
                 "mode": "lines",
                 "explicit_line_range": True,
                 "confidence": "LLM_VERIFIED",
+                "existence_verified": True,
+                "relevance_status": "aligned",
+                "scope_status": "focused",
                 "reason": item_reason or "llm_lines_verified",
                 "via": "disk_llm_lines",
             }
@@ -2839,6 +3113,9 @@ def _verify_llm_router_targets(
                         "mode": "symbol",
                         "explicit_line_range": False,
                         "confidence": "LLM_VERIFIED",
+                        "existence_verified": True,
+                        "relevance_status": "aligned",
+                        "scope_status": "focused",
                         "reason": item_reason or "llm_symbol_cbm_verified",
                         "via": "cbm_llm_verified",
                     }
@@ -2865,6 +3142,9 @@ def _verify_llm_router_targets(
                             "mode": "symbol",
                             "explicit_line_range": False,
                             "confidence": "LLM_VERIFIED",
+                            "existence_verified": True,
+                            "relevance_status": "aligned",
+                            "scope_status": "focused",
                             "reason": item_reason or "llm_symbol_ast_verified",
                             "via": "ast_llm_verified",
                         }
@@ -2872,6 +3152,26 @@ def _verify_llm_router_targets(
         if resolved is None:
             rejected += 1
             continue
+
+        if resolved.get("mode") == "symbol":
+            sym_span = max(1, int(resolved.get("end_line") or 0) - int(resolved.get("start_line") or 0) + 1)
+            qn_val = str(resolved.get("qualname") or "")
+            if _is_trivial_llm_helper_symbol(qn_val, sym_span, prompt_low):
+                _reject_relevance(f"low_value_helper:{norm_rel}::{qn_val}")
+                continue
+            if explicit_subsystems and not is_continuation:
+                cand_toks = set(_split_ident_tokens(f"{norm_rel} {qn_val} {item_reason}"))
+                p_non_stop = {t for t in prompt_toks if len(t) >= 3 and t not in _NARROW_STOPWORDS}
+                if not (cand_toks & explicit_subsystems) and not (cand_toks & p_non_stop) and not (cand_toks & turns_toks):
+                    _reject_relevance(f"domain_mismatch:{norm_rel}::{qn_val}")
+                    continue
+            resolved = _narrow_or_cap_giant_symbol_target(
+                abs_p,
+                file_lines,
+                resolved,
+                prompt_text=prompt_text,
+                item_reason=item_reason,
+            )
 
         key = (str(resolved["path"]), str(resolved.get("qualname") or ""), int(resolved.get("start_line") or 0), int(resolved.get("end_line") or 0))
         if key in seen:
@@ -3170,10 +3470,28 @@ def _resolve_llm_router(
     if not manifest_txt:
         return _finish("no_manifest", [], action="skip", reason="empty_repo_manifest")
 
-    diff_txt, diff_hash = _build_diff_context_block(root, session_context, max_chars=_HEADSHOT_MAX_DIFF_CHARS)
-    turns_txt, turns_hash = _build_recent_turns_block(session_context, sid=sid, max_chars=_HEADSHOT_MAX_TURNS_CHARS)
     prompt_scrubbed, _ = smart_router.scrub_secrets(str(prompt_text or "").strip())
     prompt_scrubbed = _clip_with_marker(prompt_scrubbed, 1600)
+
+    abstain_meta_reason = _detect_non_code_abstain_reason(prompt_scrubbed, session_context)
+    include_diff = _should_include_active_diff(prompt_scrubbed, session_context)
+    inferred_telemetry["tier2_diff_suppressed"] = not include_diff
+    if include_diff:
+        diff_txt, diff_hash = _build_diff_context_block(
+            root,
+            session_context,
+            max_chars=_HEADSHOT_MAX_DIFF_CHARS,
+            include_docs=_is_chat_or_doc_read_prompt(prompt_scrubbed),
+        )
+    else:
+        diff_txt, diff_hash = "(suppressed: non-edit/meta prompt)", "suppressed"
+
+    turns_txt, turns_hash = _build_recent_turns_block(session_context, sid=sid, max_chars=_HEADSHOT_MAX_TURNS_CHARS)
+
+    if abstain_meta_reason and tier2_caller is None:
+        inferred_telemetry["abstained"] = True
+        inferred_telemetry["abstain_reason"] = abstain_meta_reason
+        return _finish("abstained_meta", [], action="skip", reason=abstain_meta_reason)
 
     ws_norm = cbm_bridge._norm_path_key(root)
     p_hash = normalize_prompt_hash(prompt_scrubbed)
@@ -3186,6 +3504,10 @@ def _resolve_llm_router(
         c_reason = str(cached.get("reason") or "")
         if c_action == "skip":
             return _finish("cache_hit_skip", [], action="skip", reason=c_reason or "cached_skip")
+        if abstain_meta_reason:
+            inferred_telemetry["abstained"] = True
+            inferred_telemetry["abstain_reason"] = abstain_meta_reason
+            return _finish("abstained_meta", [], action="skip", reason=abstain_meta_reason)
         if c_action == "search":
             c_queries = [str(q).strip()[:60] for q in (cached.get("search_queries") or []) if str(q).strip()][:3]
             if c_queries:
@@ -3198,6 +3520,7 @@ def _resolve_llm_router(
                     prompt_text=prompt_scrubbed,
                     prompt_mentions_test=prompt_mentions_test,
                     max_items=min(cap, 3),
+                    recent_turns_text=turns_txt,
                 )
                 if v_cs:
                     return _finish("cache_hit_search_resolved", v_cs, vt_cs, rejected=rej_cs, action="read", reason=c_reason or "router_search_resolved")
@@ -3395,15 +3718,47 @@ def _resolve_llm_router(
         )
         return _finish("skipped_by_llm", [], action="skip", reason=llm_reason or "llm_skip", fb_reason=fb_tag)
 
+    if abstain_meta_reason:
+        inferred_telemetry["abstained"] = True
+        inferred_telemetry["abstain_reason"] = abstain_meta_reason
+        _save_tier2_cache(
+            cache_key,
+            {"action": "skip", "targets": [], "reason": abstain_meta_reason, "provider": eff_provider, "model": eff_model},
+            data_dir=cache_data_dir,
+        )
+        return _finish("abstained_meta", [], rejected=len(raw_targets), action="skip", reason=abstain_meta_reason, fb_reason=fb_tag)
+
+    rel_rejected: list[str] = []
     verified, verified_tests, rejected = _verify_llm_router_targets(
         root,
         raw_targets,
         prompt_text=prompt_scrubbed,
         prompt_mentions_test=prompt_mentions_test,
         max_items=cap,
+        recent_turns_text=turns_txt,
+        relevance_rejected_out=rel_rejected,
     )
+    inferred_telemetry["tier2_relevance_rejected"] = rel_rejected[:8]
+    inferred_telemetry["verification_axes"] = {
+        "existence_verified": len(verified),
+        "relevance_rejected": len(rel_rejected),
+        "scope_counts": {
+            "focused": sum(1 for v in verified if v.get("scope_status") == "focused"),
+            "narrowed": sum(1 for v in verified if v.get("scope_status") == "narrowed"),
+            "skeleton_only": sum(1 for v in verified if v.get("scope_status") == "skeleton_only"),
+        },
+    }
     if not verified:
-        return _finish("all_rejected", [], rejected=rejected, action="skip", reason=llm_reason or "all_targets_rejected", fb_reason=fb_tag)
+        inferred_telemetry["abstained"] = True
+        inferred_telemetry["abstain_reason"] = "relevance_or_existence_rejected" if rel_rejected else "all_targets_rejected"
+        return _finish(
+            "abstained_relevance" if rel_rejected else "all_rejected",
+            [],
+            rejected=rejected,
+            action="skip",
+            reason=llm_reason or inferred_telemetry["abstain_reason"],
+            fb_reason=fb_tag,
+        )
 
     _save_tier2_cache(
         cache_key,
@@ -5330,7 +5685,7 @@ def _norm_usage_path(raw: str) -> str:
 
 
 def _extract_tool_read_hints(tool_name: str, args: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
-    """Extract normalized (paths, symbols) accessed by a PreToolUse read call."""
+    """Extract normalized (paths, symbols) consumed by a PreToolUse/PostToolUse read or edit call."""
     if not isinstance(args, Mapping):
         return [], []
     t_low = str(tool_name or "").rsplit("__", 1)[-1].rsplit(":", 1)[-1].strip().lower()
@@ -5354,6 +5709,38 @@ def _extract_tool_read_hints(tool_name: str, args: Mapping[str, Any] | None) -> 
                 if isinstance(r, Mapping):
                     _add_p(r.get("path"))
                     _add_s(r.get("symbol"))
+    elif t_low in ("fb_apply_edits", "fb_preflight_edits"):
+        _add_p(args.get("path") or args.get("file_path"))
+        _add_s(args.get("symbol"))
+        edits = args.get("edits")
+        if isinstance(edits, Sequence) and not isinstance(edits, (str, bytes)):
+            for ed in edits:
+                if isinstance(ed, Mapping):
+                    _add_p(ed.get("path") or ed.get("file_path"))
+                    _add_s(ed.get("symbol"))
+        br = args.get("batch_replace")
+        if isinstance(br, Mapping):
+            _add_p(br.get("path") or br.get("file_path"))
+            _add_s(br.get("symbol"))
+            for key_list in ("edits", "files"):
+                sub = br.get(key_list)
+                if isinstance(sub, Sequence) and not isinstance(sub, (str, bytes)):
+                    for item in sub:
+                        if isinstance(item, Mapping):
+                            _add_p(item.get("path") or item.get("file_path"))
+                            _add_s(item.get("symbol"))
+                        elif isinstance(item, str):
+                            _add_p(item)
+    elif t_low in ("replace_file_content", "multi_replace_file_content", "edit_file", "write_to_file"):
+        _add_p(args.get("TargetFile") or args.get("AbsolutePath") or args.get("path") or args.get("file_path"))
+        _add_s(args.get("symbol"))
+    elif t_low in ("fb_refs", "fb_impact"):
+        _add_p(args.get("path") or args.get("file_path"))
+        _add_s(args.get("symbol"))
+        sym_list = args.get("symbols")
+        if isinstance(sym_list, Sequence) and not isinstance(sym_list, (str, bytes)):
+            for s_item in sym_list:
+                _add_s(s_item)
     elif t_low in ("get_code_snippet", "get_file_outline", "trace_path"):
         _add_p(args.get("file_path") or args.get("path"))
         _add_s(args.get("qualified_name") or args.get("function_name") or args.get("symbol"))
@@ -5368,7 +5755,6 @@ def _extract_tool_read_hints(tool_name: str, args: Mapping[str, Any] | None) -> 
                 if isinstance(q, Mapping):
                     _add_p(q.get("path"))
     return paths, syms
-
 
 def _usage_paths_match(read_p: str, target_p: str) -> bool:
     if not read_p or not target_p:

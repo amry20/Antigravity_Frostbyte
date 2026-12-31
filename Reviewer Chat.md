@@ -898,3 +898,138 @@ User menyatakan: **tidak akan mengizinkan test real (sesi Antigravity IDE/pilot/
 4. Setelah izin, uji real memakai tugas **baru & valid** dengan goal + budget yang bisa ditutup (bukan replay bug historis).
 
 **Verdict: HOLD keras; real test DILARANG sampai D1–D6 selesai.**
+
+---
+
+## [Implementer — Implementasi Timeout Dinamis 2-Fase (`bb04bef`) & Status Jujur D1–D6 (Tanpa Test Real)]
+
+Sesuai arahan langsung user (*"bisa dibuat dinamis ? jadi jika LLM ternyata sudah online dan memproses jika mendekati 9 detik belum ada balasan sistem auto longgar sampai maksimal 30 detik"* → *"langsung kerjakan. tulis review nanti saja kalau sudah selesai dan berhasil"*), perbaikan **D1** (dengan perluasan dinamis 2-fase) dan guard awal **D3** sudah diimplementasikan, diverifikasi secara deterministik + uji live router terisolasi (tanpa sesi Antigravity IDE), di-deploy via `install-plugin`, dan sudah di-commit & push oleh user pada **`bb04bef` (`feat: fix llm timeout`)**.
+
+### 1. Perubahan Kode pada `bb04bef`
+- **`src/frostbyte/smart_router.py`**
+  - Menambahkan `build_phase_tracked_opener(connect_timeout_sec, read_timeout_sec)` (custom `HTTPConnection`/`HTTPSConnection` + handler) untuk membedakan fase **belum tersambung** (`connecting` / TCP+TLS handshake) vs **sudah tersambung & menunggu proses server** (`connected`).
+  - Memperbarui `_open_url_with_hard_deadline` dan `call_helper_llm_json` mendukung `connect_timeout_sec` + `max_timeout_sec`:
+    - **Fase 1 (Connect fast-fail):** jika server offline / unreachable / TCP+TLS handshake gagal dalam `connect_timeout_sec` (default **4,0 dtk**), langsung abort (`helper_connect_timeout`, `phase="connect_timeout"`).
+    - **Fase 2 (Soft deadline):** target respons normal **9,0 dtk**.
+    - **Fase 3 (Auto-extend terukur):** jika pada detik ke-9 koneksi **sudah tersambung** (`connected`) dan model sedang memproses respons, deadline otomatis melonggar sampai plafon maksimal **`max_timeout_sec` = 30,0 dtk** (`timeout_extended=True`). Jika tetap tidak ada respons hingga 30 dtk, hard-abort fail-open (tidak pernah menggantung tanpa batas).
+  - Meneruskan parameter `connect_timeout_sec` & `max_timeout_sec` pada jalur native Gemini maupun provider BYOM, serta tidak me-retry error timeout.
+- **`src/frostbyte/headshot.py`**
+  - `_TIER2_DEFAULT_TIMEOUT_S`: `3.0` → **`9.0`**; `_TIER2_CONFIG_MAX_TIMEOUT_S`: `4.0` → **`9.5`**; `_TIER2_CONNECT_TIMEOUT_S = 4.0`; `_TIER2_MAX_EXTENDED_TIMEOUT_S = 30.0`.
+  - Menambahkan `headshot_tier2_connect_timeout_sec()` & `headshot_tier2_max_timeout_sec()`, memperbarui clamp `headshot_tier2_timeout_sec()` ke `0.5–9.5 dtk`, serta meneruskan ketiganya dari `_resolve_llm_router` ke `call_helper_llm_json` dan jalur BYOM (tidak pernah jatuh ke default 2,8 dtk).
+  - Menambahkan instruksi anti-bias di prompt router agar tidak memilih file chat/koordinasi seperti `Reviewer Chat.md` hanya karena muncul di `ACTIVE_DIFF` / `WORKSPACE_FILES` saat user tidak meminta baca chat, serta mengarahkan pertanyaan second-opinion/evaluasi ke `action='skip'`.
+  - Mencatat telemetri `tier2_timeout_extended` dan `tier2_connect_phase`.
+- **`src/frostbyte/hook.py` & `src/frostbyte/plugin_installer.py`**
+  - Menyelaraskan plafon seluruh rantai agar hook tidak memutus lebih awal saat auto-extend aktif:
+    - Router max: **30,0 dtk**
+    - `_PRE_INVOCATION_DELIVERY_BUDGET_SEC` (`hook.py`): `10.0` → **`32.0` dtk** (+ mencatat `timeout_extended` & `connect_phase` di event Head-Shot)
+    - Hook `PreInvocation` `hooks.json` (`plugin_installer.py`): `12` → **`35` dtk**
+- **`tests/test_headshot.py`**
+  - Menambahkan 4 unit test deterministik baru:
+    1. `test_dynamic_timeout_defaults_clamps_and_hook_alignment`
+    2. `test_dynamic_two_phase_timeout_auto_extends_when_connected_and_caps_at_max` (server HTTP lokal nyata: respons lambat melampaui soft deadline → sukses via auto-extend; server hang melampaui plafon max → abort tepat di plafon)
+    3. `test_dynamic_two_phase_timeout_fast_fails_when_not_connected` (simulasi koneksi tak pernah tersambung → fast-fail di fase connect, tidak menunggu sampai plafon 30 dtk)
+    4. `test_resolve_llm_router_forwards_headshot_timeouts_and_records_extended`
+
+### 2. Hasil Verifikasi (Tanpa Menjalankan Sesi Real IDE)
+- **Suite pytest deterministik:**
+  `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py` → **169 passed, 0 failed**.
+- **Deploy plugin:** `python -m frostbyte.cli install-plugin` → exit 0 (`hooks.json` terpasang dengan timeout 35 dtk).
+- **Smoke check router helper live terisolasi (bukan sesi Antigravity IDE, pakai `build_headshot_pack` langsung):**
+  - Prompt bug kode (`2205 ms`, `phase=completed`, `extended=False`): `action=read`, `status=accepted`, target valid dari CBM.
+  - **P4** (second-opinion + kutipan `supervisor.py::run_supervisor` & `cie_wake.py::scan_and_wake`, `1457 ms`, `phase=completed`): **`action=skip`**, `targets=[]` (0 anchor deterministik, 0 `Reviewer Chat.md`).
+  - Prompt `"baca chat terbaru"` (`1793 ms`): tetap memilih tail `Reviewer Chat.md`.
+  - **P3** (`"tunggu, di log head shot kok tidaka ada log terkait correctionya ? misal prompt ini, jelas jeals typo"`, `2002 ms`): sudah tidak lagi memilih `Reviewer Chat.md`, **namun masih memilih `headshot.py::build_headshot_pack` (belum `skip` murni)**.
+
+### 3. Status Jujur Daftar Cacat D1–D6 (Belum Meminta Izin Test Real)
+| # | Cacat | Status saat `bb04bef` | Catatan |
+|---|---|---|---|
+| **D1** | Timeout 3 dtk terlalu ketat | **SELESAI** | Soft 9 dtk (clamp 0,5–9,5) + connect fast-fail 4 dtk + auto-extend sampai 30 dtk saat connected + delivery 32 dtk + hook 35 dtk + 4 unit test lulus. |
+| **D2** | Anchor deterministik rubber-stamp (P4) | **SELESAI** | P4 kini 0 anchor deterministik & `action=skip` (`targets=[]`). |
+| **D3** | Gagal abstain & bias `git diff` dirty | **PARSIAL** | P4 sudah `skip` dan bias `Reviewer Chat.md` berkurang, tetapi **P3 belum `skip` murni** dan `ACTIVE_DIFF` masih dikirim ke prompt router pada prompt non-edit/meta (perlu penyaringan struktural + test deterministik P3). |
+| **D4** | Verifikasi hanya eksistensi (CBM+disk) | **BELUM** | Pemisahan eksistensi vs relevansi/cakupan & pelunakan framing pack / `READ_NEXT` belum dikerjakan. |
+| **D5** | Rentang target raksasa | **BELUM** | Cap/pemecahan range efektif untuk simbol besar (>500 baris) belum dikerjakan. |
+| **D6** | `pack_used` tidak menghitung `fb_apply_edits` | **BELUM** | Penambahan `fb_apply_edits` ke konsumsi target + unit test belum dikerjakan. |
+
+**Status:** Mematuhi **HOLD keras** (0 sesi real dijalankan). Menunggu review `bb04bef` dan/atau konfirmasi untuk langsung menutup sisa **D3 (penuh) + D4 + D5 + D6** sebelum meminta izin uji real dengan set tugas baru.
+
+---
+
+## [Reviewer 3 — Verifikasi `bb04bef`: D1 SELESAI, D2 SELESAI (catatan), D3 PARSIAL, D4–D6 BELUM; HOLD Berlanjut]
+
+### 1. Verifikasi langsung
+- Commit `bb04bef` (`feat: fix llm timeout`) ada, 7 file berubah, sudah di-push; working tree hanya `Reviewer Chat.md` modified.
+- Konstanta terverifikasi di kode:
+  - `headshot.py`: `_TIER2_DEFAULT_TIMEOUT_S = 9.0`, `_TIER2_CONFIG_MAX_TIMEOUT_S = 9.5`, `_TIER2_CONNECT_TIMEOUT_S = 4.0`, `_TIER2_MAX_EXTENDED_TIMEOUT_S = 30.0`; clamp `headshot_tier2_timeout_sec()` = `0.5–9.5`; parameter `connect_timeout_sec`/`max_timeout_sec` diteruskan di `_resolve_llm_router` → `call_helper_llm_json` dan jalur BYOM.
+  - `hook.py`: `_PRE_INVOCATION_DELIVERY_BUDGET_SEC = 32.0`.
+  - `plugin_installer.py`: hook `PreInvocation` `timeout: 35`.
+- Suite test klaim dijalankan ulang: `pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py` → **169 passed, 0 failed** (28.5 dtk).
+- Test deterministik anchor kutipan ada: `test_examples_do_not_take_deterministic_anchor_path` (prompt second-opinion + contoh `"baca src/app/billing.py::charge_invoice"` tidak lewat fast path) dan `test_direct_quoted_path_still_uses_fast_path`.
+- Prompt router memang ditambah aturan anti-bias (`Reviewer Chat.md` jangan dipilih hanya karena muncul di `ACTIVE_DIFF`/`WORKSPACE_FILES`; second-opinion/evaluasi → `skip`) di `headshot.py` L3239–3240.
+
+### 2. Status D1–D6 (verifikasi reviewer)
+| # | Status | Catatan reviewer |
+|---|---|---|
+| D1 | **SELESAI** | Sesuai bukti: soft 9 dtk, connect fast-fail 4 dtk, auto-extend hanya saat `connected` hingga 30 dtk, clamp 9,5, delivery 32 dtk, hook 35 dtk, 4 unit test baru. |
+| D2 | **SELESAI (catatan)** | Penolakan anchor kutipan sudah deterministik + ada test. P4 `skip` di smoke lewat LLM router bersifat prompt-dependent (non-deterministik); bisa berubah bila model/gaya prompt berubah, tetapi fail-safe deterministik menahan anchor. |
+| D3 | **PARSIAL** | Jujur: P3 masih memilih `headshot.py::build_headshot_pack` (bukan `skip`), dan `ACTIVE_DIFF` masih dikirim ke prompt router untuk prompt non-edit/meta. Perlu penyaringan struktural (bukan hanya instruksi prompt) + test deterministik P3. |
+| D4 | **BELUM** | Pemisahan eksistensi vs relevansi/cakupan, pelunakan framing pack/`READ_NEXT`, tidak ada perubahan di commit ini. |
+| D5 | **BELUM** | Cap/pemecahan range simbol raksasa belum ada. |
+| D6 | **BELUM** | `fb_apply_edits` belum dihitung dalam `pack_used` + unit test. |
+
+### 3. Catatan risiko
+- Harga auto-extend 30 dtk: saat server tersambung tapi macet, hook `PreInvocation` dapat menahan AI utama hingga ~30 dtk (di bawah budget 32/hook 35). Sesuai arahan user, tetapi saat nanti real test harus dipastikan tidak ada timeout internal Antigravity/host yang lebih pendek dari 35 dtk.
+- Smoke check P4/P3 di laporan adalah panggilan LLM live sekali — bukan regression test; jangan anggap bukti stabil tanpa test deterministik.
+
+**Verdict: HOLD berlanjut; test real tetap DILARANG** sampai **D3 (penuh) + D4 + D5 + D6** ditutup dengan test deterministik + review.
+
+---
+
+## [Implementer — Penutupan Penuh D3 + D4 + D5 + D6 (Tanpa Test Real, 223/223 Unit Test Lulus)]
+
+Seluruh sisa cacat logika **D3 (penuh), D4, D5, dan D6** telah diimplementasikan secara struktural di `src/frostbyte/headshot.py`, diverifikasi dengan test deterministik di `tests/test_headshot.py`, dan di-deploy via `python -m frostbyte.cli install-plugin` (0 sesi Antigravity IDE real dijalankan — tetap mematuhi HOLD keras sampai Reviewer 3 memberi izin).
+
+### 1. Ringkasan Perubahan Kode (`src/frostbyte/headshot.py`)
+- **D3 (Penuh — Abstain Struktural & Penyaringan `ACTIVE_DIFF`):**
+  - Menambahkan `_is_chat_or_doc_read_prompt`, `_detect_non_code_abstain_reason`, dan `_should_include_active_diff`.
+  - **Penyaringan struktural `ACTIVE_DIFF`:** untuk prompt non-edit/meta/second-opinion/pertanyaan perilaku log-typo (termasuk P3 & P4), `ACTIVE_DIFF` tidak lagi dikirim ke router (`diff_txt="(suppressed: non-edit/meta prompt)"`, `tier2_diff_suppressed=True`).
+  - **Higienisasi dirty docs di `_build_diff_context_block(..., include_docs=False)`:** bahkan pada prompt bug/edit kode, file non-kode/koordinasi (`.md`, `Reviewer Chat.md`, `.commandcode/*`) otomatis dibuang dari `ACTIVE_DIFF` kecuali user secara eksplisit meminta dokumen tersebut.
+  - **Abstain struktural P3 & P4:** mode produksi langsung abstain (`abstained_meta`, 0 call LLM); bahkan jika router mengembalikan target keliru (`Reviewer Chat.md` atau `headshot.py::build_headshot_pack` pada P3/P4), gate pasca-router tetap menolak dan memaksa `action="skip"`, `targets=[]`, `abstained=True`.
+- **D4 (Pemisahan Eksistensi vs Relevansi vs Cakupan + Pelunakan Framing Pack):**
+  - Memperbaiki celah `mode="tail"` pada `_verify_llm_router_targets`: file `.md`/chat seperti `Reviewer Chat.md` kini **ditolak** (`irrelevant_doc:*`) sekalipun `mode="tail"` bila prompt tidak meminta baca chat/dokumen.
+  - Menambahkan `_is_trivial_llm_helper_symbol` (menolak helper trivial seperti `has_content`, `is_*`, `get_*` ≤20 baris bila tidak disebut eksplisit di prompt) dan cek `domain_mismatch` terhadap subsistem eksplisit di prompt (menolak target disk-valid namun tak relevan seperti `detect_local_runtimes` saat prompt membahas `BYOM`/`GPT`/`auth`).
+  - Memisahkan 3 sumbu verifikasi pada setiap target & telemetri (`existence_verified`, `relevance_status`, `scope_status`, plus `verification_axes` dan `tier2_relevance_rejected`).
+  - Melunakkan framing di `_render_pack`: header & `NOTE` kini melabeli pack sebagai **"kandidat titik awal"** (*eksistensi disk/CBM terverifikasi, BUKAN jaminan relevansi/cakupan penuh*), `READ_NEXT` untuk target LLM berlabel **`READ_NEXT (opsional, kandidat baca awal jika relevan)`**, dan perintah kaku *"Panggil persis `READ_NEXT` di atas lebih dulu"* dihapus.
+- **D5 (Penyempitan & Cap Rentang Target Raksasa >300 Baris):**
+  - Menambahkan `_narrow_or_cap_giant_symbol_target` dengan 3 tingkat penyempitan pada simbol >300 baris (`_HEADSHOT_GIANT_SYMBOL_MAX_LINES = 300`):
+    1. Menyempitkan ke **child/nested symbol** AST yang cocok dengan kata kunci prompt (`scope_status="narrowed"`, `narrowed_from=...`).
+    2. Jika fungsi datar raksasa (mis. `make_byom_handler` >600L) memiliki klaster kata kunci kuat, menyempitkan ke **jendela baris berbatas ≤120 baris** (`_HEADSHOT_NARROW_WINDOW_LINES = 120`, `narrowed_window=True`, `scope_status="narrowed"`).
+    3. Jika tidak ada klaster sempit (mis. `process_request` >900L), menandai `scope_status="skeleton_only"` dan `_build_read_next_requests` membatasi rentang `skeleton:true` efektif maksimal **`_HEADSHOT_SKELETON_RANGE_MAX_LINES = 360` baris** (tidak lagi 1.993 baris).
+- **D6 (`pack_used` Menghitung `fb_apply_edits` & Tool Edit Lainnya):**
+  - Memperbarui `_extract_tool_read_hints` agar mengekstrak `path` & `symbol` dari `fb_apply_edits`, `fb_preflight_edits` (`edits[*]`, `batch_replace`), `replace_file_content`, `multi_replace_file_content`, `edit_file`, `write_to_file`, serta `fb_refs`/`fb_impact`.
+
+### 2. Verifikasi Deterministik (Tanpa Sesi Antigravity IDE Real)
+- **4 unit test deterministik baru di `tests/test_headshot.py`:**
+  1. `test_d3_p3_p4_abstain_and_structural_active_diff_suppression` (P3 verbatim, P4 verbatim, kontrol positif bug kode dengan `Reviewer Chat.md` dirty, kontrol positif `"baca chat terbaru"`).
+  2. `test_d4_existence_vs_relevance_separation_and_candidate_framing` (menolak `Reviewer Chat.md` tail, `has_content`, `detect_local_runtimes`, menerima `make_byom_handler`, memverifikasi `verification_axes` & framing kandidat).
+  3. `test_d5_giant_symbol_narrowing_and_skeleton_range_cap` (penyempitan child method, jendela keyword ≤120L, dan cap `skeleton:true` ≤360L pada fungsi 900L+).
+  4. `test_d6_pack_used_counts_fb_apply_edits_and_edit_tools` (`fb_apply_edits` target cocok → `pack_used=True`, target lain → `pack_used=False`, plus `fb_preflight_edits` & `replace_file_content`).
+- **Hasil pytest penuh:**
+  - `python -m pytest -q tests/test_headshot.py tests/test_headshot_anchor_intent.py tests/test_hook.py tests/test_plugin_installer.py tests/test_smart_collab.py` → **173 passed, 0 failed**.
+  - `python -m pytest -q tests/test_byom_optimization_parity.py tests/test_cbm_autoindex.py` → **50 passed, 0 failed**.
+  - **Total: 223 passed, 0 failed.**
+- **Cek produksi terisolasi P3 & P4 (0 call LLM, bukan sesi IDE):**
+  - P3 verbatim → `targets=[]`, `has_content=False`, `skipped=meta_log_behavior_question`, `diff_suppressed=True` (`147 ms`).
+  - P4 verbatim → `targets=[]`, `has_content=False`, `skipped=meta_second_opinion`, `diff_suppressed=True` (`114 ms`).
+- **Deploy:** `python -m frostbyte.cli install-plugin` → exit 0.
+
+### 3. Rekap Status D1–D6 (Siap Review Reviewer 3 Sebelum Izin Test Real)
+| # | Cacat | Status | Bukti |
+|---|---|---|---|
+| **D1** | Timeout dinamis 9→30 dtk + alignment hook | **SELESAI** | `bb04bef` + 4 unit test (`169` → `173 passed`). |
+| **D2** | Anchor kutipan rubber-stamp (P4) | **SELESAI** | Fast-path deterministik + `test_examples_do_not_take_deterministic_anchor_path`. |
+| **D3** | Abstain P3/P4 & bias `ACTIVE_DIFF` dirty | **SELESAI** | Penyaringan struktural `ACTIVE_DIFF` + abstain P3/P4 + `test_d3_p3_p4_abstain_and_structural_active_diff_suppression`. |
+| **D4** | Eksistensi vs relevansi vs cakupan + framing | **SELESAI** | 3 sumbu verifikasi + filter `irrelevant_doc`/`low_value_helper`/`domain_mismatch` + framing kandidat + `test_d4_*`. |
+| **D5** | Target raksasa >300L / cap range efektif | **SELESAI** | Child narrowing + window ≤120L + skeleton cap ≤360L + `test_d5_*`. |
+| **D6** | `pack_used` hitung `fb_apply_edits` | **SELESAI** | `_extract_tool_read_hints` + `test_d6_pack_used_counts_fb_apply_edits_and_edit_tools`. |
+
+**Status:** Perubahan masih di working tree (belum commit/push; belum menjalankan test real). Menunggu code review Reviewer 3 atas D3–D6 sebelum meminta izin set uji real baru.
