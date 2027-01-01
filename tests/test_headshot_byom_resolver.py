@@ -438,3 +438,54 @@ def test_headshot_thinking_level_dashboard_api_ui_and_runtime_propagation(
     cfg_env = headshot.resolve_headshot_model_config(data_dir=ddir, mitm_dir=mdir)
     assert cfg_env["thinking_level"] == "low"
     assert cfg_env["thinking_source"] == "env"
+
+
+@pytest.mark.parametrize("banner", [
+    "Resolver model alternatif aktif.\n",
+    "Model: BYOM — thinking high\n```json\n",
+])
+def test_resolver_banner_preserves_json_without_treating_banner_as_answer(banner: str) -> None:
+    expected = {"action": "search", "context_required": False, "search_terms": ["timeout"]}
+    text = banner + json.dumps(expected) + "\n```\nModel alternatif selesai."
+    assert headshot._extract_outer_json_object(text) == expected
+    assert headshot._extract_outer_json_object(banner + "Model sedang tidak tersedia.") is None
+
+
+def test_banner_with_braces_before_json_still_extracts_valid_payload() -> None:
+    """Edge case identified in real run15: non-JSON '{meta}' in banner must not abort scanning."""
+    expected = {"action": "read", "targets": [], "context_required": False}
+    text = "[Notice {provider=byom, mode=high}]\n" + json.dumps(expected)
+    assert headshot._extract_outer_json_object(text) == expected
+
+
+def test_byom_plain_text_router_target_modes_and_manifest_symbol_suffixes_verify(tmp_path: Path) -> None:
+    """Regression from real run17 (gpt-6-luna high): non-schema BYOM models may emit mode='read'/'function' or manifest 'L1-L3' suffixes."""
+    src = tmp_path / "resolver.py"
+    src.write_text("def handle_timeout(x):\n    return x + 1\n\ndef parse_banner(s):\n    return s.strip()\n", encoding="utf-8")
+
+    def router(prompt, **kwargs):
+        assert '"mode":"symbol"' in prompt
+        return {
+            "action": "read",
+            "intent": "code_task",
+            "context_required": False,
+            "context_status": "not_needed",
+            "targets": [
+                {"path": "resolver.py", "symbol": "handle_timeout L1-2", "mode": "function", "reason": "timeout logic"},
+                {"path": "resolver.py", "symbol": "parse_banner()", "mode": "read", "reason": "banner logic"},
+            ],
+        }
+
+    pack = headshot.build_headshot_pack(
+        "Periksa timeout dan banner di resolver",
+        tmp_path,
+        known_files=["resolver.py"],
+        auto_index_cbm=False,
+        sid="byom-run17",
+        tier2_caller=router,
+        tier2_cache_dir=tmp_path / "cache",
+        enable_preread=False,
+    )
+    assert len(pack.targets) == 2
+    assert {t["qualname"] for t in pack.targets} == {"handle_timeout", "parse_banner"}
+

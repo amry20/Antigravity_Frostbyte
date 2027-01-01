@@ -4898,7 +4898,7 @@ def _resolve_pre_invocation_headshot(
                         str(x)
                         for x in cur_tool_outcomes
                         if headshot._norm_ws_for_quote(str(x)).lower() not in prev_tool_norm
-                        and any(tok in str(x).lower() for tok in ("failed", "error", "timeout"))
+                        and headshot._is_tool_outcome_failure(str(x))
                     ]
                     prev_blk_norm = {headshot._norm_ws_for_quote(str(x)).lower() for x in prev_blockers if str(x).strip()}
                     new_blks = [
@@ -5055,7 +5055,7 @@ def _resolve_pre_invocation_headshot(
         return "", _empty_headshot_telemetry(f"error:{type(exc).__name__}"), ""
 
 
-_PRE_INVOCATION_DELIVERY_BUDGET_SEC = 32.0
+_PRE_INVOCATION_DELIVERY_BUDGET_SEC = 182.0
 
 
 def _pre_invocation_delivery_budget_sec() -> float:

@@ -55,7 +55,7 @@ def install_antigravity_pre_invocation_hook(
             {
                 "type": "command",
                 "command": f"{py_q} {entry_q} --pre-invocation",
-                "timeout": 35,
+                "timeout": 185,
             }
         ]
     }

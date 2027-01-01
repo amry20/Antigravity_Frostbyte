@@ -1390,3 +1390,83 @@ User melaporkan hasil sesi nyata `2b84682a-59ed-4d0d-8930-2a33a3022fa8`: prompt 
 - **Sinkronisasi plugin:** `python -m frostbyte install-plugin --all` exit 0; SHA-256 `src/frostbyte/headshot.py` = `_pkg/frostbyte/headshot.py` = `086da21d14fe5cbe11958da5f63e517aac2a74e3cc3754123bd57d522e09bb78`; `hooks.json` tetap utuh (`b7a6ce81…`, termasuk `pilot-budget-guard`).
 - **Smoke check live 1× non-deterministik (bukti pendukung, bukan regresi/PASS):** `_call_headshot_llm` ke gateway lokal `chatgpt:gpt-6-sol` → **1554,2 ms**, `retried=False`, `err={}`, `connected=True`, `extended=False`, JSON valid pada attempt #1.
 - **Belum terverifikasi:** sesi Antigravity IDE real penuh memakai resolver BYOM (ChatGPT Auth / Bariska / NVIDIA) dan review independen pihak lain atas patch ini.
+
+---
+
+## [Executor — Timeout resolver online & loop real setelah jeda, 2027-01-01]
+
+**Status handoff: HOLD; bukan verdict reviewer atau FINAL APPROVE.** Dasar: User meminta melanjutkan, mengantisipasi banner model alternatif, dan melonggarkan timeout model yang masih online/berpikir. Tidak ada commit/push.
+
+### Terverifikasi — perubahan dan guard regresi lokal
+- Batas connected LLM dinaikkan 30 → **180 dtk**; soft target 9 dtk dan fast-fail koneksi 4 dtk tetap. Delivery 32 → **182 dtk**, registrasi hook 35 → **185 dtk**. Timeout tidak di-retry; override max yang lebih pendek tetap dihormati. `Rules.md §5` diselaraskan, versi 1.10.2 di tiga manifest.
+- Parser yang sudah ada menerima banner teks di sekitar JSON valid; banner tanpa JSON tetap ditolak (dua kasus regresi tambahan). **Bukan** klaim semua bentuk banner/provider sudah didukung live.
+- Run09 menemukan kontradiksi prompt: USER_PROMPT authoritative tetapi dibungkus UNTRUSTED_DATA yang dilarang diikuti. Router dan synthesis kini memisahkan task terbaru sebagai string JSON dari evidence pasif; proteksi instruksi dari repo/history tetap berlaku.
+- Run10 menemukan intent code_task tetapi action skip karena target belum pasti. Instruksi router kini meminta search/query spesifik untuk inspeksi kode tanpa target terverifikasi, bukan skip; tidak ada pemaksaan target atau klasifikasi niat via regex. Epoch cache diperbarui.
+- Dua regresi timeout gagal sebelum patch (source 11985); regresi provenance gagal sebelum patch (11993), kontrak search gagal sebelum patch (11997). Sesudah patch, suite final `test_headshot.py`, `test_headshot_preread_v2.py`, `test_headshot_context_natural.py`, `test_headshot_byom_resolver.py`, `test_headshot_task_relevance.py`, `test_hook.py`, `test_plugin_installer.py`: **151 tests + 6 subtests lulus**, 25,44 dtk (12002). Satu warning deprecation anyio. Ini hanya guard lokal, bukan kelayakan PASS.
+- Setiap revisi real disinkronkan lewat `python -m frostbyte.cli install-plugin --all`; runner memverifikasi seluruh SHA source vs plugin sebelum launch. Revisi run11: headshot SHA-256 `fcd9c76f1147da6e45606b1cdba41fa8ce816c2f9151f06f9c598276c914b74b`, hook `516eeeb4c0fe38315acc788162e0214e27d77fe006621106c15ed5a52199a063`. Registrasi pilot-budget-guard dipertahankan.
+
+### Terverifikasi — semua run real, model utama aktual Helium
+| Run / CID | Hasil | Waktu / turn / tool | Head-Shot |
+| --- | --- | --- | --- |
+| 09 / `835b969d-38a3-4c83-ba0a-7f3b978eca8e` | FAIL output mismatch | 25,39 dtk / 1 / 2 | chatgpt:gpt-6-luna medium; skip palsu soal permintaan tepercaya; 0 target, 14210 ms |
+| 10 / `d8b904dc-7656-4fba-99c1-9478468b7971` | FAIL output mismatch | 29,42 dtk / 1 / 3 | Bariska:deepseek-v4-1-flash-uncensored; code_task tetapi skip; 0 target, 17387 ms |
+| 11 / `fa76cbf1-473e-4b86-8ae2-a23d0c1c9927` | FAIL output mismatch mid-task | 114,00 dtk / 4 / 10 | Awal chatgpt:gpt-6-sol, 5 target, pack relevan 52432 ms; refresh native:gemini-3.5-flash-lite bad_json, 0 target, 12072 ms |
+
+- Semua run dalam budget 20 turn / 40 tool / 300 dtk, dibatalkan segera oleh runner setelah output gagal; **IDLE + event terminate + guard cleared terkonfirmasi ketiganya**, kedua transcript disnapshot sebelum stop. Tidak ada tracked file yang diedit sesi target. Call-#1 exact target read hit: tidak; run11 pencarian awal relevan, raw read target pada call #2.
+- Bukti lengkap: `reports/real_headshot_20270101_run09/assessment.json`, `...run10/assessment.json`, `...run11/assessment.json`, masing-masing `stop_verification.json`, event, rubrik/hash, dan `final_logs/`.
+- **Koreksi batas klaim:** 52,432 dtk adalah latensi seluruh pack (router + synthesis), bukan bukti satu respons LLM melampaui 30 dtk. Log event awal run11 `rendered_truncated=true`; audit pack lengkap perlu transcript sumber, bukan mengasumsikan event lengkap.
+
+### Belum terverifikasi / blocker eksternal
+- Konfigurasi resolver berubah eksternal selama pengujian: Bariska → Luna medium → Bariska → Sol → native minimal. Run09/run11 config hash berubah; run10 hash akhir sama tetapi provider aktual berbeda dari preflight sebelumnya. Agen tidak mengganti atau mengembalikan pilihan User.
+- Loop fresh berikutnya ditahan sampai jendela konfigurasi model stabil tersedia; tidak mengulang revisi sama demi output beruntung. Konfigurasi terakhir teramati native:gemini-3.5-flash-lite, thinking minimal. Belum mencapai goal akhir sesi, minim error/95%, atau review independen.
+- Banner provider live dan connected response medium/high >30 dtk belum dibuktikan; malformed_json refresh native dan temuan relevansi/false delta di feedback masih terbuka. Jangan menghapus FAIL karena pack awal membaik.
+
+---
+
+## [Executor — Loop perbaikan–real test lintas model resolver & diagnosa Bariska, 2027-01-01]
+
+**Status handoff: HOLD (menunggu verifikasi Reviewer independen / keputusan User; bukan verdict PASS sendiri).** Tidak ada commit/push. Untuk provider GPT, seluruh uji hanya memakai `chatgpt:gpt-6-luna` thinking `high` sesuai batasan User; konfigurasi lokal telah dipulihkan ke `native:gemini-3.5-flash-lite` (`minimal`).
+
+### 1. Diagnosa Terverifikasi: Kenapa Model Bariska Kadang Tidak Bisa
+1. **`Bariska/deepseek-v4.1-flash-1214` → HTTP 402 `[QUOTA]`** (terverifikasi live probe via gateway lokal `http://127.0.0.1:8788`, 5331,5 ms): `Your organization is out of credits. Add credits to keep using the API.`
+2. **HTTP 403 `BARISKA_GUARD_ESCALATED`** (terverifikasi di `mitm/byom_errors.jsonl`, 10+ entri 29–31 Des untuk seluruh model Bariska): saat egress IPv6 menggunakan range Cloudflare WARP/rotasi (`2a09:bac5:...`), Bariska Guard men-suspend IP (`Auto-suspended: Anti-Relay retry chain terdeteksi` / `Evasi ban permanen Reseller terdeteksi`).
+3. **Payload router penuh ~488 KB (~120K token) mendekati batas `context_window: 131072` Bariska & kelambatan upstream**:
+   - `Bariska/deepseek-v4-1-flash-uncensored` (live probe ping 3,58 dtk OK, namun di real Run 16 dengan manifest 488 KB mengembalikan false `llm_skip`, 12,83 dtk).
+   - `Bariska/deepseek-v4.1-flash` (live probe ping 9,52 dtk OK; di real Run 20 satu call router berhasil `72,98 dtk` dengan 5/5 target akurat, tetapi Stage-2 synthesis hang >107 dtk hingga dipotong ceiling `179,91 dtk`).
+   - `byom_errors.jsonl` juga mencatat `HTTP 502 ConnectionAbortedError`/`TimeoutError`/`UpstreamProtocolError` (11–180 dtk) serta `HTTP 503 service_paused` pada `Bariska/gpt-6.1-sol`.
+
+### 2. Perbaikan Kode Terverifikasi & Guard Regresi Lokal (Bukan Dasar PASS)
+- **Native `bad_json` (Run 11):** `src/frostbyte/smart_router.py` & `src/frostbyte/headshot.py` menghapus batas buatan `maxOutputTokens=512`/`1024` pada jalur native Head-Shot (`max_tokens=None`, selaras `Rules.md §5`) dan menambahkan fallback ekstraksi `{...}` multi-kandidat (termasuk banner yang memuat `{meta}` sebelum JSON valid — celah tepi temuan real Run 15).
+- **False approval warning (prompt User & Run 14):** `_TIER2_RESPONSE_SCHEMA` mewajibkan `intent`; `_resolve_llm_router` menormalisasi `context_refs` berkurung siku `[step:N]` → `step:N` dan tidak lagi menimpa tugas mandiri non-continuation sesi fresh menjadi `unavailable` ("do not infer approval") saat `intent` kosong/flag ringan tidak sinkron (invariant blokir `continuation` tetap terjaga). Prompt router juga membedakan edit `Rules.md`/`AGENTS.md`/`Head-shot Feedback.md` dari `process_coordination -> skip`.
+- **BYOM target mode verifier (Run 17):** `_verify_llm_router_targets` menormalisasi `mode` umum model tanpa schema (`read`/`function`/`slice` → `symbol`/`lines`) dan membersihkan suffix manifest `L1-L2`/`()`; prompt router kini mencantumkan format target `symbol`/`lines`/`tail` eksplisit.
+- **Stage-2 quote verification & substance classifier (Run 13 & Run 23):** `_verify_synthesized_evidence` men-strip artefak prefix tampilan `L<num>:` + backtick luar lalu memverifikasi ulang secara ketat verbatim terhadap disk (`max_win` 8 → 24 baris), dan mengklasifikasikan `substance` menggunakan baris asli multi-baris dari `rec_line_map` sehingga logika executable yang diawali baris komentar `# ...` tidak lagi salah dilabeli `declaration_only`.
+- **False delta & 1-line placeholder (Feedback #7 & sesi berjalan):** `_is_tool_outcome_failure` memeriksa status di kanan `->` (menutup false `new_test_or_tool_failure` pada `urllib.error -> unknown` dan `pattern='error' -> completed`); `mode="lines"` 1-baris menolak placeholder `L1-L1` pada file kode >40L dan memperluas baris dalam fungsi ke enclosing symbol.
+- **Suite guard regresi lokal (gagal sebelum fix, lulus sesudah fix — bukan PASS):** `tests/test_headshot_context_natural.py`, `tests/test_headshot_byom_resolver.py`, `tests/test_headshot_preread_v2.py`, `tests/test_headshot.py`, `tests/test_hook.py` → **146 passed, 6 subtests passed** (21,06 dtk, `source_id=12077`).
+- **Sinkronisasi final (`install-plugin --all`):** SHA-256 source == terpasang (`headshot.py` `faa986c07394d47a...`, `hook.py` `ca6ce06f6f5d6dde...`, `smart_router.py` `7262ed75f19c42bd...`).
+
+### 3. Hasil Real Test Lengkap (Model Utama Aktual: `gemini-4-hydrogen-tiered-high`)
+Seluruh run memakai `ConversationService` resmi + `pilot-budget-guard` (budget 20 turn / 40 tool / 300 dtk, 0 tracked file edited, `config_unchanged: true`, `guard_cleared: true`, arsip di `reports/real_headshot_20270101_run12..run25/`):
+
+| Run / CID | Skenario | Resolver | Hasil | Wall / Turn / Tool | Ringkasan Head-Shot & Call-#1 |
+| --- | --- | --- | --- | --- | --- |
+| 12 / `aa7fdd43` | A (resolver/timeout/banner) | `native:gemini-3.5-flash-lite` minimal | Cancelled (harness FP pada `already_injected`) | 41,4s / 1 / 2 | Awal 9,67s, 2 target tepat, 0 `bad_json`; refresh 10,63s `already_injected`. Stop + IDLE terverifikasi. |
+| 13 / `084b3bd8` | A | `native:gemini-3.5-flash-lite` minimal | FAIL `headshot_output_mismatch` | 65,6s / - / - | Awal 9,11s, 2 target tepat, tetapi semua quote dropped (`All candidate quotes failed disk verification`). Diperbaiki sebelum run14. Stop + IDLE terverifikasi. |
+| 14 / `d1af28e3` | A | `native:gemini-3.5-flash-lite` minimal | FAIL `headshot_output_mismatch` | 17,3s / - / - | False warning `"The conversation dependency was not resolved"` (akar `intent` tidak wajib di schema). Diperbaiki sebelum run15. Stop + IDLE terverifikasi. |
+| 15 / `00a012f3` | A | `native:gemini-3.5-flash-lite` minimal | **Selesai sesuai goal** | 194,7s / 16 / 33 | 6/6 event bersih (awal 8,64s, 2 target, 2 quote; delta `_open_url_with_hard_deadline` & `hook.py`), **Call-#1 HIT** (`headshot.py:3040-3160`), jawaban 10,9 KB mencakup 4s/9s/180s/182s/185s/banner. |
+| 16 / `b9013bc2` | A | `Bariska:deepseek-v4-1-flash-uncensored` low | FAIL `headshot_output_mismatch` | 25,3s / - / - | False `llm_skip`, 0 target, 12,83s. Stop + IDLE terverifikasi. |
+| 17 / `2a005444` | A | `chatgpt:gpt-6-luna` high | FAIL `headshot_output_mismatch` | 29,4s / - / - | 15,63s, 5 target ditolak (`all_targets_rejected`) karena `mode` non-schema BYOM. Diperbaiki sebelum run18. Stop + IDLE terverifikasi. |
+| 18 / `fe029294` | A | `chatgpt:gpt-6-luna` high | Cancelled (harness FP pada bukti campuran) | 49,6s / - / - | **37,45s**, 4 target tepat, ada `Read evidence` + 1 deklarasi 182s. Stop + IDLE terverifikasi. |
+| 19 / `77dccc58` | A | `chatgpt:gpt-6-luna` high | FAIL `over_budget_turns` (turn 21 > 20) | 182,6s / 20 / 40 | Awal **52,45s**, 5/5 target tepat + `Read evidence`, call-#1 cari `_call_byom_headshot_json`; sesi habis budget turn sebelum jawaban akhir. Guard terminate + IDLE terverifikasi. |
+| 20 / `48d29ff7` | A | `Bariska:deepseek-v4.1-flash` low | FAIL `headshot_output_mismatch` (synthesis timeout) | 259,4s / - / - | **Bukti live single LLM >30 dtk:** router **72,98 dtk** sukses 5/5 target tepat; Stage-2 synthesis hang dipotong bersih di ceiling **179,91 dtk** (<182s/185s). Stop + IDLE terverifikasi. |
+| 21 / `376bcd88` | B (diskusi reviewer & feedback) | `native:gemini-3.5-flash-lite` minimal | **Selesai sesuai goal** | 93,9s / 11 / 14 | Awal 8,64s, `Reviewer Chat.md` tail tanpa `ACTIVE_DIFF` hijack / warning palsu; Call-#1 baca `Head-shot Feedback.md`; jawaban 9,3 KB akurat. |
+| 22 / `b4d54d60` | B | `chatgpt:gpt-6-luna` high | **Selesai sesuai goal** | 102,0s / 8 / 10 | Awal **30,87s**, `Reviewer Chat.md` tail lengkap tanpa `ACTIVE_DIFF` hijack; **hemat 3 turns & 4 tool calls** dibanding `native`; jawaban 11,7 KB akurat. |
+| 23 / `128b36fb` | C (BYOM OpenAI chat & reasoning_effort) | `native:gemini-3.5-flash-lite` minimal | FAIL `headshot_output_mismatch` | 21,3s / - / - | Awal 9,62s, 3 target tepat, tetapi kutipan logika diawali `# Reasoning effort` salah diklasifikasi `declaration_only`. Diperbaiki sebelum run24. Stop + IDLE terverifikasi. |
+| 24 / `d36b392d` | C | `native:gemini-3.5-flash-lite` minimal | **Selesai sesuai goal** | 122,2s / 13 / 26 | **Revisi final `faa986c073`**: 3/3 event bersih (7,64s awal + delta `_protocol.py` & `gateway.py`), **Call-#1 HIT** (`openai_chat.py`), 0 `ACTIVE_DIFF` hijack, jawaban 13,9 KB lengkap. |
+| 25 / `2357593c` | C | `chatgpt:gpt-6-luna` high | **Selesai sesuai goal** | 287,7s / 16 / 29 | **Revisi final `faa986c073`**: 4/4 event bersih (37,85s awal **5/5 target sekali tembak** + delta `_request.py`), 0 `ACTIVE_DIFF` hijack, jawaban 12,4 KB lengkap (catatan: 3 refresh @ 43–46s mendekati batas 300s). |
+
+### 4. Kesimpulan Pengaruh Model Resolver & Batas Bukti (Belum Terverifikasi)
+- **Model LLM sangat mempengaruhi Head-Shot (terverifikasi live):**
+  - `chatgpt:gpt-6-luna` (`high`): kualitas target & sintesis paling tajam (5/5 target tepat pada Skenario C turn-0, hemat 3 turn/4 tool pada Skenario B), tetapi jauh lebih lambat (~31–52 dtk per pack/refresh) sehingga berisiko mendekati wall budget 300 dtk pada sesi multi-refresh.
+  - `native:gemini-3.5-flash-lite` (`minimal`): paling seimbang & stabil pasca-perbaikan (**7,6–9,6 dtk**, selesai sesuai goal pada Skenario A, B, dan C tanpa `bad_json`/`declaration_only`/false warning).
+  - `Bariska`: tidak andal untuk Head-Shot repo besar (`deepseek-v4-1-flash-uncensored` false skip; `deepseek-v4.1-flash` router akurat tapi 73 dtk lalu synthesis timeout 180 dtk; `deepseek-v4.1-flash-1214` HTTP 402; IP WARP kena 403 `BARISKA_GUARD_ESCALATED`).
+- **Belum terverifikasi:** pilot A/B statistik berpasangan 8–10 pasang (ON vs OFF), review independen Reviewer atas revisi `faa986c073`, dan banner teks live dari provider eksternal nyata (baru diverifikasi pada unit/parser dan single-call >30 dtk live). Status tetap **HOLD**.

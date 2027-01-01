@@ -443,7 +443,7 @@ def call_helper_llm_json(
     max_timeout_sec: float | None = None,
     status_out: dict[str, Any] | None = None,
     helper_model: str = DEFAULT_HELPER_ROUTER_MODEL,
-    max_tokens: int = 512,
+    max_tokens: int | None = 512,
     response_schema: dict[str, Any] | None = None,
     error_out: dict[str, str] | None = None,
     thinking_level: str | None = None,
@@ -481,9 +481,10 @@ def call_helper_llm_json(
 
     gen_cfg: dict[str, Any] = {
         "thinkingConfig": tcfg,
-        "maxOutputTokens": max(64, int(max_tokens)),
         "temperature": 0.0,
     }
+    if max_tokens is not None:
+        gen_cfg["maxOutputTokens"] = max(64, int(max_tokens))
     if not raw_text:
         gen_cfg["responseMimeType"] = "application/json"
     if response_schema is not None:
@@ -622,6 +623,50 @@ def call_helper_llm_json(
         _fail("non_dict_json")
         return None
     except json.JSONDecodeError:
+        # Fallback: scan balanced {...} blocks when model wraps valid JSON in prose/banner.
+        first_dict: dict[str, Any] | None = None
+        pos = 0
+        while pos < len(joined):
+            start_idx = joined.find("{", pos)
+            if start_idx < 0:
+                break
+            depth = 0
+            in_str = False
+            esc = False
+            end_idx = -1
+            for idx in range(start_idx, len(joined)):
+                ch = joined[idx]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx
+                        break
+            if end_idx < 0:
+                break
+            try:
+                obj = json.loads(joined[start_idx : end_idx + 1])
+                if isinstance(obj, dict):
+                    if "action" in obj or "status" in obj or "targets" in obj or "evidence" in obj:
+                        return obj
+                    if first_dict is None:
+                        first_dict = obj
+            except json.JSONDecodeError:
+                pass
+            pos = start_idx + 1
+        if first_dict is not None:
+            return first_dict
         _fail("bad_json")
         return None
 

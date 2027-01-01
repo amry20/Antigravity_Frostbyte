@@ -3741,7 +3741,7 @@ def test_pre_invocation_never_marks_blackboard_injected_when_undelivered(tmp_pat
 
 
 def test_dynamic_timeout_defaults_clamps_and_hook_alignment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify synchronized 9s soft / 4s connect / 30s auto-extend / 32s delivery / 35s hook ceilings."""
+    """Verify synchronized 9s soft / 4s connect / 180s auto-extend / 182s delivery / 185s hook ceilings."""
     from frostbyte import hook, plugin_installer
 
     monkeypatch.delenv("FROSTBYTE_HEADSHOT_LLM_TIMEOUT_SEC", raising=False)
@@ -3751,9 +3751,9 @@ def test_dynamic_timeout_defaults_clamps_and_hook_alignment(tmp_path: Path, monk
     monkeypatch.delenv("FROSTBYTE_PRE_INVOCATION_BUDGET_SEC", raising=False)
 
     assert headshot.headshot_tier2_timeout_sec() == 9.0
-    assert headshot.headshot_tier2_max_timeout_sec() == 30.0
+    assert headshot.headshot_tier2_max_timeout_sec() == 180.0
     assert headshot.headshot_tier2_connect_timeout_sec() == 4.0
-    assert hook._pre_invocation_delivery_budget_sec() == 32.0
+    assert hook._pre_invocation_delivery_budget_sec() == 182.0
 
     # Clamp checks
     monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_TIMEOUT_SEC", "15.0")
@@ -3761,15 +3761,19 @@ def test_dynamic_timeout_defaults_clamps_and_hook_alignment(tmp_path: Path, monk
     monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_TIMEOUT_SEC", "7.5")
     assert headshot.headshot_tier2_timeout_sec() == 7.5
     monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC", "60.0")
-    assert headshot.headshot_tier2_max_timeout_sec(7.5) == 30.0
+    assert headshot.headshot_tier2_max_timeout_sec(7.5) == 60.0
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC", "9999")
+    assert headshot.headshot_tier2_max_timeout_sec(7.5) == 180.0
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC", "invalid")
+    assert headshot.headshot_tier2_max_timeout_sec(7.5) == 180.0
     monkeypatch.setenv("FROSTBYTE_HEADSHOT_LLM_MAX_TIMEOUT_SEC", "5.0")
     assert headshot.headshot_tier2_max_timeout_sec(7.5) == 7.5
 
-    # Antigravity PreInvocation hook registration timeout = 35s (> 32s delivery > 30s LLM max)
+    # Hook must outlive delivery, which must outlive the connected LLM ceiling.
     hooks_file = tmp_path / "hooks.json"
     plugin_installer.install_antigravity_pre_invocation_hook(hooks_path=hooks_file, plugin_dir=tmp_path / "plugin")
     parsed = json.loads(hooks_file.read_text(encoding="utf-8"))
-    assert parsed["frostbyte-pre-invocation"]["PreInvocation"][0]["timeout"] == 35
+    assert parsed["frostbyte-pre-invocation"]["PreInvocation"][0]["timeout"] == 185
 
 
 def test_dynamic_two_phase_timeout_auto_extends_when_connected_and_caps_at_max() -> None:
@@ -3933,7 +3937,7 @@ def test_resolve_llm_router_forwards_headshot_timeouts_and_records_extended(
     )
     assert pk.has_content
     assert float(captured["timeout_sec"]) >= 8.5, f"expected ~9.0s soft timeout, got {captured.get('timeout_sec')}"
-    assert float(captured["max_timeout_sec"]) >= 29.0, f"expected ~30.0s max timeout, got {captured.get('max_timeout_sec')}"
+    assert float(captured["max_timeout_sec"]) >= 179.0, f"expected ~180.0s max timeout, got {captured.get('max_timeout_sec')}"
     assert float(captured["connect_timeout_sec"]) == pytest.approx(4.0, abs=0.2)
     assert pk.inferred_telemetry.get("tier2_timeout_extended") is True
     assert pk.inferred_telemetry.get("tier2_connect_phase") == "extended"
