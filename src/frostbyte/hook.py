@@ -4780,11 +4780,30 @@ def _compute_mid_refresh_trigger(
     uncovered_mods = [p for p in cur_mod_paths if p not in prev_target_paths]
     prev_hs_stale = bool(prev_hs) and not _hs_mid.validate_cached_headshot_pack(prev_hs, ws_cwd)
     cur_diff_norm = cur_diff_sig or "__clean__"
+    _self_edit_prefixes = (
+        "fb_apply_edits",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "apply_patch",
+    )
+    has_new_self_edit_ok = any(
+        (
+            " ".join(str(x).split()).lower() not in handled_fails
+            and re.split(r"[\s(:]", " ".join(str(x).split()).lower(), maxsplit=1)[0].strip() in _self_edit_prefixes
+            and not _hs_mid._is_tool_outcome_failure(str(x))
+        )
+        for x in (sctx.get("recent_tool_outcomes") or [])
+        if str(x or "").strip()
+    )
+    # Editing files already targeted by the active Head-Shot pack via the assistant's own edit tool
+    # is normal task execution, not uncovered scope expansion; still refresh if an uncovered code file
+    # changed or if a covered target file shifted externally without a tracked self-edit.
     diff_triggered = bool(
         prev_diff
         and cur_diff_sig
         and cur_diff_norm not in handled_diffs
-        and (bool(uncovered_mods) or prev_hs_stale)
+        and (bool(uncovered_mods) or (prev_hs_stale and not has_new_self_edit_ok))
     )
 
     new_tool_fails = sorted(
@@ -4810,7 +4829,7 @@ def _compute_mid_refresh_trigger(
         {
             "diff": cur_diff_norm if diff_triggered else "",
             "uncovered": uncovered_mods if diff_triggered else [],
-            "stale": bool(prev_hs_stale) if diff_triggered else False,
+            "stale": bool(prev_hs_stale and not has_new_self_edit_ok) if diff_triggered else False,
             "fails": new_tool_fails,
             "blockers": new_blockers,
         },

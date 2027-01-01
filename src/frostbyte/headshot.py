@@ -2051,27 +2051,48 @@ def _build_stable_repo_manifest(
             call_counts: dict[str, int] = {}
             callers: dict[str, list[str]] = {}
             definitions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
-            for owner in definitions:
-                for call in ast.walk(owner):
-                    if not isinstance(call, ast.Call):
+            _generic_attr_calls = {
+                "__init__", "get", "set", "items", "keys", "values", "update", "pop",
+                "clear", "copy", "append", "extend", "add", "remove", "read", "write",
+                "close", "format", "join", "split", "strip", "replace", "match", "search",
+                "startswith", "endswith", "lower", "upper", "encode", "decode", "loads", "dumps",
+            }
+
+            def _walk_calls(node: ast.AST, owner_name: str) -> None:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        _walk_calls(child, child.name)
                         continue
-                    name = call.func.id if isinstance(call.func, ast.Name) else call.func.attr if isinstance(call.func, ast.Attribute) else ""
-                    if name:
-                        callers.setdefault(name, []).append(owner.name)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
-                    if name:
-                        call_counts[name] = call_counts.get(name, 0) + 1
+                    if isinstance(child, ast.Call):
+                        if isinstance(child.func, ast.Name):
+                            cname = child.func.id
+                        elif isinstance(child.func, ast.Attribute):
+                            cname = child.func.attr
+                            if cname in _generic_attr_calls:
+                                cname = ""
+                        else:
+                            cname = ""
+                        if cname:
+                            call_counts[cname] = call_counts.get(cname, 0) + 1
+                            if owner_name and owner_name != cname:
+                                callers.setdefault(cname, []).append(owner_name)
+                    _walk_calls(child, owner_name)
+
+            _walk_calls(tree, "")
             names = []
             for symbol in idx.symbols:
-                count = call_counts.get(symbol.qualname.rsplit(".", 1)[-1], 0)
-                usage = f"static_call_refs={count}" + ("; active_use_unverified" if count == 0 else "")
                 leaf = symbol.qualname.rsplit(".", 1)[-1]
-                owners = ",".join(dict.fromkeys(callers.get(leaf, []))) or "none_observed"
+                count = call_counts.get(leaf, 0)
+                usage = f"static_call_refs={count}" + ("; active_use_unverified" if count == 0 else "")
+                owners = ",".join(dict.fromkeys(callers.get(leaf, [])))
                 definition = next((n for n in definitions if n.lineno == symbol.start_line), None)
                 contract = " ".join((ast.get_docstring(definition) or "").split()) if definition is not None else ""
-                names.append(f"{symbol.qualname} L{symbol.start_line}-{symbol.end_line} [{usage}] callers={owners} contract={contract}")
+                parts = [f"{symbol.qualname} L{symbol.start_line}-{symbol.end_line} [{usage}]"]
+                if owners:
+                    parts.append(f"callers={owners}")
+                if contract:
+                    parts.append(f"contract={contract}")
+                names.append(" ".join(parts))
         except Exception:
             names = []
         source_entries.append(f"- {norm_rel}: " + "; ".join(names))
@@ -5093,6 +5114,8 @@ def _resolve_llm_router(
         "- Never answer a factual disk/status/coordination verification question from conversation memory with action='skip'. When the user asks whether something is written/updated in chat/coordination docs or asks for latest reviewer replies/feedback (e.g. 'sudah ditulis di chat koordinasi?', 'ada balasan reviewer?'), choose action='read' (mode='tail', intent='chat_read', user_requested_docs=true) on the relevant coordination doc to verify on disk. Similarly, when the user notifies that another role finished work and asks to respond/react/review (e.g. 'eksekutor selesai, beri tanggapan', 'reviewer sudah balas, tanggapi', 'executor done, respond') and a workspace coordination/chat log exists in REPO_MANIFEST (e.g. Reviewer Chat.md), do NOT skip as pure chat: read the coordination doc tail (action='read', mode='tail', intent='chat_read', user_requested_docs=true) so the assistant inspects the latest report on disk before responding (without adding code targets unless code verification was requested). When the user asks to inspect/check a component or its behavior/logs (even briefly, e.g. '(cek head shot dari prompt ini)'), route it as action='read' or action='search' rather than action='skip'.\n"
         "- Process, policy, workflow, or coordination instructions (e.g. changing test methodology, giving process rules/feedback, coordinating roles without asking to inspect/edit files or respond to another role's completed handoff report) are NOT code-lookup tasks: choose intent='process_coordination' with action='skip' (if clear as-is) or action='briefing'/'plan' with targets=[] (or ONLY the specific coordination/rules doc if directly needed), and set include_tests=false, include_verify=false, include_invariants=false. HOWEVER, if the user asks to add, edit, or revise project rules/feedback documents (e.g. Rules.md, AGENTS.md, Head-shot Feedback.md), treat it as a document-edit task (intent='hybrid' or 'code_task', user_requested_docs=true, action='read') rather than skipping.\n"
         "- Read-only implementation inspection is a code_task, not a reason to skip. When the relevant implementation is uncertain or missing from the supplied inventory, choose action='search' with task-specific search_queries and explain the evidence gap; never action='skip' for a code_task merely because no target is verified yet. Do not invent targets.\n"
+        "- Bug reports, runtime symptoms, performance/hang complaints, UI glitches, missing features/models, or suspected cross-session/context leaks are diagnostic code_tasks — NEVER action='skip', even when phrased conversationally as an observation, frustration, or confirmation check (e.g. 'saya melihat sesi GPT lambat 3 menit... paham kan kendala saya?', 'kok seperti bocor ke sesi lain?', 'kenapa model tidak tampil?'). Route them with action='read' or action='search' to the responsible subsystem implementation (and note in limitation/plan_steps if runtime logs outside the repo such as headshot_events.jsonl, usage.jsonl, or resolver session files must also be inspected to verify runtime behavior rather than relying on static code alone).\n"
+        "- When the user evaluates how a subsystem actually behaved recently at runtime (e.g. 'bagaimana tadi headshot?', 'kenapa tadi di-skip?', 'kenapa token resolver masih besar setelah compact?'), clearly distinguish static source code from external runtime telemetry/logs: route to relevant code only if needed and explicitly state in limitation/plan_steps that live runtime logs/session artifacts must be checked to establish actual runtime outcomes.\n"
         "- Inspection-based planning, test strategy, audit, or roadmap requests against project code are NOT pure discussion: choose action='read' or action='search'/'plan' on relevant files even if the user says 'rencana', 'plan', or 'tulis di chat'.\n"
         "- If external_path_mentions appear in SESSION_CONTEXT: judge semantically whether the user is actually targeting that external project or only citing it as a quoted example/meta discussion.\n"
         "  * If it is a quoted example/meta discussion with no code need -> action='skip', intent='discussion'.\n"
@@ -7367,10 +7390,20 @@ _MID_REFRESH_ROUTINE_TOOL_PREFIXES = (
     "view_code_item",
     "read_file",
     "runtime_error",
+    "fb_apply_edits",
+    "fb_preflight_edits",
+    "fb_execute",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+    "apply_patch",
 )
 
 _MID_REFRESH_SHELL_PROBE_RE = re.compile(
-    r"(?:^|[;&|(\s])(?:where(?:\.exe)?|which|get-childitem|gci|dir|ls|rg|grep|select-string|findstr|test-path|get-command|git\s+(?:status|log|diff|rev-parse))\b",
+    r"(?:^|[;&|(\s])(?:where(?:\.exe)?|which|get-childitem|gci|dir|ls|rg|grep|select-string|findstr|test-path|get-command|"
+    r"get-(?:ciminstance|process|content|item|itemproperty|service)|"
+    r"(?:python|python3|py)(?:\.exe)?\s+-c\b|node(?:\.exe)?\s+-e\b|(?:pwsh|powershell)(?:\.exe)?\s+-(?:c|command)\b|"
+    r"git\s+(?:status|log|diff|rev-parse))\b",
     re.IGNORECASE,
 )
 

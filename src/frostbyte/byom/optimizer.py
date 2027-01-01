@@ -123,6 +123,7 @@ class BYOMOptimizationResult:
     request: dict[str, Any]
     effective_effort: str = ""
     turn_kind: str = "unknown"
+    is_helper: bool = False
     messages: int = 0
     budget_shaped: bool = False
     shaping_reason: str = ""
@@ -288,6 +289,7 @@ class BYOMRequestOptimizer:
                 request=gemini_req,
                 effective_effort=base_effort,
                 turn_kind=classify_turn_kind(contents_raw) if isinstance(contents_raw, list) else "unknown",
+                is_helper=bool(is_helper),
                 messages=n_msgs,
                 raw_bytes=raw_bytes,
                 wire_bytes=raw_bytes,
@@ -329,6 +331,7 @@ class BYOMRequestOptimizer:
                 request=wrapper,
                 effective_effort=base_effort,
                 turn_kind=classify_turn_kind(contents),
+                is_helper=bool(is_helper),
                 messages=len(contents),
                 raw_bytes=raw_bytes,
             )
@@ -432,8 +435,11 @@ class BYOMRequestOptimizer:
                 and user_boundary
             )
             auto_compact = (
-                (bool(cfg.get("auto_compact", False)) and priority not in {"native_only", "off"} and user_boundary)
-                or byom_native_fallback
+                not is_helper
+                and (
+                    (bool(cfg.get("auto_compact", False)) and priority not in {"native_only", "off"} and user_boundary)
+                    or byom_native_fallback
+                )
             )
             if not identity or identity.startswith("msg0:"):
                 res.limitations.append("session_identity_uses_initial_message")
@@ -710,7 +716,13 @@ class BYOMRequestOptimizer:
                     idle_seconds=idle_seconds,
                     idle_compact_ttl_sec=float(cfg.get("idle_compact_ttl_sec", 0)),
                     idle_compact_min_chars=int(cfg.get("idle_compact_min_chars", 140_000)),
-                    restart_compact=bool(cfg.get("restart_compact", True)) and restarted and idle_seconds is not None and idle_seconds >= float(cfg.get("restart_compact_min_idle_sec", 240)),
+                    restart_compact=(
+                        not is_helper
+                        and bool(cfg.get("restart_compact", True))
+                        and restarted
+                        and idle_seconds is not None
+                        and idle_seconds >= float(cfg.get("restart_compact_min_idle_sec", 240))
+                    ),
                     compact_summary_budget=int(
                         cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET)
                     ),

@@ -130,3 +130,19 @@ Dokumen ini mencatat pengalaman langsung, kekurangan, bug, dan kegagalan output 
 ### Temuan lapangan 2027-01-01 13:23 WIB — NameError berulang saat sesi tersendat
 
 Atas permintaan User, reviewer menelusuri event real: `error:NameError` berulang sejak 06:03:40Z pada sesi Executor, juga muncul pada sesi reviewer. Ditemukan dua penghapusan tak sengaja: assignment `rendered`/`pack_hash` di hook dan loop `for ev in primary_events` di loader log. Keduanya dipulihkan minimal; detail bukti sebelum/sesudah ada di entri perbaikan darurat Reviewer Chat. Pemeriksaan lokal berhasil (37 tes + 6 subtes; 56 tes Head-Shot), bukan verdict PASS runtime. Sinkronisasi dan real run dikoordinasikan dengan Executor. Timeout resolver hampir 180 detik serta restart server juga teramati; belum terbukti seluruh hang hilang setelah fix. Guard dan kontrol izin tidak diubah.
+
+---
+
+## [Executor (Neon) — Temuan Lapangan & Perbaikan Sesi `74192eeb` + `31c94ab8`, 2027-01-01 21:25 WIB]
+
+1. **False skip berulang pada laporan gejala bug (2 kejadian nyata):**
+   - `14:06:03Z` (`74192eeb`, `13,6s`): prompt User tentang sesi GPT paralel lambat >3 menit + CID `31c94ab8-...` di-`skip` oleh router (`gpt-6-luna`) sebagai diskusi.
+   - `14:21:03Z` (`31c94ab8`, `7,6s`): prompt User `"kok seperti bocor gitu ya ke sesi lain ?"` di-`skip` sebagai tanggapan percakapan.
+   - **Tindakan:** aturan router `DECISION RULES` (`src/frostbyte/headshot.py`) diperketat agar laporan bug/gejala runtime/kelambatan/dugaan kebocoran lintas sesi selalu diperlakukan sebagai `code_task` diagnostik (bukan `skip`), dan pertanyaan evaluasi perilaku runtime eksplisit membedakan kode statis vs log runtime di luar repo.
+2. **Re-run LLM penuh berulang pada `mid_task_refresh` untuk `prompt_hash` yang sama:**
+   - Pada `"ya tolong perbaiki"`, Head-Shot jalan penuh 3× (`59,4s` + `32,2s` pasca error edit + `45,0s` pasca self-edit sukses dengan `pack_used=false`). Pada prompt evaluasi barusan, jalan 2× (`66,3s` + `33,9s` pasca error `run_command("python -c ...")`).
+   - **Tindakan:** `_is_actionable_mid_refresh_failure` (`src/frostbyte/headshot.py`) kini mengecualikan tool edit rutin (`fb_apply_edits`, `fb_execute`, dll.) serta probe shell inline (`python -c`, `Get-CimInstance`, dll.); `_compute_mid_refresh_trigger` (`src/frostbyte/hook.py`) tidak memicu diff refresh hanya karena `prev_hs_stale` akibat edit sukses asisten sendiri pada file target yang sudah tercakup (tetap refresh bila file kode baru di luar target berubah atau terjadi pergeseran koordinat eksternal).
+3. **Manifest `SRC_MODULES` membengkak + Turn Log BYOM mencampur SID & salah label `compact`/`reasoning`:**
+   - Setelah `/compact` (`14:17:33Z`), riwayat resolver `74192eeb` memang terpadatkan (`347.065` → `131.275` token), tetapi lantai token ~130K berasal dari 1 salinan `REPO_MANIFEST` (`488.354` char `SRC_MODULES`), ditambah `BYOMRequestOptimizer` sempat menjalankan `restart_compact` pada `is_helper=True` (`hs_31c94ab8` `14:19:24Z`) serta tidak menyimpan `is_helper: true` di `usage.jsonl`.
+   - **Tindakan:** pembersihan noise tanpa kehilangan simbol/kontrak di `_build_stable_repo_manifest` (`488.354` → `454.306` char, `-34.048` char: hilangkan `contract=` kosong, `callers=none_observed`, atribusi ganda `ClassDef`, dan false caller `.get()`), blokir `auto_compact`/`restart_compact` BYOM untuk `is_helper=True`, simpan `is_helper` di `usage.jsonl`, dan tampilkan pill SID singkat + tooltip cakupan `compact` di Turn Log dashboard.
+   - **Belum terverifikasi:** efek nyata pada sesi real pasca-restart daemon `frostbyte serve`; temuan prioritas Reviewer (L1929–L1930, kompresi berulang `_extract_resolver_history_digest`, serta penurunan ukuran manifest lebih jauh tanpa melanggar `Rules.md §5`) masih terbuka. Status Head-Shot tetap **HOLD**.

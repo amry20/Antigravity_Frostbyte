@@ -593,6 +593,7 @@ def _append_byom_usage(
             "status_code": status_code,
             "elapsed_ms": elapsed_ms,
             "turn_kind": opt.turn_kind if opt is not None else "byom",
+            "is_helper": bool(opt.is_helper) if opt is not None else False,
             "messages": opt.messages if opt is not None else 0,
             "budget_shaped": bool(opt.budget_shaped) if opt is not None else False,
             "shaping_reason": opt.shaping_reason if opt is not None else "",

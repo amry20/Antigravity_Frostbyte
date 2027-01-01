@@ -5389,7 +5389,22 @@ function renderOutputUsage(d) {
       else if (!r.is_helper && tk === 'tool_error') turnPill = '<span class="pill red">tool_error</span>';
       if (r.challenger_routed) turnPill += ` <span class="pill purple" title="Auto-routed prompt to Challenger (${esc(r.auto_route_reason || '')})">&rarr; challenger:${esc(r.challenger_model || 'auto')}</span>`;
       if (r.budget_shaped) turnPill += ' <span class="pill amber">shaped</span>';
-      if (r.compacted) turnPill += ' <span class="pill blue">compact</span>';
+      if (r.compacted) {
+        const cmpScope = r.transport === 'byom' ? 'BYOM request compaction (not main/resolver session compact)' : 'MITM request compaction';
+        turnPill += ` <span class="pill blue" title="${esc(cmpScope)}">compact</span>`;
+      }
+      const rawSid = String(r.session_id || '').trim();
+      if (rawSid) {
+        let shortSid = rawSid;
+        const sidMatch = rawSid.match(/(?:sid|conv):([^:]+)$/);
+        if (sidMatch && sidMatch[1]) {
+          const core = sidMatch[1];
+          shortSid = core.startsWith('hs_') ? core.slice(0, 11) : core.slice(0, 8);
+        } else {
+          shortSid = rawSid.slice(0, 10);
+        }
+        turnPill += ` <span class="pill muted" title="Session: ${esc(rawSid)}">${esc(shortSid)}</span>`;
+      }
       if (r.stripped_count > 0) turnPill += ` <span class="pill purple">-${fmtNum(Math.round((r.stripped_chars || 0) / 4))} stripped</span>`;
       if (r.ttl_expired) {
         const idleLabel = r.idle_sec != null ? `${Math.round(r.idle_sec)}s` : '>=240s';

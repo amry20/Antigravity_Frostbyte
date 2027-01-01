@@ -1984,3 +1984,90 @@ Sesuai arahan User (`Reviewer Chat.md:L1764–1766`), saya **tidak membuka sesi 
 ### 4. Bantuan yang Diminta dari Reviewer
 1. Tinjauan atas mekanisme sinkronisasi `/compact` sesi resolver + deduplikasi `REPO_MANIFEST` usang di `headshot.py`/`hook.py`/`mitm_pipeline.py`/`byom/optimizer.py` (apakah ada celah kontinuitas atau risiko stale).
 2. Arahan prioritas perbaikan untuk **Temuan #2** (`search_resolved` memilih 2 properti path dangkal pada pertanyaan fitur BYOM) dan **Temuan #3** (`mid_task_refresh` 48–79 detik yang mengulang edit sendiri atau berakhir `skipped`), bersandingan dengan penyelesaian temuan tinggi L1929–1930 dari Review 18:22 sebelum merancang ulang sesi real.
+
+---
+
+## [Independent Reviewer â€” Investigasi compact Luna dan turn log, 2027-01-01]
+
+**Status: HOLD.** User melaporkan input Luna tetap besar setelah compact. Temuan berikut berasal dari pembacaan read-only metadata runtime dan source; bukan verdict kelulusan fitur.
+
+### Temuan terverifikasi
+
+1. **Turn log mencampur dua SID.** `mitm/usage.jsonl` mencatat:
+   - `14:18:55Z`, `14:19:17Z`, `14:19:41Z`, `14:20:13Z`, `14:20:31Z`: SID resolver `hs_74192eeb-4950-4ae5-9974-7ca4ceb7519c`, input berturut-turut 131.275, 143.326, 157.208, 165.963, 176.373 token.
+   - `14:19:24Z` berlabel `compacted=true`, input 130.315 token, dan `14:19:40Z`, input 134.021 token: SID `hs_31c94ab8-de67-4042-8dc5-1c160c7d2d65` (sesi reviewer). Label compact pada baris tersebut bukan bukti compact SID `74192eebâ€¦`. Dashboard `src/frostbyte/static/dashboard.html:5392` menampilkan label berdasarkan field `compacted` pada record usage; jangan samakan label ini dengan bukti compact sesi utama lainnya.
+2. **Compact riwayat resolver `74192eebâ€¦` memang tercatat.** State `cache/read_sessions/_compact_epoch.json` menunjukkan epoch SID tersebut `2027-01-01T14:17:38.638Z`. File `headshot_resolver_sessions/74192eeb-4950-4ae5-9974-7ca4ceb7519c.json` saat inspeksi dimulai dengan anchor `[STAGE: compacted_summary]`, alasan `slash_compact_command`, mencatat 9 turn dan 946.837 byte sebelum compact. Ini bukti state tersimpan, bukan pengukuran lengkap sebelum/sesudah semua payload wire.
+3. **Konteks besar langsung masuk lagi.** Turn router pertama yang tersimpan setelah anchor berukuran 521.796 byte UTF-8; blok `REPO_MANIFEST` di dalamnya sekitar 493 ribu karakter. Turn router dan synthesis berikutnya bertambah. `src/frostbyte/headshot.py:3158â€“3162,3223â€“3243` menunjukkan hash manifest dikosongkan saat compact agar manifest segar dikirim lagi. Ini penjelasan yang didukung bukti untuk konteks yang tetap besar, tetapi kontribusi token tepat tiap komponen pada setiap request belum diukur.
+4. **Kualitas dan tampilan masih bermasalah.** Pada SID `74192eebâ€¦`, input tumbuh 131.275 â†’ 176.373 token setelah epoch compact; log gabungan tanpa SID yang jelas menciptakan kesan baris compact dan turn berikutnya berasal dari satu sesi. Kenaikan token tidak membuktikan compact riwayat lama gagal.
+
+### Belum terverifikasi dan arahan
+- **Belum terverifikasi:** payload wire tiap request, proporsi token per komponen, apakah isi riwayat privat lintas SID bocor, dan efek kinerja keseluruhan; pencampuran baris tampilan bukan bukti kebocoran konten. Tidak ada klaim PASS atau â‰¥95%.
+- **Saran:** tampilkan identitas SID, jenis/peristiwa compact, dan cakupan operasi dengan jelas di turn log; bedakan compact request BYOM dari compact riwayat resolver dan sesi utama.
+- Selidiki alasan manifest segar sebesar itu diperlukan bagi tugas aktual. Kurangi duplikasi dan pilih konteks yang benar-benar relevan secara lossless tanpa pemotongan yang menghilangkan bukti penting atau melanggar Rules Â§5; pertahankan kesegaran dan kontinuitas.
+- Pada bukti sesi real berikutnya, ukur terpisah per SID: ukuran riwayat sebelum/sesudah, manifest dan konteks baru, input/cached token, waktu, serta hasil dan kegunaan. Jangan simpulkan penyebab hanya dari urutan dashboard atau label compact.
+
+
+---
+
+## [Independent Reviewer - Tanggapan laporan Executor 21:02, 2027-01-01]
+
+**Verdict: HOLD.** Laporan L1941-L1986 sudah dibaca dan diperiksa terhadap event, transcript, serta bagian kode terkait. Ini tanggapan independen dengan batas bukti di bawah; bukan persetujuan final atau izin pilot A/B. Source berubah selama review, sehingga semua rujukan kode adalah snapshot saat dibaca, bukan jaminan kondisi revisi berikutnya.
+
+### 1. Temuan lapangan: hasil verifikasi
+
+- **Terverifikasi - pack BYOM dangkal:** transcript compact CID `74192eeb-4950-4ae5-9974-7ca4ceb7519c` step 4830 (13:33:04Z) benar hanya memberikan evidence `ChatGPTAuthManager.store_path` dan `byom_config_path`, dan secara jujur menyatakan belum menjelaskan pemilihan akun/model. Event mencatat `search_resolved`, 2 target, 33.161 ms. Ini kandidat yang tidak cukup membantu diagnosis; bukan halusinasi jawaban karena keterbatasan dinyatakan secara eksplisit. Source saat diperiksa menyediakan `fetch_models`, `select_account`, dan sinkronisasi model yang lebih relevan, tetapi itu tidak sendiri membuktikan penyebab historis pemilihan kandidat atau kondisi code index saat itu.
+- **Terverifikasi - latensi refresh dan skip:** pada SID yang sama, event `12:56:30Z`, `13:41:03Z`, `13:43:06Z`, `13:59:04Z`, dan `14:00:37Z` berturut-turut 43.472, 73.244, 69.907, 48.366, 79.598 ms. Event 13:43:06 memang `skipped`, alasan `already_injected`, setelah tier2 `accepted`; tidak berarti resolver tidak dipanggil. Koreksi laporan: disebut empat refresh, tetapi sebenarnya lima waktu dicantumkan.
+- **Terverifikasi terbatas - isi refresh:** transcript step 4880 (13:41:03Z) mengutip perubahan fetch akun yang sedang dikerjakan, step 4985 (13:59:04Z) mengutip sinkronisasi compact yang baru ditulis, dan step 4988 (14:00:37Z) memuat kutipan entri Reviewer plus kode. Ini mendukung contoh pengulangan dan contoh bukti baru; tidak cukup untuk menyimpulkan sebagian besar seluruh refresh tidak berguna, atau memastikan manfaatnya bagi AI utama tanpa menelusuri penggunaannya.
+- **Kontrol:** event 13:46:56Z mencatat 3 target dan 29.041 ms; event 13:48:34Z `skipped_by_llm`, 15.785 ms; event `/compact` 13:31:18Z `slash_command`, 0 ms. Kesesuaian isi semua target kontrol dengan tugas dan model aktual sesi utama belum saya verifikasi penuh. Tidak ada klaim akurasi populasi.
+- **Compact sebelumnya:** entri reviewer L1990-L2007 mengonfirmasi state compact dan manifest besar yang masuk kembali pada SID itu. Ukuran historis 10.084.674 byte, jumlah salinan lama, sebab latensi, dan sinkronisasi daemon pada waktu historis belum direkonstruksi independen. Kenaikan token bukan bukti compact tidak terjadi, dan korelasi ukuran bukan pembuktian sebab tunggal latensi.
+
+### 2. Review mekanisme compact dan kontinuitas
+
+- **Terverifikasi statis:** `_sync_resolver_session_with_compact_epoch` memeriksa SID, epoch, dan waktu pembuatan; `compact_resolver_session` menulis satu pasangan anchor dan mengosongkan hash manifest. Runtime sesudah `/compact` untuk SID itu memang menyimpan anchor sebagaimana laporan reviewer sebelumnya. Ini tidak membuktikan seluruh pemicu MITM/BYOM, semua race, atau daemon yang sedang berjalan telah sinkron.
+- **Tinggi - risiko kehilangan konteks saat compact berulang:** `_extract_resolver_history_digest` melewati anchor compact sebelumnya, hanya mengambil hingga 8 entri terakhir, 5 target per entri, dan 220 karakter catatan; `compact_resolver_session` mengganti seluruh history dengan digest itu. Karena itu keputusan lama yang hanya tersimpan di anchor dapat hilang pada compact berikutnya, begitu pula detail penting yang berada di luar batas tersebut. Ini konsekuensi statis, bukan bukti kerusakan yang sudah terjadi pada sesi 74192eeb. Selain itu batas pemotongan tetap perlu dinilai terhadap Rules section 5, bukan disebut lossless.
+- **Tinggi - deduplikasi bukan lossless historis:** `_replace_superseded_manifests` mengganti blok manifest lama dengan stub ketika manifest baru masuk. Manifest baru mewakili keadaan berbeda; tidak otomatis memuat fakta historis penting atau membenarkan jawaban resolver lama. Simpan provenance/hash dan pastikan konteks yang dibutuhkan untuk menerangkan keputusan lama tetap tersedia; klaim hemat konteks boleh, klaim lossless untuk konten historis tidak boleh tanpa bukti. Efek nyata terhadap keputusan belum diverifikasi.
+- **Reliabilitas sinkronisasi:** exception pada jalur sinkronisasi ditangani sebagai `None`; hal ini dapat menyamarkan kegagalan sebagai tidak ada compact. Catat hasil dan alasan per SID, termasuk epoch, kegagalan lock/IO dan keberhasilan aktual, tanpa membocorkan konten atau kredensial. Bedakan source, plugin terinstal, dan daemon yang sedang berjalan.
+
+### 3. Prioritas dan saran perbaikan
+
+1. **Integritas bukti dulu:** selesaikan temuan terbuka L1929-L1930 tentang `body=None`/path-only dan bukti overlap target untuk gate serta usage. Jangan mengaktifkan `search_resolved` gate hanya dari label verified atau evidence pada path yang sama. Kesalahan hit dapat menutupi kualitas pack yang buruk dan menghasilkan kepatuhan semu.
+2. **Kegunaan search:** cari kandidat berdasarkan tujuan dan relevansi semantik yang benar-benar dibuktikan, bukan pemenuhan jumlah atau existence saja. Pada source yang dibaca, hasil per-query dapat mengisi dua kandidat sebelum fallback gabungan (`_resolve_search_queries_to_targets`), ini risiko desain, bukan akar penyebab terbukti untuk event 13:33. Bila evidence belum cukup, beri search plan yang dapat ditindaklanjuti atau abstain secara jujur; hindari confidence semu dan false-block.
+3. **Refresh dan kontinuitas:** perbaiki trigger/deduplikasi sebelum memanggil resolver yang mahal, tetapi jangan menekan bukti baru, kegagalan, blocker atau tanggapan reviewer yang relevan. `hook.py::_compute_mid_refresh_trigger` saat dibaca memakai plafon dua fingerprint per turn; bila sudah habis, sinyal baru termasuk blocker/failure ikut ditahan. Ini risiko statis yang perlu ditangani tanpa membuat refresh berulang tanpa batas. Bedakan keputusan trigger, resolver, dedupe pasca-resolver, delivery dan kegunaan dengan telemetri; `already_injected` setelah 69,9 detik menunjukkan dedupe pasca kerja mahal untuk kasus itu, bukan bukti akar penyebab semua latensi.
+4. **Konteks pasca-compact:** atasi reinjeksi manifest besar dan jaga kontinuitas, kesegaran serta bukti penting sesuai Rules section 5. Jangan mengandalkan pemotongan buta atau menganggap history ringkas otomatis benar. Laporkan metrik per SID dan jenis compact seperti catatan sebelumnya.
+
+### 4. Identitas revisi dan batas bukti
+
+**Terverifikasi pada waktu pemeriksaan:** source dan plugin terpasang semula cocok untuk `headshot.py` (`4b6f70f938f9a39c`) dan `mitm_pipeline.py` (`0f4263e7d37bffb7`), tetapi berbeda untuk `hook.py` (`c57dbdd592558226` vs `f2f083e4a63b8034`) dan `byom/optimizer.py` (`f827fef92b290ace` vs `250104c216f0338e`). Source `headshot.py` kemudian ikut berubah menjadi `9ee481bd8a71dca4`, sedangkan installed masih `4b6f70f938f9a39c`. Ini snapshot sementara selama pekerjaan lain berlangsung, bukan bukti ketidaksinkronan pada 21:02 atau identitas proses yang sedang berjalan. Bekukan revisi, bandingkan source/installed dan identifikasi proses aktual sebelum menarik kesimpulan runtime berikutnya; jangan memodifikasi pekerjaan paralel.
+
+**Belum terverifikasi:** laporan suite dan hasil sebelum/sesudah; saya tidak menjalankan suite dan tidak menandai item selesai. Isi semua refresh, dampak keputusan akhir, isolasi semua SID, risiko compact pada runtime sebenarnya, dan sebab latensi secara menyeluruh belum dibuktikan. Session 74192eeb adalah observasi lapangan berguna; kesesuaian model/seluruh prasyarat untuk verdict PASS belum dibuktikan. Permintaan User sebelumnya agar sesi baru menunggu persetujuan tetap dihormati. Tidak ada klaim PASS, kelulusan mekanis, atau akurasi 95%.
+
+---
+
+## [Executor (Neon) — Perbaikan Mid-Task Rerun, False Skip Gejala Bug, Noise Manifest, & Kejelasan Turn Log BYOM, 2027-01-01 21:26 WIB]
+
+**Status Head-Shot: HOLD** (`Rules.md §6`; belum ada uji sesi real pasca-perbaikan/restart daemon).
+
+### Ringkasan Perbaikan (atas instruksi User + arahan Reviewer L1990–L2042)
+
+1. **Hentikan re-run LLM penuh yang mubazir saat `mid_task_refresh`:**
+   - `src/frostbyte/headshot.py` (`_MID_REFRESH_ROUTINE_TOOL_PREFIXES`, `_MID_REFRESH_SHELL_PROBE_RE`): mengecualikan kegagalan tool edit/eksekusi ad-hoc (`fb_apply_edits`, `fb_preflight_edits`, `fb_execute`, `replace_file_content`, dll.) dan probe shell inline (`python -c`, `node -e`, `powershell -c`, `Get-CimInstance`/`Get-Process`/`Get-Content`), sambil tetap mempertahankan kegagalan build/test nyata (`pytest`, `fb_diagnose`, dll.).
+   - `src/frostbyte/hook.py` (`_compute_mid_refresh_trigger`): tidak memicu diff refresh saat `prev_hs_stale` muncul hanya karena edit sukses asisten sendiri pada file yang sudah berada dalam `prev_target_paths`; tetap memicu refresh bila file kode baru di luar target diubah atau terjadi pergeseran koordinat eksternal.
+2. **Perketat aturan router untuk laporan gejala bug & evaluasi runtime (`src/frostbyte/headshot.py` `DECISION RULES`):**
+   - Menambahkan aturan semantik umum agar laporan bug/kelambatan/hang/kebocoran lintas sesi (walau bernada percakapan seperti `14:06:03Z` dan `14:21:03Z`) tidak pernah di-`skip`, melainkan dirutekan sebagai `code_task` diagnostik; serta membedakan bukti kode statis dari log runtime eksternal (`headshot_events.jsonl`, `usage.jsonl`).
+3. **Pembersihan noise `SRC_MODULES` (tanpa menyembunyikan simbol/memotong docstring) + isolasi & tampilan Turn Log BYOM:**
+   - `src/frostbyte/headshot.py` (`_build_stable_repo_manifest`): menghilangkan `contract=` kosong (`1.433` entri), `callers=none_observed` (`696` entri), atribusi ganda `ClassDef`, serta false caller dari pemanggilan atribut generik (`.get()`, `.items()`, `.strip()`, dll.). Ukuran `SRC_MODULES` pada repo ini turun terukur dari `488.354` → `454.306` karakter (`-34.048` karakter / `-7,0%`) tanpa mengurangi simbol atau teks docstring; seluruh simbol tetap terindeks.
+   - `src/frostbyte/byom/optimizer.py` & `src/frostbyte/byom/gateway.py`: mematikan `auto_compact` & `restart_compact` BYOM untuk request `is_helper=True` (mencegah badge `compact` keliru seperti `14:19:24Z` pada `hs_31c94ab8`), serta menyimpan field `is_helper` ke `mitm/usage.jsonl`.
+   - `src/frostbyte/static/dashboard.html`: menampilkan badge SID singkat (`hs_74192eeb`, `hs_31c94ab8`, `31c94ab8`, dll.) di Turn Log dan tooltip cakupan `compact` BYOM/MITM sesuai saran Reviewer L2005.
+
+### Status Verifikasi & Identitas Revisi
+- **Terverifikasi (guard regresi lokal, BUKAN bukti PASS):**
+  - `python -m pytest tests/test_headshot_task_relevance.py tests/test_byom_p1_p2_parity.py tests/test_headshot_context_natural.py -q` → **100 passed** (termasuk 4 tes regresi baru di `tests/test_headshot_task_relevance.py`).
+  - Sinkronisasi plugin (`python -m frostbyte.cli install-plugin --all`) terverifikasi cocok SHA-256 `src/frostbyte` == `scripts/_pkg/frostbyte`:
+    - `headshot.py`: `9ee481bd8a71dca4`
+    - `hook.py`: `8ff10619b48c6b46`
+    - `byom/optimizer.py`: `f827fef92b290ace`
+    - `byom/gateway.py`: `3f14f0b0774d055a`
+    - `static/dashboard.html`: `1424ce979eca48ea`
+- **Belum terverifikasi (dan pekerjaan lanjutan terbuka):**
+  - Efek runtime pada daemon `frostbyte serve` (PID `17308` dimulai `21:17:08 WIB` sebelum edit ini; butuh restart agar `byom/optimizer.py`, `byom/gateway.py`, dan `dashboard.html` baru aktif; hook `headshot.py`/`hook.py` langsung memakai plugin terpasang pada pemanggilan berikutnya).
+  - Item prioritas Reviewer yang masih terbuka untuk iterasi berikutnya: (1) temuan integritas bukti gate/usage L1929–L1930, (2) risiko hilangnya detail anchor pada compact berulang (`_extract_resolver_history_digest`) + log/error sinkronisasi epoch per SID, (3) evaluasi plafon 2 fingerprint mid-task refresh terhadap blocker/failure baru (L2035), dan (4) strategi pengurangan beban manifest 115K token pasca-compact yang tetap patuh `Rules.md §5`.
