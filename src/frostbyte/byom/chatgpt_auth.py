@@ -425,6 +425,7 @@ class ChatGPTAccount:
     cooldown_until: float = 0.0
     cooldown_reason: str = ""
     last_used_at: float = 0.0
+    supported_models: list[str] = field(default_factory=list)
 
     def is_in_cooldown(self, now: float | None = None) -> bool:
         t = time.time() if now is None else float(now)
@@ -448,6 +449,8 @@ class ChatGPTAccount:
             "cooldown_remaining_sec": max(0, int(self.cooldown_until - now)) if in_cd else 0,
             "cooldown_reason": self.cooldown_reason if in_cd else "",
             "last_used_at": self.last_used_at,
+            "supported_models": list(self.supported_models),
+            "model_count": len(self.supported_models),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -466,10 +469,17 @@ class ChatGPTAccount:
             "cooldown_until": self.cooldown_until,
             "cooldown_reason": self.cooldown_reason,
             "last_used_at": self.last_used_at,
+            "supported_models": list(self.supported_models),
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ChatGPTAccount":
+        raw_models = raw.get("supported_models") or []
+        supported_models = (
+            [str(m).strip() for m in raw_models if str(m).strip()]
+            if isinstance(raw_models, list)
+            else []
+        )
         return cls(
             id=str(raw.get("id") or "chatgpt-codex"),
             email=str(raw.get("email") or ""),
@@ -485,6 +495,7 @@ class ChatGPTAccount:
             cooldown_until=float(raw.get("cooldown_until") or 0.0),
             cooldown_reason=str(raw.get("cooldown_reason") or ""),
             last_used_at=float(raw.get("last_used_at") or 0.0),
+            supported_models=supported_models,
         )
 
 
@@ -677,9 +688,11 @@ class ChatGPTAuthManager:
                     and cur.chatgpt_account_id == account.chatgpt_account_id)
             )
             if same and not replaced:
-                # Preserve existing enabled/cooldown state on token refresh unless explicitly changed
+                # Preserve existing id and discovered model catalog on token refresh / re-login
                 merged = ChatGPTAccount.from_dict(account.to_dict())
                 merged.id = cur.id if not account.id else account.id
+                if not merged.supported_models and cur.supported_models:
+                    merged.supported_models = list(cur.supported_models)
                 new_list.append(merged.to_dict())
                 replaced = True
             elif not same:
@@ -689,14 +702,55 @@ class ChatGPTAuthManager:
         doc["accounts"] = new_list
         self._save_pool_doc_unlocked(doc)
 
+    @staticmethod
+    def _filter_accounts_for_model(
+        all_accounts: list[ChatGPTAccount],
+        candidates: list[ChatGPTAccount],
+        model: str,
+    ) -> list[ChatGPTAccount]:
+        """Filter *candidates* to accounts compatible with *model*.
+
+        Accounts that explicitly list *model* in ``supported_models`` take precedence,
+        followed by accounts with unknown/unfetched capabilities. If another enabled
+        account in the pool explicitly supports *model* while all remaining candidates
+        explicitly exclude it, returns ``[]`` so callers do not send a Plus-only model
+        to a Free account. When no enabled account lists *model* (e.g. stale catalog
+        or brand-new slug), falls back to *candidates*.
+        """
+        req_model = (model or "").strip().lower()
+        if not req_model or not candidates:
+            return list(candidates)
+
+        explicit_avail = [
+            a for a in candidates
+            if a.supported_models and req_model in {m.strip().lower() for m in a.supported_models}
+        ]
+        if explicit_avail:
+            return explicit_avail
+
+        unknown_avail = [a for a in candidates if not a.supported_models]
+        if unknown_avail:
+            return unknown_avail
+
+        explicit_in_pool = any(
+            a.enabled and a.supported_models and req_model in {m.strip().lower() for m in a.supported_models}
+            for a in all_accounts
+        )
+        if explicit_in_pool:
+            return []
+        return list(candidates)
+
     def select_account(
         self,
         *,
         session_key: str = "",
         exclude_ids: set[str] | None = None,
+        model: str = "",
     ) -> ChatGPTAccount | None:
         """Select an enabled non-cooldown account using sticky session + pool mode."""
         excluded = exclude_ids or set()
+        req_model = (model or "").strip().lower()
+        sticky_key = f"{session_key}::{req_model}" if (session_key and req_model) else session_key
         now = time.time()
         with _account_store_lock(self.store_path), self._lock:
             doc = self._load_pool_doc()
@@ -705,12 +759,14 @@ class ChatGPTAuthManager:
                 a for a in accounts
                 if a.enabled and not a.is_in_cooldown(now) and a.id not in excluded
             ]
+            if req_model:
+                available = self._filter_accounts_for_model(accounts, available, req_model)
             if not available:
                 return None
 
             chosen: ChatGPTAccount | None = None
-            if session_key:
-                pinned_id = self._sticky_sessions.get(session_key)
+            if sticky_key:
+                pinned_id = self._sticky_sessions.get(sticky_key)
                 if pinned_id:
                     for acc in available:
                         if acc.id == pinned_id:
@@ -733,10 +789,10 @@ class ChatGPTAuthManager:
                     break
             self._save_pool_doc_unlocked(doc)
 
-            if session_key:
+            if sticky_key:
                 if len(self._sticky_sessions) >= 512:
                     self._sticky_sessions.pop(next(iter(self._sticky_sessions)))
-                self._sticky_sessions[session_key] = chosen.id
+                self._sticky_sessions[sticky_key] = chosen.id
             return chosen
 
     def mark_account_cooldown(
@@ -764,20 +820,34 @@ class ChatGPTAuthManager:
                     self._sticky_sessions.pop(k, None)
         return found
 
-    def has_available_account(self, *, exclude_ids: set[str] | None = None) -> bool:
+    def has_available_account(
+        self,
+        *,
+        exclude_ids: set[str] | None = None,
+        model: str = "",
+    ) -> bool:
         excluded = exclude_ids or set()
         now = time.time()
-        return any(
-            a.enabled and not a.is_in_cooldown(now) and a.id not in excluded
-            for a in self.list_accounts()
-        )
+        accounts = self.list_accounts()
+        available = [
+            a for a in accounts
+            if a.enabled and not a.is_in_cooldown(now) and a.id not in excluded
+        ]
+        if model:
+            available = self._filter_accounts_for_model(accounts, available, model)
+        return bool(available)
 
-    def is_account_pool_cooldown(self, *, exclude_ids: set[str] | None = None) -> bool:
+    def is_account_pool_cooldown(
+        self,
+        *,
+        exclude_ids: set[str] | None = None,
+        model: str = "",
+    ) -> bool:
         """Return True when a multi-account pool still has another account to fail over to."""
         enabled = [a for a in self.list_accounts() if a.enabled]
         if len(enabled) < 2:
             return False
-        return self.has_available_account(exclude_ids=exclude_ids)
+        return self.has_available_account(exclude_ids=exclude_ids, model=model)
 
     def set_account_enabled(self, account_id: str, enabled: bool) -> bool:
         with _account_store_lock(self.store_path), self._lock:
@@ -793,7 +863,7 @@ class ChatGPTAuthManager:
         return False
 
     def reorder_accounts(self, account_ids: list[str]) -> list[str]:
-        with _account_store_lock(self.store_path):
+        with _account_store_lock(self.store_path), self._lock:
             doc = self._load_pool_doc()
             by_id = {str(a.get("id")): a for a in doc["accounts"]}
             ordered: list[dict[str, Any]] = []
@@ -809,6 +879,7 @@ class ChatGPTAuthManager:
                     seen.add(aid)
             doc["accounts"] = ordered
             self._save_pool_doc_unlocked(doc)
+            self._sticky_sessions.clear()
             return [str(a.get("id")) for a in ordered]
 
     def reset_account_cooldown(self, account_id: str = "") -> int:
@@ -1023,6 +1094,7 @@ class ChatGPTAuthManager:
         account_id: str = "",
         session_key: str = "",
         exclude_ids: set[str] | None = None,
+        model: str = "",
     ) -> tuple[str, str]:
         """Return ``(access_token, chatgpt_account_id)``, refreshing if near expiry."""
         token, cgpt_id, _acc_id = self.get_valid_token_with_account(
@@ -1030,6 +1102,7 @@ class ChatGPTAuthManager:
             account_id=account_id,
             session_key=session_key,
             exclude_ids=exclude_ids,
+            model=model,
         )
         return token, cgpt_id
 
@@ -1040,13 +1113,27 @@ class ChatGPTAuthManager:
         account_id: str = "",
         session_key: str = "",
         exclude_ids: set[str] | None = None,
+        model: str = "",
     ) -> tuple[str, str, str]:
         """Return ``(access_token, chatgpt_account_id, pool_account_id)`` with pool selection."""
         target_id = account_id
         if not target_id:
-            selected = self.select_account(session_key=session_key, exclude_ids=exclude_ids)
+            selected = self.select_account(
+                session_key=session_key,
+                exclude_ids=exclude_ids,
+                model=model,
+            )
             if selected is not None:
                 target_id = selected.id
+            elif model:
+                excluded = exclude_ids or set()
+                all_accs = self.list_accounts()
+                enabled_non_excl = [a for a in all_accs if a.enabled and a.id not in excluded]
+                compat = self._filter_accounts_for_model(all_accs, enabled_non_excl, model)
+                if compat:
+                    target_id = compat[0].id
+                elif excluded:
+                    raise RuntimeError(f"No remaining ChatGPT account supports model '{model}'.")
         observed = self.load_account(target_id)
         with _account_store_lock(self.store_path):
             # Another instance/process may already have rotated this token.
@@ -1090,6 +1177,7 @@ class ChatGPTAuthManager:
             updated.cooldown_until = acc.cooldown_until
             updated.cooldown_reason = acc.cooldown_reason
             updated.last_used_at = acc.last_used_at
+            updated.supported_models = list(acc.supported_models)
             self._save_account_unlocked(updated)
             return updated.access_token, updated.chatgpt_account_id, updated.id
 
@@ -1242,10 +1330,18 @@ class ChatGPTAuthManager:
 
         return {"ok": True, "login_url": login_url}
 
-    def fetch_models(self, *, timeout: float = 15.0) -> list[dict[str, Any]]:
-        """Fetch available models from ``chatgpt.com/backend-api/codex/models``."""
+    def _fetch_models_for_account(
+        self,
+        *,
+        account_id: str = "",
+        timeout: float = 15.0,
+    ) -> list[dict[str, Any]]:
+        """Fetch models from ``chatgpt.com/backend-api/codex/models`` for one account."""
         base = validate_codex_base_url(self.codex_base_url)
-        access_token, account_id = self.get_valid_token(force_refresh=False)
+        access_token, cgpt_account_id = self.get_valid_token(
+            force_refresh=False,
+            account_id=account_id,
+        )
         endpoint = f"{base}/models?client_version={CODEX_CLI_VERSION}"
 
         def _do(tok: str, acc_id: str) -> tuple[int, bytes]:
@@ -1261,15 +1357,97 @@ class ChatGPTAuthManager:
             except urllib.error.HTTPError as exc:
                 return int(exc.code), exc.read(4096)
 
-        status, body = _do(access_token, account_id)
+        status, body = _do(access_token, cgpt_account_id)
         if status == 401:
-            access_token, account_id = self.get_valid_token(force_refresh=True)
-            status, body = _do(access_token, account_id)
+            access_token, cgpt_account_id = self.get_valid_token(
+                force_refresh=True,
+                account_id=account_id,
+            )
+            status, body = _do(access_token, cgpt_account_id)
         if status >= 400:
             snippet = body.decode("utf-8", errors="replace")[:200]
             raise RuntimeError(f"ChatGPT models HTTP {status}: {snippet}")
         doc = json.loads(body.decode("utf-8", errors="replace"))
         return parse_chatgpt_models(doc)
+
+    def _update_accounts_supported_models(self, per_account_models: dict[str, list[str]]) -> None:
+        if not per_account_models:
+            return
+        with _account_store_lock(self.store_path), self._lock:
+            doc = self._load_pool_doc()
+            changed = False
+            for item in doc["accounts"]:
+                aid = str(item.get("id") or "")
+                if aid in per_account_models:
+                    item["supported_models"] = list(per_account_models[aid])
+                    changed = True
+            if changed:
+                self._save_pool_doc_unlocked(doc)
+
+    def fetch_models(
+        self,
+        *,
+        timeout: float = 15.0,
+        account_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Fetch available models from ``chatgpt.com/backend-api/codex/models``.
+
+        When *account_id* is omitted and multiple enabled accounts are connected,
+        queries every enabled account in priority order, persists each account's
+        ``supported_models`` for model-aware routing, and returns the deduplicated
+        union so higher-tier models on lower-priority accounts remain visible.
+        """
+        if account_id:
+            models = self._fetch_models_for_account(account_id=account_id, timeout=timeout)
+            self._update_accounts_supported_models({account_id: [m["id"] for m in models]})
+            return models
+
+        enabled_accounts = [a for a in self.list_accounts() if a.enabled]
+        if not enabled_accounts:
+            return self._fetch_models_for_account(account_id="", timeout=timeout)
+
+        merged_order: list[str] = []
+        merged_by_id: dict[str, dict[str, Any]] = {}
+        per_account_models: dict[str, list[str]] = {}
+        errors: list[str] = []
+
+        for acc in enabled_accounts:
+            try:
+                acc_models = self._fetch_models_for_account(account_id=acc.id, timeout=timeout)
+            except Exception as exc:
+                errors.append(f"{acc.email or acc.id}: {exc}")
+                continue
+
+            per_account_models[acc.id] = [m["id"] for m in acc_models]
+            for item in acc_models:
+                mid = str(item.get("id") or "").strip()
+                if not mid:
+                    continue
+                if mid not in merged_by_id:
+                    merged_order.append(mid)
+                    merged_by_id[mid] = dict(item)
+                else:
+                    cur = merged_by_id[mid]
+                    if int(item.get("context_window") or 0) > int(cur.get("context_window") or 0):
+                        cur["context_window"] = int(item["context_window"])
+                    if int(item.get("max_tokens") or 0) > int(cur.get("max_tokens") or 0):
+                        cur["max_tokens"] = int(item["max_tokens"])
+                    eff_cur = list(cur.get("thinking_efforts") or [])
+                    eff_new = list(item.get("thinking_efforts") or [])
+                    if eff_new:
+                        for eff in eff_new:
+                            if eff not in eff_cur:
+                                eff_cur.append(eff)
+                        cur["thinking_efforts"] = eff_cur
+                        cur["reasoning"] = True
+                    if item.get("supports_images") and not cur.get("supports_images"):
+                        cur["supports_images"] = True
+
+        if per_account_models:
+            self._update_accounts_supported_models(per_account_models)
+            return [merged_by_id[mid] for mid in merged_order]
+
+        raise RuntimeError(errors[0] if errors else "ChatGPT models fetch failed")
 
     def fetch_quota(
         self,

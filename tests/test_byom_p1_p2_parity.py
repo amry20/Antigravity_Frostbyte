@@ -15,7 +15,11 @@ from typing import Any
 import pytest
 
 from frostbyte.byom import BYOM_LOCAL_API_KEY
-from frostbyte.byom.chatgpt_auth import ChatGPTAccount, ChatGPTAuthManager
+from frostbyte.byom.chatgpt_auth import (
+    ChatGPTAccount,
+    ChatGPTAuthManager,
+    sync_chatgpt_provider_models,
+)
 from frostbyte.byom.config import (
     BYOMConfig,
     BYOMModelConfig,
@@ -188,6 +192,260 @@ def test_gateway_codex_pool_failover_without_tripping_breaker(tmp_path: Path, mo
         assert len(rows[-1]["fallback_chain"]) == 2
         assert rows[-1]["fallback_chain"][0]["account_id"] == "acc-1"
         assert rows[-1]["fallback_chain"][0]["status_code"] == 429
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_chatgpt_fetch_models_unions_all_enabled_accounts_and_routes_plus_second_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mgr = ChatGPTAuthManager(tmp_path)
+    now_ms = int((time.time() + 3600) * 1000)
+    # Priority #1 = Free account, Priority #2 = Plus account, Priority #3 = Disabled Pro account
+    mgr.save_account(ChatGPTAccount(
+        id="acc-free", email="free@example.com", chatgpt_account_id="cgpt-free",
+        plan_type="free", access_token="tok-free", expires_at_ms=now_ms, enabled=True,
+    ))
+    mgr.save_account(ChatGPTAccount(
+        id="acc-plus", email="plus@example.com", chatgpt_account_id="cgpt-plus",
+        plan_type="plus", access_token="tok-plus", expires_at_ms=now_ms, enabled=True,
+    ))
+    mgr.save_account(ChatGPTAccount(
+        id="acc-disabled", email="off@example.com", chatgpt_account_id="cgpt-off",
+        plan_type="pro", access_token="tok-off", expires_at_ms=now_ms, enabled=False,
+    ))
+
+    called_tokens: list[str] = []
+
+    class _JsonResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.status = 200
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n: int = -1) -> bytes:
+            return self._raw
+
+    def _fake_models(req: urllib.request.Request, **kwargs: Any):
+        auth = req.get_header("Authorization") or ""
+        called_tokens.append(auth)
+        if auth == "Bearer tok-free":
+            return _JsonResp({
+                "models": [
+                    {
+                        "slug": "gpt-5.2-mini",
+                        "display_name": "GPT-5.2 Mini",
+                        "context_window": 128000,
+                        "supported_reasoning_levels": ["low", "medium"],
+                    }
+                ]
+            })
+        if auth == "Bearer tok-plus":
+            return _JsonResp({
+                "models": [
+                    {
+                        "slug": "gpt-5.2-mini",
+                        "display_name": "GPT-5.2 Mini",
+                        "context_window": 200000,
+                        "supported_reasoning_levels": ["low", "medium", "high"],
+                    },
+                    {
+                        "slug": "gpt-5.4-plus",
+                        "display_name": "GPT-5.4 Plus",
+                        "context_window": 256000,
+                        "supported_reasoning_levels": ["medium", "high"],
+                    },
+                ]
+            })
+        raise AssertionError(f"Unexpected token fetched: {auth}")
+
+    monkeypatch.setattr("frostbyte.byom.chatgpt_auth.open_provider_request", _fake_models)
+
+    merged = mgr.fetch_models()
+    assert called_tokens == ["Bearer tok-free", "Bearer tok-plus"]
+    assert [m["id"] for m in merged] == ["gpt-5.2-mini", "gpt-5.4-plus"]
+    # Shared model retains richer capabilities across accounts
+    assert merged[0]["context_window"] == 200000
+    assert merged[0]["thinking_efforts"] == ["low", "medium", "high"]
+
+    prov = sync_chatgpt_provider_models(tmp_path, merged)
+    assert [m.id for m in prov.models] == ["gpt-5.2-mini", "gpt-5.4-plus"]
+
+    # Per-account supported_models persisted and exposed in status
+    st = mgr.status()
+    by_id = {a["id"]: a for a in st["accounts"]}
+    assert by_id["acc-free"]["supported_models"] == ["gpt-5.2-mini"]
+    assert by_id["acc-free"]["model_count"] == 1
+    assert by_id["acc-plus"]["supported_models"] == ["gpt-5.2-mini", "gpt-5.4-plus"]
+    assert by_id["acc-plus"]["model_count"] == 2
+
+    # Preserved on re-save without supported_models (e.g. token refresh)
+    mgr.save_account(ChatGPTAccount(
+        id="acc-plus", email="plus@example.com", chatgpt_account_id="cgpt-plus",
+        plan_type="plus", access_token="tok-plus-rotated", expires_at_ms=now_ms + 1000, enabled=True,
+    ))
+    assert mgr.load_account("acc-plus").supported_models == ["gpt-5.2-mini", "gpt-5.4-plus"]
+
+    # Model-aware routing: shared model -> Priority #1 (free); Plus-only model -> Priority #2 (plus)
+    s_shared = mgr.select_account(session_key="sess-mix", model="gpt-5.2-mini")
+    assert s_shared is not None and s_shared.id == "acc-free"
+    s_plus = mgr.select_account(session_key="sess-mix", model="gpt-5.4-plus")
+    assert s_plus is not None and s_plus.id == "acc-plus"
+    # Returning to shared model in same session still respects Priority #1
+    s_shared_again = mgr.select_account(session_key="sess-mix", model="gpt-5.2-mini")
+    assert s_shared_again is not None and s_shared_again.id == "acc-free"
+
+    # When Plus is excluded, Plus-only model must NOT fall back to Free (which explicitly lacks it)
+    assert mgr.has_available_account(exclude_ids={"acc-plus"}, model="gpt-5.4-plus") is False
+    assert mgr.select_account(exclude_ids={"acc-plus"}, model="gpt-5.4-plus") is None
+
+    # Reordering priority clears sticky sessions so new Priority #1 takes effect immediately
+    mgr.reorder_accounts(["acc-plus", "acc-free", "acc-disabled"])
+    s_after_reorder = mgr.select_account(session_key="sess-mix", model="gpt-5.2-mini")
+    assert s_after_reorder is not None and s_after_reorder.id == "acc-plus"
+
+
+def test_chatgpt_fetch_models_tolerates_single_account_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mgr = ChatGPTAuthManager(tmp_path)
+    now_ms = int((time.time() + 3600) * 1000)
+    mgr.save_account(ChatGPTAccount(
+        id="acc-bad", email="bad@example.com", chatgpt_account_id="cgpt-bad",
+        access_token="tok-bad", expires_at_ms=now_ms,
+    ))
+    mgr.save_account(ChatGPTAccount(
+        id="acc-good", email="good@example.com", chatgpt_account_id="cgpt-good",
+        plan_type="plus", access_token="tok-good", expires_at_ms=now_ms,
+    ))
+
+    class _JsonResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.status = 200
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n: int = -1) -> bytes:
+            return self._raw
+
+    import io
+
+    def _fake_models(req: urllib.request.Request, **kwargs: Any):
+        if (req.get_header("Authorization") or "") == "Bearer tok-bad":
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"forbidden"))
+        return _JsonResp({"models": [{"slug": "gpt-5.4-plus", "display_name": "GPT-5.4 Plus"}]})
+
+    monkeypatch.setattr("frostbyte.byom.chatgpt_auth.open_provider_request", _fake_models)
+    models = mgr.fetch_models()
+    assert [m["id"] for m in models] == ["gpt-5.4-plus"]
+    assert mgr.load_account("acc-good").supported_models == ["gpt-5.4-plus"]
+
+
+def test_gateway_codex_model_access_error_fails_over_without_cooling_down_priority1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    mgr = ChatGPTAuthManager(tmp_path)
+    now_ms = int((time.time() + 3600) * 1000)
+    # Neither account has supported_models populated yet (pre-fetch state)
+    mgr.save_account(ChatGPTAccount(
+        id="acc-free", email="free@example.com", chatgpt_account_id="cgpt-free",
+        plan_type="free", access_token="tok-free", expires_at_ms=now_ms,
+    ))
+    mgr.save_account(ChatGPTAccount(
+        id="acc-plus", email="plus@example.com", chatgpt_account_id="cgpt-plus",
+        plan_type="plus", access_token="tok-plus", expires_at_ms=now_ms,
+    ))
+
+    cfg = BYOMConfig(
+        enabled=True,
+        providers=[
+            BYOMProviderConfig(
+                id="chatgpt",
+                name="ChatGPT Codex",
+                dialect="openai-responses",
+                base_url="https://chatgpt.com/backend-api/codex",
+                auth_mode="chatgpt-codex",
+                models=[BYOMModelConfig(id="gpt-5.4-plus")],
+            )
+        ],
+    )
+    save_byom_config(cfg, tmp_path)
+
+    seen_tokens: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.status = 200
+            self.headers = {"Content-Type": "text/event-stream"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            for line in self._body.splitlines(keepends=True):
+                yield line
+
+        def read(self, n: int = -1) -> bytes:
+            return self._body
+
+    def _fake_open(req: urllib.request.Request, **kwargs: Any):
+        auth = req.get_header("Authorization") or ""
+        seen_tokens.append(auth)
+        if auth == "Bearer tok-free":
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"detail":"The \'gpt-5.4-plus\' model is not supported when using Codex with a ChatGPT account."}'),
+            )
+        sse = (
+            'event: response.completed\n'
+            'data: {"type":"response.completed","response":{"id":"resp_plus","status":"completed",'
+            '"output":[{"type":"message","content":[{"type":"output_text","text":"plus ok"}]}],'
+            '"usage":{"input_tokens":50,"output_tokens":10}}}\n\n'
+        ).encode("utf-8")
+        return _FakeResp(sse)
+
+    monkeypatch.setattr("frostbyte.byom.gateway.open_provider_request", _fake_open)
+
+    state = BYOMGatewayState(mitm_dir=tmp_path)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_byom_handler(state))
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        req_body = json.dumps({"contents": [{"role": "user", "parts": [{"text": "hello plus"}]}]}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1beta/models/chatgpt/gpt-5.4-plus:generateContent",
+            data=req_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+        assert doc["candidates"][0]["content"]["parts"][0]["text"] == "plus ok"
+        assert seen_tokens == ["Bearer tok-free", "Bearer tok-plus"]
+        # Free account must NOT be placed into global cooldown for a model entitlement mismatch
+        acc_free = mgr.load_account("acc-free")
+        assert acc_free is not None and acc_free.is_in_cooldown() is False
     finally:
         srv.shutdown()
         srv.server_close()

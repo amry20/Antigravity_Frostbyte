@@ -319,6 +319,38 @@ def _is_chatgpt_codex_provider(provider: BYOMProviderConfig) -> bool:
     return is_chatgpt_codex_provider(provider)
 
 
+def _is_codex_model_access_error(status_code: int, body: str) -> bool:
+    """Return True when ChatGPT Codex rejects a request because the selected account lacks model access."""
+    code = int(status_code)
+    if code not in {400, 403, 404}:
+        return False
+    low = (body or "").lower()
+    if any(tok in low for tok in ("context_length", "maximum context", "too many tokens", "invalid_json", "schema")):
+        return False
+    markers = (
+        "model_not_found",
+        "unsupported model",
+        "model is not supported",
+        "not supported when using codex",
+        "not supported for your",
+        "does not exist or you do not have access",
+        "do not have access to",
+        "not available for your",
+        "not available on your",
+        "requires a plus",
+        "requires chatgpt plus",
+        "upgrade your plan",
+        "entitlement",
+    )
+    if any(m in low for m in markers):
+        return True
+    if code in {403, 404} and "model" in low and any(
+        k in low for k in ("not found", "does not exist", "not supported", "not available", "access", "plan", "subscription")
+    ):
+        return True
+    return False
+
+
 def _build_upstream_request(
     target: ResolvedTarget,
     gemini_req: dict[str, Any],
@@ -370,6 +402,7 @@ def _build_upstream_request(
                 account_id=account_id,
                 session_key=session_key,
                 exclude_ids=exclude_account_ids,
+                model=target.model.id,
             )
             if out_meta is not None:
                 out_meta["account_id"] = pool_acc_id
@@ -1104,7 +1137,33 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                                 elapsed_ms=int((time.monotonic() - t0) * 1000),
                                             ).to_dict()
                                         )
-                                        if pool_hops + 1 < max_pool_hops and auth_mgr.is_account_pool_cooldown(exclude_ids=tried_accounts):
+                                        if pool_hops + 1 < max_pool_hops and auth_mgr.is_account_pool_cooldown(
+                                            exclude_ids=tried_accounts,
+                                            model=target.model.id,
+                                        ):
+                                            pool_hops += 1
+                                            continue
+                                    # Model entitlement mismatch on multi-account pool (e.g. Free Priority #1 vs Plus Priority #2)
+                                    if (
+                                        is_codex
+                                        and _is_codex_model_access_error(int(exc_open.code), probe_err)
+                                        and active_account_id
+                                    ):
+                                        auth_mgr = ChatGPTAuthManager(state.mitm_dir)
+                                        tried_accounts.add(active_account_id)
+                                        fallback_chain.append(
+                                            FallbackAttempt(
+                                                target=target.ref,
+                                                status_code=int(exc_open.code),
+                                                error_class=classify_upstream_error(int(exc_open.code), probe_err),
+                                                account_id=active_account_id,
+                                                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                            ).to_dict()
+                                        )
+                                        if pool_hops + 1 < max_pool_hops and auth_mgr.has_available_account(
+                                            exclude_ids=tried_accounts,
+                                            model=target.model.id,
+                                        ):
                                             pool_hops += 1
                                             continue
                                     if attempt < len(retry_delays) and _is_transient_http_error(int(exc_open.code), probe_err):
@@ -1263,7 +1322,32 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                             elapsed_ms=int((time.monotonic() - t0) * 1000),
                                         ).to_dict()
                                     )
-                                    if pool_hops + 1 < max_pool_hops and auth_mgr.is_account_pool_cooldown(exclude_ids=tried_accounts):
+                                    if pool_hops + 1 < max_pool_hops and auth_mgr.is_account_pool_cooldown(
+                                        exclude_ids=tried_accounts,
+                                        model=target.model.id,
+                                    ):
+                                        pool_hops += 1
+                                        continue
+                                if (
+                                    is_codex
+                                    and _is_codex_model_access_error(sse_code, sse_msg)
+                                    and active_account_id
+                                ):
+                                    auth_mgr = ChatGPTAuthManager(state.mitm_dir)
+                                    tried_accounts.add(active_account_id)
+                                    fallback_chain.append(
+                                        FallbackAttempt(
+                                            target=target.ref,
+                                            status_code=sse_code,
+                                            error_class=classify_upstream_error(sse_code, sse_msg),
+                                            account_id=active_account_id,
+                                            elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                        ).to_dict()
+                                    )
+                                    if pool_hops + 1 < max_pool_hops and auth_mgr.has_available_account(
+                                        exclude_ids=tried_accounts,
+                                        model=target.model.id,
+                                    ):
                                         pool_hops += 1
                                         continue
                                 # Retry transient in-stream SSE errors (e.g. server_is_overloaded) before headers are sent

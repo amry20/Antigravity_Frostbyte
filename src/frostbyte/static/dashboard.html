@@ -8285,7 +8285,9 @@ function renderByomChatGPTPool(auth) {
   const rows = accounts.map((a, idx) => {
     const label = a.email || a.name || a.id || ('Account ' + (idx + 1));
     const plan = a.plan_type ? ` (${a.plan_type})` : '';
-    const cd = Number(a.cooldown_remaining_s || 0);
+    const mCount = Number(a.model_count || 0);
+    const mBadge = mCount > 0 ? `<span class="byom-pill">${mCount} models</span>` : '';
+    const cd = Number(a.cooldown_remaining_sec || a.cooldown_remaining_s || 0);
     const cdBadge = cd > 0
       ? `<span class="byom-pill err">cooldown ${cd}s</span><button type="button" class="btn" style="padding:2px 7px;font-size:10.5px" onclick="byomChatGPTPoolAction('reset_cooldown',{account_id:'${esc(a.id)}'})">Reset</button>`
       : '';
@@ -8295,6 +8297,7 @@ function renderByomChatGPTPool(auth) {
           <input type="checkbox" ${a.enabled !== false ? 'checked' : ''} onchange="byomChatGPTPoolAction('set_enabled',{account_id:'${esc(a.id)}',enabled:this.checked})">
           <span class="mono">${esc(label + plan)}</span>
         </label>
+        ${mBadge}
         ${cdBadge}
       </div>
       <div style="display:flex;gap:4px">
