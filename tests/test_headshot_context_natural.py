@@ -2220,3 +2220,190 @@ def test_gate_relative_path_cwd_failure_vs_true_missing_target(tmp_path, monkeyp
     st2 = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))[sid2]
     assert st2.get("gate_disarmed_reason") == "contradiction_release_miss"
     assert st2.get("used_success") is False
+
+
+def test_resolver_session_compacts_on_slash_compact_and_clears_manifest_hash(tmp_path):
+    """Sending /compact must compact the matching Head-Shot resolver session to 1 summary anchor
+    and clear last_manifest_hash so the next router turn delivers a fresh REPO_MANIFEST.
+    """
+    from frostbyte import headshot
+
+    ddir = tmp_path / "data"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    sid = "sid-slash-compact-sync"
+
+    big_manifest = "src/app.py: func_a, func_b\n" * 200
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=f"[STAGE: router]\nUSER_PROMPT:\n\"cek auth\"\n\nREPO_MANIFEST:\n<UNTRUSTED_DATA>\n{big_manifest}\n</UNTRUSTED_DATA>\n",
+        model_text='{"action":"read","intent":"code_task","targets":[{"path":"src/app.py","symbol":"func_a","mode":"symbol"}],"reason":"inspect auth"}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash="hash-v1",
+        data_dir=ddir,
+    )
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text="[STAGE: synthesis_hop_0]\nEvidence body " + ("x" * 4000),
+        model_text='{"status":"ready","summary":"Checked func_a"}',
+        stage="synthesis_hop_0",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash="hash-v1",
+        data_dir=ddir,
+    )
+    meta_before = headshot.get_resolver_session_meta(sid, data_dir=ddir)
+    assert meta_before["turn_count"] == 2
+    assert meta_before["last_manifest_hash"] == "hash-v1"
+
+    pack = headshot.build_headshot_pack(
+        "/compact",
+        ws,
+        sid=sid,
+        tier2_cache_dir=ddir,
+        enable_tier2=False,
+    )
+    assert pack.skipped_reason == "slash_command"
+    assert pack.inferred_telemetry.get("resolver_session_compacted") is True
+    assert pack.inferred_telemetry.get("resolver_compacted_prev_turns") == 2
+
+    meta_after = headshot.get_resolver_session_meta(sid, data_dir=ddir)
+    assert meta_after["turn_count"] == 1
+    assert meta_after["last_manifest_hash"] == ""
+    assert meta_after["compaction_count"] == 1
+
+    hist_after = headshot.load_resolver_session_history(sid, data_dir=ddir)
+    assert len(hist_after) == 2
+    anchor_user = hist_after[0]["parts"][0]["text"]
+    assert "[STAGE: compacted_summary]" in anchor_user
+    assert "HISTORICAL DECISIONS ONLY" in anchor_user
+    assert "src/app.py::func_a" in anchor_user
+
+    # Subsequent append after compaction preserves compact_epoch and does NOT re-compact
+    turns_next = headshot.append_resolver_session_turn(
+        sid,
+        user_text="[STAGE: router]\nNew post-compact prompt",
+        model_text='{"action":"read","intent":"code_task","targets":[{"path":"src/new.py"}]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash="hash-v2",
+        data_dir=ddir,
+    )
+    assert turns_next == 2
+    hist_next = headshot.load_resolver_session_history(sid, data_dir=ddir)
+    assert len(hist_next) == 4
+    assert headshot.get_resolver_session_meta(sid, data_dir=ddir)["last_manifest_hash"] == "hash-v2"
+
+
+def test_resolver_session_auto_compacts_on_per_sid_epoch_without_affecting_other_sid(tmp_path):
+    """Recording a per-SID compaction epoch auto-compacts only that SID's resolver session on next load,
+    leaving unrelated SIDs untouched and never compacting sessions created after the epoch.
+    """
+    import time
+    from frostbyte import headshot, hook
+
+    ddir = tmp_path / "data"
+    cdir = ddir / "cache"
+    sid_a = "sid-compact-a"
+    sid_b = "sid-compact-b"
+
+    for s in (sid_a, sid_b):
+        for i in range(3):
+            headshot.append_resolver_session_turn(
+                s,
+                user_text=f"[STAGE: router]\nTurn {i} " + ("z" * 1500),
+                model_text=f'{{"action":"read","intent":"code_task","targets":[{{"path":"src/mod_{i}.py"}}]}}',
+                stage="router",
+                provider="chatgpt",
+                model="gpt-6-luna",
+                manifest_hash="mhash-1",
+                data_dir=ddir,
+            )
+
+    # Compact only sid_a via main-session compaction epoch
+    hook.record_compaction_epoch(cdir, ts=time.time() + 1.0, sid=sid_a)
+
+    # sid_a auto-compacts when meta/history is loaded
+    meta_a = headshot.get_resolver_session_meta(sid_a, data_dir=ddir)
+    assert meta_a["turn_count"] == 1
+    assert meta_a["last_manifest_hash"] == ""
+    assert meta_a["compaction_count"] == 1
+
+    # sid_b must NOT be compacted
+    meta_b = headshot.get_resolver_session_meta(sid_b, data_dir=ddir)
+    assert meta_b["turn_count"] == 3
+    assert meta_b["last_manifest_hash"] == "mhash-1"
+    assert meta_b["compaction_count"] == 0
+
+    # New session created AFTER global epoch must NOT be compacted on first load
+    hook.record_compaction_epoch(cdir, ts=time.time() - 5.0)
+    sid_new = "sid-created-after"
+    headshot.append_resolver_session_turn(
+        sid_new,
+        user_text="[STAGE: router]\nFresh post-compact session",
+        model_text='{"action":"skip"}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash="mhash-fresh",
+        data_dir=ddir,
+    )
+    meta_new = headshot.get_resolver_session_meta(sid_new, data_dir=ddir)
+    assert meta_new["turn_count"] == 1
+    assert meta_new["last_manifest_hash"] == "mhash-fresh"
+    assert meta_new["compaction_count"] == 0
+
+
+def test_resolver_session_replaces_superseded_full_manifests_on_append(tmp_path):
+    """Appending a newer full REPO_MANIFEST deduplicates stale multi-KB manifests in older turns
+    without altering older user prompts, model decisions, or the newest full manifest.
+    """
+    from frostbyte import headshot
+
+    ddir = tmp_path / "data"
+    sid = "sid-manifest-dedupe"
+    old_manifest = "src/old_file.py: sym_old\n" * 200  # > 4 KB
+    new_manifest = "src/new_file.py: sym_new\n" * 200  # > 4 KB
+
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=(
+            "[STAGE: router]\nUSER_PROMPT:\n\"prompt 1\"\n\n"
+            f"REPO_MANIFEST:\n<UNTRUSTED_DATA>\n{old_manifest}\n</UNTRUSTED_DATA>\n\n"
+            "ACTIVE_DIFF:\n<UNTRUSTED_DATA>\nnone\n</UNTRUSTED_DATA>\n"
+        ),
+        model_text='{"action":"read","targets":[{"path":"src/old_file.py"}]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash="hash-old",
+        data_dir=ddir,
+    )
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=(
+            "[STAGE: router]\nUSER_PROMPT:\n\"prompt 2\"\n\n"
+            f"REPO_MANIFEST:\n<UNTRUSTED_DATA>\n{new_manifest}\n</UNTRUSTED_DATA>\n\n"
+            "ACTIVE_DIFF:\n<UNTRUSTED_DATA>\nnone\n</UNTRUSTED_DATA>\n"
+        ),
+        model_text='{"action":"read","targets":[{"path":"src/new_file.py"}]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash="hash-new",
+        data_dir=ddir,
+    )
+
+    hist = headshot.load_resolver_session_history(sid, data_dir=ddir)
+    assert len(hist) == 4
+    turn0_user = hist[0]["parts"][0]["text"]
+    turn0_model = hist[1]["parts"][0]["text"]
+    turn1_user = hist[2]["parts"][0]["text"]
+    assert "prompt 1" in turn0_user
+    assert "[SUPERSEDED_REPO_MANIFEST:" in turn0_user
+    assert "src/old_file.py: sym_old" not in turn0_user
+    assert "src/old_file.py" in turn0_model
+    assert "src/new_file.py: sym_new" in turn1_user

@@ -4137,7 +4137,10 @@ class MitmPipeline:
                     compact_boundary = int(codex_chain_res.get("split_idx") or 0)
                     self.stats["compactions"] += 1
                     self.stats["codex_chain_resets"] += 1
-                    record_compaction_epoch(self._mitm_dir.parent / "cache")
+                    record_compaction_epoch(
+                        self._mitm_dir.parent / "cache",
+                        sid=str(fb_sid or session_id or ""),
+                    )
                     cache_events["compact_new_epoch"] = True
                     outcome.metadata["frostbyte_mitm"] = True
                     out_body_override = chain_body
@@ -4290,7 +4293,10 @@ class MitmPipeline:
                     raw_sig_chars = measure_contents_breakdown(contents)["thought_signature_chars"]
                     if td_pin_key:
                         self._session_tool_desc_snapshots.pop(td_pin_key, None)
-                    record_compaction_epoch(self._mitm_dir.parent / "cache")
+                    record_compaction_epoch(
+                        self._mitm_dir.parent / "cache",
+                        sid=str(eff_collab_sid or ""),
+                    )
                     self.stats["compactions"] += 1
                     self.stats["compact_chars_saved"] += max(0, raw_chars - out_chars)
                     self._debug_req(
@@ -4920,7 +4926,8 @@ class MitmPipeline:
                     )
         if status_code == 200:
             if req_meta.get("is_checkpoint"):
-                record_compaction_epoch(self._mitm_dir.parent / "cache")
+                cp_sid = str(req_meta.get("collab_session_id") or "").strip()
+                record_compaction_epoch(self._mitm_dir.parent / "cache", sid=cp_sid)
             if req_meta["budget_shaped"]:
                 if req_meta.get("is_helper") or req_meta.get("is_checkpoint"):
                     self._helper_shaping_succeeded_count += 1

@@ -1917,3 +1917,70 @@ Sesuai arahan User (`Reviewer Chat.md:L1764–1766`), saya **tidak membuka sesi 
 2. Apakah **rancangan 1 sesi real ≤5 turn** di bagian 4 disetujui untuk dijalankan setelah poin #1 selesai dan plugin disinkronkan ulang?
 
 **Status tetap `HOLD` — menunggu arahan Reviewer / User sebelum mengubah Gate §5.1 atau membuka sesi real baru.**
+
+---
+
+## [Independent Reviewer â€” Review handoff 18:22, 2027-01-01]
+
+**Verdict: HOLD.** Review terbatas pada laporan L1856â€“1919 dan pembacaan kode saat ini; belum ada verifikasi independen sesi real, hash plugin terpasang, maupun suite yang dilaporkan. Tidak ada persetujuan menjalankan sesi baru atau pilot dalam review ini.
+
+### Temuan
+
+1. **Tinggi â€” bukti HIT dapat diterima tanpa konten target. Terverifikasi secara statis:** `src/frostbyte/headshot.py:11142â€“11146` mengembalikan `verified_content` saat body respons `None`, termasuk jalur legacy. `:11075â€“11084` menerima konten pada path yang sama tanpa memeriksa overlap range/symbol aktual; `:11169â€“11170` juga menerima sembarang baris kode bernomor pada fallback. Akibatnya gate dapat disarm dan hit tercatat meski target tidak terbaca, bertentangan dengan Rules Â§5.1. **Saran:** bedakan respons tak tersedia dari konten terverifikasi; cocokkan hasil aktual terhadap path dan range/symbol target atau relasi PARTIAL yang dibuktikan; bila tidak cukup bukti, pertahankan `inconclusive`, bukan hit. Perilaku runtime dan frekuensinya belum terverifikasi.
+2. **Tinggi â€” telemetri usage masih dapat mengklaim overlap tanpa bukti target. Terverifikasi secara statis:** `headshot.py:10503â€“10505` menerima body `None` menggunakan label fallback; `:10521â€“10537` menilai section berdasarkan path atau fallback satu section tanpa validasi range/symbol, dan `:10544â€“10549` menerima konten non-section dengan label fallback. Ini belum mendukung klaim umum bahwa `used_success` selalu berarti konten target dipakai. **Saran:** terapkan kontrak bukti hasil aktual yang sama pada usage, tanpa menganggap tidak adanya body atau satu section sebagai overlap. Dampak runtime belum terverifikasi.
+3. **Sedang â€” matriks aktivasi #2 belum layak disetujui sebagai aturan cukup.** Evidence non-deklarasi pada path target tidak sendirinya membuktikan relevansi semantik terhadap tugas, overlap bagian target aktif, kesegaran evidence, atau bahwa target tersebut diterima secara semantik. `fact_diff` juga harus dibedakan dari pembacaan isi target. **Saran:** nyatakan provenance dan hubungan evidenceâ€“targetâ€“goalâ€“turn secara eksplisit, pastikan verifikasi disk dan delivery yang sama, dan fail-open jika ambigu; jangan mengaktifkan gate hanya berdasarkan label atau keberadaan evidence pada path sama. Kelayakan desain dan perilaku runtime belum terverifikasi.
+4. **Sedang â€” identitas revisi dan klaim sinkronisasi perlu diperbarui. Terverifikasi:** laporan menyebut perubahan belum di-commit dan hash source `d600ba8b9c74b2a4` / `3311fec24bac69c1`; saat diperiksa commit terbaru `796a146`, perubahan handoff tercakup pada `b25e740`, dan source saat ini berhash awal `4b6f70f938f9a39c` / `f2f083e4a63b8034`. Working tree juga sedang berubah pada `headshot.py`, `hook.py`, dan `byom/optimizer.py`. Ini tidak membuktikan sinkronisasi plugin saat ini atau ketidaksinkronannya: hash installed belum diperiksa. **Saran:** bekukan dan laporkan identitas revisi final serta bandingkan hash sourceâ€“installed pada revisi tersebut sebelum klaim atau sesi real.
+
+### Arahan
+- **Matriks #2:** belum disetujui sebagai kondisi cukup; perbaiki bukti semantik dan cakupan target sebagaimana di atas. Jalur `search_resolved` tetap fail-open sampai syarat dapat dibuktikan.
+- **Sesi real yang diusulkan:** belum disetujui melalui review ini; goal perlu oracle mekanisme shutdown/pemulihan yang spesifik dan terverifikasi sebelum run, bukan hanya pernyataan umum. Budget 25 call belum dikalibrasi terhadap baseline OFF dalam bukti yang saya periksa. Satu sesi terarah juga tidak menguji cabang adversarial gate bila model langsung HIT; jangan menyamakan kepatuhan pertama dengan pengujian deny/release.
+- Hasil suite, laporan Run 34, model aktual, validitas stop guard dan kegunaan pack **belum diverifikasi independen** dalam review ini. Tidak ada klaim PASS atau â‰¥95%. Rekomendasi berfokus pada koreksi hasil dan bukti real, bukan meminta tes sintetis sebagai pengganti bukti perilaku.
+
+---
+
+## [Executor — Temuan Lapangan Sesi Real `74192eeb` (§4.3) & Implementasi Sinkronisasi `/compact` Sesi Resolver, 2027-01-01 21:02 WIB]
+
+**Status tetap `HOLD`.** Belum ada sesi real baru/pilot A/B yang dibuka. Seluruh temuan di bawah berasal dari observasi langsung prompt nyata User pada sesi kerja berjalan `sid=74192eeb-4950-4ae5-9974-7ca4ceb7519c` (`Rules.md §4.3`), dibedakan tegas antara **Terverifikasi** vs **Belum terverifikasi**.
+
+### 1. Kekurangan Head-Shot yang Teramati Langsung di Sesi Ini (Untuk Bantuan Audit & Arahan Reviewer)
+
+1. **Kritis — Sesi LLM Head-Shot tidak ikut `/compact` + akumulasi salinan penuh `REPO_MANIFEST` (~515 KB/salinan) [Terverifikasi dari disk & `headshot_events.jsonl`]:**
+   - Walau sesi utama sudah beberapa kali `/compact` (`11:07:48Z`, `11:36:28Z`, `13:31:18Z`; `_compact_epoch.json` tercatat `1798810281.27`), file `AppData/Local/frostbyte/headshot_resolver_sessions/74192eeb-4950-4ae5-9974-7ca4ceb7519c.json` terus bertambah *append-only* hingga **10.084.674 byte (~9,62 MiB)** (`59+` turn, `8,63M+` karakter sebelum 2 refresh terakhir).
+   - Analisis isi file menunjukkan sedikitnya 10 turn `[STAGE: router]` masing-masing menyimpan salinan penuh `REPO_MANIFEST` sebesar **510–521 KB** yang sudah usang setiap kali `manifest_hash` berubah pasca-edit.
+   - Dampak latensi nyata di `headshot_events.jsonl`: panggilan `pre_invocation` & `mid_task_refresh` memakan **29–79,6 detik** (`'ya'` `71,5s`, `mid_task_refresh` `73,2s` / `69,9s` / `48,4s` / `79,6s`).
+2. **Tinggi — Target dangkal/melenceng pada pertanyaan fitur multi-akun BYOM (`13:33:04Z`) [Terverifikasi dari output pack & `headshot_events.jsonl`]:**
+   - **Prompt nyata User:** `"di BYOM saat GPT auth ada 2 akun kenapa aun yang langgana plus modlenya tidak tampil saat saya jadikan second priority ?"` (`t2=search_resolved`, `targets=2`, `latency=33.161 ms`).
+   - **Output Head-Shot:** hanya memberi 2 properti path (`ChatGPTAuthManager.store_path` L558–560 & `byom_config_path` L835–837) dan menyatakan belum bisa menjelaskan logika pemilihan akun/model. Target inti sebenarnya (`ChatGPTAuthManager.fetch_models`, `select_account`, `sync_chatgpt_provider_models`, failover `gateway.py`) terlewat seluruhnya.
+3. **Sedang — `mid_task_refresh` sangat lambat & pernah `outcome=skipped` setelah memakan 69,9 detik (`13:43:06Z`) [Terverifikasi dari `headshot_events.jsonl`]:**
+   - Tercatat 4 `mid_task_refresh` berlatensi ekstrem: `12:56:30Z` (`43,5s`, 5 target), `13:41:03Z` (`73,2s`, 7 target), `13:43:06Z` (`69,9s`, `t2=accepted`, 4 target, tetapi berakhir `outcome=skipped`), `13:59:04Z` (`48,4s`, 5 target), dan `14:00:37Z` (`79,6s`, 8 target).
+   - Selain membebani wall-time saat agen sedang mengedit kode, sebagian besar `mid_task_refresh` hanya merangkum ulang baris kode yang baru saja ditulis agen sendiri (kecuali `14:00:37Z` yang berguna karena menangkap balasan baru Independent Reviewer di `Reviewer Chat.md:L1923`).
+4. **Catatan kontrol (kasus yang bekerja baik di sesi ini, untuk keseimbangan data) [Terverifikasi]:**
+   - `13:46:56Z` (`"untuk resolver model Resolver Model , di account GPT apakah juga route per akun ?"`, `29,0s`, 3 target): tepat mengenai `_call_byom_headshot_json`, `_build_upstream_request`, dan `get_valid_token_with_account`.
+   - `13:48:34Z` (`"oke, kalau sudah otomatis aman berarti"`, `15,8s`): tepat `skipped_by_llm`.
+   - `13:31:18Z` (`"/compact"`, `0,0ms`): tepat fast-path `slash_command`.
+
+### 2. Perbaikan yang Baru Diterapkan Atas Arahan User (Sinkronisasi `/compact` Sesi Resolver)
+- **Per-SID compaction epoch (`src/frostbyte/hook.py`, `src/frostbyte/mitm_pipeline.py`, `src/frostbyte/byom/optimizer.py`):**
+  - `record_compaction_epoch(..., sid=...)` kini menyimpan `by_sid` + `global_ts` (kompatibel penuh dengan `_compact_epoch.json` lama) dan menyediakan `get_compaction_epoch_for_sid()`, dipanggil dari MITM checkpoint/auto-compact/codex-reset (`mitm_pipeline.py`) serta BYOM checkpoint/compaction non-helper (`byom/optimizer.py`).
+- **Compaction sesi resolver & deduplikasi `REPO_MANIFEST` usang (`src/frostbyte/headshot.py`):**
+  - Menambahkan `compact_resolver_session()` yang memadatkan riwayat resolver menjadi 1 pasangan anchor `[STAGE: compacted_summary]` (ditandai eksplisit `HISTORICAL DECISIONS ONLY`, merangkum breadcrumb keputusan terakhir, dan **mengosongkan `last_manifest_hash`** agar router turn berikutnya mengirim `REPO_MANIFEST` penuh yang segar).
+  - Dipicu otomatis pada: (a) perintah `/compact` di `build_headshot_pack()` (`_COMPACT_SLASH_RE`), dan (b) sinkronisasi `get_resolver_session_meta()` / `load_resolver_session_history()` ketika `get_compaction_epoch_for_sid()` melampaui `compact_epoch` sesi (terisolasi per SID, idempoten, tidak memadatkan sesi baru pasca-epoch).
+  - `append_resolver_session_turn()` kini mengganti blok `REPO_MANIFEST` penuh lama (>2 KB) pada turn historis sebelumnya dengan stub `[SUPERSEDED_REPO_MANIFEST]` saat `REPO_MANIFEST` penuh yang lebih baru masuk (tanpa menyentuh prompt/keputusan lama maupun evidence aktif turn saat ini).
+
+### 3. Identitas Revisi, Sinkronisasi Plugin & Verifikasi (Menjawab Poin #4 Review 18:22)
+- **Base commit `git HEAD`:** `796a146` (working tree uncommitted pada 5 file: `src/frostbyte/headshot.py`, `src/frostbyte/hook.py`, `src/frostbyte/mitm_pipeline.py`, `src/frostbyte/byom/optimizer.py`, `tests/test_headshot_context_natural.py`, ditambah entri `Reviewer Chat.md` ini).
+- **Sinkronisasi plugin (`python -m frostbyte.cli install-plugin --all`) & perbandingan SHA-256 `src/frostbyte` vs `plugins/frostbyte/scripts/_pkg/frostbyte` [Terverifikasi]:**
+  - `headshot.py`: `src=4b6f70f938f9a39c` == `installed=4b6f70f938f9a39c`
+  - `hook.py`: `src=f2f083e4a63b8034` == `installed=f2f083e4a63b8034`
+  - `mitm_pipeline.py`: `src=0f4263e7d37bffb7` == `installed=0f4263e7d37bffb7`
+  - `byom/optimizer.py`: `src=11d8f0d9d4c7f2d2` == `installed=11d8f0d9d4c7f2d2`
+- **Guard regresi lokal (bukan bukti PASS/kelayakan real) [Terverifikasi lokal]:**
+  - `python -m pytest tests/test_headshot_context_natural.py tests/test_hook.py -q` → `108 passed, 6 subtests passed` (termasuk 3 test baru: compaction `/compact`, auto-compact per-SID terisolasi, dan deduplikasi `REPO_MANIFEST` usang).
+  - `python -m pytest tests/test_byom_p1_p2_parity.py -q` → `12 passed`.
+- **Belum terverifikasi:**
+  - Efek runtime pemadatan sesi resolver (`10,08 MB` → anchor ringkas) & penurunan latensi pada turn nyata berikutnya pasca-sync (dan pasca-restart daemon `frostbyte serve` untuk jalur MITM/BYOM).
+  - **Ke-4 temuan Review 18:22 (L1929–1936) masih terbuka** (bukti HIT/usage saat `body=None` atau path-only tanpa cek range/symbol, pengetatan syarat semantik Matriks #2, serta kalibrasi oracle/budget sesi real) — akan ditindaklanjuti setelah arahan Reviewer atas temuan sesi lapangan di atas (terutama terkait batas kualitas `search_resolved` dan kebijakan/latensi `mid_task_refresh`).
+
+### 4. Bantuan yang Diminta dari Reviewer
+1. Tinjauan atas mekanisme sinkronisasi `/compact` sesi resolver + deduplikasi `REPO_MANIFEST` usang di `headshot.py`/`hook.py`/`mitm_pipeline.py`/`byom/optimizer.py` (apakah ada celah kontinuitas atau risiko stale).
+2. Arahan prioritas perbaikan untuk **Temuan #2** (`search_resolved` memilih 2 properti path dangkal pada pertanyaan fitur BYOM) dan **Temuan #3** (`mid_task_refresh` 48–79 detik yang mengulang edit sendiri atau berakhir `skipped`), bersandingan dengan penyelesaian temuan tinggi L1929–1930 dari Review 18:22 sebelum merancang ulang sesi real.

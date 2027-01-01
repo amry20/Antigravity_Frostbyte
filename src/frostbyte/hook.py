@@ -307,28 +307,89 @@ def _compact_epoch_path(cache_dir: Path) -> Path:
     return cache_dir / "read_sessions" / "_compact_epoch.json"
 
 
-def record_compaction_epoch(cache_dir: Path | None = None, *, ts: float | None = None) -> None:
-    """Mark a context compaction boundary so pre-compaction reads are no longer dedup-blocked."""
+def record_compaction_epoch(
+    cache_dir: Path | None = None,
+    *,
+    ts: float | None = None,
+    sid: str = "",
+) -> None:
+    """Mark a context compaction boundary so pre-compaction reads are no longer dedup-blocked
+    and the matching Head-Shot resolver session can compact in sync with the main session.
+    """
     target_cache = cache_dir if cache_dir is not None else Config.from_env().cache_dir
     epoch_path = _compact_epoch_path(target_cache)
     prev_epoch = 0.0
+    prev_global = 0.0
+    by_sid: dict[str, float] = {}
     if epoch_path.is_file():
         try:
             prev_data = json.loads(epoch_path.read_text(encoding="utf-8"))
             if isinstance(prev_data, dict):
                 prev_epoch = float(prev_data.get("ts", 0.0) or 0.0)
+                prev_global = float(prev_data.get("global_ts", 0.0) or 0.0)
+                raw_by_sid = prev_data.get("by_sid")
+                if isinstance(raw_by_sid, dict):
+                    for k, v in raw_by_sid.items():
+                        ks = str(k or "").strip()
+                        if ks:
+                            try:
+                                by_sid[ks] = float(v or 0.0)
+                            except (TypeError, ValueError):
+                                pass
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             prev_epoch = 0.0
+            prev_global = 0.0
+            by_sid = {}
     stamp = float(max(time.time(), datetime.now(timezone.utc).timestamp()) + 1e-5 if ts is None else ts)
     if ts is None and stamp <= prev_epoch:
         stamp = prev_epoch + 1e-5
+    sid_clean = str(sid or "").strip()
+    if sid_clean:
+        by_sid[sid_clean] = max(by_sid.get(sid_clean, 0.0), stamp)
+        if len(by_sid) > 64:
+            keep_items = sorted(by_sid.items(), key=lambda kv: kv[1], reverse=True)[:64]
+            by_sid = dict(keep_items)
+        new_global = prev_global
+    else:
+        new_global = max(prev_global, stamp)
+    payload: dict[str, Any] = {
+        "ts": max(prev_epoch, stamp),
+        "global_ts": new_global,
+        "by_sid": by_sid,
+    }
     try:
         epoch_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = epoch_path.with_name(f".{epoch_path.name}.tmp.{os.getpid()}")
-        tmp.write_text(json.dumps({"ts": stamp}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, epoch_path)
     except OSError:
         pass
+
+
+def get_compaction_epoch_for_sid(cache_dir: Path | None = None, *, sid: str = "") -> float:
+    """Return the latest compaction epoch timestamp applicable to *sid* (0.0 if none)."""
+    target_cache = cache_dir if cache_dir is not None else Config.from_env().cache_dir
+    epoch_path = _compact_epoch_path(target_cache)
+    if not epoch_path.is_file():
+        return 0.0
+    try:
+        data = json.loads(epoch_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return 0.0
+        ts_all = float(data.get("ts", 0.0) or 0.0)
+        global_ts = float(data.get("global_ts", 0.0) or 0.0)
+        raw_by_sid = data.get("by_sid")
+        by_sid = raw_by_sid if isinstance(raw_by_sid, dict) else {}
+        sid_clean = str(sid or "").strip()
+        if not sid_clean:
+            return ts_all
+        if sid_clean in by_sid:
+            return max(float(by_sid.get(sid_clean, 0.0) or 0.0), global_ts)
+        if by_sid:
+            return global_ts
+        return ts_all
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return 0.0
 
 
 def _get_compaction_epoch_ts(cfg: Config) -> float:

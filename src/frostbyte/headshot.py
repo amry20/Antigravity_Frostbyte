@@ -3026,6 +3026,275 @@ def _extract_gemini_text_from_bytes(
 
 _RESOLVER_SESSION_DIRNAME = "headshot_resolver_sessions"
 _RESOLVER_SESSION_MAX_FILES = 64
+_COMPACT_SLASH_RE = re.compile(r"^/compact(?:\s|$)", re.IGNORECASE)
+_REPO_MANIFEST_BLOCK_RE = re.compile(
+    r"(REPO_MANIFEST:\n<UNTRUSTED_DATA>\n)(.*?)(</UNTRUSTED_DATA>)",
+    re.DOTALL,
+)
+_SUPERSEDED_MANIFEST_STUB = (
+    "[SUPERSEDED_REPO_MANIFEST: replaced by a newer full REPO_MANIFEST in a later turn of this session.]\n"
+)
+
+
+def _resolver_cache_dir(data_dir: Path | str | None = None) -> Path:
+    if data_dir is not None:
+        return Path(data_dir) / "cache"
+    try:
+        from .config import Config
+
+        return Config.from_env().cache_dir
+    except Exception:
+        return cbm_index.resolve_cbm_index_data_dir(None) / "cache"
+
+
+def _replace_superseded_manifests(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate obsolete full ``REPO_MANIFEST`` blocks in older user turns once a newer manifest arrives."""
+    updated: list[dict[str, Any]] = []
+    for item in contents:
+        if not isinstance(item, dict) or str(item.get("role") or "").strip().lower() != "user":
+            updated.append(item)
+            continue
+        parts = item.get("parts")
+        if not isinstance(parts, list):
+            updated.append(item)
+            continue
+        new_parts: list[Any] = []
+        changed = False
+        for part in parts:
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and "REPO_MANIFEST:\n<UNTRUSTED_DATA>\n" in part["text"]:
+                orig_txt = part["text"]
+
+                def _repl(match: re.Match[str]) -> str:
+                    body = match.group(2)
+                    stripped = body.lstrip()
+                    if (
+                        len(body) <= 2048
+                        or stripped.startswith("[UNCHANGED_REPO_MANIFEST")
+                        or stripped.startswith("[SUPERSEDED_REPO_MANIFEST")
+                    ):
+                        return match.group(0)
+                    return f"{match.group(1)}{_SUPERSEDED_MANIFEST_STUB}{match.group(3)}"
+
+                rewritten = _REPO_MANIFEST_BLOCK_RE.sub(_repl, orig_txt)
+                if rewritten != orig_txt:
+                    np = dict(part)
+                    np["text"] = rewritten
+                    new_parts.append(np)
+                    changed = True
+                    continue
+            new_parts.append(part)
+        if changed:
+            ni = dict(item)
+            ni["parts"] = new_parts
+            updated.append(ni)
+        else:
+            updated.append(item)
+    return updated
+
+
+def _extract_resolver_history_digest(contents: Sequence[Mapping[str, Any]], *, max_entries: int = 8) -> str:
+    """Build a concise factual historical breadcrumb of recent resolver decisions prior to compaction."""
+    lines: list[str] = []
+    idx = 0
+    total = len(contents)
+    while idx + 1 < total:
+        u_item = contents[idx]
+        m_item = contents[idx + 1]
+        idx += 2
+        if not isinstance(u_item, Mapping) or not isinstance(m_item, Mapping):
+            continue
+        u_parts = u_item.get("parts") or []
+        m_parts = m_item.get("parts") or []
+        u_txt = str(u_parts[0].get("text") or "") if u_parts and isinstance(u_parts[0], Mapping) else ""
+        m_txt = str(m_parts[0].get("text") or "") if m_parts and isinstance(m_parts[0], Mapping) else ""
+        if u_txt.startswith("[STAGE: compacted_summary]"):
+            continue
+        stage = ""
+        m_stage = re.match(r"^\[STAGE:\s*([^\]]+)\]", u_txt)
+        if m_stage:
+            stage = m_stage.group(1).strip()
+        try:
+            obj = json.loads(m_txt) if m_txt.strip().startswith("{") else None
+        except Exception:
+            obj = None
+        if not isinstance(obj, dict):
+            continue
+        parts_desc: list[str] = []
+        if stage:
+            parts_desc.append(f"stage={stage}")
+        if obj.get("action"):
+            parts_desc.append(f"action={obj.get('action')}")
+        if obj.get("intent"):
+            parts_desc.append(f"intent={obj.get('intent')}")
+        if obj.get("status"):
+            parts_desc.append(f"status={obj.get('status')}")
+        targets = obj.get("targets")
+        if isinstance(targets, list) and targets:
+            tpaths = []
+            for t in targets[:5]:
+                if isinstance(t, dict) and t.get("path"):
+                    sym = f"::{t.get('symbol')}" if t.get("symbol") else ""
+                    tpaths.append(f"{t.get('path')}{sym}")
+            if tpaths:
+                parts_desc.append("targets=[" + ", ".join(tpaths) + "]")
+        note = str(obj.get("reason") or obj.get("summary") or "").strip().replace("\n", " ")
+        if note:
+            parts_desc.append(f"note={note[:220]}")
+        if parts_desc:
+            lines.append("- " + " | ".join(parts_desc))
+    if not lines:
+        return "- (no structured prior resolver decisions)"
+    return "\n".join(lines[-max(1, int(max_entries)):])
+
+
+def compact_resolver_session(
+    sid: str,
+    *,
+    reason: str = "main_session_compact",
+    compact_epoch: float = 0.0,
+    context_summary: str = "",
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Compact ``sid``'s persistent 1:1 Head-Shot resolver session into a single summary anchor pair.
+
+    Clears ``last_manifest_hash`` so the next router turn delivers a fresh full
+    ``REPO_MANIFEST``, while retaining a concise historical decision digest
+    (explicitly marked historical, never current disk truth).
+    """
+    safe_sid = _safe_resolver_session_id(sid)
+    if not safe_sid:
+        return {"compacted": False, "reason": "empty_sid"}
+    try:
+        spath, lock_path = _resolver_session_paths(safe_sid, data_dir)
+        if not spath.is_file():
+            return {"compacted": False, "reason": "no_session"}
+        with file_flock(lock_path, timeout_sec=0.5):
+            if not spath.is_file():
+                return {"compacted": False, "reason": "no_session"}
+            doc = json.loads(spath.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(doc, dict) or str(doc.get("sid") or "") != str(sid).strip():
+                return {"compacted": False, "reason": "sid_mismatch"}
+            contents = doc.get("contents")
+            if not isinstance(contents, list) or not contents:
+                return {"compacted": False, "reason": "empty_contents"}
+
+            now_ts = time.time()
+            prev_epoch = float(doc.get("compact_epoch") or 0.0)
+            eff_epoch = float(compact_epoch or now_ts)
+            prev_turns = len(contents) // 2
+            already_anchor = (
+                len(contents) <= 2
+                and str(doc.get("last_stage") or "") == "compacted_summary"
+            )
+            if already_anchor:
+                if eff_epoch > prev_epoch:
+                    doc["compact_epoch"] = eff_epoch
+                    doc["updated_at"] = now_ts
+                    tmp_path = spath.with_suffix(".json.tmp")
+                    tmp_path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+                    tmp_path.replace(spath)
+                return {
+                    "compacted": False,
+                    "reason": "already_compacted",
+                    "prev_turns": prev_turns,
+                }
+
+            prev_bytes = len(json.dumps(contents, ensure_ascii=False).encode("utf-8", errors="replace"))
+            digest = _extract_resolver_history_digest(contents)
+            extra_ctx = str(context_summary or "").strip()
+            summary_lines = [
+                "[STAGE: compacted_summary]",
+                f"Main session compacted (reason={reason}, prior_resolver_turns={prev_turns}, prior_bytes={prev_bytes}).",
+                "HISTORICAL DECISIONS ONLY — NEVER treat this summary as current disk truth; verify against the fresh REPO_MANIFEST and disk evidence on the next turn.",
+                "Recent pre-compact resolver decisions:",
+                digest,
+            ]
+            if extra_ctx:
+                summary_lines.extend(["Main-session post-compact context note:", extra_ctx])
+            user_anchor = "\n".join(summary_lines)
+            model_anchor = json.dumps(
+                {
+                    "status": "compacted",
+                    "compacted_turns": prev_turns,
+                    "note": "Resolver session compacted in sync with main session; awaiting fresh REPO_MANIFEST and disk verification on next turn.",
+                },
+                ensure_ascii=False,
+            )
+            new_contents = [
+                {"role": "user", "parts": [{"text": user_anchor}]},
+                {"role": "model", "parts": [{"text": model_anchor}]},
+            ]
+            new_bytes = len(json.dumps(new_contents, ensure_ascii=False).encode("utf-8", errors="replace"))
+            payload = {
+                "version": 1,
+                "sid": str(sid).strip(),
+                "resolver_session_id": str(doc.get("resolver_session_id") or f"hs_{safe_sid}"),
+                "provider": str(doc.get("provider") or ""),
+                "model": str(doc.get("model") or ""),
+                "last_stage": "compacted_summary",
+                "last_manifest_hash": "",
+                "created_at": float(doc.get("created_at") or now_ts),
+                "updated_at": now_ts,
+                "compact_epoch": max(prev_epoch, eff_epoch),
+                "compaction_count": int(doc.get("compaction_count") or 0) + 1,
+                "last_compacted_at": now_ts,
+                "last_compacted_reason": str(reason or "main_session_compact"),
+                "turn_count": 1,
+                "contents": new_contents,
+            }
+            tmp_path = spath.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp_path.replace(spath)
+            return {
+                "compacted": True,
+                "prev_turns": prev_turns,
+                "prev_bytes": prev_bytes,
+                "new_turns": 1,
+                "new_bytes": new_bytes,
+                "reason": str(reason or "main_session_compact"),
+            }
+    except Exception:
+        return {"compacted": False, "reason": "error"}
+
+
+def _sync_resolver_session_with_compact_epoch(
+    sid: str,
+    *,
+    data_dir: Path | str | None = None,
+    cache_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Compact ``sid``'s resolver session automatically if the main session passed a newer compact epoch."""
+    safe_sid = _safe_resolver_session_id(sid)
+    if not safe_sid:
+        return None
+    try:
+        spath, lock_path = _resolver_session_paths(safe_sid, data_dir)
+        if not spath.is_file():
+            return None
+        from .hook import get_compaction_epoch_for_sid
+
+        cdir = Path(cache_dir) if cache_dir is not None else _resolver_cache_dir(data_dir)
+        epoch_ts = get_compaction_epoch_for_sid(cdir, sid=str(sid).strip())
+        if epoch_ts <= 0.0:
+            return None
+        with file_flock(lock_path, timeout_sec=0.4):
+            doc = json.loads(spath.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(doc, dict) or str(doc.get("sid") or "") != str(sid).strip():
+            return None
+        doc_epoch = float(doc.get("compact_epoch") or 0.0)
+        doc_created = float(doc.get("created_at") or 0.0)
+        if epoch_ts <= doc_epoch:
+            return None
+        if doc_created > 0.0 and doc_created > epoch_ts:
+            return None
+        return compact_resolver_session(
+            sid,
+            reason="main_session_compact_epoch",
+            compact_epoch=epoch_ts,
+            data_dir=data_dir,
+        )
+    except Exception:
+        return None
 
 
 def _safe_resolver_session_id(sid: str) -> str:
@@ -3060,12 +3329,17 @@ def load_resolver_session_history(
     provider: str = "",
     model: str = "",
     data_dir: Path | str | None = None,
+    cache_dir: Path | str | None = None,
+    compact_info_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load append-only Gemini-format ``contents`` history for ``sid`` (restart-safe, isolated 1:1 per sid)."""
+    """Load Gemini-format ``contents`` history for ``sid`` (restart-safe, isolated 1:1 per sid, auto-compacted with main session)."""
     safe_sid = _safe_resolver_session_id(sid)
     if not safe_sid:
         return []
     try:
+        c_info = _sync_resolver_session_with_compact_epoch(sid, data_dir=data_dir, cache_dir=cache_dir)
+        if isinstance(c_info, dict) and compact_info_out is not None:
+            compact_info_out.update(c_info)
         spath, lock_path = _resolver_session_paths(safe_sid, data_dir)
         if not spath.is_file():
             return []
@@ -3093,12 +3367,14 @@ def get_resolver_session_meta(
     sid: str,
     *,
     data_dir: Path | str | None = None,
+    cache_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Return lightweight metadata (turn_count, last_manifest_hash, provider, model) for ``sid``'s 1:1 session."""
     safe_sid = _safe_resolver_session_id(sid)
     if not safe_sid:
         return {}
     try:
+        _sync_resolver_session_with_compact_epoch(sid, data_dir=data_dir, cache_dir=cache_dir)
         spath, lock_path = _resolver_session_paths(safe_sid, data_dir)
         if not spath.is_file():
             return {}
@@ -3116,6 +3392,8 @@ def get_resolver_session_meta(
             "model": str(doc.get("model") or ""),
             "turn_count": len(raw_contents) // 2,
             "last_manifest_hash": str(doc.get("last_manifest_hash") or ""),
+            "compact_epoch": float(doc.get("compact_epoch") or 0.0),
+            "compaction_count": int(doc.get("compaction_count") or 0),
         }
     except Exception:
         return {}
@@ -3149,10 +3427,28 @@ def append_resolver_session_turn(
                 except Exception:
                     doc = {}
             contents = list(doc.get("contents") or []) if isinstance(doc.get("contents"), list) else []
-            contents.append({"role": "user", "parts": [{"text": str(user_text)}]})
+            u_str = str(user_text)
+            if (
+                contents
+                and "REPO_MANIFEST:\n<UNTRUSTED_DATA>\n" in u_str
+                and "[UNCHANGED_REPO_MANIFEST" not in u_str
+            ):
+                contents = _replace_superseded_manifests(contents)
+            contents.append({"role": "user", "parts": [{"text": u_str}]})
             contents.append({"role": "model", "parts": [{"text": str(model_text)}]})
             now_ts = time.time()
             eff_mhash = str(manifest_hash or "").strip() or str(doc.get("last_manifest_hash") or "")
+            eff_compact_epoch = float(doc.get("compact_epoch") or 0.0)
+            if not doc and eff_compact_epoch <= 0.0:
+                try:
+                    from .hook import get_compaction_epoch_for_sid
+
+                    eff_compact_epoch = get_compaction_epoch_for_sid(
+                        _resolver_cache_dir(data_dir),
+                        sid=str(sid).strip(),
+                    )
+                except Exception:
+                    eff_compact_epoch = 0.0
             payload = {
                 "version": 1,
                 "sid": str(sid).strip(),
@@ -3163,6 +3459,10 @@ def append_resolver_session_turn(
                 "last_manifest_hash": eff_mhash,
                 "created_at": float(doc.get("created_at") or now_ts),
                 "updated_at": now_ts,
+                "compact_epoch": eff_compact_epoch,
+                "compaction_count": int(doc.get("compaction_count") or 0),
+                "last_compacted_at": float(doc.get("last_compacted_at") or 0.0),
+                "last_compacted_reason": str(doc.get("last_compacted_reason") or ""),
                 "turn_count": len(contents) // 2,
                 "contents": contents,
             }
@@ -3447,12 +3747,21 @@ def _call_headshot_llm(
     sys_inst: str | None = None
     if safe_sid and tier2_caller is None:
         sys_inst = _build_resolver_session_system_instruction(sid_clean)
+        _compact_box: dict[str, Any] = {}
         prior_history = load_resolver_session_history(
-            sid_clean, provider=provider, model=model, data_dir=data_dir,
+            sid_clean,
+            provider=provider,
+            model=model,
+            data_dir=data_dir,
+            compact_info_out=_compact_box,
         )
         if status_out is not None:
             status_out["resolver_session_id"] = f"hs_{safe_sid}"
             status_out["resolver_session_prior_turns"] = len(prior_history) // 2
+            if _compact_box.get("compacted"):
+                status_out["resolver_session_compacted"] = True
+                status_out["resolver_compacted_prev_turns"] = int(_compact_box.get("prev_turns") or 0)
+                status_out["resolver_compacted_prev_bytes"] = int(_compact_box.get("prev_bytes") or 0)
 
     def _build_turn_user_text(base_prompt: str) -> str:
         stage_hdr = f"[STAGE: {session_stage}]\n" if session_stage else ""
@@ -7244,17 +7553,37 @@ def build_headshot_pack(
     if not text and not structured_anchors and not session_context:
         return HeadshotPack(skipped_reason="empty_prompt", latency_ms=_elapsed_ms())
     if text and not structured_anchors and _SLASH_COMMAND_RE.match(text):
+        compact_info: dict[str, Any] = {}
+        if sid and _COMPACT_SLASH_RE.match(text):
+            now_ep = time.time()
+            compact_info = compact_resolver_session(
+                sid,
+                reason="slash_compact_command",
+                compact_epoch=now_ep,
+                data_dir=tier2_cache_dir,
+            )
+            try:
+                from .hook import record_compaction_epoch
+
+                record_compaction_epoch(_resolver_cache_dir(tier2_cache_dir), ts=now_ep, sid=sid)
+            except Exception:
+                pass
+        slash_telem: dict[str, Any] = {
+            "mode": "deterministic_fast_path",
+            "tier2_action": "skip",
+            "tier2_reason": "slash_command",
+            "tier2_provider": "deterministic",
+            "tier2_model": "",
+        }
+        if compact_info.get("compacted"):
+            slash_telem["resolver_session_compacted"] = True
+            slash_telem["resolver_compacted_prev_turns"] = int(compact_info.get("prev_turns") or 0)
+            slash_telem["resolver_compacted_prev_bytes"] = int(compact_info.get("prev_bytes") or 0)
         return HeadshotPack(
             source="none",
             skipped_reason="slash_command",
             latency_ms=_elapsed_ms(),
-            inferred_telemetry={
-                "mode": "deterministic_fast_path",
-                "tier2_action": "skip",
-                "tier2_reason": "slash_command",
-                "tier2_provider": "deterministic",
-                "tier2_model": "",
-            },
+            inferred_telemetry=slash_telem,
         )
     try:
         root = Path(cwd).expanduser().resolve()

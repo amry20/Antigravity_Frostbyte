@@ -451,6 +451,179 @@ def test_gateway_codex_model_access_error_fails_over_without_cooling_down_priori
         srv.server_close()
 
 
+def test_byom_optimizer_does_not_deadlock_on_loopback_headshot_and_polish_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loopback BYOM helper calls (Head-Shot resolver / Prompt Polish) triggered from inside
+    BYOMRequestOptimizer.optimize() must NEVER deadlock against self._lock or block concurrent sessions.
+    """
+    from frostbyte.byom.optimizer import BYOMRequestOptimizer
+    from frostbyte.byom.router import ResolvedTarget
+    from frostbyte.headshot import HeadshotPack
+
+    mitm_dir = tmp_path / "mitm"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    opt = BYOMRequestOptimizer(mitm_dir)
+
+    prov = BYOMProviderConfig(
+        id="chatgpt",
+        name="ChatGPT Codex",
+        dialect="openai-responses",
+        base_url="https://chatgpt.com/backend-api/codex",
+        auth_mode="chatgpt-codex",
+        models=[BYOMModelConfig(id="gpt-6.1-terra"), BYOMModelConfig(id="gpt-6-luna")],
+    )
+    main_target = ResolvedTarget(provider=prov, model=prov.models[0])
+    helper_target = ResolvedTarget(provider=prov, model=prov.models[1])
+
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "off")
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_BYOM_HEADSHOT", "1")
+
+    nested_done = threading.Event()
+    nested_err: list[BaseException] = []
+
+    def _fake_build_headshot_pack(*args: Any, **kwargs: Any) -> HeadshotPack:
+        # Simulate loopback POST to the local BYOM gateway on a second server thread
+        def _loopback_worker() -> None:
+            try:
+                opt.optimize(
+                    {"contents": [{"role": "user", "parts": [{"text": "resolver ping"}]}]},
+                    target=helper_target,
+                    is_helper=True,
+                )
+                nested_done.set()
+            except BaseException as exc:
+                nested_err.append(exc)
+
+        t = threading.Thread(target=_loopback_worker, daemon=True)
+        t.start()
+        t.join(timeout=2.0)
+        assert nested_done.is_set(), "Deadlock detected: loopback BYOM helper blocked on BYOMRequestOptimizer._lock"
+        assert not nested_err
+        return HeadshotPack(
+            preread_summary="OK",
+            rendered="[FrostByte Head-Shot Target Pack]\nOK",
+            pack_hash="h1",
+            source="tier2",
+        )
+
+    monkeypatch.setattr("frostbyte.headshot.build_headshot_pack", _fake_build_headshot_pack)
+
+    req = {
+        "systemInstruction": {"parts": [{"text": f"Workspace: {ws.as_posix()}"}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": f"Active Workspaces:\n- {ws.as_posix()}\n<USER_REQUEST>\ncek bug lock\n</USER_REQUEST>"}]}
+        ],
+    }
+    res = opt.optimize(req, target=main_target, is_helper=False)
+    assert nested_done.is_set()
+    assert res.headshot_injected is True
+
+
+def test_byom_headshot_fallback_skips_when_pre_invocation_already_ran_or_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Antigravity PreInvocation already ran (even when Head-Shot chose skip),
+    byom_fallback must NOT re-run build_headshot_pack(). Direct BYOM clients without
+    PreInvocation still receive fallback normally.
+    """
+    from frostbyte.byom.optimizer import BYOMRequestOptimizer
+    from frostbyte.byom.router import ResolvedTarget
+    from frostbyte.headshot import HeadshotPack, append_headshot_event, normalize_prompt_hash
+
+    mitm_dir = tmp_path / "mitm"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    opt = BYOMRequestOptimizer(mitm_dir)
+
+    prov = BYOMProviderConfig(
+        id="chatgpt",
+        name="ChatGPT Codex",
+        dialect="openai-responses",
+        base_url="https://chatgpt.com/backend-api/codex",
+        auth_mode="chatgpt-codex",
+        models=[BYOMModelConfig(id="gpt-6.1-terra")],
+    )
+    target = ResolvedTarget(provider=prov, model=prov.models[0])
+
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "off")
+    monkeypatch.setenv("FROSTBYTE_HEADSHOT", "1")
+    monkeypatch.setenv("FROSTBYTE_BYOM_HEADSHOT", "1")
+
+    calls: list[str] = []
+
+    def _spy_build(prompt: str, *args: Any, **kwargs: Any) -> HeadshotPack:
+        calls.append(prompt)
+        return HeadshotPack(
+            preread_summary="Fallback",
+            rendered="[FrostByte Head-Shot Target Pack]\nFallback",
+            pack_hash="fb1",
+            source="tier2",
+        )
+
+    monkeypatch.setattr("frostbyte.headshot.build_headshot_pack", _spy_build)
+
+    # Case A: PreInvocation ran and skipped Head-Shot, injecting only Live Git State
+    req_pre_skip_marker = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": f"Active Workspaces:\n- {ws.as_posix()}\n<USER_REQUEST>\nkamu tadi dapat bantuan headshot gak ?\n</USER_REQUEST>"},
+                    {"text": "<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n[FrostByte Live Git State | fb_sid=sid-a] clean\n</SYSTEM_MESSAGE>"},
+                ],
+            }
+        ],
+    }
+    res_a = opt.optimize(req_pre_skip_marker, target=target, is_helper=False)
+    assert res_a.headshot_injected is False
+    assert calls == []
+
+    # Case B: PreInvocation returned {} (no tail marker), but recorded pre_invocation skip event for (sid, prompt_hash)
+    prompt_b = "pertanyaan ringan tanpa git"
+    append_headshot_event(
+        prompt=prompt_b,
+        workspace=ws,
+        sid="sid-b",
+        event_type="pre_invocation",
+        injected=False,
+        skipped_reason="skipped_by_llm",
+        prompt_hash=normalize_prompt_hash(prompt_b),
+        data_dir=tmp_path,
+    )
+    req_pre_skip_event = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": "[FrostByte Live Git State | fb_sid=sid-b] earlier turn"}],
+            },
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {
+                "role": "user",
+                "parts": [{"text": f"Active Workspaces:\n- {ws.as_posix()}\n<USER_REQUEST>\n{prompt_b}\n</USER_REQUEST>"}],
+            },
+        ],
+    }
+    res_b = opt.optimize(req_pre_skip_event, target=target, is_helper=False)
+    assert res_b.headshot_injected is False
+    assert calls == []
+
+    # Case C: Direct headless BYOM client (no PreInvocation markers and no recent pre_invocation event)
+    req_direct = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": f"Active Workspaces:\n- {ws.as_posix()}\n<USER_REQUEST>\ncek auth logic\n</USER_REQUEST>"}],
+            }
+        ],
+    }
+    res_c = opt.optimize(req_direct, target=target, is_helper=False)
+    assert res_c.headshot_injected is True
+    assert calls == ["cek auth logic"]
+
+
 def test_fast_service_tier_payload_and_response_extraction() -> None:
     prov = BYOMProviderConfig(id="openai", name="OpenAI", dialect="openai-responses", base_url="https://api.openai.com/v1")
     m_fast = BYOMModelConfig(id="gpt-5.3-codex", fast=True)

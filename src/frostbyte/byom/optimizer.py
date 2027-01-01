@@ -358,6 +358,13 @@ class BYOMRequestOptimizer:
 
             if is_native_checkpoint_request(contents):
                 res.turn_kind = "checkpoint"
+                if not is_helper:
+                    try:
+                        from ..hook import record_compaction_epoch
+
+                        record_compaction_epoch(self.mitm_dir.parent / "cache", sid=fb_sid)
+                    except Exception:
+                        pass
                 try:
                     if bool(cfg.get("frostshield_enabled", True)):
                         gt_block = ""
@@ -733,6 +740,13 @@ class BYOMRequestOptimizer:
                     res.volatile_prefix_kinds = list(rw_result.get("volatile_prefix_kinds") or [])
                     if res.compacted:
                         res.stage = "compacted"
+                        if not is_helper:
+                            try:
+                                from ..hook import record_compaction_epoch
+
+                                record_compaction_epoch(self.mitm_dir.parent / "cache", sid=fb_sid)
+                            except Exception:
+                                pass
                     elif res.tail_rewritten and int(rw_result.get("boundary") or 0) == 0:
                         res.stage = "tail_only"
                     elif int(rw_result.get("boundary") or 0) > 0:
@@ -744,94 +758,99 @@ class BYOMRequestOptimizer:
             except Exception as exc:
                 res.stage_errors.append(f"prefix_rewrite:{type(exc).__name__}")
 
-            # 6. Auto Prompt Polish & idempotent Head-Shot fallback for BYOM parity (tail-only, byte-stable)
-            if not is_helper and isinstance(wrapper.get("contents"), list):
-                eff_contents = wrapper["contents"]
-                try:
-                    if self._apply_prompt_polish(
-                        eff_contents,
-                        cfg=cfg,
-                        scope=session_key or fb_sid or target.ref,
-                        target_ref=target.ref,
-                    ):
-                        res.prompt_polished = True
-                        res.mitm_rewritten = True
-                except Exception as exc:
-                    res.stage_errors.append(f"prompt_polish:{type(exc).__name__}")
-
-                try:
-                    if self._apply_byom_headshot_fallback(
-                        eff_contents,
-                        scope=session_key or fb_sid or target.ref,
-                        raw_request_cwd=raw_request_cwd,
-                        fb_sid=fb_sid,
-                    ):
-                        res.headshot_injected = True
-                        res.mitm_rewritten = True
-                except Exception as exc:
-                    res.stage_errors.append(f"headshot:{type(exc).__name__}")
-
             self.lifecycle.save()
-            res.wire_bytes = len(
-                json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            )
-            res.rewrite_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            cfg_snap = dict(cfg)
+            opt_scope = session_key or fb_sid or target.ref
 
-            if res.mitm_rewritten or res.total_saved_chars > 0:
-                saved_bytes = max(0, res.raw_bytes - res.wire_bytes)
-                rec_raw = (
-                    res.prefix_raw_chars
-                    if res.prefix_raw_chars > 0
-                    else (res.tail_raw_chars if res.tail_raw_chars > 0 else res.raw_bytes)
-                )
-                rec_out = (
-                    res.prefix_out_chars
-                    if res.prefix_raw_chars > 0
-                    else (res.tail_out_chars if res.tail_raw_chars > 0 else res.wire_bytes)
-                )
-                # Ensure total savings from strip + externalize + rewrite are reflected cleanly
-                if rec_raw <= rec_out and saved_bytes > 0:
-                    rec_raw = res.raw_bytes
-                    rec_out = res.wire_bytes
-                res.ledger_record = {
-                    "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "host": f"byom:{target.provider.id}",
-                    "path": f"/v1beta/models/{target.ref}",
-                    "model": model_name,
-                    "stage": res.stage,
-                    "messages": res.messages,
-                    "boundary": int(rw_result.get("boundary") or 0),
-                    "fresh": bool(rw_result.get("fresh")),
-                    "extended": bool(rw_result.get("extended")),
-                    "raw_chars": rec_raw,
-                    "out_chars": rec_out,
-                    "prefix_saved_chars": max(0, res.prefix_raw_chars - res.prefix_out_chars),
-                    "prefix_raw_chars": res.prefix_raw_chars,
-                    "prefix_out_chars": res.prefix_out_chars,
-                    "tail_rewritten": res.tail_rewritten,
-                    "tail_raw_chars": res.tail_raw_chars,
-                    "tail_out_chars": res.tail_out_chars,
-                    "stripped_chars": res.stripped_chars,
-                    "post_compact_chars": res.post_compact_chars,
-                    "externalized_saved_chars": res.externalized_saved_chars,
-                    "expired_saved_chars": res.expired_saved_chars,
-                    "system_pin_action": res.system_pin_action,
-                    "limitations": res.limitations,
-                    "stage_errors": res.stage_errors,
-                    "thoughts_dropped_chars": int(rw_result.get("thoughts_dropped_chars") or 0),
-                    "context_config_hash": res.context_config_hash,
-                    "compacted": res.compacted,
-                    "compact_boundary": res.compact_boundary,
-                    "prompt_polished": res.prompt_polished,
-                    "headshot_injected": res.headshot_injected,
-                    "volatile_prefix_count": res.volatile_prefix_count,
-                    "volatile_prefix_kinds": res.volatile_prefix_kinds,
-                    "rewrite_ms": res.rewrite_ms,
-                }
+        # 6. Auto Prompt Polish & idempotent Head-Shot fallback OUTSIDE self._lock so
+        # loopback BYOM helper calls (Prompt Polish / Head-Shot resolver) can NEVER
+        # self-deadlock against this lock or block concurrent sessions.
+        if not is_helper and isinstance(wrapper.get("contents"), list):
+            eff_contents = wrapper["contents"]
+            try:
+                if self._apply_prompt_polish(
+                    eff_contents,
+                    cfg=cfg_snap,
+                    scope=opt_scope,
+                    target_ref=target.ref,
+                ):
+                    res.prompt_polished = True
+                    res.mitm_rewritten = True
+            except Exception as exc:
+                res.stage_errors.append(f"prompt_polish:{type(exc).__name__}")
+
+            try:
+                if self._apply_byom_headshot_fallback(
+                    eff_contents,
+                    scope=opt_scope,
+                    raw_request_cwd=raw_request_cwd,
+                    fb_sid=fb_sid,
+                ):
+                    res.headshot_injected = True
+                    res.mitm_rewritten = True
+            except Exception as exc:
+                res.stage_errors.append(f"headshot:{type(exc).__name__}")
+
+        res.wire_bytes = len(
+            json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        res.rewrite_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+        if res.mitm_rewritten or res.total_saved_chars > 0:
+            saved_bytes = max(0, res.raw_bytes - res.wire_bytes)
+            rec_raw = (
+                res.prefix_raw_chars
+                if res.prefix_raw_chars > 0
+                else (res.tail_raw_chars if res.tail_raw_chars > 0 else res.raw_bytes)
+            )
+            rec_out = (
+                res.prefix_out_chars
+                if res.prefix_raw_chars > 0
+                else (res.tail_out_chars if res.tail_out_chars > 0 else res.wire_bytes)
+            )
+            # Ensure total savings from strip + externalize + rewrite are reflected cleanly
+            if rec_raw <= rec_out and saved_bytes > 0:
+                rec_raw = res.raw_bytes
+                rec_out = res.wire_bytes
+            res.ledger_record = {
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "host": f"byom:{target.provider.id}",
+                "path": f"/v1beta/models/{target.ref}",
+                "model": model_name,
+                "stage": res.stage,
+                "messages": res.messages,
+                "boundary": int(rw_result.get("boundary") or 0),
+                "fresh": bool(rw_result.get("fresh")),
+                "extended": bool(rw_result.get("extended")),
+                "raw_chars": rec_raw,
+                "out_chars": rec_out,
+                "prefix_saved_chars": max(0, res.prefix_raw_chars - res.prefix_out_chars),
+                "prefix_raw_chars": res.prefix_raw_chars,
+                "prefix_out_chars": res.prefix_out_chars,
+                "tail_rewritten": res.tail_rewritten,
+                "tail_raw_chars": res.tail_raw_chars,
+                "tail_out_chars": res.tail_out_chars,
+                "stripped_chars": res.stripped_chars,
+                "post_compact_chars": res.post_compact_chars,
+                "externalized_saved_chars": res.externalized_saved_chars,
+                "expired_saved_chars": res.expired_saved_chars,
+                "system_pin_action": res.system_pin_action,
+                "limitations": res.limitations,
+                "stage_errors": res.stage_errors,
+                "thoughts_dropped_chars": int(rw_result.get("thoughts_dropped_chars") or 0),
+                "context_config_hash": res.context_config_hash,
+                "compacted": res.compacted,
+                "compact_boundary": res.compact_boundary,
+                "prompt_polished": res.prompt_polished,
+                "headshot_injected": res.headshot_injected,
+                "volatile_prefix_count": res.volatile_prefix_count,
+                "volatile_prefix_kinds": res.volatile_prefix_kinds,
+                "rewrite_ms": res.rewrite_ms,
+            }
+            with self._lock:
                 self._append_ledger(res.ledger_record)
 
-            return res
-
+        return res
     def _load_json_str_cache(self, filename: str) -> dict[str, str]:
         p = self.mitm_dir / filename
         try:
@@ -902,31 +921,31 @@ class BYOMRequestOptimizer:
         if not isinstance(contents, list) or not contents:
             return False
 
-        if self._prompt_improve_cache is None:
-            self._prompt_improve_cache = self._load_json_str_cache("prompt_improve_cache.json")
-        cache = self._prompt_improve_cache
-
         pi_model = (
             os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip()
             or str(cfg.get("prompt_improve_model") or "").strip()
             or PROMPT_POLISH_DEFAULT_MODEL
         )
 
-        # Step 1: Re-apply previously persisted polish blocks to historical user turns (cache stability)
-        reapplied_any = False
-        for msg in contents:
-            if not isinstance(msg, dict):
-                continue
-            joined = self._extract_plain_user_text(msg, skip_marker=PROMPT_IMPROVE_MARKER)
-            if not joined:
-                continue
-            sh = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:16]
-            vck = f"{scope}::{sh}::{pi_model}::{PROMPT_POLISH_VERSION}"
-            ck = f"{scope}::{sh}"
-            cached_block = cache.get(vck) or cache.get(ck)
-            if cached_block:
-                msg["parts"].append({"text": cached_block})
-                reapplied_any = True
+        # Step 1: Re-apply previously persisted polish blocks under lock (fast, memory-only)
+        with self._lock:
+            if self._prompt_improve_cache is None:
+                self._prompt_improve_cache = self._load_json_str_cache("prompt_improve_cache.json")
+            cache = self._prompt_improve_cache
+            reapplied_any = False
+            for msg in contents:
+                if not isinstance(msg, dict):
+                    continue
+                joined = self._extract_plain_user_text(msg, skip_marker=PROMPT_IMPROVE_MARKER)
+                if not joined:
+                    continue
+                sh = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:16]
+                vck = f"{scope}::{sh}::{pi_model}::{PROMPT_POLISH_VERSION}"
+                ck = f"{scope}::{sh}"
+                cached_block = cache.get(vck) or cache.get(ck)
+                if cached_block:
+                    msg["parts"].append({"text": cached_block})
+                    reapplied_any = True
 
         env_pi = os.environ.get("FROSTBYTE_PROMPT_IMPROVE", "").strip().lower()
         if env_pi in {"off", "0", "false", "no"}:
@@ -986,12 +1005,13 @@ class BYOMRequestOptimizer:
         step_hash = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
         pinned_key = f"{scope}::{step_hash}"
         versioned_key = f"{scope}::{step_hash}::{pi_model}::{PROMPT_POLISH_VERSION}"
-        if versioned_key in cache or (pinned_key in cache and cache[pinned_key]):
-            return reapplied_any
-
         now_mono = time.monotonic()
-        if now_mono < float(self._prompt_improve_backoff_until.get(scope, 0.0)):
-            return reapplied_any
+        with self._lock:
+            cache = self._prompt_improve_cache or {}
+            if versioned_key in cache or (pinned_key in cache and cache[pinned_key]):
+                return reapplied_any
+            if now_mono < float(self._prompt_improve_backoff_until.get(scope, 0.0)):
+                return reapplied_any
 
         def _invoke_polish(_p: str) -> dict[str, Any]:
             return call_prompt_polish_helper(
@@ -1035,19 +1055,80 @@ class BYOMRequestOptimizer:
                 },
             )
         if res.status == "fallback" and res.reason.startswith("helper_error:"):
-            self._prompt_improve_backoff_until[scope] = now_mono + 60.0
+            with self._lock:
+                self._prompt_improve_backoff_until[scope] = now_mono + 60.0
             return reapplied_any
         if res.status != "polished" or not res.rendered:
-            cache[versioned_key] = ""
-            self._save_json_str_cache("prompt_improve_cache.json", cache)
+            with self._lock:
+                if self._prompt_improve_cache is None:
+                    self._prompt_improve_cache = {}
+                self._prompt_improve_cache[versioned_key] = ""
+                self._save_json_str_cache("prompt_improve_cache.json", self._prompt_improve_cache)
             return reapplied_any
 
         block = f"\n\n{PROMPT_IMPROVE_MARKER}\n{res.rendered}\n[/{PROMPT_IMPROVE_MARKER.strip('[]')}]"
-        cache[versioned_key] = block
-        cache[pinned_key] = block
-        self._save_json_str_cache("prompt_improve_cache.json", cache)
+        with self._lock:
+            if self._prompt_improve_cache is None:
+                self._prompt_improve_cache = {}
+            self._prompt_improve_cache[versioned_key] = block
+            self._prompt_improve_cache[pinned_key] = block
+            self._save_json_str_cache("prompt_improve_cache.json", self._prompt_improve_cache)
         target_msg["parts"].append({"text": block})
         return True
+
+    @staticmethod
+    def _has_recent_pre_invocation_event(
+        data_dir: Path,
+        *,
+        sid: str,
+        prompt_hash: str,
+        max_age_sec: float = 300.0,
+    ) -> bool:
+        """Return True if PreInvocation already recorded a Head-Shot decision (inject or skip)
+        for *(sid, prompt_hash)* recently, preventing duplicate ``byom_fallback`` execution.
+        """
+        sid_clean = str(sid or "").strip()
+        ph_clean = str(prompt_hash or "").strip()
+        if not sid_clean or not ph_clean:
+            return False
+        events_path = data_dir / "headshot_events.jsonl"
+        if not events_path.is_file():
+            return False
+        try:
+            fsize = events_path.stat().st_size
+            read_bytes = min(fsize, 65536)
+            with events_path.open("rb") as fh:
+                if fsize > read_bytes:
+                    fh.seek(fsize - read_bytes)
+                tail_raw = fh.read().decode("utf-8", errors="replace")
+            now_ts = time.time()
+            for raw_line in reversed(tail_raw.splitlines()):
+                if sid_clean not in raw_line or ph_clean not in raw_line:
+                    continue
+                try:
+                    ev = json.loads(raw_line)
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if str(ev.get("sid") or "").strip() != sid_clean:
+                    continue
+                if str(ev.get("event_type") or "").strip() != "pre_invocation":
+                    continue
+                if str(ev.get("prompt_hash") or "").strip() != ph_clean:
+                    continue
+                ts_str = str(ev.get("ts") or "").strip()
+                if ts_str:
+                    try:
+                        ev_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        if (now_ts - ev_dt.timestamp()) > max_age_sec:
+                            return False
+                    except Exception:
+                        pass
+                return True
+        except Exception:
+            return False
+        return False
 
     def _apply_byom_headshot_fallback(
         self,
@@ -1059,10 +1140,11 @@ class BYOMRequestOptimizer:
     ) -> bool:
         """Idempotent Head-Shot Target Pack fallback for BYOM sessions without a PreInvocation hook.
 
-        - In Antigravity IDE/CLI, PreInvocation already injects ``[FrostByte Head-Shot Target Pack``
-          into the tail turn, so this helper detects the marker and exits in 0 ms (no duplicate).
-        - For direct BYOM clients with a workspace path, it generates & pins the Head-Shot pack
-          byte-stably so prompt caches are preserved across turns.
+        - In Antigravity IDE/CLI, PreInvocation already evaluates Head-Shot (inject OR skip)
+          for every turn, so this helper detects PreInvocation markers / recent decisions and
+          exits in 0 ms without re-running Head-Shot.
+        - Runs ``build_headshot_pack`` OUTSIDE ``self._lock`` so loopback BYOM resolver calls
+          can never self-deadlock or stall concurrent sessions.
         """
         if os.environ.get("FROSTBYTE_HEADSHOT", "1").strip().lower() in {"0", "false", "no", "off"}:
             return False
@@ -1072,24 +1154,30 @@ class BYOMRequestOptimizer:
             return False
 
         marker = "[FrostByte Head-Shot Target Pack"
-        if self._byom_headshot_cache is None:
-            self._byom_headshot_cache = self._load_json_str_cache("byom_headshot_cache.json")
-        cache = self._byom_headshot_cache
-
-        # Step 1: Re-apply any previously pinned BYOM Head-Shot packs for prefix-cache stability
-        reapplied_any = False
-        for msg in contents:
-            if not isinstance(msg, dict):
-                continue
-            joined = self._extract_plain_user_text(msg, skip_marker=marker)
-            if not joined:
-                continue
-            sh = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:16]
-            ck = f"{scope}::{sh}"
-            cached_pack = cache.get(ck)
-            if cached_pack:
-                msg["parts"].append({"text": cached_pack})
-                reapplied_any = True
+        pre_inv_markers = (
+            marker,
+            "injected by a PreInvocation hook",
+            "[FrostByte Live Git State",
+            "[FrostByte Mini-Team",
+        )
+        # Step 1: Re-apply any previously pinned BYOM Head-Shot packs under lock (fast, memory-only)
+        with self._lock:
+            if self._byom_headshot_cache is None:
+                self._byom_headshot_cache = self._load_json_str_cache("byom_headshot_cache.json")
+            cache = self._byom_headshot_cache
+            reapplied_any = False
+            for msg in contents:
+                if not isinstance(msg, dict):
+                    continue
+                joined = self._extract_plain_user_text(msg, skip_marker=marker)
+                if not joined:
+                    continue
+                sh = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:16]
+                ck = f"{scope}::{sh}"
+                cached_pack = cache.get(ck)
+                if cached_pack:
+                    msg["parts"].append({"text": cached_pack})
+                    reapplied_any = True
 
         if not raw_request_cwd:
             return reapplied_any
@@ -1106,13 +1194,16 @@ class BYOMRequestOptimizer:
                 last_model_idx = idx
         tail_start = last_model_idx + 1
 
-        # If PreInvocation hook already injected Head-Shot in this turn, skip cleanly (0 duplicates)
+        # If PreInvocation hook already ran in this turn (injected Head-Shot, skipped Head-Shot,
+        # or injected Live Git State / Mini-Team), skip cleanly in 0 ms (no duplicate fallback).
         for m in contents[tail_start:]:
             if not isinstance(m, dict):
                 continue
             for p in m.get("parts") or []:
-                if isinstance(p, dict) and isinstance(p.get("text"), str) and marker in p["text"]:
-                    return reapplied_any
+                if isinstance(p, dict) and isinstance(p.get("text"), str):
+                    ptxt = p["text"]
+                    if any(pm in ptxt for pm in pre_inv_markers):
+                        return reapplied_any
 
         target_msg: dict[str, Any] | None = None
         target_text = ""
@@ -1133,15 +1224,33 @@ class BYOMRequestOptimizer:
 
         sh = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
         ck = f"{scope}::{sh}"
-        if ck in cache:
-            return reapplied_any
+        with self._lock:
+            if ck in (self._byom_headshot_cache or {}):
+                return reapplied_any
 
         clean_prompt = self._extract_user_request_inner(target_text)
         if not clean_prompt:
-            cache[ck] = ""
+            with self._lock:
+                if self._byom_headshot_cache is None:
+                    self._byom_headshot_cache = {}
+                self._byom_headshot_cache[ck] = ""
             return reapplied_any
 
-        from ..headshot import append_headshot_event, build_headshot_pack
+        from ..headshot import append_headshot_event, build_headshot_pack, normalize_prompt_hash
+
+        # Even if PreInvocation returned {} (e.g. non-git workspace + skipped Head-Shot),
+        # avoid re-running Head-Shot when PreInvocation already recorded a decision for this turn.
+        if fb_sid and self._has_recent_pre_invocation_event(
+            self.mitm_dir.parent,
+            sid=fb_sid,
+            prompt_hash=normalize_prompt_hash(clean_prompt),
+        ):
+            with self._lock:
+                if self._byom_headshot_cache is None:
+                    self._byom_headshot_cache = {}
+                self._byom_headshot_cache[ck] = ""
+                self._save_json_str_cache("byom_headshot_cache.json", self._byom_headshot_cache)
+            return reapplied_any
 
         pack = build_headshot_pack(
             clean_prompt,
@@ -1169,26 +1278,31 @@ class BYOMRequestOptimizer:
                 tests=pack.tests,
                 graph_expanded=bool(pack.graph_expanded),
                 skipped_reason=str(pack.skipped_reason or ""),
-                action=str(tele.get("action") or ("read" if rendered else "skip")),
-                reason=str(tele.get("reason") or ""),
-                model=str(tele.get("model") or ""),
-                provider=str(tele.get("provider") or ""),
+                action=str(tele.get("tier2_action") or tele.get("action") or ("read" if rendered else "skip")),
+                reason=str(tele.get("tier2_reason") or tele.get("reason") or ""),
+                model=str(tele.get("tier2_model") or tele.get("model") or ""),
+                provider=str(tele.get("tier2_provider") or tele.get("provider") or ""),
                 rendered=rendered,
                 data_dir=self.mitm_dir.parent,
             )
         except Exception:
             pass
         if not rendered:
-            cache[ck] = ""
-            self._save_json_str_cache("byom_headshot_cache.json", cache)
+            with self._lock:
+                if self._byom_headshot_cache is None:
+                    self._byom_headshot_cache = {}
+                self._byom_headshot_cache[ck] = ""
+                self._save_json_str_cache("byom_headshot_cache.json", self._byom_headshot_cache)
             return reapplied_any
 
         block = f"\n\n{rendered}"
-        cache[ck] = block
-        self._save_json_str_cache("byom_headshot_cache.json", cache)
+        with self._lock:
+            if self._byom_headshot_cache is None:
+                self._byom_headshot_cache = {}
+            self._byom_headshot_cache[ck] = block
+            self._save_json_str_cache("byom_headshot_cache.json", self._byom_headshot_cache)
         target_msg["parts"].append({"text": block})
         return True
-
     def _append_ledger(self, record: dict[str, Any]) -> None:
         try:
             self.mitm_dir.mkdir(parents=True, exist_ok=True)
