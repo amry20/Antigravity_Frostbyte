@@ -1450,7 +1450,13 @@ def test_resolver_session_1_to_1_persistence_isolation_and_cache_key(tmp_path):
         usage_out=usage,
     )
     assert err == "" and '"action":"read"' in txt
-    assert usage == {"prompt_tokens": 4200, "cached_tokens": 3100, "candidates_tokens": 120}
+    assert usage == {
+        "usage_reported": True,
+        "prompt_tokens": 4200,
+        "cached_tokens_reported": True,
+        "cached_tokens": 3100,
+        "candidates_tokens": 120,
+    }
 
 
 def test_run27_gate_code_body_keywords_do_not_trigger_false_transport_error(tmp_path):

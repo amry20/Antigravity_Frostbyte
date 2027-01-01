@@ -436,7 +436,9 @@ def test_v2_two_stage_preread_chat_followup_code_and_hook_delivery(
     assert "if user_requested_docs is False:" in rendered_hook
     assert "CLAIMS_TO_VERIFY:" not in rendered_hook
     assert "NEXT_VERIFICATION:" not in rendered_hook
-    assert "does not credit Gate #1" in rendered_hook
+    assert "eligible for Gate #1 (ReadTracker) credit" in rendered_hook
+    assert "Other locations/ranges not shown verbatim above are NOT credited" in rendered_hook
+    assert "### src/frostbyte/headshot.py:L" in rendered_hook
     assert telem_hook["headshot_targets"] == 2  # Both chat AND follow-up code target recorded
 
 
@@ -1400,7 +1402,10 @@ def test_v3_adaptive_preinvocation_omits_tests_verify_invariants_when_llm_declin
     assert "TESTS:" not in pack_no_scaff.rendered
     assert "VERIFY:" not in pack_no_scaff.rendered
     assert "INVARIANTS:" not in pack_no_scaff.rendered
-    assert "pytest" not in pack_no_scaff.rendered
+    body_no_ws_root = "\n".join(
+        ln for ln in pack_no_scaff.rendered.splitlines() if not ln.startswith("Workspace root:")
+    )
+    assert "pytest" not in body_no_ws_root.lower()
 
     # 2 & 3) Mid-task refresh: unchanged file re-quote / claim paraphrase -> 0B skip; real edit -> compact delta-only
     cdir = tmp_path / "collab_v3"

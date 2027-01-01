@@ -535,9 +535,9 @@ def _render_merged_error_slices(
             before = fpath.stat()
             raw = fpath.read_bytes()
             after = fpath.stat()
-            sig = (before.st_mtime_ns, before.st_size)
-            if sig != (after.st_mtime_ns, after.st_size):
+            if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
                 continue
+            sig = f"sha256:{hashlib.sha256(raw).hexdigest()}"
             file_lines = raw.decode("utf-8-sig", errors="replace").splitlines()
         except OSError as exc:
             block = f"### {fpath.name}:{entries[0][0]}\n[error reading file: {exc}]"

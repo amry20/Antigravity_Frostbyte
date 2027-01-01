@@ -4489,7 +4489,9 @@ class MitmPipeline:
 
         if codex_meta is not None and raw_catalog is not None:
             skip_codex_catalog = (
-                (is_prewarm_req and bool(self.codex_prompt_catalog._prev_hashes))
+                is_helper
+                or is_checkpoint
+                or (is_prewarm_req and bool(self.codex_prompt_catalog._prev_hashes))
                 or (codex_incremental and not raw_catalog.get("components"))
                 or (not raw_catalog.get("components") and bool(self.codex_prompt_catalog._prev_hashes))
             )

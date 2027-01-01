@@ -17,6 +17,7 @@ import ast
 from collections import OrderedDict
 from contextlib import contextmanager
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -52,10 +53,16 @@ def _norm_key(path: Path) -> str:
     return os.path.normcase(str(resolved))
 
 
-def _file_sig(path: Path) -> tuple[int, int] | None:
+_FILE_SIG_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _file_sig(path: Path) -> str | None:
     try:
-        st = path.stat()
-        return (int(st.st_mtime_ns), int(st.st_size))
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return f"sha256:{h.hexdigest()}"
     except OSError:
         return None
 
@@ -122,7 +129,7 @@ def _ranges_cover(ranges: list[tuple[int, int]], start: int, end: int) -> bool:
 class _FileReadState:
     __slots__ = ("sig", "raw_ranges", "nav_only", "partial_cutoff")
 
-    def __init__(self, sig: tuple[int, int] | None) -> None:
+    def __init__(self, sig: str | None) -> None:
         self.sig = sig
         self.raw_ranges: list[tuple[int, int]] = []
         self.nav_only: bool = False
@@ -166,13 +173,13 @@ class ReadTracker:
             if not isinstance(item, dict):
                 continue
             key, sig, ranges = (item.get(field) for field in ("key", "sig", "raw_ranges"))
-            if not isinstance(key, str) or not key or not isinstance(sig, list) or len(sig) != 2 or not all(type(x) is int for x in sig) or not isinstance(ranges, list):
+            if not isinstance(key, str) or not key or not is_valid_file_sig(sig) or not isinstance(ranges, list):
                 continue
             valid = [(a, b) for r in ranges if isinstance(r, list) and len(r) == 2
                      for a, b in [r] if type(a) is int and type(b) is int and 0 < a <= b]
             if not valid:
                 continue
-            state = _FileReadState((sig[0], sig[1]))
+            state = _FileReadState(sig)
             state.raw_ranges = _merge_ranges(valid)
             refreshed[key] = state
         # Navigation markers are local diagnostics, never a source of raw credit.
@@ -192,8 +199,8 @@ class ReadTracker:
         path = self._persist_path
         if path is None:
             return
-        items = [{"key": key, "sig": list(st.sig), "raw_ranges": st.raw_ranges}
-                 for key, st in self._files.items() if st.sig is not None and st.raw_ranges][-128:]
+        items = [{"key": key, "sig": st.sig, "raw_ranges": st.raw_ranges}
+                 for key, st in self._files.items() if is_valid_file_sig(st.sig) and st.raw_ranges][-128:]
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
@@ -242,7 +249,7 @@ class ReadTracker:
             if ready:
                 self._files.clear()
 
-    def _get_or_create_locked(self, key: str, sig: tuple[int, int] | None) -> _FileReadState:
+    def _get_or_create_locked(self, key: str, sig: str | None) -> _FileReadState:
         st = self._files.get(key)
         if st is None:
             st = _FileReadState(sig)
@@ -351,17 +358,24 @@ class ReadTracker:
                 kept = []
             st.raw_ranges = _merge_ranges(kept + clean_ranges)
 
-    def record_verified_slices(
+    def record_verified_slices_detailed(
         self,
-        slices: list[tuple[Path, int, int, tuple[int, int] | None, str]],
+        slices: list[tuple[Path, int, int, str | None, str]],
         *,
         rendered: str,
         base_root: Path,
-    ) -> None:
-        """Credit complete source blocks from trusted renderers, never diagnostic stdout."""
+    ) -> list[dict[str, Any]]:
+        """Credit complete source blocks from trusted renderers and return accepted slice records.
+
+        Uses ``_mutation_locked`` so cross-process credits (e.g. PreInvocation hook ->
+        MCP server ``read_tracker_state.json``) reload, merge, and persist atomically.
+        Validates each slice's SHA-256 content digest against current disk bytes and its
+        verbatim presence in *rendered*.
+        """
         root = base_root.resolve()
+        accepted: list[tuple[str, Path, int, int, str]] = []
         for path, start, end, read_sig, block in slices:
-            if start <= 0 or end < start or read_sig is None or not block:
+            if start <= 0 or end < start or not is_valid_file_sig(read_sig) or not block:
                 continue
             if f"\n{block}\n" not in f"\n{rendered}\n":
                 continue
@@ -371,13 +385,47 @@ class ReadTracker:
                     continue
             except (OSError, RuntimeError, ValueError):
                 continue
-            key = _norm_key(candidate)
-            with self._lock:
+            accepted.append((_norm_key(candidate), candidate, int(start), int(end), str(read_sig)))
+        if not accepted:
+            return []
+        credited_entries: list[dict[str, Any]] = []
+        with self._mutation_locked() as ready:
+            if not ready:
+                return []
+            for key, candidate, start, end, read_sig in accepted:
                 if _file_sig(candidate) != read_sig:
                     continue
                 state = self._get_or_create_locked(key, read_sig)
                 state.raw_ranges = _merge_ranges(state.raw_ranges + [(start, end)])
-                self._save_persisted_locked()
+                credited_entries.append(
+                    {
+                        "key": key,
+                        "path": candidate,
+                        "start_line": start,
+                        "end_line": end,
+                        "sig": read_sig,
+                    }
+                )
+        return credited_entries
+
+    def record_verified_slices(
+        self,
+        slices: list[tuple[Path, int, int, str | None, str]],
+        *,
+        rendered: str,
+        base_root: Path,
+    ) -> int:
+        """Credit complete source blocks from trusted renderers, never diagnostic stdout.
+
+        Returns the number of slices credited.
+        """
+        return len(
+            self.record_verified_slices_detailed(
+                slices,
+                rendered=rendered,
+                base_root=base_root,
+            )
+        )
     def record_search_output(self, rendered: str, *, base_root: Path) -> None:
         """Register matched and context lines actually returned by fb_batch_search or fb_diagnose."""
         if not rendered:
@@ -502,9 +550,19 @@ class ReadTracker:
                     "raw_ranges": [[int(s), int(e)] for s, e in st.raw_ranges],
                     "nav_only": bool(st.nav_only),
                     "partial_cutoff": int(st.partial_cutoff) if st.partial_cutoff is not None else None,
-                    "sig": [int(st.sig[0]), int(st.sig[1])] if st.sig is not None else None,
+                    "sig": st.sig if is_valid_file_sig(st.sig) else None,
                 }
             return {"v": 1, "count": len(files_map), "files": files_map}
+
+
+def content_sig_from_bytes(raw: bytes) -> str:
+    """Return canonical SHA-256 revision identity for raw file bytes."""
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
+def is_valid_file_sig(sig: Any) -> bool:
+    """Return True iff *sig* is a canonical SHA-256 content-digest signature."""
+    return isinstance(sig, str) and bool(_FILE_SIG_RE.match(sig))
 
 
 def load_read_tracker_state_summary(persist_path: Path | str | None = None) -> dict[str, Any]:
@@ -568,8 +626,10 @@ def load_read_tracker_state_summary(persist_path: Path | str | None = None) -> d
                     if s > 0 and e >= s:
                         parsed_ranges.append((s, e))
         sig_raw = item.get("sig")
-        sig_norm: list[int] | None = None
-        if isinstance(sig_raw, (list, tuple)) and len(sig_raw) == 2:
+        sig_norm: str | list[int] | None = None
+        if is_valid_file_sig(sig_raw):
+            sig_norm = str(sig_raw)
+        elif isinstance(sig_raw, (list, tuple)) and len(sig_raw) == 2:
             try:
                 sig_norm = [int(sig_raw[0]), int(sig_raw[1])]
             except (TypeError, ValueError):
@@ -636,7 +696,7 @@ def locate_target_line_span(content: str, target: str) -> tuple[int, int] | None
 # ---------------------------------------------------------------------------
 
 _EXPORT_CACHE_LOCK = threading.Lock()
-_EXPORT_CACHE: dict[str, tuple[tuple[int, int], set[str], bool]] = {}
+_EXPORT_CACHE: dict[str, tuple[str, set[str], bool]] = {}
 
 
 def _extract_module_exports_from_tree(tree: ast.Module, module_path: Path) -> tuple[set[str], bool]:
@@ -923,7 +983,7 @@ def check_python_local_imports(
 # ---------------------------------------------------------------------------
 
 _PY_FUNC_SPANS_LOCK = threading.Lock()
-_PY_FUNC_SPANS_CACHE: dict[str, tuple[tuple[int, int], list[tuple[int, int, str]]]] = {}
+_PY_FUNC_SPANS_CACHE: dict[str, tuple[str, list[tuple[int, int, str]]]] = {}
 
 
 def _python_function_spans(path: Path, lines: list[str]) -> list[tuple[int, int, str]]:

@@ -476,7 +476,7 @@ def test_read_tracker_snapshot_and_state_summary_list_dict_malformed_and_cli(
     assert isinstance(summary_list["files"], dict)
     only_entry = next(iter(summary_list["files"].values()))
     assert only_entry["raw_ranges"] == [[1, 3]]
-    assert isinstance(only_entry["sig"], list) and len(only_entry["sig"]) == 2
+    assert isinstance(only_entry["sig"], str) and only_entry["sig"].startswith("sha256:") and len(only_entry["sig"]) == 71
 
     # 2. Dict format tolerance
     dict_path = tmp_path / "dict_state.json"
@@ -650,6 +650,55 @@ def test_read_tracker_persist_keeps_low_line_ranges_with_many_high_ranges(tmp_pa
     assert reloaded.check_edit(
         f, display_path="big.py", target_start=54, target_end=76, require_raw_read=True
     ) is not None
+
+
+def test_read_tracker_rejects_same_size_same_mtime_content_change(tmp_path: Path) -> None:
+    """Reviewer High-Priority: revision identity must hash file bytes, not rely on (mtime_ns, size)."""
+    import json
+    import os
+    from frostbyte.edit_guards import content_sig_from_bytes
+
+    f = tmp_path / "same_meta.py"
+    original = "value = 111\nother = 222\n"
+    f.write_text(original, encoding="utf-8")
+    st_before = f.stat()
+    persist = tmp_path / "rt_digest.json"
+
+    tracker = ReadTracker(persist_path=persist)
+    tracker.record_raw(f, 1, 2)
+    assert tracker.check_edit(f, display_path="same_meta.py", target_start=1, target_end=2, require_raw_read=True) is None
+
+    # Mutate content with IDENTICAL byte size and RESTORED exact mtime_ns
+    mutated = "value = 999\nother = 222\n"
+    assert len(mutated.encode("utf-8")) == len(original.encode("utf-8"))
+    f.write_text(mutated, encoding="utf-8")
+    os.utime(f, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    st_after = f.stat()
+    assert st_after.st_size == st_before.st_size
+    assert st_after.st_mtime_ns == st_before.st_mtime_ns
+
+    # Must detect content change fail-closed despite identical (mtime_ns, size)
+    assert tracker.check_edit(f, display_path="same_meta.py", target_start=1, target_end=2, require_raw_read=True) is not None
+
+    # record_verified_slices_detailed must also reject stale digest with identical (mtime_ns, size)
+    old_sig = content_sig_from_bytes(original.encode("utf-8"))
+    block = "1: value = 111\n2: other = 222"
+    accepted_stale = tracker.record_verified_slices_detailed(
+        [(f, 1, 2, old_sig, block)],
+        rendered=block,
+        base_root=tmp_path,
+    )
+    assert accepted_stale == []
+
+    # Legacy 2-int [mtime_ns, size] signature must be rejected fail-closed in persisted snapshots
+    legacy_persist = tmp_path / "rt_legacy.json"
+    legacy_persist.write_text(
+        json.dumps({"v": 1, "files": [{"key": str(f.resolve()).lower(), "sig": [st_after.st_mtime_ns, st_after.st_size], "raw_ranges": [[1, 2]]}]}),
+        encoding="utf-8",
+    )
+    legacy_tracker = ReadTracker(persist_path=legacy_persist)
+    assert legacy_tracker.check_edit(f, display_path="same_meta.py", target_start=1, target_end=2, require_raw_read=True) is not None
+
 
 
 

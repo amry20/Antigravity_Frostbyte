@@ -4968,6 +4968,11 @@ def _resolve_pre_invocation_headshot(
         inf_t_val: dict[str, Any] | None = None,
         skipped_reason_val: str = "",
         rendered_val: str = "",
+        verbatim_slice_count_val: int = 0,
+        verbatim_bytes_val: int = 0,
+        credited_slices_count_val: int = 0,
+        credited_slices_val: Any = None,
+        gate_reason_off_val: str = "",
         note_val: str = "",
     ) -> None:
         if not prompt:
@@ -5039,6 +5044,11 @@ def _resolve_pre_invocation_headshot(
                     ),
                 },
                 rendered=rendered_val,
+                verbatim_slice_count=verbatim_slice_count_val,
+                verbatim_bytes=verbatim_bytes_val,
+                credited_slices_count=credited_slices_count_val,
+                credited_slices=credited_slices_val,
+                gate_reason_off=gate_reason_off_val,
                 data_dir=data_dir,
             )
         except Exception:
@@ -5401,10 +5411,19 @@ def _resolve_pre_invocation_headshot(
 
         _committed = [False]
 
-        def _commit_headshot_injection(*, delivered: bool = True, reason: str = "") -> None:
+        def _commit_headshot_injection(
+            *,
+            delivered: bool = True,
+            reason: str = "",
+            delivered_text: str | None = None,
+        ) -> None:
             if _committed[0]:
                 return
             _committed[0] = True
+            verify_payload = rendered if delivered_text is None else str(delivered_text or "")
+            if delivered and delivered_text is not None and (not verify_payload or (rendered and rendered not in verify_payload)):
+                delivered = False
+                reason = reason or "delivered_payload_mismatch"
             if not delivered:
                 if rid and not mid_task_refresh:
                     headshot.disarm_headshot_compliance_gate(
@@ -5431,6 +5450,89 @@ def _resolve_pre_invocation_headshot(
                 collab_blackboard.update_blackboard(rid, board_hs_patch, base_dir=cdir)
             except Exception:
                 pass
+            _credited_entries: list[dict[str, Any]] = []
+            _credited_ranges_by_key: dict[str, list[tuple[int, int]]] = {}
+            _credited_event_slices: list[dict[str, Any]] = []
+            _delivered_verbatim = list(pack_obj.verified_render_slices or [])
+            if _delivered_verbatim and verify_payload:
+                try:
+                    from .edit_guards import (
+                        _merge_ranges,
+                        _norm_key,
+                        default_read_tracker,
+                        is_valid_file_sig,
+                    )
+
+                    _slice_tuples: list[tuple[Path, int, int, str | None, str]] = []
+                    for _vs in _delivered_verbatim:
+                        if not isinstance(_vs, dict) or not _vs.get("credit_eligible"):
+                            continue
+                        _ap = str(_vs.get("abs_path") or "").strip()
+                        _rs = _vs.get("read_sig")
+                        _blk = str(_vs.get("block") or "")
+                        _s_ln = int(_vs.get("start_line") or 0)
+                        _e_ln = int(_vs.get("end_line") or 0)
+                        if (
+                            _ap
+                            and _blk
+                            and _s_ln > 0
+                            and _e_ln >= _s_ln
+                            and is_valid_file_sig(_rs)
+                        ):
+                            _slice_tuples.append(
+                                (Path(_ap), _s_ln, _e_ln, str(_rs), _blk)
+                            )
+                    if _slice_tuples:
+                        _credited_entries = default_read_tracker.record_verified_slices_detailed(
+                            _slice_tuples,
+                            rendered=verify_payload,
+                            base_root=Path(ws_cwd),
+                        )
+                        ws_root_res = Path(ws_cwd).resolve()
+                        for _ce in _credited_entries:
+                            _ck = str(_ce.get("key") or "")
+                            _cs = int(_ce.get("start_line") or 0)
+                            _ce_ln = int(_ce.get("end_line") or 0)
+                            _cp = _ce.get("path")
+                            if _ck and _cs > 0 and _ce_ln >= _cs:
+                                _credited_ranges_by_key[_ck] = _merge_ranges(
+                                    _credited_ranges_by_key.get(_ck, []) + [(_cs, _ce_ln)]
+                                )
+                                _rel_s = ""
+                                if isinstance(_cp, Path):
+                                    try:
+                                        _rel_s = _cp.resolve().relative_to(ws_root_res).as_posix()
+                                    except (OSError, ValueError):
+                                        _rel_s = _cp.name
+                                _credited_event_slices.append(
+                                    {"path": _rel_s, "start_line": _cs, "end_line": _ce_ln}
+                                )
+                except Exception:
+                    _credited_entries = []
+                    _credited_ranges_by_key = {}
+                    _credited_event_slices = []
+            _credited_slices_count = len(_credited_entries)
+
+            def _target_covered_by_delivered_verbatim(tgt: dict[str, Any]) -> bool:
+                if not _credited_ranges_by_key:
+                    return False
+                _tp_raw = str(tgt.get("path") or "").strip()
+                _ts = int(tgt.get("start_line") or 0)
+                _te = int(tgt.get("end_line") or 0)
+                if not _tp_raw or _ts <= 0 or _te < _ts:
+                    return False
+                try:
+                    from .edit_guards import _norm_key, _ranges_cover
+
+                    _cand = Path(_tp_raw)
+                    if not _cand.is_absolute():
+                        _cand = Path(ws_cwd) / _cand
+                    _tkey = _norm_key(_cand.resolve())
+                except (OSError, RuntimeError, ValueError):
+                    return False
+                _rngs = _credited_ranges_by_key.get(_tkey)
+                return bool(_rngs and _ranges_cover(_rngs, _ts, _te))
+
             _t2_st_gate = str(ev_inf_t.get("tier2_status") or "").strip().lower()
             _t2_fb_gate = str(ev_inf_t.get("tier2_fallback_reason") or "").strip()
             _high_conf_targets = [
@@ -5439,21 +5541,34 @@ def _resolve_pre_invocation_headshot(
                 and str(t.get("path") or "").strip()
                 and str(t.get("confidence") or "").upper() in ("LLM_VERIFIED", "EXPLICIT", "VERIFIED", "HIGH")
             ]
+            _unread_high_conf_targets = [
+                t for t in _high_conf_targets
+                if not _target_covered_by_delivered_verbatim(t)
+            ]
             _is_self_host_ws = _self_host_bypass_for_payload({"workspacePath": str(ws_cwd)})
             _gate_eligible = bool(
-                _high_conf_targets
+                _unread_high_conf_targets
                 and _t2_st_gate == "accepted"
                 and (not _t2_fb_gate or _t2_fb_gate == "plain_text_retry")
                 and not _is_self_host_ws
             )
             _gate_off_rsn = (
                 "" if _gate_eligible
-                else ("self_host" if _is_self_host_ws else (f"tier2_{_t2_st_gate or 'not_accepted'}" if _t2_st_gate != "accepted" else ("fallback" if _t2_fb_gate else "no_high_conf_targets")))
+                else (
+                    "self_host" if _is_self_host_ws
+                    else (
+                        f"tier2_{_t2_st_gate or 'not_accepted'}" if _t2_st_gate != "accepted"
+                        else (
+                            "fallback" if _t2_fb_gate
+                            else ("verbatim_delivered" if _high_conf_targets else "no_high_conf_targets")
+                        )
+                    )
+                )
             )
             headshot.record_headshot_pack_pending(
                 sid=rid,
                 pack_hash=pack_hash,
-                targets=list(ev_targets or []) + list(ev_cands or []),
+                targets=list(_unread_high_conf_targets if _gate_eligible else (list(ev_targets or []) + list(ev_cands or []))),
                 workspace=ws_cwd,
                 data_dir=data_dir,
                 gate_eligible=_gate_eligible,
@@ -5461,6 +5576,11 @@ def _resolve_pre_invocation_headshot(
                 prompt_hash=prompt_hash,
                 gate_is_delta=bool(mid_task_refresh),
                 related_tests=list(ev_tests or []),
+            )
+            _verbatim_bytes_delivered = sum(
+                len(str(_vs.get("block") or "").encode("utf-8", errors="replace"))
+                for _vs in _delivered_verbatim
+                if isinstance(_vs, dict) and str(_vs.get("block") or "")
             )
             _emit_hs_event(
                 injected=True,
@@ -5475,6 +5595,11 @@ def _resolve_pre_invocation_headshot(
                 graph_expanded_val=bool(telem.get("headshot_graph_expanded")),
                 inf_t_val=ev_inf_t,
                 rendered_val=rendered,
+                verbatim_slice_count_val=len(_delivered_verbatim),
+                verbatim_bytes_val=_verbatim_bytes_delivered,
+                credited_slices_count_val=_credited_slices_count,
+                credited_slices_val=_credited_event_slices,
+                gate_reason_off_val=_gate_off_rsn,
             )
 
         if defer_commit_out is not None:
@@ -5501,19 +5626,24 @@ def _pre_invocation_delivery_budget_sec() -> float:
     return _PRE_INVOCATION_DELIVERY_BUDGET_SEC
 
 
-def _response_contains_headshot(resp: Any, block: str) -> bool:
+def _extract_delivered_headshot_payload(resp: Any, block: str) -> str:
+    """Return the final systemMessage containing the complete Head-Shot *block*, else ''."""
     if not isinstance(resp, dict) or not block:
-        return False
+        return ""
     steps = resp.get("injectSteps")
     if not isinstance(steps, list):
-        return False
+        return ""
     needle = "[FrostByte Head-Shot Target Pack"
     for st in steps:
         if isinstance(st, dict) and isinstance(st.get("systemMessage"), dict):
             msg = str(st["systemMessage"].get("systemMessage") or "")
-            if needle in msg and (block in msg or block[:80] in msg):
-                return True
-    return False
+            if needle in msg and block in msg:
+                return msg
+    return ""
+
+
+def _response_contains_headshot(resp: Any, block: str) -> bool:
+    return bool(_extract_delivered_headshot_payload(resp, block))
 
 
 def _handle_pre_invocation_with_commit(
@@ -5586,13 +5716,17 @@ def _handle_pre_invocation_with_commit(
         if not callable(hs_commit):
             return
         elapsed = time.monotonic() - start_ts
-        if not delivered or not hs_merged_ok or elapsed >= budget:
+        final_delivered_msg = _extract_delivered_headshot_payload(resp, hs_block) if hs_block else ""
+        if not delivered or not hs_merged_ok or not final_delivered_msg or elapsed >= budget:
             fail_reason = reason or hs_abort_reason or (
-                "hook_budget_exceeded" if elapsed >= budget else "delivery_aborted"
+                "hook_budget_exceeded" if elapsed >= budget else "not_in_inject_steps"
             )
             hs_commit(delivered=False, reason=fail_reason)
             return
-        hs_commit(delivered=True)
+        try:
+            hs_commit(delivered=True, delivered_text=final_delivered_msg)
+        except TypeError:
+            hs_commit(delivered=True)
         if hs_hash and isinstance(ws_cwd_hs, Path):
             try:
                 from . import headshot as _hs_mod
@@ -7714,6 +7848,7 @@ def handle_post_tool_use(
                 pass
         if not short_tool or short_tool.startswith(("fb_", "ctx_")):
             return {}
+        conv_id = _extract_conversation_id(payload)
         sid = "" if conv_id == "default" else conv_id
         cmd_hint = str(
             eff_tool_input.get("command")

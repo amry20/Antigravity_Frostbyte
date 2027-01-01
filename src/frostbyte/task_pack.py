@@ -1,6 +1,7 @@
 """Bounded, deterministic task-context ranking and packing."""
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections import Counter, defaultdict
@@ -249,8 +250,8 @@ def build_task_pack(root: Path, files_map: dict[str, dict[str, Any]], query: str
                 with path.open('rb') as stream:
                     raw = stream.read(1_048_577)
                 after = path.stat()
-                sig = (before.st_mtime_ns, before.st_size)
-                if len(raw) <= 1_048_576 and sig == (after.st_mtime_ns, after.st_size):
+                if len(raw) <= 1_048_576 and (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size):
+                    sig = f'sha256:{hashlib.sha256(raw).hexdigest()}'
                     file_cache[path] = b'' if b'\x00' in raw[:1024] else raw
                     lines = raw.decode('utf-8-sig').splitlines()
                     idx = build_index_from_bytes(str(path), raw)
