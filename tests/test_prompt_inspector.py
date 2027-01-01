@@ -892,6 +892,50 @@ sqz_read_file
             self.assertEqual(after_main["model"], "byom/chatgpt/gpt-6-luna")
             self.assertIn("tool:fb_apply_edits", {c["id"] for c in after_main["components"]})
 
+    def test_prompt_catalog_store_heals_stale_disk_even_when_sig_unchanged(self) -> None:
+        from frostbyte.prompt_inspector import PromptCatalogStore, load_prompt_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp)
+            cat_path = mitm_dir / "prompt_catalog.json"
+            store = PromptCatalogStore(cat_path)
+            rich_wrapper = {
+                "tools": [{"functionDeclarations": [{"name": "run_command", "description": "Run shell command"}]}],
+                "systemInstruction": {"role": "user", "parts": [{"text": SAMPLE_SYSTEM_TEXT}]},
+            }
+            rich_cat = inspect_prompt_components(rich_wrapper, [])
+            store.observe(
+                rich_cat,
+                model="gemini-4-neon-high",
+                raw_sys_hash="sys_rich",
+                raw_tools_hash="tools_rich",
+                eff_sys_hash="sys_rich",
+                eff_tools_hash="tools_rich",
+                chars_removed=0,
+                disabled_ids=[],
+            )
+            # Simulate an older/external writer replacing prompt_catalog.json with a trivial untagged helper catalog
+            stale_payload = {
+                "updated_at": "2027-01-01T14:19:52Z",
+                "model": "byom/chatgpt/gpt-6-luna",
+                "components": [{"id": "sys:untagged", "category": "system_block", "hash": "abc"}],
+            }
+            cat_path.write_text(json.dumps(stale_payload), encoding="utf-8")
+            # Next observation with the EXACT same sig must heal disk back to the structured catalog
+            store.observe(
+                inspect_prompt_components(rich_wrapper, []),
+                model="gemini-4-neon-high",
+                raw_sys_hash="sys_rich",
+                raw_tools_hash="tools_rich",
+                eff_sys_hash="sys_rich",
+                eff_tools_hash="tools_rich",
+                chars_removed=0,
+                disabled_ids=[],
+            )
+            healed = load_prompt_catalog(mitm_dir)
+            self.assertEqual(healed["model"], "gemini-4-neon-high")
+            self.assertIn("tool:run_command", {c["id"] for c in healed["components"]})
+
 
 if __name__ == "__main__":
     unittest.main()

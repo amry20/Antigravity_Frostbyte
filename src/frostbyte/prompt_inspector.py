@@ -1522,6 +1522,7 @@ class PromptCatalogStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._last_sig: tuple[Any, ...] | None = None
+        self._last_written_mtime_ns: int | None = None
         self._prev_hashes: dict[str, str] = {}
         self._drift_counts: dict[str, int] = {}
         self._last_changed_ts: dict[str, str] = {}
@@ -1625,7 +1626,25 @@ class PromptCatalogStore:
             int(chars_removed),
             tuple(sorted(disabled_ids)),
         )
-        if not drifted and not has_new_diff and sig == self._last_sig and self.path.is_file():
+        disk_needs_heal = incoming_structured and not disk_structured
+        disk_changed_externally = True
+        if self.path.is_file():
+            try:
+                cur_mtime_ns = self.path.stat().st_mtime_ns
+                disk_changed_externally = (
+                    self._last_written_mtime_ns is None
+                    or cur_mtime_ns != self._last_written_mtime_ns
+                )
+            except OSError:
+                disk_changed_externally = True
+        if (
+            not drifted
+            and not has_new_diff
+            and not disk_needs_heal
+            and not disk_changed_externally
+            and sig == self._last_sig
+            and self.path.is_file()
+        ):
             return
         self._last_sig = sig
 
@@ -1651,6 +1670,10 @@ class PromptCatalogStore:
             tmp = self.path.parent / f".{self.path.name}.tmp.{os.getpid()}"
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, self.path)
+            try:
+                self._last_written_mtime_ns = self.path.stat().st_mtime_ns
+            except OSError:
+                self._last_written_mtime_ns = None
         except OSError:
             pass
 

@@ -3055,6 +3055,283 @@ _REPO_MANIFEST_BLOCK_RE = re.compile(
 _SUPERSEDED_MANIFEST_STUB = (
     "[SUPERSEDED_REPO_MANIFEST: replaced by a newer full REPO_MANIFEST in a later turn of this session.]\n"
 )
+_DIFF_MANIFEST_PREFIX = "[DIFF_REPO_MANIFEST "
+_DIFF_MANIFEST_HEADER_RE = re.compile(
+    r"^\[DIFF_REPO_MANIFEST\s+base_hash=([A-Za-z0-9_-]+)\s+new_hash=([A-Za-z0-9_-]+):"
+)
+_MANIFEST_SECTION_HDR_RE = re.compile(r"^(SRC_MODULES|WORKSPACE_FILES|TEST_FILES):$")
+_MANIFEST_SECTION_ORDER = ("SRC_MODULES", "WORKSPACE_FILES", "TEST_FILES")
+_MAX_MANIFEST_DIFF_CHAIN = 12
+_MAX_MANIFEST_DIFF_RATIO = 0.45
+
+
+def _manifest_entry_key(line: str) -> str:
+    """Extract a stable per-entry key from a single ``- ...`` manifest line."""
+    stripped = line.strip()
+    if not stripped.startswith("- "):
+        return ""
+    body = stripped[2:].strip()
+    if not body:
+        return ""
+    if ": " in body:
+        return body.split(": ", 1)[0].strip()
+    if body.endswith(":"):
+        return body[:-1].strip()
+    if " (" in body:
+        return body.split(" (", 1)[0].strip()
+    return body.split(None, 1)[0].strip()
+
+
+def _parse_manifest_sections(
+    manifest_txt: str,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]] | None:
+    """Parse ``_build_stable_repo_manifest`` output into lossless section entry maps (fail-closed)."""
+    entries: dict[str, dict[str, str]] = {}
+    extras: dict[str, list[str]] = {}
+    cur_sec = ""
+    total_entries = 0
+    for raw_line in str(manifest_txt or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_sec = _MANIFEST_SECTION_HDR_RE.match(line)
+        if m_sec:
+            cur_sec = m_sec.group(1)
+            entries.setdefault(cur_sec, {})
+            extras.setdefault(cur_sec, [])
+            continue
+        if not cur_sec:
+            return None
+        if line.startswith("- "):
+            key = _manifest_entry_key(line)
+            if not key or key in entries[cur_sec]:
+                return None
+            entries[cur_sec][key] = line
+            total_entries += 1
+        else:
+            extras[cur_sec].append(line)
+    if total_entries <= 0:
+        return None
+    return entries, extras
+
+
+def _apply_manifest_diff_block(
+    entries: dict[str, dict[str, str]],
+    diff_txt: str,
+) -> tuple[str, str] | None:
+    """Apply a ``[DIFF_REPO_MANIFEST ...]`` block in-place onto ``entries``; returns ``(base_hash, new_hash)``."""
+    lines = str(diff_txt or "").splitlines()
+    if not lines:
+        return None
+    m_hdr = _DIFF_MANIFEST_HEADER_RE.match(lines[0].strip())
+    if not m_hdr:
+        return None
+    base_hash, new_hash = m_hdr.group(1), m_hdr.group(2)
+    cur_sec = ""
+    mode = ""
+    for raw_line in lines[1:]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("SECTION ") and line.endswith(":"):
+            sec_name = line[len("SECTION ") : -1].strip()
+            if sec_name not in _MANIFEST_SECTION_ORDER:
+                return None
+            cur_sec = sec_name
+            mode = ""
+            entries.setdefault(cur_sec, {})
+            continue
+        if line == "UPDATED_OR_ADDED:":
+            if not cur_sec:
+                return None
+            mode = "upsert"
+            continue
+        if line == "REMOVED:":
+            if not cur_sec:
+                return None
+            mode = "remove"
+            continue
+        if line.startswith("- "):
+            if not cur_sec or not mode:
+                return None
+            key = _manifest_entry_key(line)
+            if not key:
+                return None
+            if mode == "upsert":
+                entries.setdefault(cur_sec, {})[key] = line
+            else:
+                entries.setdefault(cur_sec, {}).pop(key, None)
+            continue
+        return None
+    return base_hash, new_hash
+
+
+def _reconstruct_session_manifest_state(
+    contents: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]], str, int] | None:
+    """Reconstruct the active manifest state directly from ``contents`` (single authoritative source)."""
+    cur_entries: dict[str, dict[str, str]] | None = None
+    cur_extras: dict[str, list[str]] | None = None
+    cur_hash = ""
+    diff_chain = 0
+
+    for item in contents:
+        if not isinstance(item, Mapping) or str(item.get("role") or "").strip().lower() != "user":
+            continue
+        parts = item.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, Mapping):
+                continue
+            txt = part.get("text")
+            if not isinstance(txt, str) or "REPO_MANIFEST:\n<UNTRUSTED_DATA>\n" not in txt:
+                continue
+            matches = list(_REPO_MANIFEST_BLOCK_RE.finditer(txt))
+            if not matches:
+                continue
+            body = matches[-1].group(2).strip()
+            if not body:
+                continue
+            if body.startswith("[SUPERSEDED_REPO_MANIFEST") or body.startswith("[UNCHANGED_REPO_MANIFEST"):
+                continue
+            if body.startswith(_DIFF_MANIFEST_PREFIX):
+                if cur_entries is None or not cur_hash:
+                    return None
+                applied = _apply_manifest_diff_block(cur_entries, body)
+                if applied is None:
+                    return None
+                b_hash, n_hash = applied
+                if b_hash != cur_hash:
+                    return None
+                cur_hash = n_hash
+                diff_chain += 1
+                continue
+            parsed = _parse_manifest_sections(body)
+            if parsed is None:
+                cur_entries = None
+                cur_extras = None
+                cur_hash = ""
+                diff_chain = 0
+                continue
+            cur_entries, cur_extras = parsed
+            cur_hash = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16]
+            diff_chain = 0
+
+    if cur_entries is None or cur_extras is None or not cur_hash:
+        return None
+    return cur_entries, cur_extras, cur_hash, diff_chain
+
+
+def _build_manifest_diff_text(
+    prev_entries: Mapping[str, Mapping[str, str]],
+    prev_extras: Mapping[str, Sequence[str]],
+    prev_hash: str,
+    new_manifest_txt: str,
+    new_hash: str,
+    *,
+    diff_chain: int = 0,
+) -> str | None:
+    """Build a lossless ``[DIFF_REPO_MANIFEST ...]`` block, or ``None`` to fall back to a full manifest."""
+    if diff_chain >= _MAX_MANIFEST_DIFF_CHAIN or not prev_hash or not new_hash or prev_hash == new_hash:
+        return None
+    parsed_new = _parse_manifest_sections(new_manifest_txt)
+    if parsed_new is None:
+        return None
+    new_entries, new_extras = parsed_new
+    for sec in _MANIFEST_SECTION_ORDER:
+        if list(prev_extras.get(sec) or []) != list(new_extras.get(sec) or []):
+            return None
+
+    blocks: list[str] = []
+    for sec in _MANIFEST_SECTION_ORDER:
+        old_sec = prev_entries.get(sec) or {}
+        new_sec = new_entries.get(sec) or {}
+        upserts = [new_sec[k] for k in sorted(new_sec) if old_sec.get(k) != new_sec[k]]
+        removed = [k for k in sorted(old_sec) if k not in new_sec]
+        if not upserts and not removed:
+            continue
+        sec_lines = [f"SECTION {sec}:"]
+        if upserts:
+            sec_lines.append("UPDATED_OR_ADDED:")
+            sec_lines.extend(upserts)
+        if removed:
+            sec_lines.append("REMOVED:")
+            sec_lines.extend(f"- {k}" for k in removed)
+        blocks.append("\n".join(sec_lines))
+
+    if not blocks:
+        return None
+    header = (
+        f"[DIFF_REPO_MANIFEST base_hash={prev_hash} new_hash={new_hash}: "
+        "Apply these exact updates on top of the REPO_MANIFEST earlier in this 1:1 session history. "
+        "All unlisted files/symbols remain UNCHANGED.]"
+    )
+    diff_txt = header + "\n" + "\n\n".join(blocks)
+    if len(diff_txt) >= int(len(new_manifest_txt) * _MAX_MANIFEST_DIFF_RATIO):
+        return None
+    return diff_txt
+
+
+def build_resolver_session_manifest_delta(
+    sid: str,
+    *,
+    provider: str,
+    model: str,
+    manifest_txt: str,
+    manifest_hash: str,
+    data_dir: Path | str | None = None,
+    cache_dir: Path | str | None = None,
+) -> tuple[str, str]:
+    """Return ``(router_manifest_txt, mode)`` where ``mode`` is ``'unchanged'``, ``'diff'``, or ``'full'``."""
+    safe_sid = _safe_resolver_session_id(sid)
+    if not safe_sid or not manifest_txt or not manifest_hash:
+        return manifest_txt, "full"
+    try:
+        _sync_resolver_session_with_compact_epoch(sid, data_dir=data_dir, cache_dir=cache_dir)
+        spath, lock_path = _resolver_session_paths(safe_sid, data_dir)
+        if not spath.is_file():
+            return manifest_txt, "full"
+        with file_flock(lock_path, timeout_sec=0.4):
+            doc = json.loads(spath.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(doc, dict) or str(doc.get("sid") or "") != str(sid).strip():
+            return manifest_txt, "full"
+        if (
+            str(doc.get("provider") or "") != str(provider or "")
+            or str(doc.get("model") or "") != str(model or "")
+        ):
+            return manifest_txt, "full"
+        raw_contents = doc.get("contents")
+        if not isinstance(raw_contents, list) or len(raw_contents) < 2:
+            return manifest_txt, "full"
+        last_mhash = str(doc.get("last_manifest_hash") or "").strip()
+        if not last_mhash:
+            return manifest_txt, "full"
+        recon = _reconstruct_session_manifest_state(raw_contents)
+        if recon is None:
+            return manifest_txt, "full"
+        prev_entries, prev_extras, prev_hash, diff_chain = recon
+        if prev_hash != last_mhash:
+            return manifest_txt, "full"
+        if last_mhash == manifest_hash:
+            unchanged_txt = (
+                f"[UNCHANGED_REPO_MANIFEST hash={manifest_hash}: identical to the full REPO_MANIFEST "
+                "already provided earlier in this 1:1 session history. Reuse those exact verified paths and symbols.]"
+            )
+            return unchanged_txt, "unchanged"
+        diff_txt = _build_manifest_diff_text(
+            prev_entries,
+            prev_extras,
+            prev_hash,
+            manifest_txt,
+            manifest_hash,
+            diff_chain=diff_chain,
+        )
+        if diff_txt:
+            return diff_txt, "diff"
+    except Exception:
+        pass
+    return manifest_txt, "full"
 
 
 def _resolver_cache_dir(data_dir: Path | str | None = None) -> Path:
@@ -3089,10 +3366,11 @@ def _replace_superseded_manifests(contents: list[dict[str, Any]]) -> list[dict[s
                     body = match.group(2)
                     stripped = body.lstrip()
                     if (
-                        len(body) <= 2048
-                        or stripped.startswith("[UNCHANGED_REPO_MANIFEST")
+                        stripped.startswith("[UNCHANGED_REPO_MANIFEST")
                         or stripped.startswith("[SUPERSEDED_REPO_MANIFEST")
                     ):
+                        return match.group(0)
+                    if not stripped.startswith(_DIFF_MANIFEST_PREFIX) and len(body) <= 2048:
                         return match.group(0)
                     return f"{match.group(1)}{_SUPERSEDED_MANIFEST_STUB}{match.group(3)}"
 
@@ -3449,11 +3727,15 @@ def append_resolver_session_turn(
                     doc = {}
             contents = list(doc.get("contents") or []) if isinstance(doc.get("contents"), list) else []
             u_str = str(user_text)
-            if (
-                contents
-                and "REPO_MANIFEST:\n<UNTRUSTED_DATA>\n" in u_str
-                and "[UNCHANGED_REPO_MANIFEST" not in u_str
-            ):
+            m_blocks = list(_REPO_MANIFEST_BLOCK_RE.finditer(u_str)) if "REPO_MANIFEST:\n<UNTRUSTED_DATA>\n" in u_str else []
+            m_body = m_blocks[-1].group(2).lstrip() if m_blocks else ""
+            is_full_manifest_turn = bool(
+                m_body
+                and not m_body.startswith("[UNCHANGED_REPO_MANIFEST")
+                and not m_body.startswith(_DIFF_MANIFEST_PREFIX)
+                and not m_body.startswith("[SUPERSEDED_REPO_MANIFEST")
+            )
+            if contents and is_full_manifest_turn:
                 contents = _replace_superseded_manifests(contents)
             contents.append({"role": "user", "parts": [{"text": u_str}]})
             contents.append({"role": "model", "parts": [{"text": str(model_text)}]})
@@ -5087,18 +5369,18 @@ def _resolve_llm_router(
             return _finish("cache_hit", v_c, vt_c, rejected=rej_c, action="read", reason=c_reason)
 
     router_manifest_txt = manifest_txt
+    manifest_mode = "full"
     if tier2_caller is None and sid:
-        sess_meta = get_resolver_session_meta(sid, data_dir=data_dir)
-        if (
-            sess_meta.get("turn_count", 0) >= 1
-            and sess_meta.get("last_manifest_hash") == manifest_hash
-            and sess_meta.get("provider") == eff_provider
-            and sess_meta.get("model") == eff_model
-        ):
-            router_manifest_txt = (
-                f"[UNCHANGED_REPO_MANIFEST hash={manifest_hash}: identical to the full REPO_MANIFEST "
-                "already provided earlier in this 1:1 session history. Reuse those exact verified paths and symbols.]"
-            )
+        router_manifest_txt, manifest_mode = build_resolver_session_manifest_delta(
+            sid,
+            provider=eff_provider,
+            model=eff_model,
+            manifest_txt=manifest_txt,
+            manifest_hash=manifest_hash,
+            data_dir=data_dir,
+        )
+    inferred_telemetry["tier2_manifest_mode"] = manifest_mode
+    inferred_telemetry["tier2_manifest_chars"] = len(router_manifest_txt)
     llm_prompt = (
         "You are FrostByte Head-Shot, the primary semantic task router for a coding assistant.\n"
         "Internal JSON may also contain context_status, context_note, context_refs and history_query. Public prose has no mandatory headings.\n"

@@ -489,3 +489,225 @@ def test_byom_plain_text_router_target_modes_and_manifest_symbol_suffixes_verify
     assert len(pack.targets) == 2
     assert {t["qualname"] for t in pack.targets} == {"handle_timeout", "parse_banner"}
 
+
+def _make_manifest(src_lines: list[str], *, ws_lines: list[str] | None = None, test_lines: list[str] | None = None) -> tuple[str, str]:
+    import hashlib
+
+    parts = ["SRC_MODULES:\n" + "\n".join(src_lines)]
+    if ws_lines:
+        parts.append("WORKSPACE_FILES:\n" + "\n".join(ws_lines))
+    if test_lines:
+        parts.append("TEST_FILES:\n" + "\n".join(test_lines))
+    txt = "\n\n".join(parts)
+    h = hashlib.sha256(txt.encode("utf-8")).hexdigest()[:16]
+    return txt, h
+
+
+def _wrap_router_turn(manifest_body: str, prompt: str = "cek bug") -> str:
+    return (
+        "[STAGE: router]\n"
+        f"USER_PROMPT:\n{json.dumps(prompt)}\n\n"
+        f"REPO_MANIFEST:\n<UNTRUSTED_DATA>\n{manifest_body}\n</UNTRUSTED_DATA>\n\n"
+        "ACTIVE_DIFF:\n<UNTRUSTED_DATA>\n\n</UNTRUSTED_DATA>\n"
+    )
+
+
+def test_differential_manifest_preserves_prefix_and_chains_edits_losslessly(tmp_path: Path) -> None:
+    ddir = tmp_path / "data"
+    sid = "diff-manifest-chain-01"
+    base_src = [
+        f"- src/pkg/mod_{i:02d}.py: fn_{i:02d} L1-20 [static_call_refs=1] contract=Detailed module {i:02d} contract documentation text for realistic manifest sizing."
+        for i in range(25)
+    ]
+    base_tests = [f"- tests/test_mod_{i:02d}.py" for i in range(10)]
+    m1, h1 = _make_manifest(base_src, test_lines=base_tests)
+
+    # Turn 1: fresh session sends full manifest
+    out1, mode1 = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m1, manifest_hash=h1, data_dir=ddir
+    )
+    assert mode1 == "full"
+    assert out1 == m1
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=_wrap_router_turn(out1, "turn 1"),
+        model_text='{"action":"read","targets":[]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash=h1,
+        data_dir=ddir,
+    )
+
+    # Turn 2: identical manifest -> unchanged placeholder
+    out2, mode2 = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m1, manifest_hash=h1, data_dir=ddir
+    )
+    assert mode2 == "unchanged"
+    assert out2.startswith(f"[UNCHANGED_REPO_MANIFEST hash={h1}:")
+
+    # Turn 3: 1 edited, 1 added, 1 removed -> lossless differential manifest
+    src2 = list(base_src)
+    src2[3] = "- src/pkg/mod_03.py: fn_03 L1-28 [static_call_refs=2] callers=main contract=Updated contract after bug fix."
+    del src2[7]
+    src2.append("- src/pkg/mod_new.py: helper_new L1-15 [static_call_refs=1] contract=Brand new helper module.")
+    tests2 = list(base_tests) + ["- tests/test_mod_new.py"]
+    m2, h2 = _make_manifest(src2, test_lines=tests2)
+    out3, mode3 = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m2, manifest_hash=h2, data_dir=ddir
+    )
+    assert mode3 == "diff"
+    assert out3.startswith(f"[DIFF_REPO_MANIFEST base_hash={h1} new_hash={h2}:")
+    assert "src/pkg/mod_03.py: fn_03 L1-28" in out3
+    assert "src/pkg/mod_new.py: helper_new L1-15" in out3
+    assert "REMOVED:\n- src/pkg/mod_07.py" in out3
+    assert "- tests/test_mod_new.py" in out3
+    assert "src/pkg/mod_00.py" not in out3
+    assert len(out3) < len(m2) * 0.25
+
+    # Saving the diff turn MUST NOT mutate/supersede Turn 1's base manifest (prefix cache intact!)
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=_wrap_router_turn(out3, "turn 3"),
+        model_text='{"action":"read","targets":[]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash=h2,
+        data_dir=ddir,
+    )
+    hist_after_diff = headshot.load_resolver_session_history(sid, data_dir=ddir)
+    turn1_text = hist_after_diff[0]["parts"][0]["text"]
+    assert "[SUPERSEDED_REPO_MANIFEST" not in turn1_text
+    assert m1 in turn1_text
+
+    # Turn 4: chained diff #2 on top of diff #1 emits ONLY the newly edited file (not mod_03 again)
+    src3 = list(src2)
+    src3[10] = "- src/pkg/mod_11.py: fn_11 L1-40 [static_call_refs=3] contract=Second incremental edit."
+    m3, h3 = _make_manifest(src3, test_lines=tests2)
+    out4, mode4 = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m3, manifest_hash=h3, data_dir=ddir
+    )
+    assert mode4 == "diff"
+    assert out4.startswith(f"[DIFF_REPO_MANIFEST base_hash={h2} new_hash={h3}:")
+    assert "src/pkg/mod_11.py: fn_11 L1-40" in out4
+    assert "src/pkg/mod_03.py" not in out4
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=_wrap_router_turn(out4, "turn 4"),
+        model_text='{"action":"read","targets":[]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash=h3,
+        data_dir=ddir,
+    )
+
+    # Turn 5: unchanged after diff #2 -> unchanged placeholder with h3
+    out5, mode5 = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m3, manifest_hash=h3, data_dir=ddir
+    )
+    assert mode5 == "unchanged"
+    assert out5.startswith(f"[UNCHANGED_REPO_MANIFEST hash={h3}:")
+
+    # Switching model or compacting session MUST fall back to full manifest
+    out_sw, mode_sw = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6.1-terra", manifest_txt=m3, manifest_hash=h3, data_dir=ddir
+    )
+    assert mode_sw == "full" and out_sw == m3
+
+    c_res = headshot.compact_resolver_session(sid, reason="slash_compact_command", data_dir=ddir)
+    assert c_res["compacted"] is True
+    out_pc, mode_pc = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m3, manifest_hash=h3, data_dir=ddir
+    )
+    assert mode_pc == "full" and out_pc == m3
+
+
+def test_differential_manifest_falls_back_to_full_on_large_rewrite_and_supersedes_old_diffs(tmp_path: Path) -> None:
+    ddir = tmp_path / "data"
+    sid = "diff-manifest-fallback-02"
+    base_src = [
+        f"- src/pkg/f_{i:02d}.py: fn_{i:02d} L1-20 [static_call_refs=1] contract=Base contract {i:02d} with extra detail to exceed stub threshold."
+        for i in range(24)
+    ]
+    m1, h1 = _make_manifest(base_src)
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=_wrap_router_turn(m1, "t1"),
+        model_text='{"action":"read","targets":[]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash=h1,
+        data_dir=ddir,
+    )
+    # Small edit -> diff
+    src_small = list(base_src)
+    src_small[0] = "- src/pkg/f_00.py: fn_00 L1-25 [static_call_refs=2] contract=Small edit."
+    m2, h2 = _make_manifest(src_small)
+    diff2, mode2 = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m2, manifest_hash=h2, data_dir=ddir
+    )
+    assert mode2 == "diff"
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=_wrap_router_turn(diff2, "t2"),
+        model_text='{"action":"read","targets":[]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash=h2,
+        data_dir=ddir,
+    )
+
+    # Massive rewrite (>50% of files changed) -> must fall back to full manifest
+    src_big = [
+        f"- src/pkg/f_{i:02d}.py: fn_{i:02d} L1-99 [static_call_refs=9] contract=Rewritten contract {i:02d} everywhere across repo."
+        for i in range(24)
+    ]
+    m3, h3 = _make_manifest(src_big)
+    out3, mode3 = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m3, manifest_hash=h3, data_dir=ddir
+    )
+    assert mode3 == "full" and out3 == m3
+
+    # Saving new full manifest supersedes BOTH old base manifest AND old diff block
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text=_wrap_router_turn(out3, "t3"),
+        model_text='{"action":"read","targets":[]}',
+        stage="router",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash=h3,
+        data_dir=ddir,
+    )
+    hist = headshot.load_resolver_session_history(sid, data_dir=ddir)
+    assert "[SUPERSEDED_REPO_MANIFEST" in hist[0]["parts"][0]["text"]
+    assert "[SUPERSEDED_REPO_MANIFEST" in hist[2]["parts"][0]["text"]
+    assert m3 in hist[4]["parts"][0]["text"]
+
+
+def test_differential_manifest_fail_closed_when_base_manifest_missing_from_history(tmp_path: Path) -> None:
+    ddir = tmp_path / "data"
+    sid = "diff-manifest-missing-base-03"
+    m1, h1 = _make_manifest(["- src/a.py: foo L1-10 [static_call_refs=1]"])
+    # Store a turn that has last_manifest_hash=h1 but NO actual full REPO_MANIFEST in contents
+    headshot.append_resolver_session_turn(
+        sid,
+        user_text="[STAGE: synthesis_hop_0]\nNo manifest here.",
+        model_text='{"status":"ready"}',
+        stage="synthesis_hop_0",
+        provider="chatgpt",
+        model="gpt-6-luna",
+        manifest_hash=h1,
+        data_dir=ddir,
+    )
+    # Even when hash matches, missing base manifest MUST fall back to full manifest (not UNCHANGED)
+    out, mode = headshot.build_resolver_session_manifest_delta(
+        sid, provider="chatgpt", model="gpt-6-luna", manifest_txt=m1, manifest_hash=h1, data_dir=ddir
+    )
+    assert mode == "full" and out == m1
+
+
