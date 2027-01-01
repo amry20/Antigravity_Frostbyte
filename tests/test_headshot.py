@@ -2023,8 +2023,12 @@ def test_headshot_event_log_writer_rotation_redaction_and_fail_open(tmp_path: Pa
     ddir = tmp_path / "fb_data"
     jwt_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
 
-    # 1. Secret redaction + >3.2 KB rendered truncation + home path scrubbing
-    big_rendered = "[FrostByte Head-Shot Target Pack]\n" + ("A" * 4000) + f"\nAuthorization: Basic dXNlcjpwYXNz\n{jwt_tok}"
+    # 1. Secret redaction + >_EVENT_RENDERED_MAX_BYTES rendered truncation + home path scrubbing
+    big_rendered = (
+        "[FrostByte Head-Shot Target Pack]\n"
+        + ("A" * (headshot._EVENT_RENDERED_MAX_BYTES + 1000))
+        + f"\nAuthorization: Basic dXNlcjpwYXNz\n{jwt_tok}"
+    )
     rec = headshot.append_headshot_event(
         prompt=f"Check sk-ant-secret1234567890 and https://api.test/v1?token=myquerytok and {jwt_tok}",
         workspace=Path.home() / "projects" / "demo-repo",

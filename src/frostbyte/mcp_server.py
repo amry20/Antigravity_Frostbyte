@@ -16,6 +16,7 @@ from frostbyte.codex_strip import MCP_TOOL_DENIED, mcp_tool_rule
 from frostbyte.generation_shaper import load_shaping_config
 from frostbyte.state_store import append_jsonl
 from frostbyte.composite_tools import (
+    SAFE_NO_SPILL_MAX_BYTES,
     _compute_default_slice_max_bytes,
     apply_edits,
     batch_search,
@@ -259,10 +260,12 @@ _TOOLS = [
                             "depth": {"type": "integer", "description": "Optional outline nesting depth (0=top-level classes/funcs with child counts, 1=direct members; combine with symbol+outline=true to drill into one class)"},
                             "include_info": {"type": "boolean", "description": "Set true with outline/signatures_only (or include_body=false) to append concise 1-line contract docstrings"},
                             "include_body": {"type": "boolean", "description": "Set false with symbol to preview signature+contract without full body"},
+                            "max_lines": {"type": "integer", "description": "Optional line count to read from start_line (omit both end_line and max_lines to read from start_line up to the byte budget)"},
+                            "max_bytes": {"type": "integer", "description": "Optional byte budget for this specific slice/file (256-10000). Overrides automatic fair-share split so you control how much of each file to read"},
                         },
                     },
                 },
-                "max_bytes": {"type": "integer", "description": "Total response byte budget (default 6144, max 32768). Prefer skeleton=true, query, or targeted ranges/symbols; large overrides may spill to disk."},
+                "max_bytes": {"type": "integer", "description": "Total inline byte budget for this call (default 9600, max 10000; hard-capped at 10000 B so output NEVER spills to output.txt). Choose the budget you need; to read >10000 B in 1 turn without spilling, split across parallel fb_read_slices calls."},
             },
             "required": ["requests"],
         },
@@ -593,7 +596,15 @@ def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
                 raise ValueError(
                     f"requests[{idx}] for {tool_name} must include 'path', 'source_id', or 'symbol'. {item_hint}"
                 )
-    elif tool_name in {"fb_apply_edits", "fb_preflight_edits"}:
+            for int_k in ("max_bytes", "max_lines"):
+                if int_k in item and item[int_k] is not None:
+                    v = item[int_k]
+                    if isinstance(v, bool):
+                        raise ValueError(f"requests[{idx}].{int_k} must be an integer")
+                    try:
+                        int(v)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"requests[{idx}].{int_k} must be an integer") from exc
         item_props = ((props.get("edits") or {}).get("items") or {}).get("properties") or {}
         item_hint = f"Expected item keys: {', '.join(item_props.keys())}."
         for idx, item in enumerate(args.get("edits") or []):
@@ -914,60 +925,38 @@ def handle_mcp_request(
                     for r in (raw_reqs or [])
                 )
                 default_slice_bytes = _compute_default_slice_max_bytes(raw_reqs or [])
-                explicit_max = args.get("max_bytes") is not None
-                req_max_bytes = _opt_int(args, "max_bytes", default_slice_bytes, minimum=256, maximum=32768)
-                eff_max_bytes, archive_turn_overflow = _check_turn_slice_budget(
-                    cfg,
-                    req_max_bytes,
-                    exempt=(explicit_max or needs_store),
-                )
-                slice_telemetry: dict[str, int] = {}
-                if archive_turn_overflow:
-                    # Do NOT record archived lines in default_read_tracker so Gate #1 stays exact.
-                    full_text = read_slices(
-                        list(raw_reqs or []),
-                        max_bytes=req_max_bytes,
-                        context_store=_get_store() if needs_store else None,
-                        index_dir=cfg.data_dir / "symbol_index",
-                        telemetry=slice_telemetry,
-                        read_tracker=ReadTracker(),
-                    )
-                    full_size = len(full_text.encode("utf-8", errors="replace"))
+                raw_max_arg = args.get("max_bytes")
+                requested_max_bytes: int | None = None
+                if raw_max_arg is not None and not (isinstance(raw_max_arg, str) and raw_max_arg.strip() == ""):
+                    if isinstance(raw_max_arg, bool):
+                        raise ValueError("max_bytes must be an integer")
                     try:
-                        arch = _get_store().index_text(
-                            f"turn-read-budget:fb_read_slices ({len(raw_reqs or [])} reqs)",
-                            full_text,
-                            source_type="text",
-                        )
-                        text = (
-                            f"[PARTIAL discovery: {full_size:,} bytes archived verbatim under "
-                            f"{int(getattr(cfg, 'guard_read_turn_max_bytes', 16384)):,} B per-turn read guard; "
-                            f"not complete evidence. source_id={arch.source_id}. "
-                            f'Use fb_search(source_id={arch.source_id}, queries=["<needed symbol or fact>"]) '
-                            f"or fb_read_slices(requests=[{{'source_id': {arch.source_id}, 'start_line': 1, 'end_line': 120}}]). "
-                            "Retrieve omitted evidence before editing or exhaustive claims.]"
-                        )
-                    except Exception:
-                        text = full_text
-                        eff_max_bytes = req_max_bytes
+                        parsed_max = int(raw_max_arg)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("max_bytes must be an integer") from exc
+                    if parsed_max > SAFE_NO_SPILL_MAX_BYTES:
+                        requested_max_bytes = parsed_max
+                    eff_max_bytes = max(256, min(SAFE_NO_SPILL_MAX_BYTES, parsed_max))
                 else:
-                    text = read_slices(
-                        list(raw_reqs or []),
-                        max_bytes=eff_max_bytes,
-                        context_store=_get_store() if needs_store else None,
-                        index_dir=cfg.data_dir / "symbol_index",
-                        telemetry=slice_telemetry,
-                    )
-                    if needs_store:
-                        for _req_item in raw_reqs or []:
-                            if isinstance(_req_item, dict) and _req_item.get("source_id") is not None:
-                                try:
-                                    _get_store().record_ref_expand(int(_req_item["source_id"]), via="fb_read_slices")
-                                except Exception:
-                                    pass
+                    eff_max_bytes = max(256, min(SAFE_NO_SPILL_MAX_BYTES, default_slice_bytes))
+                slice_telemetry: dict[str, int] = {}
+                text = read_slices(
+                    list(raw_reqs or []),
+                    max_bytes=eff_max_bytes,
+                    hard_max_bytes=SAFE_NO_SPILL_MAX_BYTES,
+                    requested_max_bytes=requested_max_bytes,
+                    context_store=_get_store() if needs_store else None,
+                    index_dir=cfg.data_dir / "symbol_index",
+                    telemetry=slice_telemetry,
+                )
+                if needs_store:
+                    for _req_item in raw_reqs or []:
+                        if isinstance(_req_item, dict) and _req_item.get("source_id") is not None:
+                            try:
+                                _get_store().record_ref_expand(int(_req_item["source_id"]), via="fb_read_slices")
+                            except Exception:
+                                pass
                 out_bytes = len(text.encode("utf-8", errors="replace"))
-                if not archive_turn_overflow and not needs_store:
-                    _record_turn_slice_bytes(cfg, out_bytes)
                 _record_mcp_savings(
                     cfg,
                     cmd=f"fb_read_slices ({len(raw_reqs or [])} reqs)",
@@ -977,7 +966,7 @@ def handle_mcp_request(
                     strategy="mcp_read_slices",
                     cached=bool(slice_telemetry.get("cache_hits")),
                 )
-                result = _tool_text(text, max_bytes=eff_max_bytes + SNAP_FUNCTION_SLACK_BYTES)
+                result = _tool_text(text, max_bytes=SAFE_NO_SPILL_MAX_BYTES)
             elif name == "fb_preflight_edits":
                 raw_edits = args.get("edits")
                 if raw_edits is not None and not isinstance(raw_edits, list):

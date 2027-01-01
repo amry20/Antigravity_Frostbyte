@@ -113,10 +113,12 @@ def _resolve_path(raw_path: str, root: Path | None) -> Path:
     return p.resolve()
 
 
+ANTIGRAVITY_INLINE_SPILL_LIMIT_BYTES = 10240
+SAFE_NO_SPILL_MAX_BYTES = 10000  # Strict inline ceiling (< 10,240 B Antigravity MCP spill threshold)
 SAFE_INLINE_OUTLINE_MAX_BYTES = 6144
-DEFAULT_SLICE_MAX_BYTES = 6144
-ELASTIC_BOUNDED_SLICE_STEP_BYTES = 2560
-ELASTIC_BOUNDED_SLICE_MAX_BYTES = 12288
+DEFAULT_SLICE_MAX_BYTES = 9600
+ELASTIC_BOUNDED_SLICE_STEP_BYTES = 1280
+ELASTIC_BOUNDED_SLICE_MAX_BYTES = SAFE_NO_SPILL_MAX_BYTES
 ELASTIC_BOUNDED_MAX_LINES = 120
 SIBLING_TAIL_FINISH_BYTES = 512
 
@@ -152,6 +154,13 @@ def _is_bounded_slice_request(req: Any) -> bool:
         or bool(str(req.get("query") or "").strip())
     ):
         return True
+    raw_ml = req.get("max_lines")
+    if raw_ml is not None and not isinstance(raw_ml, bool):
+        try:
+            if 1 <= int(raw_ml) <= ELASTIC_BOUNDED_MAX_LINES:
+                return True
+        except (TypeError, ValueError):
+            pass
     raw_s = req.get("start_line")
     raw_e = req.get("end_line")
     if raw_s is None or raw_e is None or isinstance(raw_s, bool) or isinstance(raw_e, bool):
@@ -165,19 +174,107 @@ def _is_bounded_slice_request(req: Any) -> bool:
 
 
 def _compute_default_slice_max_bytes(reqs: list[Any]) -> int:
-    """Compute default read_slices cap: 6 KB single/unbounded, scaling elastically up to 12 KB for bounded multi-slice batches."""
-    base_cap = (
-        SAFE_INLINE_OUTLINE_MAX_BYTES
-        if _is_outline_only_requests(reqs)
-        else _env_max_bytes(DEFAULT_SLICE_MAX_BYTES)
-    )
+    """Compute default read_slices cap strictly within SAFE_NO_SPILL_MAX_BYTES (never spills to output.txt)."""
     valid = [r for r in reqs if isinstance(r, dict)]
-    if len(valid) >= 2 and all(_is_bounded_slice_request(r) for r in valid):
-        scaled = base_cap + ELASTIC_BOUNDED_SLICE_STEP_BYTES * (len(valid) - 1)
-        return max(base_cap, min(ELASTIC_BOUNDED_SLICE_MAX_BYTES, scaled))
+    if _is_outline_only_requests(reqs):
+        base_cap = min(SAFE_NO_SPILL_MAX_BYTES, SAFE_INLINE_OUTLINE_MAX_BYTES)
+        if len(valid) >= 2:
+            scaled = base_cap + ELASTIC_BOUNDED_SLICE_STEP_BYTES * (len(valid) - 1)
+            return max(base_cap, min(SAFE_NO_SPILL_MAX_BYTES, scaled))
+        return base_cap
+    base_cap = min(SAFE_NO_SPILL_MAX_BYTES, _env_max_bytes(DEFAULT_SLICE_MAX_BYTES))
+    if len(valid) >= 2:
+        return min(SAFE_NO_SPILL_MAX_BYTES, max(base_cap, ELASTIC_BOUNDED_SLICE_MAX_BYTES))
     return base_cap
 
 
+def _allocate_slice_budgets(
+    lengths: list[int],
+    total_budget: int,
+    explicit_caps: list[int | None],
+) -> list[int]:
+    """Allocate per-item byte budgets with explicit-budget priority and water-filling fair share.
+
+    - If all items fit inside ``total_budget`` and their own explicit ``max_bytes``, no item is truncated.
+    - Explicit per-item ``max_bytes`` are honored first (scaled proportionally only if their sum exceeds budget).
+    - Remaining items use max-min water-filling so small slices stay 100% intact and large slices split the rest evenly.
+    """
+    n = len(lengths)
+    if n == 0:
+        return []
+    avail = max(0, int(total_budget))
+    if (
+        sum(lengths) <= avail
+        and all(explicit_caps[i] is None or lengths[i] <= int(explicit_caps[i] or 0) for i in range(n))
+    ):
+        return list(lengths)
+
+    alloc = [0] * n
+    explicit_idx = [i for i in range(n) if explicit_caps[i] is not None]
+    implicit_idx = [i for i in range(n) if explicit_caps[i] is None]
+
+    # 1. Allocate explicit per-item budgets
+    if explicit_idx:
+        desired = {i: min(lengths[i], max(256, int(explicit_caps[i] or 256))) for i in explicit_idx}
+        implicit_floor = min(512, avail // n) * len(implicit_idx) if implicit_idx else 0
+        explicit_pool = max(0, avail - implicit_floor) if sum(desired.values()) > avail else avail
+        desired_sum = sum(desired.values())
+        if desired_sum <= explicit_pool:
+            for i, want in desired.items():
+                alloc[i] = want
+        elif desired_sum > 0 and explicit_pool > 0:
+            rem_exp = explicit_pool
+            pending = list(explicit_idx)
+            while pending and rem_exp > 0:
+                p_sum = sum(desired[i] for i in pending)
+                if p_sum <= rem_exp:
+                    for i in pending:
+                        alloc[i] = desired[i]
+                        rem_exp -= desired[i]
+                    pending = []
+                    break
+                progressed = False
+                next_pending: list[int] = []
+                for i in pending:
+                    share = max(1, int(rem_exp * desired[i] / p_sum))
+                    if desired[i] <= share:
+                        alloc[i] = desired[i]
+                        rem_exp -= desired[i]
+                        progressed = True
+                    else:
+                        next_pending.append(i)
+                if not progressed:
+                    for i in next_pending:
+                        share = int(rem_exp * desired[i] / sum(desired[j] for j in next_pending))
+                        alloc[i] = share
+                    leftover = rem_exp - sum(alloc[i] for i in next_pending)
+                    for i in next_pending[:max(0, leftover)]:
+                        alloc[i] += 1
+                    break
+                pending = next_pending
+
+    # 2. Water-filling for non-explicit items over remaining budget
+    rem = max(0, avail - sum(alloc))
+    unfilled = list(implicit_idx)
+    while unfilled and rem > 0:
+        share = rem // len(unfilled)
+        if share <= 0:
+            for i in unfilled[:rem]:
+                alloc[i] = 1
+            break
+        satisfied = [i for i in unfilled if lengths[i] <= share]
+        if not satisfied:
+            extra = rem - share * len(unfilled)
+            for pos, i in enumerate(unfilled):
+                alloc[i] = share + (1 if pos < extra else 0)
+            rem = 0
+            break
+        for i in satisfied:
+            alloc[i] = lengths[i]
+            rem -= lengths[i]
+        unfilled = [i for i in unfilled if i not in satisfied]
+
+    return alloc
 _IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{1,}\b")
 _IMPORT_LINE_RE = re.compile(
     r"^\s*(?:from\s+\S+\s+import\b|import\s+\S+|using\s+\S+|#include\s+[<\"][^>\"]+[>\"]|use\s+\S+|const\s+\S+\s*=\s*require\()"
@@ -442,6 +539,8 @@ def read_slices(
     *,
     root: Path | None = None,
     max_bytes: int | None = None,
+    hard_max_bytes: int | None = None,
+    requested_max_bytes: int | None = None,
     context_store: Any = None,
     index_dir: Path | None = None,
     hint_style: str = "mcp",
@@ -450,7 +549,7 @@ def read_slices(
     workspace: str | None = None,
     require_workspace: bool = False,
 ) -> str:
-    """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
+    """Read multiple ``{path | source_id, start_line, end_line, max_lines, max_bytes}`` slices in one call."""
     if not requests:
         return "[frostbyte: no slices requested]"
 
@@ -461,30 +560,32 @@ def read_slices(
         max_bytes = max(256, int(default_cap))
     else:
         max_bytes = max(256, int(max_bytes))
-    effective_max_bytes = max_bytes
-    parts: list[str] = []
-    used_bytes = 0
+    if hard_max_bytes is not None:
+        hard_cap = max(256, int(hard_max_bytes))
+        if max_bytes > hard_cap:
+            if requested_max_bytes is None:
+                requested_max_bytes = max_bytes
+            max_bytes = hard_cap
+    else:
+        hard_cap = None
+
+    no_spill_note = ""
+    if requested_max_bytes is not None and requested_max_bytes > max_bytes:
+        no_spill_note = (
+            f"\n[no-spill cap: requested {requested_max_bytes:,} B clamped to {max_bytes:,} B inline limit; "
+            "split remaining ranges across parallel fb_read_slices calls in one turn to read more without spilling]"
+        )
+    no_spill_note_bytes = len(no_spill_note.encode("utf-8", errors="replace")) if no_spill_note else 0
+
     resolved_store = context_store
     file_cache: dict[Path, list[str]] = {}
-    valid_req_count = sum(1 for r in reqs if isinstance(r, dict))
-    sibling_floor = min(1600, max(384, max_bytes // max(2, valid_req_count))) if valid_req_count > 1 else 0
-    for req_i, item in enumerate(reqs):
-        if not isinstance(item, dict):
-            continue
-        remaining_items = sum(1 for r in reqs[req_i:] if isinstance(r, dict))
-        remaining_total = max(0, max_bytes - used_bytes)
-        reserve_for_siblings = (
-            min(int(remaining_total * 0.55), (remaining_items - 1) * sibling_floor)
-            if remaining_items > 1 and remaining_total >= 1024 and sibling_floor > 0
-            else 0
-        )
-        item_limit = max(512, remaining_total - reserve_for_siblings)
+    base_root = (root or Path.cwd()).resolve()
+
+    def _render_item(item: dict[str, Any], render_budget: int) -> dict[str, Any]:
         raw_sid = item.get("source_id")
         raw_path = str(item.get("path") or "").strip()
         symbol_query = str(item.get("symbol") or "").strip()
         want_bundle = bool(item.get("bundle", False))
-        if raw_sid is None and not raw_path and not symbol_query:
-            continue
         want_outline = bool(item.get("outline", False))
         signatures_only = bool(item.get("signatures_only", False))
         want_skeleton = bool(item.get("skeleton", False))
@@ -498,6 +599,20 @@ def read_slices(
         slice_query = str(item.get("query") or "").strip()
         has_explicit_start = item.get("start_line") is not None
         has_explicit_end = item.get("end_line") is not None
+        raw_max_lines = item.get("max_lines")
+        item_max_lines: int | None = None
+        if raw_max_lines is not None and not isinstance(raw_max_lines, bool):
+            try:
+                item_max_lines = max(1, int(raw_max_lines))
+            except (TypeError, ValueError):
+                item_max_lines = None
+        raw_item_mb = item.get("max_bytes")
+        item_max_bytes: int | None = None
+        if raw_item_mb is not None and not isinstance(raw_item_mb, bool):
+            try:
+                item_max_bytes = max(256, min(max_bytes, int(raw_item_mb)))
+            except (TypeError, ValueError):
+                item_max_bytes = None
         try:
             sym_offset = max(0, int(item.get("offset") or 0))
         except (TypeError, ValueError):
@@ -511,11 +626,16 @@ def read_slices(
             start_line = max(1, int(item.get("start_line") or 1))
         except (TypeError, ValueError):
             start_line = 1
-        try:
-            end_line = max(start_line, int(item.get("end_line") or (start_line + 120)))
-        except (TypeError, ValueError):
-            end_line = start_line + 120
-        base_root = (root or Path.cwd()).resolve()
+        end_line_opt: int | None = None
+        if has_explicit_end:
+            try:
+                end_line_opt = max(start_line, int(item.get("end_line") or start_line))
+            except (TypeError, ValueError):
+                end_line_opt = None
+        if item_max_lines is not None:
+            ml_end = start_line + item_max_lines - 1
+            end_line_opt = min(end_line_opt, ml_end) if end_line_opt is not None else ml_end
+
         alt_matches: list[str] = []
         if not raw_path and raw_sid is None and symbol_query:
             located, alt_matches = _locate_symbol_file(symbol_query, base_root, index_dir=index_dir)
@@ -526,14 +646,39 @@ def read_slices(
                     raw_path = str(located)
             else:
                 block = f"### symbol::{symbol_query}\n[error: symbol '{symbol_query}' not found in workspace]\n"
-                b_len = len(block.encode("utf-8", errors="replace"))
-                if used_bytes + b_len <= max_bytes or not parts:
-                    parts.append(block)
-                    used_bytes += b_len
-                continue
+                return {
+                    "item": item,
+                    "raw_path": f"symbol::{symbol_query}",
+                    "raw_sid": None,
+                    "start_line": start_line,
+                    "end_line_opt": end_line_opt,
+                    "block": block,
+                    "b_len": len(block.encode("utf-8", errors="replace")),
+                    "item_max_bytes": item_max_bytes,
+                    "raw_slice_meta": None,
+                    "track_kind": "none",
+                    "track_path": None,
+                    "track_payload": None,
+                    "total_lines": 0,
+                    "file_size": 0,
+                    "is_raw_file": False,
+                    "want_skeleton": want_skeleton,
+                    "slice_query": slice_query,
+                    "want_outline": want_outline,
+                    "signatures_only": signatures_only,
+                }
+
         disk_path = _resolve_path(raw_path, root) if raw_path else None
         raw_slice_meta: tuple[Path, int, int, bool] | None = None
+        track_kind = "none"
+        track_path: Path | None = None
+        track_payload: Any = None
+        total_lines = 0
+        file_size = 0
+        is_raw_file = False
+
         if raw_sid is not None and (disk_path is None or not disk_path.is_file()):
+            nonlocal resolved_store
             try:
                 sid = int(raw_sid)
                 if sid <= 0:
@@ -546,15 +691,15 @@ def read_slices(
                     from .context_store import ContextStore
 
                     resolved_store = ContextStore(default_data_dir() / "context.db")
-                # Server-authoritative workspace only: caller item["workspace"] is NEVER trusted.
+                sid_end = end_line_opt if end_line_opt is not None else (start_line + 400)
                 if workspace is not None:
                     src_res = resolved_store.read_lines(
-                        sid, start_line=start_line, end_line=end_line, workspace=str(workspace)
+                        sid, start_line=start_line, end_line=sid_end, workspace=str(workspace)
                     )
                 elif require_workspace:
                     src_res = None
                 else:
-                    src_res = resolved_store.read_lines(sid, start_line=start_line, end_line=end_line)
+                    src_res = resolved_store.read_lines(sid, start_line=start_line, end_line=sid_end)
                 if src_res is None:
                     if workspace is not None or require_workspace:
                         block = f"### source_id={sid}\n[error: evidence unavailable for workspace]\n"
@@ -563,6 +708,7 @@ def read_slices(
                 elif src_res["total_lines"] == 0:
                     block = f"### source_id={sid} ({src_res['label']}):0-0 (of 0)\n(empty source)\n"
                 else:
+                    total_lines = int(src_res["total_lines"])
                     body = "\n".join(src_res["lines"])
                     block = (
                         f"### source_id={sid} ({src_res['label']}):"
@@ -571,7 +717,7 @@ def read_slices(
                     )
         else:
             path = disk_path if disk_path is not None else _resolve_path(raw_path, root)
-            remaining_for_item = max(512, item_limit)
+            remaining_for_item = max(512, render_budget)
             bundle_reserve = min(2400, max(700, int(remaining_for_item * 0.35))) if want_bundle else 0
             code_budget = max(512, remaining_for_item - bundle_reserve)
             if not path.is_file():
@@ -598,7 +744,8 @@ def read_slices(
                     if out_hit:
                         telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
                 if code == 0:
-                    tracker.record_nav_only(path)
+                    track_kind = "nav"
+                    track_path = path
                 block = (
                     f"### {raw_path}::{symbol_query} ({label})\n{nav_banner}{out_out}\n"
                     if code == 0
@@ -627,26 +774,12 @@ def read_slices(
                     if sym_hit:
                         telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
                 if code == 0:
+                    track_path = path
                     if eff_sigs_only:
-                        tracker.record_nav_only(path)
+                        track_kind = "nav"
                     else:
-                        sym_lns = [int(n) for n in re.findall(r"(?m)^(\d+):", sym_out)]
-                        if sym_lns:
-                            tracker.record_raw(path, min(sym_lns), max(sym_lns))
-                        else:
-                            m_hdr = re.search(
-                                r"\[frostbyte symbol:[^\]]*\bL(\d+)-L(\d+)\b", sym_out
-                            )
-                            if m_hdr:
-                                s_ln, e_ln = int(m_hdr.group(1)), int(m_hdr.group(2))
-                                first_ln = sym_out.splitlines()[0] if sym_out else ""
-                                is_trunc = ("… [truncated" in sym_out) or (" of L" in first_ln)
-                                tracker.record_raw(
-                                    path,
-                                    s_ln,
-                                    e_ln,
-                                    partial_cutoff=e_ln if is_trunc else None,
-                                )
+                        track_kind = "symbol"
+                        track_payload = sym_out
                 alt_note = f"\n[other definitions: {', '.join(alt_matches)}]" if alt_matches else ""
                 block = (
                     f"### {raw_path}::{symbol_query}\n{nav_banner}{sym_out}{alt_note}\n"
@@ -664,23 +797,23 @@ def read_slices(
                 if telemetry is not None and code == 0:
                     telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(q_raw_b or 0)
                 if code == 0:
-                    for q_ln in re.findall(r"(?m)^(\d+):", q_out):
-                        ln_i = int(q_ln)
-                        tracker.record_raw(path, ln_i, ln_i)
+                    track_kind = "query"
+                    track_path = path
                 block = f"### {raw_path} (query)\n{q_out}\n" if code == 0 else f"### {raw_path} (query)\n[error: {q_out}]\n"
             elif want_skeleton:
                 hdr_overhead = len(f"### {raw_path} (skeleton)\n\n".encode("utf-8", errors="replace")) + 16
                 code, sk_out, sk_raw_b, _ = format_skeleton(
                     path,
                     start_line=start_line if has_explicit_start else None,
-                    end_line=end_line if has_explicit_end else None,
+                    end_line=end_line_opt if (has_explicit_end or item_max_lines is not None) else None,
                     max_bytes=max(512, code_budget - hdr_overhead),
                     display_path=raw_path,
                 )
                 if telemetry is not None and code == 0:
                     telemetry["raw_bytes"] = telemetry.get("raw_bytes", 0) + int(sk_raw_b or 0)
                 if code == 0:
-                    tracker.record_nav_only(path)
+                    track_kind = "nav"
+                    track_path = path
                 block = f"### {raw_path} (skeleton)\n{sk_out}\n" if code == 0 else f"### {raw_path} (skeleton)\n[error: {sk_out}]\n"
             elif want_outline or signatures_only:
                 label = "signatures" if signatures_only and not want_outline else "outline"
@@ -703,9 +836,11 @@ def read_slices(
                     if out_hit:
                         telemetry["cache_hits"] = telemetry.get("cache_hits", 0) + 1
                 if code == 0:
-                    tracker.record_nav_only(path)
+                    track_kind = "nav"
+                    track_path = path
                 block = f"### {raw_path} ({label})\n{nav_banner}{out_out}\n" if code == 0 else f"### {raw_path} ({label})\n[error: {out_out}]\n"
             else:
+                is_raw_file = True
                 try:
                     file_size = path.stat().st_size
                     if telemetry is not None:
@@ -713,6 +848,8 @@ def read_slices(
                     if path not in file_cache and file_size > 2_000_000:
                         # Stream large files line-by-line so huge logs never stall/OOM MCP.
                         numbered: list[str] = []
+                        acc_bytes = 0
+                        stream_stop_bytes = max(4096, render_budget + 2048)
                         last_seen = 0
                         reached_eof = True
                         with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -720,16 +857,23 @@ def read_slices(
                                 last_seen = idx
                                 if idx < start_line:
                                     continue
-                                if idx > end_line:
+                                if end_line_opt is not None and idx > end_line_opt:
                                     reached_eof = False
                                     break
-                                numbered.append(f"{idx}: {raw_ln.rstrip(chr(10)).rstrip(chr(13))}")
+                                line_txt = f"{idx}: {raw_ln.rstrip(chr(10)).rstrip(chr(13))}"
+                                numbered.append(line_txt)
+                                acc_bytes += len(line_txt.encode("utf-8", errors="replace")) + 1
+                                if acc_bytes > stream_stop_bytes:
+                                    reached_eof = False
+                                    break
                         if last_seen == 0:
                             block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
                         elif not numbered:
-                            block = f"### {raw_path}:{start_line}-{end_line} (of {last_seen})\n(range past EOF)\n"
+                            rng_end = end_line_opt if end_line_opt is not None else last_seen
+                            block = f"### {raw_path}:{start_line}-{rng_end} (of {last_seen})\n(range past EOF)\n"
                         else:
                             actual_end = start_line + len(numbered) - 1
+                            total_lines = last_seen if reached_eof else 0
                             total_label = str(last_seen) if reached_eof else f"{actual_end}+"
                             body = "\n".join(numbered)
                             block = f"### {raw_path}:{start_line}-{actual_end} (of {total_label})\n{body}\n"
@@ -740,11 +884,12 @@ def read_slices(
                             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
                             file_cache[path] = lines
                         total = len(lines)
+                        total_lines = total
                         if total == 0:
                             block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
                         else:
                             s = min(start_line, total)
-                            e = min(end_line, total)
+                            e = min(end_line_opt, total) if end_line_opt is not None else total
                             numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
                             body = "\n".join(numbered)
                             block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
@@ -759,165 +904,299 @@ def read_slices(
                     root=base_root,
                     symbol_query=symbol_query,
                     start_line=start_line if not symbol_query else None,
-                    end_line=end_line if not symbol_query else None,
+                    end_line=end_line_opt if not symbol_query else None,
                     index_dir=index_dir,
                     max_bytes=min(2800, b_budget),
                 )
                 if bundle_txt:
                     block = f"{block}\n{bundle_txt}\n"
 
-        b_len = len(block.encode("utf-8", errors="replace"))
-        if used_bytes + b_len > max_bytes and parts and (max_bytes - used_bytes) < 768:
-            omitted_labels: list[str] = []
-            for rem_item in reqs[req_i:]:
-                if not isinstance(rem_item, dict):
-                    continue
-                rp = str(rem_item.get("path") or "").strip()
-                rsid = rem_item.get("source_id")
-                rs = rem_item.get("start_line")
-                re_ = rem_item.get("end_line")
-                if rp:
-                    rng_sfx = f":{rs}-{re_}" if rs is not None or re_ is not None else ""
-                    omitted_labels.append(f"{rp}{rng_sfx}")
-                elif rsid is not None:
-                    omitted_labels.append(f"source_id={rsid}")
-            omitted_tail = f": {', '.join(omitted_labels[:8])}" + (" ..." if len(omitted_labels) > 8 else "") if omitted_labels else ""
-            cap_hint = " — read only the needed range/symbol; increase max_bytes explicitly only when necessary"
-            parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap{cap_hint}{omitted_tail}]")
-            break
-        can_finish_sibling_tail = (
-            b_len > item_limit
-            and (b_len - item_limit) <= SIBLING_TAIL_FINISH_BYTES
-            and (used_bytes + b_len) <= max_bytes
-            and (max_bytes - used_bytes - b_len) >= max(0, (remaining_items - 1) * 384)
-        )
-        if (b_len > item_limit and not can_finish_sibling_tail) or used_bytes + b_len > max_bytes:
-            will_continue_siblings = reserve_for_siblings > 0 and (max_bytes - used_bytes - item_limit) >= 512
-            trailing_omitted: list[str] = []
-            if not will_continue_siblings:
-                for rem_item in reqs[req_i + 1:]:
-                    if not isinstance(rem_item, dict):
-                        continue
-                    rp = str(rem_item.get("path") or "").strip()
-                    rsid = rem_item.get("source_id")
-                    if rp:
-                        rs = rem_item.get("start_line")
-                        re_ = rem_item.get("end_line")
-                        rng_sfx = f":{rs}-{re_}" if rs is not None or re_ is not None else ""
-                        trailing_omitted.append(f"{rp}{rng_sfx}")
-                    elif rsid is not None:
-                        trailing_omitted.append(f"source_id={rsid}")
-            trailing_note = (
-                f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap: {', '.join(trailing_omitted[:8])}]"
-                if trailing_omitted
-                else ""
-            )
-            # Keep exact complete source lines, never an unmarked partial code line.
-            remaining = item_limit if will_continue_siblings else (max_bytes - used_bytes)
-            kept: list[str] = []
-            kept_bytes = 0
-            trailing_bytes = len(trailing_note.encode("utf-8", errors="replace"))
-            reserve = (380 if will_continue_siblings else (580 if not parts else 400)) + trailing_bytes
-            for line in block.splitlines(keepends=True):
-                line_bytes = len(line.encode("utf-8", errors="replace"))
-                if kept_bytes + line_bytes > max(0, remaining - reserve):
-                    break
-                kept.append(line)
-                kept_bytes += line_bytes
-            shown = "".join(kept)
-            numbered = re.findall(r"(?m)^(\d+):", shown)
-            last_kept_line = int(numbered[-1]) if numbered else 0
-            snapped_fn = ""
-            snapped_complete = False
-            if (
-                not will_continue_siblings
-                and raw_slice_meta is not None
-                and raw_slice_meta[3]
-                and last_kept_line >= raw_slice_meta[1]
-            ):
-                r_path, r_start, r_end, _ = raw_slice_meta
-                cached_lines = file_cache.get(r_path)
-                if cached_lines is not None:
-                    snap_res = snap_end_line_to_function(
-                        r_path,
-                        cached_lines,
-                        cut_line=last_kept_line,
-                        requested_end=r_end,
-                        slack_bytes=SNAP_FUNCTION_SLACK_BYTES,
-                    )
-                    if snap_res is not None:
-                        snapped_fn, snapped_end = snap_res
-                        extra = [
-                            f"{idx}: {cached_lines[idx - 1]}\n"
-                            for idx in range(last_kept_line + 1, snapped_end + 1)
-                        ]
-                        kept.extend(extra)
-                        shown = "".join(kept)
-                        kept_bytes = len(shown.encode("utf-8", errors="replace"))
-                        last_kept_line = snapped_end
-                        effective_max_bytes = min(
-                            max_bytes + SNAP_FUNCTION_SLACK_BYTES,
-                            max(effective_max_bytes, used_bytes + kept_bytes + 512),
-                        )
-                        snapped_complete = snapped_end >= r_end
+        return {
+            "item": item,
+            "raw_path": raw_path,
+            "raw_sid": raw_sid,
+            "start_line": start_line,
+            "end_line_opt": end_line_opt,
+            "block": block,
+            "b_len": len(block.encode("utf-8", errors="replace")),
+            "item_max_bytes": item_max_bytes,
+            "raw_slice_meta": raw_slice_meta,
+            "track_kind": track_kind,
+            "track_path": track_path,
+            "track_payload": track_payload,
+            "total_lines": total_lines,
+            "file_size": file_size,
+            "is_raw_file": is_raw_file,
+            "want_skeleton": want_skeleton,
+            "slice_query": slice_query,
+            "want_outline": want_outline,
+            "signatures_only": signatures_only,
+        }
 
-            if raw_slice_meta is not None and last_kept_line >= raw_slice_meta[1]:
+    def _credit_entry(entry: dict[str, Any], shown_text: str, *, truncated: bool) -> None:
+        tk = entry["track_kind"]
+        tp = entry["track_path"]
+        if tk == "nav" and tp is not None:
+            tracker.record_nav_only(tp)
+        elif tk == "query" and tp is not None:
+            for q_ln in re.findall(r"(?m)^(\d+):", shown_text):
+                ln_i = int(q_ln)
+                tracker.record_raw(tp, ln_i, ln_i)
+        elif tk == "symbol" and tp is not None:
+            sym_lns = [int(n) for n in re.findall(r"(?m)^(\d+):", shown_text)]
+            if sym_lns:
                 tracker.record_raw(
-                    raw_slice_meta[0],
-                    raw_slice_meta[1],
-                    last_kept_line,
-                    partial_cutoff=None if snapped_complete else last_kept_line,
+                    tp,
+                    min(sym_lns),
+                    max(sym_lns),
+                    partial_cutoff=max(sym_lns) if truncated else None,
                 )
+            else:
+                sym_out = str(entry.get("track_payload") or "")
+                m_hdr = re.search(r"\[frostbyte symbol:[^\]]*\bL(\d+)-L(\d+)\b", sym_out)
+                if m_hdr:
+                    s_ln, e_ln = int(m_hdr.group(1)), int(m_hdr.group(2))
+                    first_ln = sym_out.splitlines()[0] if sym_out else ""
+                    is_trunc = truncated or ("… [truncated" in sym_out) or (" of L" in first_ln)
+                    tracker.record_raw(tp, s_ln, e_ln, partial_cutoff=e_ln if is_trunc else None)
+        elif entry["raw_slice_meta"] is not None:
+            r_path, r_start, r_end, _ = entry["raw_slice_meta"]
+            if not truncated:
+                tracker.record_raw(r_path, r_start, r_end)
 
-            if snapped_complete:
-                snap_note = f"\n[snapped to end of '{snapped_fn}' at L{last_kept_line}]"
-                entry = shown + snap_note + trailing_note
-                parts.append(entry)
-                used_bytes += len(entry.encode("utf-8", errors="replace"))
+    # Pass 1: Render valid request items (respecting per-item max_bytes when specified)
+    entries: list[dict[str, Any]] = []
+    for item in reqs:
+        if not isinstance(item, dict):
+            continue
+        raw_sid = item.get("source_id")
+        raw_path = str(item.get("path") or "").strip()
+        symbol_query = str(item.get("symbol") or "").strip()
+        if raw_sid is None and not raw_path and not symbol_query:
+            continue
+        raw_item_mb = item.get("max_bytes")
+        pass1_cap = max_bytes
+        if raw_item_mb is not None and not isinstance(raw_item_mb, bool):
+            try:
+                pass1_cap = max(256, min(max_bytes, int(raw_item_mb)))
+            except (TypeError, ValueError):
+                pass
+        entries.append(_render_item(item, pass1_cap))
+
+    if not entries:
+        return "[frostbyte: no valid slices requested]"
+
+    sep_overhead = max(0, len(entries) - 1)
+    lengths = [int(e["b_len"]) for e in entries]
+    explicit_caps = [e["item_max_bytes"] for e in entries]
+    total_raw_bytes = sum(lengths) + sep_overhead
+
+    # Fast path: everything fits inside max_bytes and per-item explicit caps -> ZERO truncation!
+    if (
+        total_raw_bytes <= max_bytes
+        and all(explicit_caps[i] is None or lengths[i] <= int(explicit_caps[i] or 0) for i in range(len(entries)))
+    ):
+        for e in entries:
+            _credit_entry(e, e["block"], truncated=False)
+        rendered = cap_utf8_bytes("\n".join(e["block"] for e in entries).strip(), max_bytes=max_bytes)
+        if telemetry is not None:
+            telemetry["out_bytes"] = len(rendered.encode("utf-8", errors="replace"))
+        return rendered
+
+    # Budgeted path: allocate with explicit-priority + water-filling fair share
+    budget_for_entries = max(256, max_bytes - sep_overhead - no_spill_note_bytes)
+    alloc = _allocate_slice_budgets(lengths, budget_for_entries, explicit_caps)
+
+    # Identify if exactly one item is truncated (eligible for safe function-end snapping below hard_cap)
+    trunc_indices = [i for i, e in enumerate(entries) if e["b_len"] > alloc[i]]
+    allow_snap_idx = trunc_indices[0] if len(trunc_indices) == 1 else -1
+
+    effective_max_bytes = max_bytes
+    snap_ceiling = max_bytes + SNAP_FUNCTION_SLACK_BYTES
+    if hard_cap is not None:
+        snap_ceiling = min(snap_ceiling, hard_cap)
+
+    parts: list[str] = []
+    omitted_labels: list[str] = []
+    used_bytes = 0
+    any_truncated = False
+
+    for idx, entry in enumerate(entries):
+        b_len = int(entry["b_len"])
+        item_alloc = int(alloc[idx])
+        block = str(entry["block"])
+        raw_path = str(entry["raw_path"])
+        raw_sid = entry["raw_sid"]
+        raw_slice_meta = entry["raw_slice_meta"]
+
+        # Fit completely if within item_alloc, or within tiny sibling finish slack when total stays <= max_bytes
+        rem_other_alloc = sum(alloc[j] for j in range(idx + 1, len(entries)))
+        can_finish_tail = (
+            entry["item_max_bytes"] is None
+            and b_len > item_alloc
+            and (b_len - item_alloc) <= SIBLING_TAIL_FINISH_BYTES
+            and (used_bytes + b_len + rem_other_alloc + sep_overhead + no_spill_note_bytes) <= max_bytes
+        )
+        if b_len <= item_alloc or can_finish_tail:
+            _credit_entry(entry, block, truncated=False)
+            parts.append(block)
+            used_bytes += b_len
+            continue
+
+        any_truncated = True
+        if item_alloc < 360 and parts:
+            rs = entry["item"].get("start_line")
+            re_ = entry["item"].get("end_line")
+            if raw_path:
+                rng_sfx = f":{rs}-{re_}" if rs is not None or re_ is not None else ""
+                omitted_labels.append(f"{raw_path}{rng_sfx}")
+            elif raw_sid is not None:
+                omitted_labels.append(f"source_id={raw_sid}")
+            continue
+
+        # Trim on exact complete lines to fit item_alloc (reserving enough room for path + [PARTIAL:] + omitted symbols)
+        kept: list[str] = []
+        kept_bytes = 0
+        reserve = (340 if len(entries) > 1 else 380) + min(140, len(raw_path.encode("utf-8", errors="replace")))
+        line_budget = max(64, item_alloc - reserve)
+        for line in block.splitlines(keepends=True):
+            line_bytes = len(line.encode("utf-8", errors="replace"))
+            if kept_bytes + line_bytes > line_budget:
                 break
+            kept.append(line)
+            kept_bytes += line_bytes
+        shown = "".join(kept)
+        numbered = re.findall(r"(?m)^(\d+):", shown)
+        last_kept_line = int(numbered[-1]) if numbered else 0
+        snapped_fn = ""
+        snapped_complete = False
 
-            next_line = (last_kept_line + 1) if last_kept_line > 0 else start_line
-            source = f"source_id={raw_sid}" if raw_sid is not None else raw_path
-            skel_tip = (
-                ' or skeleton=true/query="..."'
-                if (raw_sid is None and not want_skeleton and not slice_query and not want_outline and not signatures_only)
-                else ""
+        if (
+            idx == allow_snap_idx
+            and entry["item_max_bytes"] is None
+            and raw_slice_meta is not None
+            and raw_slice_meta[3]
+            and last_kept_line >= raw_slice_meta[1]
+        ):
+            r_path, r_start, r_end, _ = raw_slice_meta
+            cached_lines = file_cache.get(r_path)
+            other_total = sum(
+                min(int(entries[j]["b_len"]), int(alloc[j]))
+                for j in range(len(entries))
+                if j != idx
             )
-            snap_prefix = f"snapped to end of '{snapped_fn}' at L{last_kept_line}; " if snapped_fn else ""
-            cap_label = f"{item_limit:,} B fair share of {max_bytes:,} B" if will_continue_siblings else f"{max_bytes:,} B"
-            omitted_sym_clause = ""
-            if raw_slice_meta is not None and raw_sid is None and last_kept_line > 0:
-                _om_lines = file_cache.get(raw_slice_meta[0])
-                if _om_lines and last_kept_line < raw_slice_meta[2]:
-                    from .headroom_transforms import extract_omitted_symbols, format_omitted_symbols_note
+            avail_snap_slack = max(0, snap_ceiling - (other_total + kept_bytes + sep_overhead + no_spill_note_bytes + 320))
+            eff_slack = min(SNAP_FUNCTION_SLACK_BYTES, avail_snap_slack)
+            if cached_lines is not None and eff_slack >= 64:
+                snap_res = snap_end_line_to_function(
+                    r_path,
+                    cached_lines,
+                    cut_line=last_kept_line,
+                    requested_end=r_end,
+                    slack_bytes=eff_slack,
+                )
+                if snap_res is not None:
+                    snapped_fn, snapped_end = snap_res
+                    extra = [
+                        f"{ln_i}: {cached_lines[ln_i - 1]}\n"
+                        for ln_i in range(last_kept_line + 1, snapped_end + 1)
+                    ]
+                    kept.extend(extra)
+                    shown = "".join(kept)
+                    kept_bytes = len(shown.encode("utf-8", errors="replace"))
+                    last_kept_line = snapped_end
+                    effective_max_bytes = min(
+                        snap_ceiling,
+                        max(effective_max_bytes, other_total + kept_bytes + sep_overhead + no_spill_note_bytes + 320),
+                    )
+                    snapped_complete = snapped_end >= r_end
 
-                    _om_syms = extract_omitted_symbols(_om_lines[last_kept_line : raw_slice_meta[2]])
-                    _om_note = format_omitted_symbols_note(_om_syms, max_show=6)
-                    if _om_note:
-                        omitted_sym_clause = f" {_om_note}"
-            notice = (
-                f"\n[PARTIAL: {snap_prefix}capped at {cap_label}; incomplete. "
-                f"Continue {source} start_line={next_line}, end_line={next_line + 40}{skel_tip}.{omitted_sym_clause} "
-                "Read omitted lines before editing.]"
+        if raw_slice_meta is not None and last_kept_line >= raw_slice_meta[1]:
+            tracker.record_raw(
+                raw_slice_meta[0],
+                raw_slice_meta[1],
+                last_kept_line,
+                partial_cutoff=None if snapped_complete else last_kept_line,
             )
-            entry = shown + notice + trailing_note
-            parts.append(entry)
-            used_bytes += len(entry.encode("utf-8", errors="replace"))
-            if will_continue_siblings:
-                continue
-            break
-        if raw_slice_meta is not None:
-            tracker.record_raw(raw_slice_meta[0], raw_slice_meta[1], raw_slice_meta[2])
-        parts.append(block)
-        used_bytes += b_len
+        else:
+            _credit_entry(entry, shown, truncated=not snapped_complete)
+
+        if snapped_complete:
+            snap_note = f"\n[snapped to end of '{snapped_fn}' at L{last_kept_line}]"
+            part_txt = shown + snap_note
+            parts.append(part_txt)
+            used_bytes += len(part_txt.encode("utf-8", errors="replace"))
+            continue
+
+        start_ln = int(entry["start_line"])
+        next_line = (last_kept_line + 1) if last_kept_line > 0 else start_ln
+        source = f"source_id={raw_sid}" if raw_sid is not None else raw_path
+        skel_tip = (
+            ' or skeleton=true/query="..."'
+            if (
+                raw_sid is None
+                and not entry["want_skeleton"]
+                and not entry["slice_query"]
+                and not entry["want_outline"]
+                and not entry["signatures_only"]
+            )
+            else ""
+        )
+        snap_prefix = f"snapped to end of '{snapped_fn}' at L{last_kept_line}; " if snapped_fn else ""
+        if entry["item_max_bytes"] is not None:
+            cap_label = f"{item_alloc:,} B item budget"
+        elif len(entries) > 1:
+            cap_label = f"{item_alloc:,} B fair share of {max_bytes:,} B"
+        else:
+            cap_label = f"{max_bytes:,} B"
+
+        prog_clause = ""
+        tot_ln = int(entry.get("total_lines") or 0)
+        if tot_ln > 0 and last_kept_line > 0:
+            pct = min(100, max(1, int(round((last_kept_line - start_ln + 1) * 100 / tot_ln))))
+            prog_clause = f" (L{start_ln}-L{last_kept_line}/{tot_ln}, {pct}%)"
+
+        omitted_sym_clause = ""
+        if raw_slice_meta is not None and raw_sid is None and last_kept_line > 0:
+            _om_lines = file_cache.get(raw_slice_meta[0])
+            if _om_lines and last_kept_line < raw_slice_meta[2]:
+                from .headroom_transforms import extract_omitted_symbols, format_omitted_symbols_note
+
+                _om_syms = extract_omitted_symbols(_om_lines[last_kept_line : raw_slice_meta[2]])
+                _om_note = format_omitted_symbols_note(_om_syms, max_show=6)
+                if _om_note:
+                    omitted_sym_clause = f" {_om_note}"
+
+        suggest_end = (
+            min(raw_slice_meta[2], next_line + 79)
+            if raw_slice_meta is not None and raw_slice_meta[2] >= next_line
+            else (next_line + 79)
+        )
+        notice = (
+            f"\n[PARTIAL: {snap_prefix}capped at {cap_label}{prog_clause}. "
+            f"Continue {source} start_line={next_line}, end_line={suggest_end}{skel_tip}.{omitted_sym_clause} "
+            "Read omitted lines before editing.]"
+        )
+        part_txt = shown + notice
+        parts.append(part_txt)
+        used_bytes += len(part_txt.encode("utf-8", errors="replace"))
+
+    if omitted_labels:
+        omitted_tail = ", ".join(omitted_labels[:8]) + (" ..." if len(omitted_labels) > 8 else "")
+        parts.append(
+            f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap — "
+            f"split across parallel fb_read_slices calls: {omitted_tail}]"
+        )
+    if any_truncated and no_spill_note:
+        parts.append(no_spill_note)
 
     if not parts:
         return "[frostbyte: no valid slices requested]"
-    rendered = cap_utf8_bytes("\n".join(parts).strip(), max_bytes=effective_max_bytes)
+    final_cap = min(effective_max_bytes, hard_cap) if hard_cap is not None else effective_max_bytes
+    rendered = cap_utf8_bytes("\n".join(parts).strip(), max_bytes=final_cap)
     if telemetry is not None:
         telemetry["out_bytes"] = len(rendered.encode("utf-8", errors="replace"))
     return rendered
-
 
 def _normalize_newlines(text: str, nl: str) -> str:
     lf = text.replace("\r\n", "\n").replace("\r", "\n")

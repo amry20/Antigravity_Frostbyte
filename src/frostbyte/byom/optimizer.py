@@ -340,6 +340,22 @@ class BYOMRequestOptimizer:
             session_key = f"byom:{target.ref}:{identity}" if identity else ""
             res.session_key = session_key
 
+            if is_helper:
+                # Helper requests (Head-Shot resolver, Prompt Polish, etc.) are purpose-built
+                # prompts and MUST NOT be stripped, pinned, frozen, condensed, externalized,
+                # or recursively polished/headshot-injected by IDE conversation stages.
+                gc_h = wrapper.get("generationConfig")
+                tc_h = gc_h.get("thinkingConfig") if isinstance(gc_h, dict) else None
+                tl_h = str(tc_h.get("thinkingLevel") or "").strip().lower() if isinstance(tc_h, dict) else ""
+                if tl_h in {"none", "minimal", "low", "medium", "high", "xhigh"}:
+                    res.thinking_level_req = tl_h.upper()
+                    res.effective_effort = tl_h
+                res.wire_bytes = len(
+                    json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                res.rewrite_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                return res
+
             # Extract workspace CWD & conversation SID BEFORE checkpoint slimming or prompt stripping/relocation.
             raw_request_cwd = extract_request_workspace_cwd(wrapper, contents) or ""
             pin_key = extract_session_pin_key(wrapper, contents) or ""

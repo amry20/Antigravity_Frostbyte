@@ -1743,11 +1743,13 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             root = Path(tmp)
             body_lines = [f'        Console.WriteLine("step {i:03d} " + new string(\'x\', 50));' for i in range(200)]
             cs_file = root / "SystemConfiguration.cs"
+            # ~6.5 KB symbol (<= 10,000 B no-spill ceiling) may suggest max_bytes=<full>
+            body_lines_med = [f'        Console.WriteLine("step {i:03d} " + new string(\'x\', 50));' for i in range(95)]
             cs_file.write_text(
                 "public class AppConfiguration\n{\n"
                 "    public async Task<(bool success, bool hasError, string message, ApplyReport report)> ApplyNewSettings(SignalRCommandRequest cmd)\n"
                 "    {\n"
-                + "\n".join(body_lines)
+                + "\n".join(body_lines_med)
                 + "\n        return (true, false, \"ok\", null);\n    }\n}\n",
                 encoding="utf-8",
             )
@@ -1761,11 +1763,10 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn('"start_line":', out)
             self.assertIn('"end_line":', out)
             self.assertNotIn("frostbyte read", out)
-            # Full symbol (~12.8 KB) <= 32768 B MCP cap, so MCP hint may suggest max_bytes=<full>
             self.assertIn("max_bytes=", out)
 
-            # Huge symbol (> 32768 B) must NOT suggest an invalid max_bytes > 32768
-            huge_lines = [f'        Console.WriteLine("huge {i:03d} " + new string(\'y\', 80));' for i in range(600)]
+            # Symbol > 10,000 B no-spill ceiling must NOT suggest max_bytes > 10000
+            huge_lines = [f'        Console.WriteLine("huge {i:03d} " + new string(\'y\', 80));' for i in range(200)]
             huge_cs = root / "HugeConfig.cs"
             huge_cs.write_text(
                 "public class HugeApp\n{\n    public void RunHuge()\n    {\n"
@@ -2134,17 +2135,17 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 reqs.append({"path": str(p), "start_line": 1, "end_line": 60})
 
             out = read_slices(reqs)
-            # Four bounded slices (1..60 <= 120L) scale elastically up to 12 KB ceiling, still capping ~15.6 KB total
-            self.assertLessEqual(len(out.encode("utf-8")), 12288)
-            self.assertTrue("[PARTIAL:" in out or "remaining slices omitted" in out)
-            self.assertNotIn("mod_3_line_059", out)
-            self.assertIn("mod_3.c", out)  # capped/omitted evidence remains discoverable
+            # Four slices (~15.6 KB total) stay strictly <= 10,000 B no-spill ceiling and preserve all 4 headers via water-filling
+            self.assertLessEqual(len(out.encode("utf-8")), 10000)
+            self.assertIn("[PARTIAL:", out)
+            self.assertIn("mod_3.c", out)  # capped evidence remains discoverable
 
-            # Single or unbounded request stays strictly capped at 6,144 B
+            # Unbounded two-file read fits completely within 10,000 B inline ceiling (no artificial 6,144 B chop)
             out_unbounded = read_slices([{"path": str(root / "mod_0.c")}, {"path": str(root / "mod_1.c")}])
-            self.assertLessEqual(len(out_unbounded.encode("utf-8")), 6144)
+            self.assertLessEqual(len(out_unbounded.encode("utf-8")), 10000)
+            self.assertIn("mod_1_line_059", out_unbounded)
 
-            # MCP fb_read_slices must NOT re-chop at 8,800 B via _tool_text
+            # MCP fb_read_slices hard-clamps max_bytes=32768 to 10,000 B so Antigravity NEVER spills to output.txt
             resp = handle_mcp_request(
                 {
                     "jsonrpc": "2.0",
@@ -2156,9 +2157,24 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 store=store,
             )
             mcp_txt = resp["result"]["content"][0]["text"]
-            self.assertGreater(len(mcp_txt.encode("utf-8")), 12000)
+            self.assertLessEqual(len(mcp_txt.encode("utf-8")), 10000)
+            self.assertIn("[no-spill cap:", mcp_txt)
             self.assertNotIn("output capped at 8,800 B", mcp_txt)
-            self.assertIn("mod_3_line_059", mcp_txt)
+            # Splitting the 4 modules across 2 parallel fb_read_slices calls fits all 4 cleanly <= 10,000 B each
+            r_p1 = handle_mcp_request(
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "fb_read_slices", "arguments": {"requests": reqs[:2]}}},
+                cfg,
+                store=store,
+            )["result"]["content"][0]["text"]
+            r_p2 = handle_mcp_request(
+                {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "fb_read_slices", "arguments": {"requests": reqs[2:]}}},
+                cfg,
+                store=store,
+            )["result"]["content"][0]["text"]
+            self.assertLessEqual(len(r_p1.encode("utf-8")), 10000)
+            self.assertLessEqual(len(r_p2.encode("utf-8")), 10000)
+            self.assertIn("mod_1_line_059", r_p1)
+            self.assertIn("mod_3_line_059", r_p2)
 
     def test_runner_table_output_cap_and_box_drawing_ascii(self) -> None:
         from unittest.mock import patch

@@ -35,7 +35,7 @@ class CompositeToolsTests(unittest.TestCase):
         lines = [f"evidence_{i:04d} " + "é" * 45 for i in range(300)]
         f.write_text("\n".join(lines), encoding="utf-8")
         out = read_slices([{"path": str(f), "start_line": 1, "end_line": 300}])
-        self.assertLessEqual(len(out.encode("utf-8")), 8192)
+        self.assertLessEqual(len(out.encode("utf-8")), 10000)
         self.assertIn("PARTIAL", out)
         numbered = re.findall(r"(?m)^(\d+): (.*)$", out)
         self.assertTrue(numbered)
@@ -818,6 +818,7 @@ class CompositeToolsTests(unittest.TestCase):
 
     def test_mcp_read_slices_enforces_20kb_per_turn_budget_across_parallel_burst(self) -> None:
         from dataclasses import replace as dc_replace
+        from frostbyte.composite_tools import SAFE_NO_SPILL_MAX_BYTES
         from frostbyte.mcp_server import _reset_turn_slice_budget
         from frostbyte.edit_guards import default_read_tracker
 
@@ -835,22 +836,18 @@ class CompositeToolsTests(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 900 + idx, "method": "tools/call", "params": {"name": "fb_read_slices", "arguments": arg}},
                 burst_cfg,
             )
+            self.assertFalse(resp["result"].get("isError"))
             return resp["result"]["content"][0]["text"]
 
-        # Call 1: full verbatim (~8 KB)
-        t0 = _call(0)
-        self.assertIn("### ", t0)
-        self.assertNotIn("[PARTIAL discovery:", t0)
-        # Call 2: dynamically trimmed to remaining ~4 KB (< 8 KB)
-        t1 = _call(1)
-        self.assertIn("### ", t1)
-        self.assertLessEqual(len(t1.encode("utf-8")), 6000)
-        # Call 3: remaining < 2 KB -> archived verbatim to ContextStore with source_id
-        t2 = _call(2)
-        self.assertIn("[PARTIAL discovery:", t2)
-        self.assertIn("source_id=", t2)
-        # Archived file must NOT be marked as raw-read in default_read_tracker
-        self.assertIsNotNone(
+        # Parallel fb_read_slices calls in one turn must ALL return inline <= SAFE_NO_SPILL_MAX_BYTES
+        # (never spilling to output.txt and never silently archiving to ContextStore).
+        for idx in range(3):
+            txt = _call(idx)
+            self.assertIn("### ", txt)
+            self.assertNotIn("[PARTIAL discovery:", txt)
+            self.assertLessEqual(len(txt.encode("utf-8")), SAFE_NO_SPILL_MAX_BYTES)
+        # First lines read inline must be credited in ReadTracker
+        self.assertIsNone(
             default_read_tracker.check_edit(
                 self.root / "burst_2.py",
                 display_path="burst_2.py",
@@ -859,11 +856,109 @@ class CompositeToolsTests(unittest.TestCase):
                 require_raw_read=True,
             )
         )
-        # Explicit max_bytes (precision read) bypasses turn guard
-        t2_explicit = _call(2, {"max_bytes": 4096})
-        self.assertIn("### ", t2_explicit)
-        self.assertNotIn("[PARTIAL discovery:", t2_explicit)
+        # Explicit max_bytes above 10,000 B is hard-clamped to SAFE_NO_SPILL_MAX_BYTES with no-spill notice
+        p_big = self.root / "burst_big.py"
+        p_big.write_text("\n".join(f"big_{i} = '{'y' * 90}'" for i in range(1, 300)), encoding="utf-8")
+        resp_big = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 910,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_read_slices",
+                    "arguments": {"requests": [{"path": str(p_big)}], "max_bytes": 32768},
+                },
+            },
+            burst_cfg,
+        )
+        t_big = resp_big["result"]["content"][0]["text"]
+        self.assertLessEqual(len(t_big.encode("utf-8")), SAFE_NO_SPILL_MAX_BYTES)
+        self.assertIn("[no-spill cap:", t_big)
+        self.assertIn("[PARTIAL:", t_big)
         _reset_turn_slice_budget(str(burst_cfg.data_dir))
+
+    def test_read_slices_ai_budget_per_item_max_bytes_max_lines_whole_file_and_waterfilling(self) -> None:
+        from frostbyte.composite_tools import SAFE_NO_SPILL_MAX_BYTES
+        from frostbyte.edit_guards import ReadTracker
+
+        # 1. Whole-file read without end_line/max_lines must NOT silently cut at line 120 when file fits budget
+        f_whole = self.root / "whole_200.py"
+        f_whole.write_text("\n".join(f"w_{i} = {i}" for i in range(1, 201)) + "\n", encoding="utf-8")
+        out_whole = read_slices([{"path": str(f_whole)}])
+        self.assertIn("200: w_200 = 200", out_whole)
+        self.assertNotIn("[PARTIAL:", out_whole)
+
+        # 2. Per-item max_lines lets AI control exact line count from start_line
+        out_ml = read_slices([{"path": str(f_whole), "start_line": 50, "max_lines": 25}])
+        self.assertIn("50: w_50 = 50", out_ml)
+        self.assertIn("74: w_74 = 74", out_ml)
+        self.assertNotIn("75: w_75 = 75", out_ml)
+
+        # 3. Per-item max_bytes lets AI allocate different budgets per file inside one call
+        f_a = self.root / "alloc_a.py"
+        f_b = self.root / "alloc_b.py"
+        f_a.write_text("\n".join(f"a_{i:03d} = '{'a' * 50}'" for i in range(1, 201)) + "\n", encoding="utf-8")
+        f_b.write_text("\n".join(f"b_{i:03d} = '{'b' * 50}'" for i in range(1, 201)) + "\n", encoding="utf-8")
+        tracker = ReadTracker()
+        out_custom = read_slices(
+            [
+                {"path": str(f_a), "max_bytes": 6000},
+                {"path": str(f_b), "max_bytes": 2000},
+            ],
+            max_bytes=9000,
+            read_tracker=tracker,
+        )
+        self.assertLessEqual(len(out_custom.encode("utf-8")), 9000)
+        self.assertIn("6,000 B item budget", out_custom)
+        self.assertIn("2,000 B item budget", out_custom)
+        a_lines = [ln for ln in out_custom.splitlines() if "a_" in ln and ": a_" in ln]
+        b_lines = [ln for ln in out_custom.splitlines() if "b_" in ln and ": b_" in ln]
+        self.assertGreater(len(a_lines), len(b_lines) * 2)
+        # ReadTracker Gate #1 must still block editing lines past the partial cutoff
+        self.assertIsNotNone(
+            tracker.check_edit(f_b, display_path="alloc_b.py", target_start=180, target_end=190, require_raw_read=True)
+        )
+
+        # 4. Water-filling: small slices stay 100% intact and large slices split remainder equally (no decay)
+        f_small = self.root / "small.py"
+        f_small.write_text("s_1 = 1\ns_2 = 2\ns_3 = 3\n", encoding="utf-8")
+        out_wf = read_slices(
+            [
+                {"path": str(f_a)},
+                {"path": str(f_small)},
+                {"path": str(f_b)},
+            ],
+            max_bytes=8000,
+        )
+        self.assertLessEqual(len(out_wf.encode("utf-8")), 8000)
+        self.assertIn("3: s_3 = 3", out_wf)
+        a_wf = [ln for ln in out_wf.splitlines() if ": a_" in ln]
+        b_wf = [ln for ln in out_wf.splitlines() if ": b_" in ln]
+        # Both large files should get nearly equal line counts (no 45% vs 10% exponential decay)
+        self.assertLessEqual(abs(len(a_wf) - len(b_wf)), 5)
+
+        # 5. Hard no-spill ceiling holds even with function snapping active
+        f_snap = self.root / "snap_near_10k.py"
+        f_snap.write_text(
+            "def big_fn():\n"
+            + "\n".join(f"    v_{i:03d} = '{'z' * 55}'" for i in range(1, 220))
+            + "\n    return 1\n",
+            encoding="utf-8",
+        )
+        resp_snap = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 911,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_read_slices",
+                    "arguments": {"requests": [{"path": str(f_snap)}], "max_bytes": 10000},
+                },
+            },
+            self.cfg,
+        )
+        snap_txt = resp_snap["result"]["content"][0]["text"]
+        self.assertLessEqual(len(snap_txt.encode("utf-8")), SAFE_NO_SPILL_MAX_BYTES)
 
     def test_apply_edits_line_range_direct_scoped_and_read_gate(self) -> None:
         from frostbyte.edit_guards import ReadTracker

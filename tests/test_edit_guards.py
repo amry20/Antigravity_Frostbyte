@@ -219,7 +219,7 @@ def test_gate3_snap_to_function_boundary_finishes_small_func_and_caps_huge_func(
     out = read_slices(
         [{"path": "funcs.py", "start_line": 1, "end_line": 80}],
         root=tmp_path,
-        max_bytes=2200,
+        max_bytes=1850,
         read_tracker=tracker,
     )
     # medium_fn MUST be snapped to its end (return step_11) instead of sliced mid-function!
@@ -536,12 +536,12 @@ def test_read_slices_elastic_bounded_multi_slice_avoids_reread_while_guarding_un
         assert f"v_{idx}_50 = 50" in out
         assert tracker.check_edit(p, display_path=p.name, target_start=45, target_end=50, require_raw_read=True) is None
 
-    # Unbounded multi-slice (missing start_line/end_line) stays strictly at 6,144 B cap
+    # Whole-file multi-slice fits cleanly within SAFE_NO_SPILL_MAX_BYTES (10,000 B) without spilling
     out_unbounded = read_slices([{"path": str(p)} for p in files])
-    assert len(out_unbounded.encode("utf-8")) <= 6144
-    assert "[PARTIAL:" in out_unbounded
+    assert len(out_unbounded.encode("utf-8")) <= 10000
+    assert "[PARTIAL:" not in out_unbounded
 
-    # Wide multi-slice (>120L) also stays strictly at 6,144 B cap
+    # Wide multi-slice (>10 KB total) stays strictly within SAFE_NO_SPILL_MAX_BYTES (10,000 B) and emits concise [PARTIAL:]
     wide_a = tmp_path / "wide_a.py"
     wide_b = tmp_path / "wide_b.py"
     wide_a.write_text("\n".join(f"wa_{i} = {i}  # " + ("w" * 35) for i in range(1, 161)) + "\n", encoding="utf-8")
@@ -550,7 +550,7 @@ def test_read_slices_elastic_bounded_multi_slice_avoids_reread_while_guarding_un
         {"path": str(wide_a), "start_line": 1, "end_line": 150},
         {"path": str(wide_b), "start_line": 1, "end_line": 150},
     ])
-    assert len(out_wide.encode("utf-8")) <= 6144
+    assert len(out_wide.encode("utf-8")) <= 10000
     assert "[PARTIAL:" in out_wide
     # Verify compact [PARTIAL:] notice stays concise (excluding absolute path length) and retains skeleton=true hint
     partial_line = next(ln for ln in out_wide.splitlines() if ln.startswith("[PARTIAL:"))

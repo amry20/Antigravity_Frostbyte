@@ -4709,6 +4709,31 @@ def _collect_headshot_session_context(
         "diff_sig": diff_sig,
     }
     return ctx, diff_sig
+def _code_modified_files_sig(ws_cwd: Path, modified_files: Any) -> str:
+    """Fingerprint ONLY modified code files (path, size, mtime_ns) so non-code .md edits cannot trigger mid-task refresh."""
+    from . import headshot as _hs_sig
+
+    if not isinstance(modified_files, (list, tuple, set)):
+        return "__clean__"
+    code_rels = sorted(
+        {
+            str(f).replace("\\", "/").lstrip("./")
+            for f in modified_files
+            if str(f or "").strip() and _hs_sig._is_code_file_rel(str(f))
+        }
+    )
+    if not code_rels:
+        return "__clean__"
+    parts: list[str] = []
+    for rel in code_rels:
+        try:
+            st = (ws_cwd / rel).stat()
+            parts.append(f"{rel.lower()}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append(f"{rel.lower()}:missing")
+    return hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
 def _compute_mid_refresh_trigger(
     board: dict[str, Any],
     sctx: dict[str, Any],
@@ -4796,13 +4821,17 @@ def _compute_mid_refresh_trigger(
         for x in (sctx.get("recent_tool_outcomes") or [])
         if str(x or "").strip()
     )
+    cur_code_mods_sig = _code_modified_files_sig(ws_cwd, sctx.get("modified_files") or [])
+    prev_code_mods_sig = str(board.get("headshot_last_code_mods_sig") or "").strip()
+    code_files_actually_changed = (not prev_code_mods_sig) or (cur_code_mods_sig != prev_code_mods_sig)
     # Editing files already targeted by the active Head-Shot pack via the assistant's own edit tool
-    # is normal task execution, not uncovered scope expansion; still refresh if an uncovered code file
-    # changed or if a covered target file shifted externally without a tracked self-edit.
+    # is normal task execution, not uncovered scope expansion; also ignore non-code (.md) diff churn
+    # when no code file actually changed since Turn 0.
     diff_triggered = bool(
         prev_diff
         and cur_diff_sig
         and cur_diff_norm not in handled_diffs
+        and code_files_actually_changed
         and (bool(uncovered_mods) or (prev_hs_stale and not has_new_self_edit_ok))
     )
 
@@ -5000,6 +5029,14 @@ def _resolve_pre_invocation_headshot(
                     "resolver_prompt_tokens": int(it.get("resolver_prompt_tokens") or 0),
                     "resolver_cached_tokens": int(it.get("resolver_cached_tokens") or 0),
                     "resolver_cache_hit": bool(it.get("resolver_cache_hit")),
+                    "manifest_mode": str(it.get("tier2_manifest_mode") or ""),
+                    "manifest_chars": int(it.get("tier2_manifest_chars") or 0),
+                    "followup_hops": int(it.get("preread_followup_hops") or 0),
+                    "payload_telemetry": (
+                        dict(it["payload_telemetry"])
+                        if isinstance(it.get("payload_telemetry"), dict)
+                        else {}
+                    ),
                 },
                 rendered=rendered_val,
                 data_dir=data_dir,
@@ -5039,6 +5076,10 @@ def _resolve_pre_invocation_headshot(
             transcript_path=transcript_path,
             current_user_step=user_step,
             current_prompt=prompt,
+        )
+        cur_code_mods_sig = _code_modified_files_sig(
+            ws_cwd,
+            session_ctx.get("modified_files") if isinstance(session_ctx, dict) else [],
         )
 
         prev_hs_for_build = (
@@ -5090,6 +5131,7 @@ def _resolve_pre_invocation_headshot(
                     _skip_blks = list(session_ctx.get("open_blockers") or []) if isinstance(session_ctx, dict) else []
                     skip_upd: dict[str, Any] = {
                         "headshot_last_diff_sig": cur_diff_sig or "__clean__",
+                        "headshot_last_code_mods_sig": cur_code_mods_sig,
                     }
                     if mid_task_refresh:
                         skip_upd["headshot_last_tool_outcomes"] = _skip_tools[:12]
@@ -5275,6 +5317,7 @@ def _resolve_pre_invocation_headshot(
                 try:
                     _skip_patch: dict[str, Any] = {
                         "headshot_last_diff_sig": cur_diff_sig or "__clean__",
+                        "headshot_last_code_mods_sig": cur_code_mods_sig,
                         "headshot_last_tool_outcomes": cur_tool_outcomes[:12],
                         "headshot_last_blockers": cur_blockers[:6],
                         "last_headshot_pack": pack_obj.to_board_record(str(ws_cwd), prompt_hash),
@@ -5321,6 +5364,7 @@ def _resolve_pre_invocation_headshot(
             "headshot_injected_paths": cur_target_paths[:10],
             "headshot_injected_prompt_hash": prompt_hash,
             "headshot_last_diff_sig": cur_diff_sig or "__clean__",
+            "headshot_last_code_mods_sig": cur_code_mods_sig,
             "headshot_last_tool_outcomes": cur_tool_outcomes[:12],
             "headshot_last_blockers": cur_blockers[:6],
             # Written strictly as isolated telemetry metadata (NEVER read by resolver for carry-over)

@@ -158,7 +158,7 @@ def test_raw_truncation_suggests_skeleton_and_tighter_budgets(tmp_path: Path) ->
     big.write_text("\n".join(f"x_{i} = {i}  # padding line to exceed default cap" for i in range(400)), encoding="utf-8")
     out = read_slices([{"path": str(big), "start_line": 1, "end_line": 400}])
     assert len(out.encode("utf-8")) <= DEFAULT_SLICE_MAX_BYTES
-    assert DEFAULT_SLICE_MAX_BYTES == 6144
+    assert DEFAULT_SLICE_MAX_BYTES == 9600
     assert SAFE_INLINE_OUTLINE_MAX_BYTES == 6144
     assert "skeleton=true" in out
 

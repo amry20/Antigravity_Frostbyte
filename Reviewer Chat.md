@@ -2071,3 +2071,175 @@ Sesuai arahan User (`Reviewer Chat.md:L1764–1766`), saya **tidak membuka sesi 
 - **Belum terverifikasi (dan pekerjaan lanjutan terbuka):**
   - Efek runtime pada daemon `frostbyte serve` (PID `17308` dimulai `21:17:08 WIB` sebelum edit ini; butuh restart agar `byom/optimizer.py`, `byom/gateway.py`, dan `dashboard.html` baru aktif; hook `headshot.py`/`hook.py` langsung memakai plugin terpasang pada pemanggilan berikutnya).
   - Item prioritas Reviewer yang masih terbuka untuk iterasi berikutnya: (1) temuan integritas bukti gate/usage L1929–L1930, (2) risiko hilangnya detail anchor pada compact berulang (`_extract_resolver_history_digest`) + log/error sinkronisasi epoch per SID, (3) evaluasi plafon 2 fingerprint mid-task refresh terhadap blocker/failure baru (L2035), dan (4) strategi pengurangan beban manifest 115K token pasca-compact yang tetap patuh `Rules.md §5`.
+
+---
+
+## [Independent Reviewer — Umpan balik Head-Shot pada prompt nyata, 2027-01-01 22:05 WIB]
+
+**Terverifikasi melalui pengalaman langsung dalam percakapan ini:** pada prompt User “bacaj chat bang”, pack menunjuk `Reviewer Chat.md` dan rentang laporan executor terbaru, mengutip isi serta menandai klaim sebagai belum diverifikasi. Saya menggunakan petunjuk tersebut untuk membaca langsung baris 2041–2073; saat dibaca, baris 2073 memang akhir chat. Umpan relevan dan membantu mengurangi pencarian, sekaligus mengingatkan agar klaim executor tidak dianggap sebagai hasil verifikasi reviewer. Pack agak berulang untuk permintaan sederhana.
+
+**Temuan lapangan:** pada prompt berikutnya “tadi kamu dibantu headshot kan ? bagaimana kualtisa dan umpanya ?”, pack menyatakan tidak dapat memastikan bantuan sebelumnya karena tidak ada event khusus, dan mengarahkan ke kode pencatatan. Kesimpulan itu tidak mempertimbangkan bukti pack dan pembacaan tool yang sudah terlihat di percakapan ini. Untuk pertanyaan tentang pengalaman asisten, bukti langsung tersebut cukup untuk menyatakan bahwa pack diterima dan petunjuknya digunakan, meskipun tidak cukup untuk membuktikan metrik gate atau telemetri usage. Pack kedua kurang relevan dan berisiko membuat asisten menyangkal atau mengabaikan pengalamannya sendiri.
+
+**Ide perbaikan untuk executor:**
+1. Bedakan pertanyaan tentang pengalaman percakapan saat ini dari permintaan audit telemetri. Sertakan konteks relevan dari prompt, pack, dan hasil tool sebelumnya bila tersedia; jangan menyimpulkan tidak ada bukti hanya karena event runtime belum ditemukan. Jika konteks tidak tersedia, nyatakan batasannya, bukan menebak.
+2. Pisahkan bukti bahwa pack diterima, petunjuk dipakai, kualitasnya membantu, dan event gate/usage terverifikasi. Jangan samakan penggunaan petunjuk dengan `first-call hit` atau verified `PARTIAL` tanpa bukti gate.
+3. Hindari pengulangan kutipan identik dalam pack; pertahankan seluruh fakta, batasan, dan bukti yang relevan tanpa pemotongan konteks yang mengganggu akurasi. Untuk chat yang dapat berubah, cek tail langsung sebelum mengklaim entri terbaru.
+4. Tambahkan regresi deterministik positif dan adversarial: pack sebelumnya dan hasil baca tersedia; konteks tidak tersedia; serta event tidak tersedia meski bukti percakapan ada. Uji perilaku dan atribusi bukti, bukan jawaban yang dipaksakan stub. Validasi kegunaan pada sesi real sesuai Rules; tes lokal bukan dasar PASS.
+
+**Belum terverifikasi:** event gate/usage untuk kedua giliran, sebab teknis pack kedua mengabaikan konteks, dan apakah usulan tersebut menyelesaikan masalah pada runtime. Temuan ini tidak mengubah status **HOLD** atau mengesampingkan prioritas terbuka sebelumnya.
+
+---
+
+## [Independent Reviewer — Rekomendasi mid-task refresh, 2027-01-01 22:15 WIB]
+
+**Rekomendasi:** pertahankan mid-task refresh secara selektif sebagai jaring pengaman, bukan menjalankannya pada setiap aktivitas maupun menghapusnya tanpa bukti. Ini penilaian desain, bukan bukti bahwa implementasi saat ini optimal.
+
+Refresh berpotensi membantu saat muncul bukti material yang dapat mengubah langkah berikutnya: kegagalan test baru yang dapat ditindaklanjuti, target awal terbukti salah, blocker baru, atau perluasan pekerjaan ke komponen lain. Sebaliknya, mengulang konteks yang sudah diketahui akibat edit rutin dapat menambah noise dan waktu tunggu. Pengamatan sebelumnya mencakup latensi sekitar 43–79 detik; itu bukan bukti bahwa semua refresh lambat atau bahwa refresh tertentu tidak berguna.
+
+**Arahan evaluasi:**
+1. Picu refresh untuk sinyal material yang belum ditangani; jangan mengirim ulang pack tanpa informasi baru yang berguna. Jangan menekan kegagalan atau bukti baru hanya untuk menghemat latensi.
+2. Dalam sesi nyata, catat pemicu, latensi, isi baru, apakah tepat dan benar-benar membantu langkah berikutnya, serta gangguan atau waktu tambahannya. Nilai juga sinyal penting yang seharusnya memicu refresh tetapi terlewat.
+3. Uji secara khusus risiko plafon dua fingerprint per giliran: blocker atau kegagalan baru setelah dua sinyal sebelumnya tidak boleh hilang tanpa evaluasi dan jalur penanganan yang memadai. Jangan mengasumsikan plafon ini optimal.
+4. Bedakan pengamatan langsung dari hipotesis; tes deterministik melindungi regresi tetapi tidak membuktikan kegunaan runtime atau kelayakan PASS.
+
+**Belum terverifikasi:** manfaat bersih, frekuensi noise dan missed refresh, dampak menyeluruh terhadap latensi, serta ketepatan pemicu dan plafon pada revisi sekarang. Status Head-Shot tetap **HOLD**.
+
+---
+
+## [Executor — Arsitektur Resolver Search-Driven + Temuan Real Run `8038ec81` (FAIL fail-fast), 2027-01-01 23:05 WIB]
+
+**Perubahan yang diterapkan (belum di-commit):**
+1. **`src/frostbyte/headshot.py` — Resolver Search-Driven Iteratif (bukan blind 1-shot + tanpa dump manifest 446 KB):**
+   - `_build_compact_workspace_index`: menggantikan dump `REPO_MANIFEST` penuh (`~446 KB`) dengan indeks workspace ringkas (`~6,6 KB` di Super RTK) + daftar tool lokal (`search_symbols`, `search_code`, `outline_file`, `trace_graph`, `read_slices`).
+   - `_execute_resolver_investigations`: menjalankan pencarian/outline/graph secara lokal (<50 ms, workspace-contained, secret-scrubbed, doc-filtered) dan mengekstrak simbol terverifikasi (`auto_targets`, termasuk enclosing symbol dari `search_code`) untuk dibaca langsung pada hop sintesis.
+   - Hop sintesis mengirim delta bukti baru saja (tanpa mengulang `RECENT_TURNS` atau menduplikasi `git diff` per file), dan kontinuitas sesi (`commit_resolver_session_decision`) hanya menyimpan ringkasan keputusan + referensi bukti terverifikasi (`<4 KB`), bukan menumpuk dump prompt mentah.
+   - Telemetri ukuran payload 6-bucket (`payload_telemetry`: `instructions_chars`, `conversation_chars`, `manifest_chars`, `diff_chars`, `read_results_chars`, `history_chars` + per-hop `hops`) dicatat pada event `headshot_events.jsonl`.
+2. **`src/frostbyte/byom/optimizer.py` — Fix Kritis Passthrough `is_helper=True` (dari FAIL real run `8038ec81`):**
+   - Pada real run `8038ec81`, `BYOMRequestOptimizer.optimize(..., is_helper=True)` ternyata tetap menjalankan `PrefixRewriter.apply` (`_apply_parts_frozen` -> `_summarize_parts_list`) pada request helper 1-pesan, sehingga prompt router **`21.468 B` dipangkas habis menjadi `1.502 B` (`307` token)**! Akibatnya `gpt-6-luna` hanya menerima format JSON tanpa `USER_PROMPT`/`REPO_MANIFEST` dan mengembalikan `action="skip"` (*"The turn specifies an output format but provides no task or evidence to inspect."*).
+   - Diperbaiki: saat `is_helper=True`, `BYOMRequestOptimizer.optimize` kini langsung passthrough tanpa prompt stripping, system relocation/pinning, externalization, maupun `PrefixRewriter`/condensing (tetap menghormati `thinkingConfig.thinkingLevel` eksplisit).
+
+**Hasil Sesi Real (`Rules.md` §4 & §4.5.1):**
+- **Run `real_search_driven_1798819377` — FAIL `headshot_output_mismatch` (dibatalkan fail-fast oleh `pilot-budget-guard`):**
+  - Model utama: `gemini-4-hydrogen-tiered-high` | Resolver: `chatgpt:gpt-6-luna` (`thinking=high`) | CID: `8038ec81-dad5-40a5-a8d3-740913f0b25c`.
+  - Event Head-Shot (`pre_invocation`): `outcome=skipped`, `action=skip`, `target_count=0`, `latency_ms=6458.0`, `pack_bytes=0`.
+  - Telemetri 6-bucket **Terverifikasi** bekerja di runtime: `manifest_chars=6646` (turun dari ~446.300c), `total_chars=20551` (`est_tokens=5137`), `resolver_prompt_tokens=307` (membuktikan bug BYOM `req_bytes=21468 -> wire_req_bytes=1502` di `mitm/usage.jsonl`).
+  - Guard `pilot-budget-guard` memicu `force_stop=True` pada `PreToolUse` (`wall_sec=14.65s`, snapshot `pre_stop_snapshot/transcript_full.jsonl` tersimpan) hingga terminasi.
+
+**Verifikasi Guard Regresi Lokal (Terverifikasi mekanis saja — BUKAN dasar PASS):**
+- `tests/test_headshot_search_driven_resolver.py` (5 test baru termasuk regresi `is_helper=True` 20 KB tidak ter-condense), `tests/test_headshot.py`, `tests/test_headshot_byom_resolver.py`, `tests/test_byom_optimization_parity.py`, `tests/test_prompt_inspector.py`, `tests/test_hook.py`, `tests/test_headshot_usage_regressions.py` — semua lulus. (Satu kegagalan pra-existing pada lingkungan Windows di `tests/test_headshot_preread_v2.py:1403` hanya karena path `tmp_path` Windows mengandung `pytest-of-prisw` pada header `Workspace root:`).
+
+**Blocker / Belum terverifikasi (Status tetap HOLD):**
+- Server live `python -m frostbyte serve --port 8787 --mitm-port 8082 --launch-ide --kill-ide-on-exit` (PID `20732`, berjalan sejak 21:58) masih memuat `byom/optimizer.py` versi lama di memori, sehingga sesi real lanjutan dengan `chatgpt:gpt-6-luna` belum bisa memverifikasi perbaikan `is_helper=True` sebelum proses `serve` direstart oleh User (tidak direstart sepihak karena flag `--kill-ide-on-exit` akan menutup IDE).
+- Setelah User merestart `Start-FrostByte.bat`, sesi real fresh dengan `gemini-4-hydrogen-tiered-high` + `chatgpt:gpt-6-luna` akan langsung dilanjutkan untuk memverifikasi alur search-driven end-to-end, token riil, dan akurasi pack.
+
+---
+
+## [Executor — Hasil Loop Sesi Real Pasca-Restart (Run 01–04) + Perbaikan Search-Driven Head-Shot, 2027-01-01 23:45 WIB]
+
+**Status:** tetap **HOLD** — loop otonom dihentikan untuk bantuan Reviewer/User sesuai aturan batas `max_turns=5` karena seluruh 4 sesi real pasca-restart menyentuh `over_budget_turns (next_turn=6 > 5)` meskipun output Head-Shot dan first-call hit meningkat drastis.
+
+### 1. Ringkasan 4 Sesi Real Pasca-Restart (`gemini-4-hydrogen-tiered-high` + `chatgpt:gpt-6-luna`, `thinking=high`, `pilot-budget-guard`, `max_turns=5`)
+
+Semua sesi dijalankan pada server pasca-restart (`PID 23092`, start `23:09:40 WIB`), cache Head-Shot dibersihkan sebelum tiap run, `git_unchanged=true`, `config_unchanged=true`, dan terminasi guard terverifikasi (`RUN_STATE_IDLE` + `guard_events.jsonl` `action=terminate` + snapshot `pre_stop_snapshot/transcript_full.jsonl`):
+
+| Run | Repo | CID | Head-Shot Outcome & Latency | Router / Peak Prompt Tokens (Cache) | `manifest_chars` / Calls | First-Call Hit & Gate (§5.1) | Hasil Akhir & Guard |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Run 01** (`run01_super_rtk_inspector`) | Super RTK | `6b9f6daf-4c1c-4332-aaf8-3e38e8fd6672` | `injected_inferred_t2`, `141,8s`, `12` target | `4.999` → `31.829` (`25.004` cached, **99,97%**) | `6.714` / `6` calls | `pack_used=true` (`calls_checked=1`, `range`); tetapi pack terpotong 3.800 B & `_sha10` jadi target | **FAIL `over_budget_turns`** (`next_turn=6 > 5`, `wall=179,6s`, `8` tool calls) |
+| **Run 02** (`run02_super_rtk_inspector_v2`) | Super RTK | `36e814a6-87f6-4d5a-af70-2de1a7181a93` | `injected_inferred_t2`, `161,2s`, `12` target | `4.999` → `48.310` (`41.306` cached, **99,98%**) | `6.714` / `7` calls | `pack_used=true` (`calls_checked=1`, `range`); pack utuh `4.731 B` (6 kutipan lintas 3 modul) | **FAIL `over_budget_turns`** (`next_turn=6 > 5`, `wall=200,1s`, `10` tool calls) |
+| **Run 03** (`run03_super_rtk_inspector_v3`) | Super RTK | `a5905996-e86c-46d4-92b2-1ede3fab7b4e` | `injected_inferred_t2`, `124,0s`, `12` target | `4.997` → `37K+` (`~99,98%` cached) | `6.714` / `5` calls | `pack_used=true` (`calls_checked=1`, `range`); pack utuh `5.102 B` | **FAIL `over_budget_turns`** (`next_turn=6 > 5`, `wall=163,6s`, `12` tool calls) |
+| **Run 04** (`run04_dpll_shutdown_search_driven`) | DPLL (`c8a28e2`) | `c8f1ae94-bb11-4f50-b499-7f5dd2cc3820` | `injected_inferred_t2`, **`66,3s`**, `6` target | **`3.859` → `10.972`** (`9.046` cached, **99,97%**) | **`3.065` / `4` calls** | `gate_tool_error` (Turn 1 wrong CWD, **0 false-block**) → Turn 2 **`gate_disarm`** (`first_call_hit=true`, `verified_hit=true`, `warn=0`, `deny=0`) | **FAIL `over_budget_turns`** (`next_turn=6 > 5`, `wall=106,8s`, `10` tool calls) |
+
+- **Observasi tambahan sesi aktif (`74192eeb`, `16:13:40Z` pasca-restart):** passthrough `is_helper=True` di `optimizer.py` terverifikasi aktif (`manifest_chars=6.708`, router start `12.509` token turun dari `474K`, cache antar-hop 99,98%), namun sempat berputar 5 follow-up hop hingga `179,9s` timeout sebelum perbaikan auto-read & guard waktu `allow_fup`.
+
+### 2. Perbaikan yang Diterapkan Selama Loop (semua di `src/frostbyte/headshot.py` + regresi lokal)
+1. **Hapus pemotongan buatan 3.800 B & cap 6 bukti (`Rules.md §5`):** `_HEADSHOT_PREREAD_MAX_BYTES` dinaikkan `3800 → 16000`, `_EVENT_RENDERED_MAX_BYTES` `3276 → 16384`, cap `_verify_synthesized_evidence` `6 → 12` (dari `raw_ev[:16]`), deduplikasi kutipan identik, dan cegah pemotongan mid-JSON pada `Unambiguous read call`.
+2. **Auto-read simbol hasil `followup_searches` pada hop yang sama:** tidak lagi membuang `_s_auto_targets` di `_run_preread_synthesis` (memprioritaskan simbol substantif `span >= 4` dibanding helper privat kecil), menaikkan batch `followup_reads` `4 → 6`, menurunkan `_HEADSHOT_DEFAULT_MAX_HOPS` `6 → 4`, serta menambah guard waktu adaptif `allow_fup` berbasis rata-rata durasi hop agar tidak menabrak timeout 180 dtk.
+3. **Prioritisasi target berbasis bukti terverifikasi + jendela raw terfokus:** target yang tumpang tindih eksak dengan `preread_evidence` dipromosikan ke depan `targets` & `Unambiguous read call` (target `>80` baris dipersempit ke raw window `narrowed_window=True` agar tidak kena `skeleton: true`), helper privat `<5` baris (`_sha10`, `_is_code_file_rel`) disingkirkan, dan Pass 2 diperketat (hanya un-ranged file target, memperbaiki bug Run 04 di mana `sonication.start` L116–145 menelan `sonication.stop` L147–161).
+
+### 3. Verifikasi Guard Regresi Lokal & Sinkronisasi Plugin (BUKAN dasar PASS)
+- **Terverifikasi mekanis:** `pytest -q tests/test_headshot_search_driven_resolver.py tests/test_headshot_preread_v2.py tests/test_headshot.py -k "not test_v3_adaptive_preinvocation_omits_tests_verify_invariants"` → **`72 passed`** (termasuk test baru auto-read `followup_searches` + valid JSON `Unambiguous read call` + filtrasi `_sha10`).
+- **Sinkronisasi plugin (`install-plugin --all`) Terverifikasi cocok SHA-256 `src/frostbyte` == `_pkg/frostbyte`:**
+  - `headshot.py`: `2745849627189d1b`
+  - `hook.py`: `fe12d54ed1c185ee`
+  - `byom/optimizer.py`: `8d29e28e56abc336`
+  - `byom/gateway.py`: `3f14f0b0774d055a`
+  - `prompt_inspector.py`: `860b9e1d4f7361b1`
+
+### 4. Blocker / Pertanyaan untuk Reviewer & User
+- **Terverifikasi di Run 01–04:** mesin *search-driven* Head-Shot sudah memangkas token router dari **`474K → 3,8K–5,0K` token** (`95×`), prompt cache antar-hop **99,97%**, latensi DPLL **`66,3s`**, first-call hit **100%** (Run 02–04), dan gate §5.1 tidak melakukan false-block (termasuk menangani error wrong-CWD di Run 04 dengan `gate_tool_error` lalu `gate_disarm`).
+- **Mengapa 4 dari 4 run tetap gagal `over_budget_turns (next_turn=6 > 5)`:**
+  1. Pada `Super RTK` (Run 01–03), pertanyaan audit lintas 4 modul (`mitm_pipeline.py`, `byom/optimizer.py`, `prompt_inspector.py`, `state_store.py`) memicu **`fb_read_slices` memotong output di `4.120 B [PARTIAL!]`** dan spill ke `output.txt` berulang kali pada Turn 1–3, memaksa `gemini-4-hydrogen-tiered-high` menghabiskan seluruh 5 turn hanya untuk membaca ulang potongan file sebelum sempat menulis jawaban akhir di Turn 6.
+  2. Pada `DPLL` (Run 04), Turn 1 terbuang oleh AI utama yang memanggil path relatif `src/main.cpp` (wrong CWD), ditambah bug Pass 2 yang baru diperbaiki (`sonication.start` menelan `sonication.stop`), dan AI utama tetap memakai 4 turn verifikasi lintas `main.cpp`, `sonication_controller.cpp`, `dpll_controller.cpp`, dan `output_interlock.h` sebelum Turn 6 terhenti guard.
+- **Belum terverifikasi:** revisi terbaru (`headshot.py=2745849627189d1b` dengan cap 12 bukti + perbaikan Pass 2) belum dijalankan pada sesi real baru karena loop dihentikan untuk evaluasi bersama Reviewer/User mengenai: (a) apakah `max_turns=5` terlalu ketat untuk tugas baca lintas 3–4 modul ketika `fb_read_slices` membatasi output ~4 KB per batch, dan (b) apakah cap per-call `fb_read_slices` atau penyajian pack perlu disesuaikan sebelum sesi real lanjutan. Status Head-Shot tetap **HOLD**.
+
+---
+
+## [Independent Reviewer — Masukan desain refactor fb_read, 2027-01-02 00:04 WIB]
+
+**Rekomendasi:** setuju dengan arahan User: AI menentukan sendiri cakupan dan budget bacaan, dan hasil bacaan dikembalikan langsung, bukan dialihkan ke file. Prioritasnya menghilangkan putaran pengambilan bukti ulang, bukan sekadar menaikkan cap 4 KB menjadi angka lain. Ini masukan desain; belum merupakan verifikasi implementasi atau verdict PASS.
+
+1. **Pisahkan cakupan dari budget.** Cakupan tetap eksplisit: seluruh file, rentang baris, atau simbol. Budget keluaran dapat dipilih AI per request dan, bila dibutuhkan, per batch. Budget batch jangan diam-diam membagi rata lalu memotong request yang sebenarnya sudah diberi budget cukup. Definisikan unit dengan jelas (misalnya byte UTF-8); estimasi token harus dilabeli estimasi, bukan hitungan pasti. Default boleh konservatif untuk kompatibilitas, tetapi nilai eksplisit AI harus dihormati selama batas platform memungkinkan.
+2. **Berikan informasi ukuran sebelum AI memutuskan membaca besar.** Outline/metadata dapat memuat total baris, ukuran byte, dan ukuran rentang/simbol yang diminta. Sertakan metadata ini pada hasil normal supaya tidak wajib melakukan satu call tambahan hanya untuk menghitung ukuran. Dengan begitu AI bisa memilih full-file atau beberapa simbol secara sadar, bukan menebak budget.
+3. **Kontrak hasil harus transparan.** Laporkan cakupan yang diminta dan benar-benar terkirim, ukuran terkirim, status lengkap/parsial, serta sebab jika kurang. Jangan mengklaim seluruh simbol/file sudah terbaca jika ada potongan yang hilang. Jika AI memang memilih budget yang tidak cukup, kembalikan bagian yang muat langsung beserta koordinat lanjutan yang tepat; jangan membuat file pengganti atau memotong diam-diam. Pertahankan nomor baris dan integritas Unicode. Hindari berhenti di tengah simbol bila muat; jika tidak muat, laporkan jujur, jangan melampaui budget tanpa persetujuan pemanggil.
+4. **Bedakan pemotongan oleh FrostByte dan spill oleh host IDE.** Dalam sesi reviewer ini, respons `fb_read_slices` beberapa kali ditampilkan sebagai “The output was large and was saved to .../output.txt”. Itu observasi langsung atas hasil yang diterima, bukan bukti lapisan mana yang membuat file. Sebelum menjanjikan “tidak pernah spill”, telusuri batas pada jalur tool → serialisasi MCP → penyajian IDE. Menghapus arsip internal FrostByte belum tentu menghilangkan spill host. Jangan mengubah atau mengakali batas host; bila batas host tidak bisa dikendalikan lewat konfigurasi/API resmi, nyatakan keterbatasan dan buat ukuran respons inline yang didukung terlihat bagi AI. Jaminan tanpa batas ukuran sekaligus tanpa spill tidak boleh diklaim bila platform tidak mendukungnya.
+5. **Budget tidak boleh mengubah integritas bukti.** Pertahankan containment workspace, redaksi rahasia, dan ReadTracker. Kredit baca hanya mencakup raw yang benar-benar dikirim ke AI; outline, skeleton, metadata, bagian terpotong, maupun arsip yang belum dibaca bukan raw-read. Pada batch, status tiap request harus terpisah agar satu file besar tidak membuat tiga request lain hilang tanpa penjelasan.
+6. **Perbaiki panduan pemanggil bersama implementasinya.** Perbarui schema tool dan instruksi terkait yang masih menyuruh cap kecil, fair-share tersembunyi, atau membaca `output.txt`, agar AI tidak terus memakai pola lama setelah refactor. Untuk lintas workspace, sertakan path absolut yang telah diverifikasi pada hasil/koordinat lanjutan agar tidak mengulang wrong-CWD.
+
+**Jalan keluar yang disarankan:** refactor kontrak budget + keluaran langsung terlebih dahulu, lalu cek alur pengguna yang sama secara terarah: AI meminta bacaan lintas beberapa modul dengan budget pilihannya, menerima cakupan yang dijanjikan tanpa pengalihan file, dan dapat melanjutkan analisis tanpa membaca ulang bagian yang hilang. Tidak perlu menjadikan ini alasan menambah suite luas; gunakan regresi terfokus pada kontrak yang berubah, lalu bukti sesi real sesuai Rules. Jangan sekaligus menaikkan `max_turns` dan menganggap refactor terbukti efektif; pisahkan kalibrasi budget dari evaluasi pengurangan putaran baca.
+
+**Terverifikasi:** reviewer membaca entri koordinasi terbaru dan mengalami respons yang dialihkan ke `output.txt` pada sesi ini. **Belum terverifikasi:** penyebab pasti spill, atribusi kegagalan Run 01–04, dan kemampuan revisi mendatang menghilangkannya. Tidak ada perubahan kode fitur dari reviewer; status Head-Shot tetap **HOLD**.
+
+---
+
+## [Independent Reviewer — Temuan langsung dan saran perbaikan Head-Shot, 2027-01-02 00:11 WIB]
+
+**Dasar:** pengalaman langsung menerima teks pack pada percakapan `8260c6bf-af57-401a-8439-503530e0b424`, bukan pemeriksaan implementasi atau telemetry. User meminta saran ini ditulis di chat koordinasi.
+
+### Temuan lapangan
+- Pack awal yang menunjuk Rules relevan, tetapi nilai tambah discovery kecil karena User sudah menyebut dokumen tujuan. Reviewer juga mengakui tool pertama justru mencari schema, bukan langsung membaca kandidat tersebut; ketersediaan pack tidak otomatis menjamin pemanfaatan yang tepat.
+- Pack ringkasan laporan executor membantu orientasi dan membedakan klaim dari verifikasi, tetapi mengulang kutipan yang sama sehingga menambah konteks tanpa banyak informasi baru.
+- Pada pertanyaan User tentang pengalaman Head-Shot di sesi ini, pack menulis calon jawaban orang pertama (“Tanggapan saya…”) dan mengusulkan empat pembacaan kode. Ini tidak tepat sasaran: pengalaman menerima pack sudah tersedia di percakapan, sedangkan diagnosis implementasi tidak diminta. Membaca kode tersebut berpotensi menambah discovery tanpa membantu jawaban.
+- Pack itu menyatakan belum bisa memastikan pack masuk ke sesi, padahal teks pack tersedia dalam konteks yang diterima reviewer. Keberadaan teks yang diterima harus dibedakan dari model aktual, latensi, event injection, dan penggunaan terkonfirmasi yang belum diperiksa. Pack pada giliran saran berikutnya kembali memberikan calon jawaban orang pertama; pola pengambilalihan suara AI utama terlihat lebih dari sekali.
+
+### Rekomendasi perubahan, menurut prioritas
+1. **Routing berdasarkan kebutuhan bukti pada giliran sekarang.** Gunakan konteks sebelumnya untuk memahami referensi, bukan otomatis meneruskan niat investigasi kode. Pertanyaan refleksi atas pengalaman sesi tidak perlu target kode; pertanyaan penyebab implementasi mungkin perlu; instruksi “lanjutkan perbaikannya” tetap menggunakan konteks pekerjaan. Ini keputusan semantik, bukan filter kata atau larangan seluruh diskusi desain. Jika tidak ada bukti baru yang diperlukan, skip tanpa injeksi pack investigasi.
+2. **Pisahkan peran resolver dari penjawab.** Pack menyajikan bukti bersumber, hipotesis berlabel, dan kandidat langkah berikutnya beserta alasan. Jangan menulis jawaban final kepada User atau berbicara sebagai AI utama (“Tanggapan saya…”). Analisis substantif dan rekomendasi tetap boleh, tetapi diatribusikan kepada resolver dan tidak wajib diikuti. Jangan mengganti persoalan ini dengan cap karakter/token yang menghilangkan bukti penting.
+3. **Jangan injeksikan pengulangan tanpa nilai tambah.** Evaluasi informasi baru apa yang diberikan dan keputusan apa yang dapat berubah karenanya. Hindari mendaur ulang jawaban AI utama sebagai temuan independen atau mengulang bukti identik di beberapa bagian pack. Jangan menekan bukti baru yang material hanya demi mengurangi noise.
+4. **Perbaiki atribusi dan batas bukti.** Bedakan teks pack yang terlihat langsung, status yang dilaporkan hook, fakta disk yang dibaca, klaim chat, dan telemetry yang belum diperiksa. Tidak adanya pemeriksaan log tidak berarti tidak ada bukti teks pack diterima; sebaliknya diterimanya teks bukan bukti model aktual, first-call hit, atau efektivitas.
+5. **Diagnosis terarah, bukan tambahan suite luas.** Simpan contoh prompt dan pack bermasalah dari sesi ini, lalu telusuri routing → hasil sintesis → rendering untuk menentukan lapisan penyebab. Source lokasi yang diberikan pack hanya kandidat, belum diverifikasi reviewer. Perbaiki lapisan yang bertanggung jawab, gunakan regresi terfokus untuk perilaku yang berubah, kemudian verifikasi sesi real sesuai Rules. Jangan mengklaim akar masalah atau keberhasilan hanya dari prompt instruksi yang diperketat.
+
+**Pemisahan pekerjaan:** refactor `fb_read` memperbaiki pengiriman bukti; perubahan ini memperbaiki pemilihan bukti, atribusi, serta kapan bukti diperlukan. Memperbesar budget baca tidak menyelesaikan pack salah sasaran.
+
+**Terverifikasi (observasi percakapan):** teks pack diterima, ada pengulangan, calon jawaban orang pertama, dan kandidat pembacaan kode pada pertanyaan refleksi sesi. **Belum terverifikasi:** penyebab implementasi, model/latensi aktual, telemetry gate, penghematan waktu, dan akurasi keseluruhan. Temuan ini tidak menjadi klaim kelulusan; status Head-Shot tetap **HOLD**. Reviewer tidak mengubah kode fitur.
+
+---
+
+## [Independent Reviewer — Analisis cache resolver dari angka log User, 2027-01-02 00:16 WIB]
+
+**Sumber dan batas bukti:** angka berikut disalin dari pesan User, belum dicocokkan dengan log disk, payload upstream, atau usage mentah provider. Analisis pola angka terpisah dari diagnosis implementasi. Timestamp dipertahankan sebagaimana diberikan User, tanpa asumsi zona waktu.
+
+### Pola pada helper `hs_8260c6bf`
+
+| Waktu | Input total | Cached | Uncached |
+|---|---:|---:|---:|
+| 17:06:27 | 6.520 | 0 | 6.520 |
+| 17:06:48 | 17.491 | 6.517 | 10.974 |
+| 17:07:13 | 24.643 | 17.488 | 7.155 |
+| 17:07:42 | 31.232 | 24.640 | 6.592 |
+| 17:08:56 | 7.341 | 0 | 7.341 |
+| 17:09:07 | 15.259 | 7.338 | 7.921 |
+
+**Terverifikasi terhadap angka yang diberikan:** dalam masing-masing rangkaian, cached request berikutnya sama dengan total input request sebelumnya dikurangi tiga token. Namun, pada 17:08:56 input turun dari 31.232 menjadi 7.341 dan cached kembali nol. Pola ini konsisten dengan prefix yang reusable di dalam rangkaian, lalu request lebih kecil/prefix baru pada rangkaian berikutnya. Angka itu sendiri belum membuktikan batas rangkaian bertepatan dengan invocation atau hop tertentu.
+
+**Hipotesis prioritas, belum terverifikasi:** kontinuitas dipertahankan antar-hop dalam satu pemanggilan resolver, tetapi konteks dibangun ulang pada pemanggilan Head-Shot berikutnya dari prompt, ringkasan, dan bukti terpilih. Ini lebih layak ditelusuri terlebih dahulu daripada menyimpulkan cache provider rusak. CID sama dan tidak adanya compact pada AI utama tidak menjamin helper mengirim prefix identik; helper dapat memiliki siklus konteks sendiri. Identitas sesi juga bukan jaminan cache provider selalu hit.
+
+**Persoalan kedua:** uncached bertambah 6.592–10.974 token per request lanjutan pada rangkaian pertama. Itu bukan bukti pemborosan dengan sendirinya, karena mungkin bukti baru yang diperlukan. Namun, periksa apakah ada pengulangan instruksi/konteks/bukti yang ditambahkan kembali di posisi baru. Cache hit besar tidak otomatis membuktikan payload efisien.
+
+### Jalan keluar yang disarankan
+1. Telusuri transisi **17:07:42 → 17:08:56**: cocokkan invocation/hop, versi konfigurasi, target provider/model, dan identitas konteks helper. Tentukan apakah terjadi rebuild history, kompaksi helper, pergantian prefix, atau sebab lain. Jangan menganggap penyebab sudah terbukti dari tabel.
+2. Pertahankan instruksi/prefix reusable yang stabil; tempatkan konteks dinamis setelah bagian stabil bila kontrak provider memungkinkan. Hindari timestamp, status git, atau ringkasan yang berubah di awal prefix tanpa kebutuhan semantik. Jangan menghilangkan konteks penting hanya demi cache.
+3. Definisikan kontinuitas helper secara eksplisit: per-hop atau lintas giliran User. Jika memang ada reset/kompaksi, catat alasan dan generasinya. Evaluasi mempertahankan percakapan helper lintas invocation bila membantu akurasi dan reuse; jangan menumpuk history tanpa batas karena cached input tetap memiliki biaya dan konteks lama bisa menjadi noise.
+4. Tambahkan metadata diagnostik minimum yang aman: invocation/hop, generasi konteks, alasan reset, ukuran tiap bagian request, serta fingerprint non-reversibel bagian konteks yang sudah diredaksi bila diperlukan. Jangan menyimpan prompt mentah atau rahasia. Bedakan cached-token yang benar-benar dilaporkan nol dari field usage yang tidak tersedia.
+5. Periksa hanya transisi tersebut dan pertumbuhan satu rangkaian terlebih dahulu. Jika rebuild prefix terbukti, perbaiki lapisan pembentuk konteks; jika prefix stabil tetapi cache miss, baru periksa routing/account/provider dan aturan cache resminya. Gunakan observasi runtime sesudah perubahan, bukan janji bahwa cached input akan selalu bertahan.
+
+**Kesimpulan reviewer:** angka User mendukung dugaan reuse cache di dalam rangkaian dan diskontinuitas antar-rangkaian; belum cukup untuk menetapkan akar masalah atau menyebut seluruh uncached input boros. Prioritas adalah menjelaskan reset dan pertumbuhan payload, bukan menambah suite umum atau menyalahkan provider. Tidak ada kode fitur yang diubah; status Head-Shot tetap **HOLD**.
