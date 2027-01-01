@@ -9706,8 +9706,14 @@ def build_headshot_pack(
             )
             try:
                 from .hook import record_compaction_epoch
+                from . import headshot_anti_reread as _hs_ar_cmp
 
                 record_compaction_epoch(_resolver_cache_dir(tier2_cache_dir), ts=now_ep, sid=sid)
+                _hs_ar_cmp.invalidate_delivered_evidence(
+                    sid=sid,
+                    reason="slash_compact_command",
+                    data_dir=tier2_cache_dir,
+                )
             except Exception:
                 pass
         slash_telem: dict[str, Any] = {
@@ -12656,6 +12662,7 @@ def _append_pack_usage_event(
     match_basis: str = "",
     used_attempted: bool | None = None,
     used_success: bool | None = None,
+    duplicate_read_attempts: int = 0,
     workspace: Path | str | None = None,
     data_dir: Path | str | None = None,
 ) -> None:
@@ -12681,6 +12688,7 @@ def _append_pack_usage_event(
             "pack_usage_match_basis": str(match_basis or "")[:32],
             "pack_used_targets": [str(x)[:160] for x in list(used_targets or ())[:5]],
             "pack_calls_checked": max(0, int(calls_checked or 0)),
+            "duplicate_read_attempts": max(0, int(duplicate_read_attempts or 0)),
         }
         line_bytes = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
         with file_flock(lock_path, timeout_sec=_EVENTS_LOCK_TIMEOUT_S):
@@ -13238,7 +13246,46 @@ def observe_headshot_tool_usage(
                     entry["pre_match_targets"] = matched[:5]
                     entry["pre_match_basis"] = match_basis
 
-            if phase == "pre":
+            is_dup_delivered_read = False
+            if matched and all(str(cs.get("kind") or "") == "read" for cs in call_specs if isinstance(cs, Mapping)):
+                if isinstance(tool_response_text, str) and "[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]" in tool_response_text:
+                    is_dup_delivered_read = True
+                else:
+                    try:
+                        from . import headshot_anti_reread as _hs_ar_u
+
+                        _is_dup, _ = _hs_ar_u.is_duplicate_delivered_read_call(
+                            sid=resolved_sid,
+                            tool_name=t_low,
+                            args=args,
+                            workspace=entry.get("workspace") or workspace,
+                            data_dir=ddir,
+                        )
+                        is_dup_delivered_read = bool(_is_dup)
+                    except Exception:
+                        is_dup_delivered_read = False
+
+            if is_dup_delivered_read:
+                if not is_paired_post:
+                    entry["duplicate_read_attempts"] = int(entry.get("duplicate_read_attempts") or 0) + 1
+                entry["target_matched_duplicate"] = True
+                if calls >= max_calls:
+                    used_att = bool(entry.get("used_attempted"))
+                    entry["used"] = False
+                    entry["used_success"] = False
+                    entry["used_targets"] = []
+                    emit_rec = {
+                        "pack_hash": str(entry.get("pack_hash") or ""),
+                        "pack_used": False,
+                        "used_attempted": used_att,
+                        "used_success": False,
+                        "used_targets": [],
+                        "match_basis": "duplicate_delivered_read",
+                        "calls_checked": calls,
+                        "duplicate_read_attempts": int(entry.get("duplicate_read_attempts") or 0),
+                        "workspace": entry.get("workspace"),
+                    }
+            elif phase == "pre":
                 if matched:
                     entry["used_attempted"] = True
                     entry["attempted_targets"] = matched[:5]
@@ -13256,6 +13303,7 @@ def observe_headshot_tool_usage(
                         "used_targets": [],
                         "match_basis": str(entry.get("attempted_match_basis") or "") if used_att else "",
                         "calls_checked": calls,
+                        "duplicate_read_attempts": int(entry.get("duplicate_read_attempts") or 0),
                         "workspace": entry.get("workspace"),
                     }
             else:
@@ -13287,6 +13335,7 @@ def observe_headshot_tool_usage(
                             "used_targets": verified_matched[:5],
                             "match_basis": match_basis,
                             "calls_checked": calls,
+                            "duplicate_read_attempts": int(entry.get("duplicate_read_attempts") or 0),
                             "workspace": entry.get("workspace"),
                         }
                     else:
@@ -13302,6 +13351,7 @@ def observe_headshot_tool_usage(
                                 "used_targets": [],
                                 "match_basis": match_basis,
                                 "calls_checked": calls,
+                                "duplicate_read_attempts": int(entry.get("duplicate_read_attempts") or 0),
                                 "workspace": entry.get("workspace"),
                             }
                 elif calls >= max_calls:
@@ -13317,6 +13367,7 @@ def observe_headshot_tool_usage(
                         "used_targets": [],
                         "match_basis": str(entry.get("attempted_match_basis") or "") if used_att else "",
                         "calls_checked": calls,
+                        "duplicate_read_attempts": int(entry.get("duplicate_read_attempts") or 0),
                         "workspace": entry.get("workspace"),
                     }
             data[resolved_sid] = entry
@@ -13332,6 +13383,7 @@ def observe_headshot_tool_usage(
                 match_basis=str(emit_rec.get("match_basis") or ""),
                 used_attempted=bool(emit_rec.get("used_attempted")),
                 used_success=bool(emit_rec.get("used_success")),
+                duplicate_read_attempts=int(emit_rec.get("duplicate_read_attempts") or 0),
                 workspace=emit_rec["workspace"],
                 data_dir=ddir,
             )

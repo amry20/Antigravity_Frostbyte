@@ -364,6 +364,18 @@ def record_compaction_epoch(
         os.replace(tmp, epoch_path)
     except OSError:
         pass
+    if sid_clean:
+        try:
+            from . import headshot_anti_reread as _hs_ar
+
+            _ar_ddir = target_cache.parent if target_cache.name == "cache" else None
+            _hs_ar.invalidate_delivered_evidence(
+                sid=sid_clean,
+                reason="context_compacted",
+                data_dir=_ar_ddir,
+            )
+        except Exception:
+            pass
 
 
 def get_compaction_epoch_for_sid(cache_dir: Path | None = None, *, sid: str = "") -> float:
@@ -2897,8 +2909,10 @@ def _process_hook_payload_impl(
     if tool_name:
         try:
             from . import headshot as _hs_usage
+            from . import headshot_anti_reread as _hs_ar
 
             _ws_pre = _extract_workspace_cwd(payload)
+            _is_self_host_pre = _self_host_bypass_for_payload(payload)
             _hs_usage.observe_headshot_tool_usage(
                 sid=sid,
                 tool_name=tool_name,
@@ -2907,12 +2921,32 @@ def _process_hook_payload_impl(
                 hook_phase="pre",
                 data_dir=cfg.data_dir,
             )
+            _ar_res = _hs_ar.evaluate_pre_tool_anti_reread(
+                sid=sid,
+                tool_name=tool_name,
+                args=args,
+                workspace=_ws_pre,
+                self_host=_is_self_host_pre,
+                data_dir=cfg.data_dir,
+            )
+            if isinstance(_ar_res, dict):
+                if _ar_res.get("action") == "deny":
+                    return {
+                        "decision": "deny",
+                        "reason": str(_ar_res.get("reason") or "Duplicate read of active Head-Shot verbatim evidence."),
+                    }
+                if _ar_res.get("action") == "overwrite" and isinstance(_ar_res.get("overwrite"), dict):
+                    return {
+                        "decision": "allow",
+                        "overwrite": dict(_ar_res["overwrite"]),
+                        "reason": str(_ar_res.get("reason") or ""),
+                    }
             _gate_res = _hs_usage.evaluate_headshot_compliance_gate(
                 sid=sid,
                 tool_name=tool_name,
                 args=args,
                 workspace=_ws_pre,
-                self_host=_self_host_bypass_for_payload(payload),
+                self_host=_is_self_host_pre,
                 data_dir=cfg.data_dir,
             )
             if isinstance(_gate_res, dict) and _gate_res.get("action") == "deny":
@@ -5071,6 +5105,19 @@ def _resolve_pre_invocation_headshot(
             return "", _empty_headshot_telemetry("empty_prompt_or_cwd"), ""
         ws_norm = cbm_bridge._norm_path_key(ws_cwd)
         prompt_hash = headshot.normalize_prompt_hash(prompt)
+        if rid and not mid_task_refresh:
+            try:
+                from . import headshot_anti_reread as _hs_ar_pre
+
+                _hs_ar_pre.set_session_reread_intent(
+                    sid=rid,
+                    prompt=prompt,
+                    prompt_hash=prompt_hash,
+                    workspace=ws_cwd,
+                    data_dir=data_dir,
+                )
+            except Exception:
+                pass
         prev_inj_step = str(prev_board.get("headshot_injected_step") or "") if isinstance(prev_board, dict) else ""
         prev_inj_hash = str(prev_board.get("headshot_injected_hash") or "") if isinstance(prev_board, dict) else ""
         prev_inj_prompt = str(prev_board.get("headshot_injected_prompt_hash") or "") if isinstance(prev_board, dict) else ""
@@ -5511,6 +5558,22 @@ def _resolve_pre_invocation_headshot(
                     _credited_entries = []
                     _credited_ranges_by_key = {}
                     _credited_event_slices = []
+                if rid and _credited_entries:
+                    try:
+                        from . import headshot_anti_reread as _hs_ar_commit
+
+                        _hs_ar_commit.record_delivered_headshot_evidence(
+                            sid=rid,
+                            pack_hash=pack_hash,
+                            verified_render_slices=_delivered_verbatim,
+                            verify_payload=verify_payload,
+                            workspace=ws_cwd,
+                            prompt_hash=prompt_hash,
+                            is_delta=bool(mid_task_refresh),
+                            data_dir=data_dir,
+                        )
+                    except Exception:
+                        pass
             _credited_slices_count = len(_credited_entries)
 
             def _target_covered_by_delivered_verbatim(tgt: dict[str, Any]) -> bool:

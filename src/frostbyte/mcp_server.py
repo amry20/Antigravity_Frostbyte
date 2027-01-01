@@ -940,6 +940,18 @@ def handle_mcp_request(
                 else:
                     eff_max_bytes = max(256, min(SAFE_NO_SPILL_MAX_BYTES, default_slice_bytes))
                 slice_telemetry: dict[str, int] = {}
+                _ar_sid = ""
+                try:
+                    from . import headshot_anti_reread as _hs_ar_mcp
+
+                    _handoff_sid, _ = _hs_ar_mcp.consume_mcp_read_handoff(
+                        requests=list(raw_reqs or []),
+                        max_bytes=raw_max_arg,
+                        data_dir=cfg.data_dir,
+                    )
+                    _ar_sid = _handoff_sid or (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
+                except Exception:
+                    _ar_sid = (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
                 text = read_slices(
                     list(raw_reqs or []),
                     max_bytes=eff_max_bytes,
@@ -948,6 +960,8 @@ def handle_mcp_request(
                     context_store=_get_store() if needs_store else None,
                     index_dir=cfg.data_dir / "symbol_index",
                     telemetry=slice_telemetry,
+                    session_id=_ar_sid or None,
+                    data_dir=cfg.data_dir,
                 )
                 if needs_store:
                     for _req_item in raw_reqs or []:

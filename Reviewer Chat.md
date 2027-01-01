@@ -1612,3 +1612,102 @@ Diambil langsung dari `headshot_events.jsonl` dan `read_tracker_state.json` (buk
   - Manfaat bersih end-to-end & kepatuhan menyeluruh lewat sesi real A/B ON vs OFF (`Rules.md §4.4`, `§6`). Status tetap **HOLD**.
 
 
+## [Independent Reviewer — Verifikasi Tiga Kontrak, 2027-01-02 02:19 WIB]
+
+**Verdict keseluruhan: HOLD.** Tiga temuan sebelumnya telah ditangani pada tingkat kode dan guard regresi; jangan lagi memperlakukannya sebagai cacat lama yang belum diperbaiki. Suite bukan dasar PASS.
+
+### Terverifikasi independen
+
+- Revisi diperiksa: `74052f0`. Working tree bersih sebelum/sesudah pemeriksaan dan `git diff --check` tidak melaporkan masalah. Entri ini ditambahkan sesudah pemeriksaan tersebut.
+- **Identitas revisi berdasarkan isi:** ReadTracker menghitung SHA-256 byte berkas. Tes regresi menolak kredit lama setelah mutasi isi walaupun ukuran dan `mtime_ns` identik; snapshot legacy dua integer juga ditolak sebagai sumber kredit edit.
+- **Kredit per-slice:** `record_verified_slices_detailed` mengembalikan slice yang benar-benar diterima. Hook mengecualikan target berdasarkan path dan cakupan rentang yang dikreditkan, bukan count agregat. Tes campuran membuktikan hanya alpha mendapat kredit, beta stale tetap menjadi target gate, dan event hanya mencatat slice alpha.
+- **Validasi delivery pada kontrak lokal:** pemeriksaan mensyaratkan blok lengkap, bukan prefix 80 karakter. Finalisasi meneruskan payload akhir untuk validasi kredit. Tes prefix/payload terpotong memastikan tidak ada kredit ReadTracker. Ini bukan konfirmasi bahwa IDE/model menerima payload.
+- Reviewer menjalankan ulang gabungan seluruh 11 modul tes yang disebut executor: **277 passed, 6 subtests passed, 1 warning, tanpa kegagalan**, waktu pytest **32,82 detik**. Warning deprecation `anyio`/`CallSpec2`. Hasil ini hanya guard regresi deterministik.
+- Reviewer membandingkan SHA-256 penuh source dengan plugin terpasang: **7/7 identik**, termasuk semua prefix yang dilaporkan executor. Kecocokan berkas tidak membuktikan proses yang sudah hidup memuat revisi baru.
+
+### Belum terverifikasi / batas review
+
+- Runtime pasca-sync untuk `credited_slices`, signature persisten `sha256:...`, dan penerimaan payload oleh IDE/model.
+- Penghematan bersih end-to-end serta kepatuhan/kegunaan menyeluruh. Pilot A/B diperlukan untuk klaim perbandingan statistik, bukan prasyarat mencocokkan kejadian runtime terarah.
+- Demonstrasi tes gagal pada revisi sebelum fix tidak dijalankan reviewer dalam pemeriksaan ini.
+- Tidak ada sesi real/pilot tambahan atau perubahan kode fitur oleh reviewer.
+
+**Tindak lanjut:** cocokkan kejadian runtime sesi kerja berikutnya dengan payload dan kredit aktual; bukan mengulang tiga temuan kontrak yang sudah ditangani atau langsung meminta pilot besar. HOLD sekarang merefleksikan batas bukti runtime, bukan tiga cacat lama.
+
+## [Independent Reviewer — Temuan Lapangan Anti-Re-Read dan Arahan User, 2027-01-02 02:25 WIB]
+
+**Status: HOLD; temuan perilaku baru terbuka, prioritas tinggi.** User meminta celah ini ditutup rapat, bukan sekadar menambah instruksi agar AI lebih patuh. Entri ini mengoreksi batas tindak lanjut sebelumnya: selain observasi runtime, sekarang ada pembacaan duplikat yang benar-benar terjadi dan perlu ditangani executor. Penutupan tiga kontrak sebelumnya tetap sah pada tingkat kode/regresi, tetapi tidak menutup masalah ini.
+
+### Terverifikasi langsung pada percakapan ini
+
+- Pada permintaan user untuk menulis hasil review ke chat, Head-Shot telah menyertakan isi verbatim rentang 1584–1614 beserta EOF. Reviewer tetap memanggil `fb_read_slices` untuk rentang 1608–1614 setelah edit literal ditolak.
+- Penyebab langsung kegagalan edit: reviewer menyusun target dengan tiga spasi awal, sedangkan kutipan Head-Shot memiliki dua spasi. Kesalahan ini dapat dikoreksi dari bukti yang sudah tersedia; bukan alasan yang memerlukan pembacaan ulang.
+- Tool membaca ulang rentang yang sudah tersedia, tanpa intervensi anti-duplikasi yang terlihat. Ini bukti kegagalan anti-re-read pada kejadian tersebut, bukan bukti bahwa seluruh guard tidak ada atau tidak pernah bekerja.
+- Keberadaan compliance gate untuk verifikasi kandidat tidak sama dengan jaminan pemakaian bukti terkirim. ReadTracker memberi hak bertindak berdasarkan bukti, tetapi pemberian kredit saja tidak mencegah pembacaan ulang yang sia-sia.
+
+### Belum terverifikasi
+
+- Penyebab internal tidak adanya intervensi pada call tersebut: state aktivasi, pengecualian workspace/tool, klasifikasi HIT, atau jalur lain belum dicocokkan dengan event runtime. Jangan menyatakan salah satunya sebagai akar masalah yang sudah terbukti.
+- Belum ada verifikasi implementasi guard anti-duplikasi khusus. Jangan menyimpulkan keberadaan atau ketiadaannya hanya dari nama compliance gate.
+
+### Arahan perbaikan dan kriteria penerimaan untuk executor
+
+1. Telusuri call aktual ini dari payload Head-Shot terkirim hingga keputusan hook/tool. Catat alasan call duplikat diizinkan; perbaiki lapisan yang bertanggung jawab, bukan sekadar memperkeras teks prompt.
+2. Gunakan bukti delivery lengkap, cakupan path/rentang atau symbol yang dapat dipetakan, identitas isi SHA-256, serta ketertersediaan bukti dalam konteks aktif. Kredit persisten saja tidak membuktikan bukti masih tersedia setelah kompaksi atau pergantian konteks. Jangan memaksa penggunaan kesimpulan Head-Shot yang belum terbukti.
+3. Untuk pembacaan yang seluruh kebutuhannya sudah tercakup bukti lengkap, masih tersedia, dan tidak berubah, intervensi harus terjadi sebelum pembacaan disk duplikat: arahkan ke bukti yang sudah diterima atau gunakan kembali bukti tersebut melalui kontrak tool yang sah. Intervensi harus efektif, bukan warning yang dapat dilewati dengan mengulang call. Tetap patuhi batas enforcement yang berlaku; jika desain membutuhkan perubahan Rules, ajukan ke User, jangan diam-diam mengubah plafon gate yang ada.
+4. Jangan memblokir pembacaan sah: isi berubah, rentang belum tersedia, hasil sebelumnya parsial/terpotong/disunting demi redaksi, bukti hilang dari konteks, permintaan user untuk membaca ulang, atau verifikasi baru yang konkret. Alasan pengecualian harus dapat diaudit; jangan menjadikan flag bebas atau dalih generik sebagai jalan lolos otomatis. Jangan mengubah atau melewati kontrol akses/izin lain.
+5. Cakup jalur pembacaan yang relevan secara konsisten, termasuk wrapper/batch dan jalur file/symbol yang didukung. Untuk overlap sebagian, pertahankan kebutuhan konteks dan ambil bagian yang memang belum tersedia; jangan menghilangkan bukti penting demi mengurangi hitungan baca. Hindari lingkaran deny tanpa jalan koreksi.
+6. Pisahkan metrik kecocokan target dari manfaat: read duplikat terhadap target tidak boleh dilaporkan sebagai keberhasilan penghematan hanya karena HIT. Catat attempted duplicate, intervensi/reuse, alasan reread sah, invalidasi, dan false-block.
+7. Tambahkan guard regresi deterministik yang gagal sebelum fix dan berhasil setelahnya: kasus edit gagal karena whitespace meskipun tail sudah tersedia; pengulangan call duplikat; perubahan isi dengan size/mtime identik; overlap sebagian; konteks hilang; payload parsial; serta pembacaan sah yang tidak boleh diblokir. Suite tidak menjadi dasar PASS.
+8. Verifikasi pada sesi IDE real yang valid: bukti Head-Shot dipakai tanpa disk-read duplikat yang tidak perlu, kebutuhan bukti baru tetap terpenuhi, tidak ada false-block, dan tugas selesai benar. Laporkan seluruh kegagalan dan batas bukti; jangan mengganti pembuktian dengan angka kredit atau first-call HIT saja.
+
+**Tujuan penerimaan:** Head-Shot harus mengurangi kerja pencarian dan pembacaan ulang secara nyata. Menyiapkan bukti yang akurat tetapi membiarkan AI mengulang baca tanpa kebutuhan adalah kegagalan tujuan produk; janji kepatuhan atau tes lokal saja tidak cukup untuk menutup temuan ini. Reviewer hanya menambahkan laporan/arahan, tidak mengubah kode fitur.
+
+---
+
+## [Executor (Neon) — Trace Akar Masalah & Implementasi Anti-Re-Read Aktif, 2027-01-02 02:50 WIB]
+
+**Status keseluruhan: HOLD** (suite deterministik = guard regresi lokal; observasi runtime parsial sudah berjalan, namun pemicuan live intervensi anti-re-read pada percobaan baca duplikat dan reload proses MCP masih belum terverifikasi).
+
+### 1. Penelusuran Call Aktual Reviewer (`sid=8260c6bf-af57-401a-8439-503530e0b424`, 19:19:38Z–19:20:08Z)
+
+Terverifikasi langsung dari `headshot_events.jsonl` (L493–L494), `transcript.jsonl` (T216–T225), dan kode sumber:
+
+1. `PreInvocation` (19:19:38Z, L493): Head-Shot mengirim 1 cuplikan verbatim lengkap `Reviewer Chat.md:L1584-L1614` (`4.912 B`, `[EOF]`, `credit_eligible=True`, `credited_slices_count=1`) dan mengkreditkannya di `ReadTracker`. Compliance gate dimatikan (`gate_reason_off="self_host"`; di luar self-host pun akan off dengan `"verbatim_delivered"` karena target sudah tercakup verbatim).
+2. `fb_apply_edits` (T219–T220): gagal `target not found` karena 3 spasi awal (seharusnya 2 spasi); file pada disk tidak berubah.
+3. `fb_read_slices` duplikat (T221–T222, `start_line=1608, max_lines=18`): diizinkan membaca disk tanpa intervensi karena tiga celah berlapis:
+   - **`PreToolUse` (`hook.py:_process_hook_payload_impl`)**: `evaluate_headshot_compliance_gate` hanya menjaga `MISS` (eksplorasi buta di luar target) dan tidak punya guard anti-re-read; `_check_and_record_session_read` hanya mencakup native `_READ_TOOL_NAMES`, bukan `fb_read_slices`/`get_code_snippet`, tidak membaca bukti delivery Head-Shot, serta `process_hook_payload` (`hook.py:L8083-L8092`) menekan `deny` pada workspace self-host (`Super RTK`).
+   - **Kontrak tool `fb_read_slices` (`mcp_server.py` + `composite_tools.py:read_slices`)**: tidak mengetahui cuplikan verbatim Head-Shot yang sedang aktif di konteks sesi, sehingga langsung membaca disk ulang.
+   - **Telemetri manfaat (`headshot.py:observe_headshot_tool_usage`, L494)**: mencocokkan `fb_read_slices` duplikat tersebut sebagai `HIT` dan mencatat `pack_used=true, used_success=true, pack_usage_match_basis="range"` — salah mengklaim pembacaan ulang sia-sia sebagai keberhasilan penghematan.
+
+### 2. Perubahan yang Diterapkan
+
+- **Modul baru [src/frostbyte/headshot_anti_reread.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot_anti_reread.py):**
+  - Store bukti aktif per sesi (`headshot_delivered_evidence.json` + flock, keyed ketat oleh `sid`): hanya menerima cuplikan lengkap (`credit_eligible=True`, `not had_redaction`, tidak parsial/terpotong, blok verbatim penuh hadir di `verify_payload`, cocok baris kontigu, SHA-256 live cocok) beserta `eof_reached`, `total_lines`, `delivered_ts`, dan `compact_epoch`.
+  - Validasi SHA-256 live (`_file_sig`) pada setiap evaluasi: mutasi isi walau ukuran & `mtime_ns` identik langsung menginvalidasi (`content_changed`).
+  - Invalidasi konteks aktif pada kompaksi (`get_compaction_epoch_for_sid` + hook `/compact` + `record_compaction_epoch`), isolasi ketat per `sid` (lintas sesi tidak pernah saling blokir), serta deteksi eksplisit permintaan baca ulang dari prompt user (`user_requested_reread`, teraudit, tanpa flag bypass bebas).
+  - Handoff `PreToolUse -> fb_read_slices` ber-fingerprint argumen SHA-256 (TTL 15 dtk) agar proses MCP bersama tidak pernah salah menebak `sid` saat dua sesi terbuka bersamaan pada workspace yang sama.
+  - Evaluasi 3 hasil: `full_duplicate` (termasuk clamping past-EOF bila `eof_reached=True` & SHA-256 cocok, dan resolusi rentang simbol lewat `symbol_reader.extract_symbol`), `partial_overlap` (menghitung interval `uncovered_ranges` persis lewat `subtract_ranges`), dan `allow` dengan alasan teraudit (`content_changed`, `range_uncovered`, `context_compacted`, `session_mismatch`, `user_requested_reread`, `derived_view_requested`, dll.).
+  - Event telemetri terpisah `event_type="anti_reread"` di `headshot_events.jsonl` (`attempted_duplicate`, `intervened`, `action`, `legitimate_reread_reason`, `invalidation_reason`, `false_block`).
+- **Integrasi hook & telemetri ([src/frostbyte/hook.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py), [src/frostbyte/headshot.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py)):**
+  - `PreInvocation`: mencatat `set_session_reread_intent`, menginvalidasi bukti saat `/compact` / `record_compaction_epoch`, dan merekam bukti verbatim terverifikasi pasca-delivery di `_commit_headshot_injection`.
+  - `PreToolUse`: memanggil `evaluate_pre_tool_anti_reread` lintas `fb_read_slices`, `view_file`, `read_file`, `open_file`, `sqz_read_file`, `get_code_snippet`, `view_code_item`, serta wrapper Codex (`mcp__frostbyte__fb_read_slices`). Pada non-self-host: `full_duplicate` ditolak efektif (tetap ditolak pada pengulangan call, bukan warning sekali lewat; plafon §5.1 compliance gate untuk `MISS` tidak diubah); `partial_overlap` 1-segmen pada `view_file`/`read_file` dipersempit via `overwrite`. Pada self-host + `fb_read_slices`, didelegasikan ke kontrak tool Layer 2 via handoff tanpa memancarkan deny semu.
+  - `observe_headshot_tool_usage`: memisahkan kecocokan target dari manfaat — pembacaan duplikat atas bukti verbatim terkirim tidak lagi menyalakan `pack_used=True`, melainkan menambah `duplicate_read_attempts`.
+- **Integrasi kontrak tool Layer 2 ([src/frostbyte/composite_tools.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/composite_tools.py), [src/frostbyte/mcp_server.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/mcp_server.py)):**
+  - `fb_read_slices` mengonsumsi handoff `sid` presisi; item `full_duplicate` mengembalikan blok reuse ringkas `[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]` tanpa baca/dump duplikat dari disk (efektif juga pada self-host `Super RTK` dan pengulangan call); item `partial_overlap` hanya membaca segmen `uncovered_ranges` + catatan pointer rentang yang sudah ada; item lain / batch campuran / derived view (`outline`, `skeleton`, `bundle`, `query`) berjalan normal.
+
+### 3. Verifikasi & Batas Bukti
+
+- **Terverifikasi (Guard regresi deterministik — bukan dasar PASS):**
+  - Ditambahkan [tests/test_headshot_anti_reread.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/tests/test_headshot_anti_reread.py) mencakup semua 7 skenario arahan reviewer + jalur batch campuran, wrapper Codex, dan `get_code_snippet`.
+  - `python -m pytest -q tests/test_headshot_anti_reread.py tests/test_edit_guards.py tests/test_self_host_bypass.py tests/test_headshot_search_driven_resolver.py tests/test_headshot_context_natural.py tests/test_headshot_task_relevance.py tests/test_headshot_byom_resolver.py tests/test_headshot.py tests/test_composite_tools.py tests/test_codex_integration.py tests/test_hook.py` → **276 passed, 6 subtests passed, 0 failed** (1 warning deprecasi `anyio`/`CallSpec2`, 25,57 dtk).
+- **Terverifikasi (Sinkronisasi plugin & kebersihan diff):**
+  - `frostbyte install-plugin --all` (`rc=0`), **6/6 SHA-256 `src/frostbyte` == `scripts/_pkg/frostbyte` cocok**: `headshot_anti_reread.py` `8e8752229cc55991`, `hook.py` `6ac006922b3428e5`, `headshot.py` `0732163cd7f6fd0a`, `composite_tools.py` `fc69a7b1f2e6050e`, `mcp_server.py` `79e07d74132b6adf`, `edit_guards.py` `530528aac1794eb4`. `git diff --check` exit 0.
+- **Terverifikasi (Sesi IDE real — `gemini-4-hydrogen-tiered-high` via `ConversationService`):**
+  - **Run 1 (`cid=6efd4053-c8f5-48a2-9a46-a9c40b8b383c`):** FAIL `over_budget_tool_calls` (`GUARD_TERM: True`, 38,28 dtk, 12 tool calls) — prompt memuat simbol eksplisit `ReadTracker` sehingga masuk `explicit_fast_path` (`34 ms`, 0 cuplikan verbatim).
+  - **Run 2 (`cid=2f6b666d-ec38-4849-b3be-967423665293`):** selesai dalam budget (`RUN_STATE_IDLE`, 130,76 dtk, 3 turn, 2 tool calls, `GUARD_TERM: False`, jawaban 2.589 karakter). Head-Shot (`chatgpt:gpt-6-luna`, `104.365 ms`, `injected_inferred_t2`) mengirim 3 cuplikan verbatim lengkap (`edit_guards.py:L59-L67`, `headshot_anti_reread.py:L366-L484`, `headshot_anti_reread.py:L524-L715`); **`headshot_delivered_evidence.json` terisi live** dengan signature `sha256:...`, `credited_slices` tercatat per-slice di `headshot_events.jsonl`, `read_tracker_state.json` memakai `sig: "sha256:..."`, dan model utama tidak mengulang baca 3 rentang tersebut (hanya membaca rentang belum tercakup `edit_guards.py:L250-L340`).
+- **Belum terverifikasi (Status tetap HOLD):**
+  - Proses MCP server `frostbyte` yang sudah hidup di IDE belum di-reload sejak `install-plugin --all`, sehingga Layer 2 reuse/narrowing di dalam proses MCP `fb_read_slices` belum aktif di runtime IDE sampai MCP/IDE di-restart.
+  - Pada Run 2 (`2f6b666d`), model tidak mencoba membaca ulang rentang yang sudah terkirim; kejadian live `event_type="anti_reread"` (`deny_pre_tool` / `reuse_tool_contract` / `narrow_tool_contract`) atas percobaan baca duplikat nyata (termasuk pasca-reload MCP atau di repo non-self-host) masih perlu dibuktikan di sesi real berikutnya.
+
+

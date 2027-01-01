@@ -548,6 +548,8 @@ def read_slices(
     read_tracker: ReadTracker | None = None,
     workspace: str | None = None,
     require_workspace: bool = False,
+    session_id: str | None = None,
+    data_dir: Path | str | None = None,
 ) -> str:
     """Read multiple ``{path | source_id, start_line, end_line, max_lines, max_bytes}`` slices in one call."""
     if not requests:
@@ -720,7 +722,120 @@ def read_slices(
             remaining_for_item = max(512, render_budget)
             bundle_reserve = min(2400, max(700, int(remaining_for_item * 0.35))) if want_bundle else 0
             code_budget = max(512, remaining_for_item - bundle_reserve)
-            if not path.is_file():
+            ar_handled = False
+            is_derived_req = bool(
+                want_outline
+                or signatures_only
+                or want_skeleton
+                or slice_query
+                or want_bundle
+                or include_info
+                or (include_body is False)
+            )
+            if session_id and not is_derived_req and path.is_file():
+                try:
+                    from . import headshot_anti_reread as _hs_ar
+
+                    _ar_ev = _hs_ar.evaluate_read_request_against_delivered(
+                        sid=str(session_id),
+                        path=path,
+                        start_line=start_line if has_explicit_start else None,
+                        end_line=end_line_opt if (has_explicit_end or item_max_lines is not None) else None,
+                        symbol=symbol_query,
+                        derived_view=False,
+                        data_dir=data_dir,
+                    )
+                    _ar_st = _ar_ev.get("status")
+                    if _ar_st == "full_duplicate":
+                        _rs, _re = _ar_ev.get("requested_range") or (start_line, end_line_opt or start_line)
+                        _hs_ar.append_anti_reread_event(
+                            sid=str(session_id),
+                            tool_name="fb_read_slices",
+                            attempted_duplicate=True,
+                            intervened=True,
+                            action="reuse_tool_contract",
+                            path=raw_path or str(_ar_ev.get("rel_path") or ""),
+                            requested_range=f"L{_rs}-L{_re}",
+                            covered_ranges=_ar_ev.get("covered_ranges") or (),
+                            uncovered_ranges=[],
+                            pack_hash=str(_ar_ev.get("pack_hash") or ""),
+                            workspace=base_root,
+                            data_dir=data_dir,
+                        )
+                        block = _hs_ar.format_reused_slice_block(_ar_ev, raw_path=raw_path)
+                        if telemetry is not None:
+                            telemetry["anti_reread_reused"] = telemetry.get("anti_reread_reused", 0) + 1
+                        ar_handled = True
+                    elif _ar_st == "partial_overlap" and not symbol_query:
+                        _uncov = list(_ar_ev.get("uncovered_ranges") or ())
+                        _cov_ov = list(_ar_ev.get("covered_overlapping") or ())
+                        if _uncov:
+                            _rs, _re = _ar_ev.get("requested_range") or (start_line, end_line_opt or start_line)
+                            _hs_ar.append_anti_reread_event(
+                                sid=str(session_id),
+                                tool_name="fb_read_slices",
+                                attempted_duplicate=True,
+                                intervened=True,
+                                action="narrow_tool_contract",
+                                path=raw_path or str(_ar_ev.get("rel_path") or ""),
+                                requested_range=f"L{_rs}-L{_re}",
+                                covered_ranges=_ar_ev.get("covered_ranges") or (),
+                                uncovered_ranges=_uncov,
+                                legitimate_reread_reason="partial_overlap",
+                                pack_hash=str(_ar_ev.get("pack_hash") or ""),
+                                workspace=base_root,
+                                data_dir=data_dir,
+                            )
+                            lines = file_cache.get(path)
+                            if lines is None:
+                                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                                file_cache[path] = lines
+                            total = len(lines)
+                            total_lines = total
+                            is_raw_file = True
+                            cov_lbl = ", ".join(f"L{a}-L{b}" for a, b in _cov_ov)
+                            parts_out: list[str] = [
+                                f"[anti-re-read partial reuse: {raw_path} {cov_lbl} already delivered verbatim in active Head-Shot context; fetching only uncovered lines below]"
+                            ]
+                            seg_ranges: list[tuple[int, int]] = []
+                            for u_s, u_e in _uncov:
+                                s_c = max(1, min(u_s, total))
+                                e_c = max(s_c, min(u_e, total))
+                                seg_lines = [f"{idx}: {lines[idx - 1]}" for idx in range(s_c, e_c + 1)]
+                                parts_out.append(f"### {raw_path}:{s_c}-{e_c} (of {total})\n" + "\n".join(seg_lines))
+                                seg_ranges.append((s_c, e_c))
+                            block = "\n".join(parts_out) + "\n"
+                            if len(seg_ranges) == 1:
+                                raw_slice_meta = (path, seg_ranges[0][0], seg_ranges[0][1], True)
+                            else:
+                                track_kind = "query"
+                                track_path = path
+                            if telemetry is not None:
+                                telemetry["anti_reread_narrowed"] = telemetry.get("anti_reread_narrowed", 0) + 1
+                            ar_handled = True
+                    elif _ar_ev.get("invalidation_reason") or _ar_ev.get("reason") in (
+                        "user_requested_reread",
+                        "context_compacted",
+                        "content_changed",
+                    ):
+                        _hs_ar.append_anti_reread_event(
+                            sid=str(session_id),
+                            tool_name="fb_read_slices",
+                            attempted_duplicate=False,
+                            intervened=False,
+                            action="allow_legitimate",
+                            path=raw_path or str(_ar_ev.get("rel_path") or ""),
+                            legitimate_reread_reason=str(_ar_ev.get("reason") or ""),
+                            invalidation_reason=str(_ar_ev.get("invalidation_reason") or ""),
+                            pack_hash=str(_ar_ev.get("pack_hash") or ""),
+                            workspace=base_root,
+                            data_dir=data_dir,
+                        )
+                except Exception:
+                    ar_handled = False
+            if ar_handled:
+                pass
+            elif not path.is_file():
                 block = f"### {raw_path}\n[error: file not found]\n"
             elif symbol_query and want_outline:
                 label = "signatures" if signatures_only else "outline"
