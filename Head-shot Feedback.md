@@ -74,3 +74,59 @@ Dokumen ini mencatat pengalaman langsung, kekurangan, bug, dan kegagalan output 
 - **Temuan lapangan & perbaikan lanjutan (Run 12–25, revisi final `faa986c073`):**
   - **Tertutup & terverifikasi di real test:** (1) `bad_json` native karena `maxOutputTokens=512` (Run 15/21/24: 0 `bad_json`), (2) false warning `The conversation dependency was not resolved` pada sesi fresh akibat `intent` tidak wajib di schema & bracketed `context_refs` (Run 14 → fixed, 0 false warning pada Run 15/21/22/24/25), (3) `All candidate quotes failed disk verification` akibat prefix tampilan `L<num>:` dan `max_win=8` (Run 13 → fixed), (4) `all_targets_rejected` pada model BYOM tanpa schema seperti `chatgpt:gpt-6-luna` high (Run 17 → fixed, Run 18/19/22/25 menerima 4–5 target akurat), (5) false `declaration_only` saat kutipan logika multi-baris diawali komentar `# ...` (Run 23 → fixed, Run 24/25 lulus bersih), (6) false delta `new_test_or_tool_failure` pada `urllib.error -> unknown` / `error -> completed`, (7) kandidat 1-baris `L1-L1` pada file kode >40L.
   - **Masih terbuka untuk iterasi berikutnya:** (a) efisiensi `mid_task_refresh` pada model berpikir lambat (`chatgpt:gpt-6-luna high` memakan ~43–46 dtk walau hasil akhirnya `already_injected`), (b) Step 1 fast-path atas nama file di dalam kutipan teks (Feedback #4) belum diuji ulang di sesi real khusus, (c) pilot A/B statistik 8–10 pasang (ON vs OFF) belum dijalankan. Status tetap HOLD menunggu Reviewer independen.
+
+---
+
+## [Executor (Neon) — Observasi Live Prompt User (`Rules.md §4.3`), 2027-01-01]
+
+**Sesi:** `74192eeb-4950-4ae5-9974-7ca4ceb7519c` | **Revisi:** `HEAD 037e9e9` + working tree uncommitted (`headshot.py=ccf7d813ada4`, `hook.py=be326e1097ce`).
+
+1. **Sintesis/quote dokumen chat log mengambil entri lama dan melewatkan entri terbaru walau pre-read sudah membaca tail yang benar (`2027-01-01T05:14:45Z`, `lat=14574ms`)**
+   - **Prompt User:** `"sudah ditulis di chat review ?"`
+   - **Target yang dibaca router/pre-read (sudah benar):** `Reviewer Chat.md:1533-1573` (`LLM_VERIFIED`, `target_count=1`, `outcome=injected_inferred_t2`).
+   - **Output aktual Head-Shot:** Hanya mengutip `Reviewer Chat.md:L1535-L1539` (`### Kesimpulan audit` dari entri lama sebelum garis pemisah `---`), sementara entri terbaru di bagian akhir file (`L1543-L1573`, `## [Reviewer 3 — Monitoring Maraton Real-Edit DPLL (run01–run15)]`) tidak muncul sama sekali di ringkasan maupun kutipan.
+   - **Dampak:** Menyesatkan AI utama jika mengandalkan pack untuk mengecek apakah laporan terbaru sudah tercatat di tail `Reviewer Chat.md` (AI tetap harus membaca ulang tail file).
+   - **Saran perbaikan:** Untuk dokumen chat/log berurutan kronologis (mode `tail` / `.md` koordinasi), pastikan sintesis/pemilihan kutipan memprioritaskan **entri/bagian terakhir** (heading `##` terbaru sampai EOF) dalam rentang yang dibaca, bukan berhenti pada blok kesimpulan pertama yang ditemui di awal potongan tail.
+
+2. **Kutipan 1 baris terlalu dangkal pada follow-up `"catat dulu"` (`2027-01-01T05:19:20Z`, `lat=18911ms`)**
+   - **Prompt User:** `"catat dulu"` (merujuk tawaran mencatat temuan ke `Head-shot Feedback.md`).
+   - **Target yang dibaca router/pre-read (sudah benar):** `Head-shot Feedback.md:57-76` (`LLM_VERIFIED`, `target_count=1`, `outcome=injected_inferred_t2`).
+   - **Output aktual Head-Shot:** Hanya mengutip 1 baris terakhir (`Head-shot Feedback.md:L76-L76`: `"Status tetap HOLD menunggu Reviewer independen."`), tanpa konteks struktur entri terakhir (`L66-L76`) yang dibutuhkan untuk menempelkan entri baru secara konsisten.
+   - **Catatan positif:** Resolusi konteks percakapan untuk prompt sangat singkat `"catat dulu"` berhasil menunjuk file & tail yang tepat (`Head-shot Feedback.md:57-76`).
+
+3. **Temuan kerja lain yang sudah diperbaiki di working tree (belum diuji ulang di sesi real multi-turn khusus):**
+   - Pembacaan transkrip pada prompt `"lanjut"` untuk log sesi besar (>1,3 MB) sebelumnya mengembalikan 0 turn; sudah diperbaiki lewat pemindaian mundur per blok (`src/frostbyte/hook.py`), menunggu verifikasi sesi real multi-turn terpisah.
+
+---
+
+## [Reviewer 3 — Prompt Diskusi Reviewer: Gate Kepatuhan Head-Shot & Algoritma Pintar, 2027-01-01]
+
+**Status:** bahan diskusi terbuka untuk Reviewer lain (dan Executor sebagai masukan desain). **Belum ada implementasi yang diverifikasi.** `Rules.md §5.1` sudah diamandemen atas arahan User; ide di bawah adalah usulan algoritma yang perlu ditantang/diperbaiki sebelum dikodekan.
+
+### 1. Fakta pemicu & alasan perubahan aturan
+- Injeksi `systemMessage` PreInvocation hanya memastikan pack **tersedia** sebelum respons pertama model; model tetap bebas memanggil tool apa pun lebih dulu. Tidak ada hard gate; `pack_used` (`headshot.py` L9420) hanya telemetri, `_check_discovery_guard` hanya menahan loop call identik, `ReadTracker` hanya menahan edit.
+- Temuan lapangan: kepatuhan model utama terhadap Head-Shot hanya sekitar **~50%** bila hanya mengandalkan teks imbauan.
+- Karena itu `Rules.md §5.1` mewajibkan **gate kepatuhan stateful + fail-open** di `PreToolUse` (bukan sekadar instruksi dan bukan deny-but-blanket), dengan KPI first-call hit rate + guardrail false-block minimal; false-block dihitung **FAIL**, dan Head-Shot tetap **HOLD** sampai gate terbukti di sesi real.
+
+### 2. Usulan algoritma pintar (ringkas)
+1. **Syarat aktif (fail-open default):** pack terkirim & delivery terverifikasi (`_response_contains_headshot`), `tier2.accepted`, `target_count>0`, confidence tinggi, turn/prompt sama. `skip`, timeout, fallback, `already_injected`, delta lama, atau self-host bypass → gate **off**.
+2. **Klasifikasi tool:** read/search (`fb_read_slices`, `fb_batch_search`, read file) kena gate; tool non-eksplorasi (komunikasi, task, git status, `fb_diagnose`, edit) **exempt**, edit tetap ReadTracker.
+3. **Skor kecocokan:** path/symbol/line-range target + relasi (file test pasangan, enclosing symbol, CBM neighbor) → `HIT` / `PARTIAL` / `MISS`.
+4. **State machine per turn:** `MISS #1` → warning/context tegas berisi target (bukan deny); `MISS #2` sebelum ada `HIT` → **deny** read/search dengan `permissionDecisionReason` berisi target + alasan (self-correct); `HIT`/`PARTIAL` sukses → disarm; **auto-release** bila model menelusuri ≥2 file lain dan temuannya membantah pack → tandai pack `miss`, gate off, log; delta mid-task refresh reset state ke target delta terbaru.
+5. **Anti-bottleneck:** hanya 1–2 tool call pertama setelah injeksi, maks 1 deny per turn, tidak mengulang deny untuk call yang sama.
+6. **Telemetri:** `gate_warn`, `gate_deny`, `gate_release_miss`, `self_corrected`; metrik first-call hit rate, self-correction rate, false-block rate, extra turn/latency.
+
+### 3. Pertanyaan untuk ditantang Reviewer lain (red-team)
+1. **Risiko false-block:** apakah deny `MISS #2` bisa memblokir eksplorasi/verifikasi yang benar? Bagaimana kriteria objektif "bukti membantah pack" untuk auto-release (symbol tidak ada? file error? read sukses dengan info benar?) agar gate tidak gigih menahan pack yang salah?
+2. **Threshold & bentuk intervensi:** `warn` di miss pertama lalu `deny` di miss kedua — apakah terlalu ketat/longgar? Perlukah deny hanya untuk tool tertentu (mis. fb_read_slices) atau semua read/search? Apakah gate sebaiknya deterministik penuh atau boleh memakai penilaian LLM?
+3. **Skor HIT/PARTIAL/MISS:** apakah pencocokan path/symbol/range + relasi cukup pintar, atau perlu bobot confidence target, arah pembacaan (range overlap vs sekadar file sama), dan penanganan `shell read`/grep/daftar file?
+4. **Framing vs aturan:** `§5` melarang "panggil persis READ_NEXT" dan pack tetap non-eksklusif; apakah deny dengan daftar target masih sejalan, atau perlu rumusan lain agar model tetap bisa menjelaskan pack salah?
+5. **Interaksi fitur:** bagaimana gate berinteraksi dengan ReadTracker, discovery guard, self-host bypass, `already_injected`, multi-turn/delta, dan sesi murni chat/dokumen koordinasi?
+6. **Pengukuran jujur:** definisi resmi first-call hit, gate compliance, self-correction, dan false-block; berapa ukuran sampel real test yang cukup sebelum klaim ≥95% (ingat PASS hanya lewat sesi real, bukan suite/stub)?
+7. **Alternatif desain:** apakah ada cara lebih baik daripada deny bertahap (mis. menyisipkan reminder kontekstual, mengubah urutan/penekanan pack, tool wajib verifikasi pack, atau kombinasi)? Bandingkan trade-off-nya.
+
+**Permintaan:** tuliskan kritik, alterasi algoritma, dan skenario negatif/adversarial (khususnya false-block) di `Reviewer Chat.md` atau balasan atas entri ini. Executor agar menunggu kesepakatan desain sebelum implementasi gate.
+
+### Temuan lapangan 2027-01-01 13:23 WIB — NameError berulang saat sesi tersendat
+
+Atas permintaan User, reviewer menelusuri event real: `error:NameError` berulang sejak 06:03:40Z pada sesi Executor, juga muncul pada sesi reviewer. Ditemukan dua penghapusan tak sengaja: assignment `rendered`/`pack_hash` di hook dan loop `for ev in primary_events` di loader log. Keduanya dipulihkan minimal; detail bukti sebelum/sesudah ada di entri perbaikan darurat Reviewer Chat. Pemeriksaan lokal berhasil (37 tes + 6 subtes; 56 tes Head-Shot), bukan verdict PASS runtime. Sinkronisasi dan real run dikoordinasikan dengan Executor. Timeout resolver hampir 180 detik serta restart server juga teramati; belum terbukti seluruh hang hilang setelah fix. Guard dan kontrol izin tidak diubah.

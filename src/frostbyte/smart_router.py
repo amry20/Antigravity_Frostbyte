@@ -448,6 +448,8 @@ def call_helper_llm_json(
     error_out: dict[str, str] | None = None,
     thinking_level: str | None = None,
     raw_text: bool = False,
+    contents: list[dict[str, Any]] | None = None,
+    system_instruction: str | None = None,
 ) -> dict[str, Any] | None:
     """Call fast helper model via cached MITM quota_auth.json credentials (fail-open -> None)."""
     def _fail(code: str) -> None:
@@ -490,10 +492,12 @@ def call_helper_llm_json(
     if response_schema is not None:
         gen_cfg["responseSchema"] = response_schema
 
-    inner_req = {
-        "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+    inner_req: dict[str, Any] = {
+        "contents": list(contents) if contents else [{"role": "user", "parts": [{"text": prompt_text}]}],
         "generationConfig": gen_cfg,
     }
+    if system_instruction and str(system_instruction).strip():
+        inner_req["systemInstruction"] = {"parts": [{"text": str(system_instruction).strip()}]}
     payload: dict[str, Any] = {
         "model": helper_model,
         "request": inner_req,
@@ -590,7 +594,7 @@ def call_helper_llm_json(
 
     try:
         doc = json.loads(raw.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         _fail("bad_outer_json")
         return None
 
@@ -599,6 +603,13 @@ def call_helper_llm_json(
     if not isinstance(inner, dict):
         _fail("bad_envelope")
         return None
+    um = inner.get("usageMetadata") if isinstance(inner.get("usageMetadata"), dict) else {}
+    if status_out is not None and um:
+        status_out["usage_metadata"] = {
+            "prompt_tokens": int(um.get("promptTokenCount") or 0),
+            "cached_tokens": int(um.get("cachedContentTokenCount") or 0),
+            "candidates_tokens": int(um.get("candidatesTokenCount") or 0),
+        }
     cands = inner.get("candidates")
     if not isinstance(cands, list) or not cands:
         _fail("no_candidates")
@@ -622,7 +633,7 @@ def call_helper_llm_json(
             return parsed
         _fail("non_dict_json")
         return None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         # Fallback: scan balanced {...} blocks when model wraps valid JSON in prose/banner.
         first_dict: dict[str, Any] | None = None
         pos = 0
@@ -662,7 +673,7 @@ def call_helper_llm_json(
                         return obj
                     if first_dict is None:
                         first_dict = obj
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 pass
             pos = start_idx + 1
         if first_dict is not None:

@@ -2846,6 +2846,19 @@ def _process_hook_payload_impl(
                 hook_phase="pre",
                 data_dir=cfg.data_dir,
             )
+            _gate_res = _hs_usage.evaluate_headshot_compliance_gate(
+                sid=sid,
+                tool_name=tool_name,
+                args=args,
+                workspace=_ws_pre,
+                self_host=_self_host_bypass_for_payload(payload),
+                data_dir=cfg.data_dir,
+            )
+            if isinstance(_gate_res, dict) and _gate_res.get("action") == "deny":
+                return {
+                    "decision": "deny",
+                    "reason": str(_gate_res.get("reason") or "Verify high-confidence Head-Shot candidate first."),
+                }
         except Exception:
             pass
     from .subagent_lock import check_subagent_lock_tamper, evaluate_subagent_lock
@@ -3731,36 +3744,53 @@ def _extract_recent_transcript_turns(
     raw_path = str(transcript_path_raw or "").strip()
     if not raw_path:
         return []
+    cap = max(2, min(16, int(max_turns or 4)))
+    target_records = 1000 if history_query else (cap + 6)
+    max_scan_bytes = 32 * 1024 * 1024
+    chunk_size = 1024 * 1024
+    records_rev: list[dict[str, Any]] = []
     try:
         p = Path(raw_path).expanduser()
         if not p.is_file():
             return []
-        window = 2097152 if history_query else 524288
         size = p.stat().st_size
+        min_pos = max(0, size - max_scan_bytes)
         with p.open("rb") as stream:
-            if size > window:
-                stream.seek(-window, os.SEEK_END)
-            raw_text = stream.read(window).decode("utf-8", errors="replace")
-        lines = raw_text.splitlines()
-        if size > window:
-            lines = lines[1:]
+            pos = size
+            carry = b""
+            while pos > min_pos and len(records_rev) < target_records:
+                read_len = min(chunk_size, pos - min_pos)
+                pos -= read_len
+                stream.seek(pos)
+                buf = stream.read(read_len) + carry
+                parts = buf.splitlines()
+                if pos > min_pos and parts:
+                    carry = parts[0]
+                    parts = parts[1:]
+                else:
+                    carry = b""
+                for raw_line in reversed(parts):
+                    if b"USER_EXPLICIT" not in raw_line and b"PLANNER_RESPONSE" not in raw_line:
+                        continue
+                    try:
+                        record = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if not isinstance(record, dict) or not isinstance(record.get("content"), str) or not record["content"].strip():
+                        continue
+                    source = str(record.get("source") or "").upper()
+                    if source == "USER_EXPLICIT":
+                        req_txt = _extract_user_request_text(record["content"]).strip()
+                        if re.match(r"^/(?:compact|clear)\b", req_txt, re.IGNORECASE):
+                            continue
+                        records_rev.append(record)
+                    elif source == "MODEL" and str(record.get("type") or "").upper() == "PLANNER_RESPONSE":
+                        records_rev.append(record)
+                    if len(records_rev) >= target_records:
+                        break
     except OSError:
         return []
-
-    cap = max(2, min(16, int(max_turns or 4)))
-    records: list[dict[str, Any]] = []
-    for line in lines[-2000 if history_query else -400:]:
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict) or not isinstance(record.get("content"), str):
-            continue
-        source = str(record.get("source") or "").upper()
-        if source == "USER_EXPLICIT" or (
-            source == "MODEL" and str(record.get("type") or "").upper() == "PLANNER_RESPONSE"
-        ):
-            records.append(record)
+    records = list(reversed(records_rev))
 
     current_norm = " ".join(str(current_prompt or "").split())
     current_step = str(current_user_step or "").strip()
@@ -3798,6 +3828,7 @@ def _extract_recent_transcript_turns(
         content = record["content"]
         truncated = record.get("truncated_fields")
         needs_full = isinstance(truncated, list) and "content" in truncated
+        content_incomplete = False
         if needs_full or ("<USER_REQUEST>" in content and "</USER_REQUEST>" not in content):
             full = _resolve_full_transcript_content(
                 p, step_index=record.get("step_index"),
@@ -3806,15 +3837,25 @@ def _extract_recent_transcript_turns(
             if full:
                 content = full
             else:
+                content_incomplete = True
                 content += " [history truncated; full message unavailable]"
         role = "user" if str(record.get("source") or "").upper() == "USER_EXPLICIT" else "assistant"
         from . import headshot as _hs_turns
         text = _extract_user_request_text(content) if role == "user" else content
         text, _ = _hs_turns.smart_router.scrub_secrets(text)
-        text = _hs_turns.compress_long_turn_text(text, role=role.upper(), max_chars=900 if role == "user" else 3600)
+        # Preserve full user and assistant dialogue verbatim (Rules §5: no artificial character truncation).
+        text = "\n".join(ln.rstrip() for ln in text.replace("\r\n", "\n").splitlines()).strip()
         if not text or (turns and turns[-1]["role"] == role and turns[-1]["text"] == text):
             continue
-        turns.append({"role": role, "text": text, "ref": f"step:{record.get('step_index', '')}", "source": "transcript"})
+        item: dict[str, Any] = {
+            "role": role,
+            "text": text,
+            "ref": f"step:{record.get('step_index', '')}",
+            "source": "transcript",
+        }
+        if content_incomplete:
+            item["incomplete"] = True
+        turns.append(item)
     return turns
 def _extract_workspace_cwd(data: dict[str, Any]) -> Path:
     import urllib.parse
@@ -4607,6 +4648,171 @@ def _collect_headshot_session_context(
         "diff_sig": diff_sig,
     }
     return ctx, diff_sig
+def _compute_mid_refresh_trigger(
+    board: dict[str, Any],
+    sctx: dict[str, Any],
+    *,
+    cur_diff_sig: str,
+    ws_cwd: Path,
+    turn_key: str,
+) -> dict[str, Any]:
+    """Compute a deterministic fingerprint of genuinely NEW mid-task evidence.
+
+    Deduplicates repeated identical states without using latency as a veto over new failures,
+    new blockers, or newly uncovered/stale edits.
+    """
+    from . import headshot as _hs_mid
+
+    prev_mid_step = str(board.get("headshot_mid_refresh_step") or "").strip()
+    same_turn = bool(turn_key and prev_mid_step == turn_key)
+    seen_fps = (
+        [str(x) for x in (board.get("headshot_mid_seen_fps") or []) if str(x or "").strip()]
+        if same_turn
+        else []
+    )
+    handled_fails = {
+        " ".join(str(x).split()).lower()
+        for x in (board.get("headshot_last_tool_outcomes") or [])
+        if str(x or "").strip()
+    }
+    if same_turn:
+        handled_fails.update(
+            " ".join(str(x).split()).lower()
+            for x in (board.get("headshot_mid_handled_fails") or [])
+            if str(x or "").strip()
+        )
+    handled_blockers = {
+        " ".join(str(x).split()).lower()
+        for x in (board.get("headshot_last_blockers") or [])
+        if str(x or "").strip()
+    }
+    if same_turn:
+        handled_blockers.update(
+            " ".join(str(x).split()).lower()
+            for x in (board.get("headshot_mid_handled_blockers") or [])
+            if str(x or "").strip()
+        )
+    handled_diffs = set()
+    prev_diff = str(board.get("headshot_last_diff_sig") or "").strip()
+    if prev_diff:
+        handled_diffs.add(prev_diff)
+    if same_turn:
+        handled_diffs.update(
+            str(x).strip()
+            for x in (board.get("headshot_mid_handled_diffs") or [])
+            if str(x or "").strip()
+        )
+
+    prev_hs = board.get("last_headshot_pack") if isinstance(board.get("last_headshot_pack"), dict) else {}
+    prev_target_paths = {
+        str(t.get("path") or "").replace("\\", "/").lstrip("./").lower()
+        for t in (prev_hs.get("targets") or [])
+        if isinstance(t, dict)
+    }
+    cur_mod_paths = sorted(
+        {
+            str(f).replace("\\", "/").lstrip("./").lower()
+            for f in (sctx.get("modified_files") or [])
+            if str(f or "").strip() and _hs_mid._is_code_file_rel(str(f))
+        }
+    )
+    uncovered_mods = [p for p in cur_mod_paths if p not in prev_target_paths]
+    prev_hs_stale = bool(prev_hs) and not _hs_mid.validate_cached_headshot_pack(prev_hs, ws_cwd)
+    cur_diff_norm = cur_diff_sig or "__clean__"
+    diff_triggered = bool(
+        prev_diff
+        and cur_diff_sig
+        and cur_diff_norm not in handled_diffs
+        and (bool(uncovered_mods) or prev_hs_stale)
+    )
+
+    new_tool_fails = sorted(
+        {
+            " ".join(str(x).split()).lower()
+            for x in (sctx.get("recent_tool_outcomes") or [])
+            if str(x or "").strip()
+            and " ".join(str(x).split()).lower() not in handled_fails
+            and _hs_mid._is_actionable_mid_refresh_failure(str(x))
+        }
+    )
+    new_blockers = sorted(
+        {
+            " ".join(str(x).split()).lower()
+            for x in (sctx.get("open_blockers") or [])
+            if str(x or "").strip()
+            and " ".join(str(x).split()).lower() not in handled_blockers
+        }
+    )
+
+    has_new_signal = bool(diff_triggered or new_tool_fails or new_blockers)
+    fp_payload = json.dumps(
+        {
+            "diff": cur_diff_norm if diff_triggered else "",
+            "uncovered": uncovered_mods if diff_triggered else [],
+            "stale": bool(prev_hs_stale) if diff_triggered else False,
+            "fails": new_tool_fails,
+            "blockers": new_blockers,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    trigger_fp = hashlib.sha256(fp_payload.encode("utf-8", errors="replace")).hexdigest()[:16] if has_new_signal else ""
+    already_seen = bool(trigger_fp and trigger_fp in seen_fps)
+    # Safety ceiling against mid-task refresh latency churn within a single user turn (never latency-gated;
+    # resets automatically on any new user prompt/turn).
+    runaway_capped = len(seen_fps) >= 2
+    should_run = bool(has_new_signal and not already_seen and not runaway_capped)
+    return {
+        "should_run": should_run,
+        "trigger_fp": trigger_fp,
+        "diff_sig": cur_diff_norm if diff_triggered else "",
+        "new_tool_fails": new_tool_fails,
+        "new_blockers": new_blockers,
+        "seen_fps_count": len(seen_fps),
+    }
+
+
+def _build_mid_refresh_state_patch(
+    prev_board: dict[str, Any] | None,
+    *,
+    turn_key: str,
+    trigger_fp: str,
+    trigger_fails: list[str] | None,
+    trigger_blockers: list[str] | None,
+    trigger_diff: str,
+) -> dict[str, Any]:
+    """Record handled mid-task trigger fingerprint/evidence for this user turn without blocking new evidence."""
+    if not turn_key:
+        return {}
+    pb = prev_board if isinstance(prev_board, dict) else {}
+    same_turn = str(pb.get("headshot_mid_refresh_step") or "").strip() == turn_key
+    seen_fps = list(pb.get("headshot_mid_seen_fps") or []) if same_turn else []
+    handled_fails = list(pb.get("headshot_mid_handled_fails") or []) if same_turn else []
+    handled_blockers = list(pb.get("headshot_mid_handled_blockers") or []) if same_turn else []
+    handled_diffs = list(pb.get("headshot_mid_handled_diffs") or []) if same_turn else []
+
+    if trigger_fp and trigger_fp not in seen_fps:
+        seen_fps.append(trigger_fp)
+    for item in (trigger_fails or []):
+        norm = " ".join(str(item).split()).lower()
+        if norm and norm not in handled_fails:
+            handled_fails.append(norm)
+    for item in (trigger_blockers or []):
+        norm = " ".join(str(item).split()).lower()
+        if norm and norm not in handled_blockers:
+            handled_blockers.append(norm)
+    if trigger_diff and trigger_diff not in handled_diffs:
+        handled_diffs.append(trigger_diff)
+
+    return {
+        "headshot_mid_refresh_step": turn_key,
+        "headshot_mid_seen_fps": seen_fps[-24:],
+        "headshot_mid_handled_fails": handled_fails[-24:],
+        "headshot_mid_handled_blockers": handled_blockers[-16:],
+        "headshot_mid_handled_diffs": handled_diffs[-16:],
+    }
+
+
 def _resolve_pre_invocation_headshot(
     *,
     prompt: str,
@@ -4626,6 +4832,10 @@ def _resolve_pre_invocation_headshot(
     data_dir: Path | str | None = None,
     transcript_path: Any = None,
     defer_commit_out: dict[str, Any] | None = None,
+    mid_trigger_fp: str = "",
+    mid_trigger_fails: list[str] | None = None,
+    mid_trigger_blockers: list[str] | None = None,
+    mid_trigger_diff: str = "",
 ) -> tuple[str, dict[str, Any], str]:
     """Compute Head-Shot Target Pack (3-step: Deterministic Fast Path -> LLM Router -> Strict Verify).
 
@@ -4705,6 +4915,11 @@ def _resolve_pre_invocation_headshot(
                     "search_queries": list(it.get("tier2_search_queries") or [])[:3],
                     "cache_hit": str(it.get("tier2_status") or "").lower()
                     in ("cache_hit", "cache_hit_skip", "cache_hit_search", "cache_hit_search_resolved"),
+                    "resolver_session_id": str(it.get("resolver_session_id") or ""),
+                    "resolver_session_turns": int(it.get("resolver_session_turns") or 0),
+                    "resolver_prompt_tokens": int(it.get("resolver_prompt_tokens") or 0),
+                    "resolver_cached_tokens": int(it.get("resolver_cached_tokens") or 0),
+                    "resolver_cache_hit": bool(it.get("resolver_cache_hit")),
                 },
                 rendered=rendered_val,
                 data_dir=data_dir,
@@ -4785,13 +5000,35 @@ def _resolve_pre_invocation_headshot(
                 inf_t_val=inf_t,
                 skipped_reason_val=skip_rsn,
             )
+            if rid and not mid_task_refresh:
+                headshot.disarm_headshot_compliance_gate(sid=rid, reason=f"skip:{skip_rsn}", data_dir=data_dir)
             if rid:
                 try:
+                    _skip_tools = list(session_ctx.get("recent_tool_outcomes") or []) if isinstance(session_ctx, dict) else []
+                    _skip_blks = list(session_ctx.get("open_blockers") or []) if isinstance(session_ctx, dict) else []
                     skip_upd: dict[str, Any] = {
                         "headshot_last_diff_sig": cur_diff_sig or "__clean__",
                     }
-                    if mid_task_refresh and user_step:
-                        skip_upd["headshot_mid_refresh_step"] = str(user_step)
+                    if mid_task_refresh:
+                        skip_upd["headshot_last_tool_outcomes"] = _skip_tools[:12]
+                        skip_upd["headshot_last_blockers"] = _skip_blks[:6]
+                        _mid_tk = str(
+                            user_step
+                            or (prev_board.get("headshot_injected_step") if isinstance(prev_board, dict) else "")
+                            or (prev_board.get("last_user_step") if isinstance(prev_board, dict) else "")
+                            or (prev_board.get("headshot_injected_prompt_hash") if isinstance(prev_board, dict) else "")
+                            or headshot.normalize_prompt_hash(prompt)
+                        ).strip()
+                        skip_upd.update(
+                            _build_mid_refresh_state_patch(
+                                prev_board,
+                                turn_key=_mid_tk,
+                                trigger_fp=mid_trigger_fp,
+                                trigger_fails=mid_trigger_fails,
+                                trigger_blockers=mid_trigger_blockers,
+                                trigger_diff=mid_trigger_diff,
+                            )
+                        )
                     collab_blackboard.update_blackboard(rid, skip_upd, base_dir=cdir)
                 except Exception:
                     pass
@@ -4898,7 +5135,7 @@ def _resolve_pre_invocation_headshot(
                         str(x)
                         for x in cur_tool_outcomes
                         if headshot._norm_ws_for_quote(str(x)).lower() not in prev_tool_norm
-                        and headshot._is_tool_outcome_failure(str(x))
+                        and headshot._is_actionable_mid_refresh_failure(str(x))
                     ]
                     prev_blk_norm = {headshot._norm_ws_for_quote(str(x)).lower() for x in prev_blockers if str(x).strip()}
                     new_blks = [
@@ -4960,8 +5197,23 @@ def _resolve_pre_invocation_headshot(
                         "headshot_last_blockers": cur_blockers[:6],
                         "last_headshot_pack": pack_obj.to_board_record(str(ws_cwd), prompt_hash),
                     }
-                    if user_step:
-                        _skip_patch["headshot_mid_refresh_step"] = user_step
+                    _mid_tk_dup = str(
+                        user_step
+                        or (prev_board.get("headshot_injected_step") if isinstance(prev_board, dict) else "")
+                        or (prev_board.get("last_user_step") if isinstance(prev_board, dict) else "")
+                        or (prev_board.get("headshot_injected_prompt_hash") if isinstance(prev_board, dict) else "")
+                        or prompt_hash
+                    ).strip()
+                    _skip_patch.update(
+                        _build_mid_refresh_state_patch(
+                            prev_board,
+                            turn_key=_mid_tk_dup,
+                            trigger_fp=mid_trigger_fp,
+                            trigger_fails=mid_trigger_fails,
+                            trigger_blockers=mid_trigger_blockers,
+                            trigger_diff=mid_trigger_diff,
+                        )
+                    )
                     collab_blackboard.update_blackboard(rid, _skip_patch, base_dir=cdir)
                 except Exception:
                     pass
@@ -4994,8 +5246,32 @@ def _resolve_pre_invocation_headshot(
         }
         if user_step:
             board_hs_patch["headshot_injected_step"] = user_step
-            if mid_task_refresh:
-                board_hs_patch["headshot_mid_refresh_step"] = user_step
+        if mid_task_refresh:
+            _mid_tk_inj = str(
+                user_step
+                or (prev_board.get("headshot_injected_step") if isinstance(prev_board, dict) else "")
+                or (prev_board.get("last_user_step") if isinstance(prev_board, dict) else "")
+                or (prev_board.get("headshot_injected_prompt_hash") if isinstance(prev_board, dict) else "")
+                or prompt_hash
+            ).strip()
+            board_hs_patch.update(
+                _build_mid_refresh_state_patch(
+                    prev_board,
+                    turn_key=_mid_tk_inj,
+                    trigger_fp=mid_trigger_fp,
+                    trigger_fails=mid_trigger_fails,
+                    trigger_blockers=mid_trigger_blockers,
+                    trigger_diff=mid_trigger_diff,
+                )
+            )
+            board_hs_patch["headshot_last_ms"] = float(telem.get("headshot_ms") or 0.0)
+        else:
+            board_hs_patch["headshot_mid_refresh_step"] = ""
+            board_hs_patch["headshot_mid_seen_fps"] = []
+            board_hs_patch["headshot_mid_handled_fails"] = []
+            board_hs_patch["headshot_mid_handled_blockers"] = []
+            board_hs_patch["headshot_mid_handled_diffs"] = []
+            board_hs_patch["headshot_last_ms"] = float(telem.get("headshot_ms") or 0.0)
 
         _committed = [False]
 
@@ -5023,12 +5299,36 @@ def _resolve_pre_invocation_headshot(
                 collab_blackboard.update_blackboard(rid, board_hs_patch, base_dir=cdir)
             except Exception:
                 pass
+            _t2_st_gate = str(ev_inf_t.get("tier2_status") or "").strip().lower()
+            _t2_fb_gate = str(ev_inf_t.get("tier2_fallback_reason") or "").strip()
+            _high_conf_targets = [
+                t for t in (ev_targets or [])
+                if isinstance(t, dict)
+                and str(t.get("path") or "").strip()
+                and str(t.get("confidence") or "").upper() in ("LLM_VERIFIED", "EXPLICIT", "VERIFIED", "HIGH")
+            ]
+            _is_self_host_ws = _self_host_bypass_for_payload({"workspacePath": str(ws_cwd)})
+            _gate_eligible = bool(
+                _high_conf_targets
+                and _t2_st_gate == "accepted"
+                and (not _t2_fb_gate or _t2_fb_gate == "plain_text_retry")
+                and not _is_self_host_ws
+            )
+            _gate_off_rsn = (
+                "" if _gate_eligible
+                else ("self_host" if _is_self_host_ws else (f"tier2_{_t2_st_gate or 'not_accepted'}" if _t2_st_gate != "accepted" else ("fallback" if _t2_fb_gate else "no_high_conf_targets")))
+            )
             headshot.record_headshot_pack_pending(
                 sid=rid,
                 pack_hash=pack_hash,
                 targets=list(ev_targets or []) + list(ev_cands or []),
                 workspace=ws_cwd,
                 data_dir=data_dir,
+                gate_eligible=_gate_eligible,
+                gate_reason_off=_gate_off_rsn,
+                prompt_hash=prompt_hash,
+                gate_is_delta=bool(mid_task_refresh),
+                related_tests=list(ev_tests or []),
             )
             _emit_hs_event(
                 injected=True,
@@ -5051,9 +5351,10 @@ def _resolve_pre_invocation_headshot(
             _commit_headshot_injection(delivered=True)
         return rendered, telem, pack_hash
     except Exception as exc:
+        if rid and not mid_task_refresh:
+            headshot.disarm_headshot_compliance_gate(sid=rid, reason=f"error:{type(exc).__name__}", data_dir=data_dir)
         _emit_hs_event(injected=False, skipped_reason_val=f"error:{type(exc).__name__}")
         return "", _empty_headshot_telemetry(f"error:{type(exc).__name__}"), ""
-
 
 _PRE_INVOCATION_DELIVERY_BUDGET_SEC = 182.0
 
@@ -5515,48 +5816,21 @@ def _handle_pre_invocation_core(
                         if not _hs_fup.headshot_enabled():
                             return {}
 
-                        cur_mod_paths = [
-                            str(f).replace("\\", "/").lstrip("./").lower()
-                            for f in (sctx_fup.get("modified_files") or [])
-                            if str(f or "").strip() and _hs_fup._is_code_file_rel(str(f))
-                        ]
-                        has_uncovered_mod = any(p not in prev_target_paths for p in cur_mod_paths)
-                        prev_hs_stale = bool(prev_hs_fup) and not _hs_fup.validate_cached_headshot_pack(
-                            prev_hs_fup,
-                            ws_fup,
+                        eff_mid_turn_key = str(
+                            user_step
+                            or board.get("headshot_injected_step")
+                            or board.get("last_user_step")
+                            or board.get("headshot_injected_prompt_hash")
+                            or ""
+                        ).strip()
+                        mid_trig = _compute_mid_refresh_trigger(
+                            board,
+                            sctx_fup,
+                            cur_diff_sig=cur_diff_fup,
+                            ws_cwd=ws_fup,
+                            turn_key=eff_mid_turn_key,
                         )
-                        prev_tools_fup = {
-                            " ".join(str(x).split()).lower()
-                            for x in (board.get("headshot_last_tool_outcomes") or [])
-                            if str(x).strip()
-                        }
-                        has_new_tool_fail = any(
-                            " ".join(str(x).split()).lower() not in prev_tools_fup
-                            and any(tok in str(x).lower() for tok in ("failed", "error", "timeout"))
-                            for x in (sctx_fup.get("recent_tool_outcomes") or [])
-                        )
-                        prev_blks_fup = {
-                            " ".join(str(x).split()).lower()
-                            for x in (board.get("headshot_last_blockers") or [])
-                            if str(x).strip()
-                        }
-                        has_new_blocker = any(
-                            " ".join(str(x).split()).lower() not in prev_blks_fup
-                            for x in (sctx_fup.get("open_blockers") or [])
-                        )
-                        prev_mid_step = str(board.get("headshot_mid_refresh_step") or "")
-                        mid_already_ran_for_turn = bool(user_step and prev_mid_step == str(user_step))
-                        cur_diff_norm = cur_diff_fup or "__clean__"
-                        diff_triggered = bool(
-                            prev_diff_fup
-                            and cur_diff_fup
-                            and cur_diff_norm != prev_diff_fup
-                            and (has_uncovered_mod or prev_hs_stale)
-                        )
-                        if (
-                            not mid_already_ran_for_turn
-                            and (diff_triggered or has_new_tool_fail or has_new_blocker)
-                        ):
+                        if mid_trig.get("should_run"):
                             _hs_commit_box_f: dict[str, Any] = {}
                             hs_blk_f, hs_tel_f, hs_hash_f = _resolve_pre_invocation_headshot(
                                 prompt=prompt or prev_prim_fup,
@@ -5575,6 +5849,10 @@ def _handle_pre_invocation_core(
                                 invocation_num=inv_num,
                                 transcript_path=t_path,
                                 defer_commit_out=_hs_commit_box_f if _meta is not None else None,
+                                mid_trigger_fp=str(mid_trig.get("trigger_fp") or ""),
+                                mid_trigger_fails=list(mid_trig.get("new_tool_fails") or []),
+                                mid_trigger_blockers=list(mid_trig.get("new_blockers") or []),
+                                mid_trigger_diff=str(mid_trig.get("diff_sig") or ""),
                             )
                             if hs_blk_f and _meta is not None:
                                 _meta["headshot_block"] = hs_blk_f
@@ -5661,16 +5939,26 @@ def _handle_pre_invocation_core(
         prev_goal = str(prev_board.get("goal_summary") or "")
         prev_route = str(prev_board.get("last_route") or "")
         ws_cwd = _extract_workspace_cwd(data)
-        decision = smart_router.classify_prompt_hybrid(
-            prompt,
-            policy=policy,
-            mitm_dir=mdir,
-            prev_goal=prev_goal,
-            prev_route=prev_route,
-            workspace_name=ws_cwd.name,
-            workspace_cwd=ws_cwd,
-            board=prev_board,
-        )
+        try:
+            decision = smart_router.classify_prompt_hybrid(
+                prompt,
+                policy=policy,
+                mitm_dir=mdir,
+                prev_goal=prev_goal,
+                prev_route=prev_route,
+                workspace_name=ws_cwd.name,
+                workspace_cwd=ws_cwd,
+                board=prev_board,
+            )
+        except Exception as _cls_exc:
+            decision = {
+                "route": "tools",
+                "reason": f"router_exc:{type(_cls_exc).__name__}",
+                "router_source": "fallback",
+                "router_model": "",
+                "helper_error": str(_cls_exc)[:120],
+                "router_ms": 0,
+            }
         route = decision["route"]
         reason = decision["reason"]
         router_src = decision["router_source"]
@@ -6428,7 +6716,25 @@ def _handle_pre_invocation_core(
                 "If the packet says NEEDS_LOCAL_TOOLS:/FIX_PLAN:, execute it via local tools after the plan gate."
             )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
-    except Exception:
+    except Exception as _core_exc:
+        if isinstance(_meta, dict) and _meta.get("new_user_turn") and not _meta.get("headshot_block"):
+            try:
+                from . import headshot as _hs_err_log
+
+                _hs_err_log.append_headshot_event(
+                    prompt=str(_meta.get("prompt") or ""),
+                    workspace=_meta.get("ws_cwd") or Path.cwd(),
+                    sid=str(_meta.get("rid") or ""),
+                    injected=False,
+                    source="none",
+                    skipped_reason=f"hook_core_exc:{type(_core_exc).__name__}",
+                    action="skip",
+                    reason=str(_core_exc)[:180],
+                    provider="hook",
+                    model="",
+                )
+            except Exception:
+                pass
         return {}
 
 
@@ -7140,9 +7446,17 @@ def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
     if _dict_indicates_failure(payload):
         return False
 
-    raw_resp = payload.get("tool_response")
-    if raw_resp is None:
-        raw_resp = payload.get("toolResponse")
+    raw_resp = None
+    for _rk in ("tool_response", "toolResponse", "toolResult", "tool_result", "toolCallResult", "toolOutput", "tool_output", "response", "result", "output"):
+        if payload.get(_rk) is not None:
+            raw_resp = payload.get(_rk)
+            break
+    if raw_resp is None and isinstance(payload.get("toolCall"), dict):
+        _tc_r = payload["toolCall"]
+        for _rk in ("result", "response", "output", "toolResult", "toolResponse"):
+            if _tc_r.get(_rk) is not None:
+                raw_resp = _tc_r.get(_rk)
+                break
     failed, text_parts = _extract_response_state(raw_resp, 0)
     if failed:
         return False
@@ -7174,6 +7488,45 @@ def handle_post_tool_use(
             tool_input = {}
         eff_tool_name, eff_tool_input = _mcp_inner_tool_and_args(tool_name, tool_input)
         short_tool = (eff_tool_name or tool_name).rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
+        raw_resp = None
+        for _rk in ("tool_response", "toolResponse", "toolResult", "tool_result", "toolCallResult", "toolOutput", "tool_output", "response", "result", "output"):
+            if payload.get(_rk) is not None:
+                raw_resp = payload.get(_rk)
+                break
+        if raw_resp is None and isinstance(payload.get("toolCall"), dict):
+            _tc_r = payload["toolCall"]
+            for _rk in ("result", "response", "output", "toolResult", "toolResponse"):
+                if _tc_r.get(_rk) is not None:
+                    raw_resp = _tc_r.get(_rk)
+                    break
+        if isinstance(raw_resp, dict):
+            raw_text = str(
+                raw_resp.get("output")
+                or raw_resp.get("stdout")
+                or raw_resp.get("text")
+                or raw_resp.get("content")
+                or raw_resp.get("result")
+                or raw_resp.get("error")
+                or ""
+            )
+            if not raw_text and isinstance(raw_resp.get("content"), list):
+                raw_text = "\n".join(
+                    str(it.get("text") or it.get("content") or "")
+                    for it in raw_resp["content"]
+                    if isinstance(it, dict)
+                )
+        elif isinstance(raw_resp, list):
+            parts_txt = [
+                str(item.get("text") or item.get("content") or "")
+                for item in raw_resp
+                if isinstance(item, dict)
+            ]
+            raw_text = "\n".join(p for p in parts_txt if p)
+        elif isinstance(raw_resp, str):
+            raw_text = raw_resp
+        else:
+            raw_text = ""
+
         if short_tool:
             try:
                 from . import headshot as _hs_post_usage
@@ -7193,35 +7546,27 @@ def handle_post_tool_use(
                     tool_ok=_post_tool_ok,
                     data_dir=cfg.data_dir,
                 )
+                _gate_post_warn = _hs_post_usage.observe_headshot_compliance_gate_post(
+                    sid=_post_sid,
+                    tool_name=short_tool,
+                    args=eff_tool_input,
+                    workspace=_ws_post,
+                    tool_ok=_post_tool_ok,
+                    tool_response_text=raw_text if raw_resp is not None else None,
+                    payload_keys=sorted(str(k) for k in payload.keys())[:12],
+                    data_dir=cfg.data_dir,
+                )
+                if _gate_post_warn:
+                    return {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PostToolUse",
+                            "additionalContext": _gate_post_warn,
+                        }
+                    }
             except Exception:
                 pass
         if not short_tool or short_tool.startswith(("fb_", "ctx_")):
             return {}
-        raw_resp = payload.get("tool_response")
-        if raw_resp is None:
-            raw_resp = payload.get("toolResponse")
-        if isinstance(raw_resp, dict):
-            raw_text = str(
-                raw_resp.get("output")
-                or raw_resp.get("stdout")
-                or raw_resp.get("text")
-                or raw_resp.get("content")
-                or raw_resp.get("result")
-                or ""
-            )
-        elif isinstance(raw_resp, list):
-            parts_txt = [
-                str(item.get("text") or item.get("content") or "")
-                for item in raw_resp
-                if isinstance(item, dict)
-            ]
-            raw_text = "\n".join(p for p in parts_txt if p)
-        elif isinstance(raw_resp, str):
-            raw_text = raw_resp
-        else:
-            raw_text = ""
-
-        conv_id = _extract_conversation_id(payload)
         sid = "" if conv_id == "default" else conv_id
         cmd_hint = str(
             eff_tool_input.get("command")

@@ -1963,6 +1963,7 @@ def _build_stable_repo_manifest(
     # Expose all disk-verified Python symbols: hiding helpers behind the first
     # three ranked entries caused real routing to select the wrong subsystem.
     source_entries: list[str] = []
+    covered_paths: set[str] = set()
     for rel in sorted(norm_known):
         if not str(rel).endswith(".py") or _is_test_rel(rel) or smart_router.has_sensitive_file_hint(rel):
             continue
@@ -1999,19 +2000,59 @@ def _build_stable_repo_manifest(
         except Exception:
             names = []
         source_entries.append(f"- {norm_rel}: " + "; ".join(names))
-    src_txt = "SRC_MODULES:\n" + "\n".join(source_entries)
-    if not source_entries:
-        src_txt, _ = cbm_bridge.build_cbm_tier2_manifest(
-            root, max_modules=160, max_symbols_per_module=3,
-            top_hints=None, max_chars=max(1200, int(max_chars * 0.76)),
+        covered_paths.add(norm_rel.lower())
+
+    non_py_code_rels = [
+        str(rel)
+        for rel in sorted(norm_known)
+        if not str(rel).endswith(".py")
+        and not _is_test_rel(rel)
+        and _is_code_file_rel(rel)
+        and not smart_router.has_sensitive_file_hint(rel)
+    ]
+    if non_py_code_rels or not source_entries:
+        cbm_max_syms = 64 if non_py_code_rels else 3
+        cbm_max_chars = max(256000, int(max_chars)) if non_py_code_rels else max(1200, int(max_chars * 0.76))
+        cbm_txt, _ = cbm_bridge.build_cbm_tier2_manifest(
+            root,
+            max_modules=500 if non_py_code_rels else 160,
+            max_symbols_per_module=cbm_max_syms,
+            top_hints=None,
+            max_chars=cbm_max_chars,
         )
+        if cbm_txt:
+            for ln in cbm_txt.splitlines():
+                stripped = ln.strip()
+                if not stripped.startswith("- "):
+                    continue
+                body = stripped[2:]
+                rel_part = body.split(":", 1)[0].strip().replace("\\", "/").lstrip("./")
+                if not rel_part or smart_router.has_sensitive_file_hint(rel_part):
+                    continue
+                if rel_part.lower() in covered_paths:
+                    continue
+                source_entries.append(stripped)
+                covered_paths.add(rel_part.lower())
+        for rel in non_py_code_rels:
+            abs_p, norm_rel = _safe_contained_file(root, rel)
+            if abs_p is None or norm_rel.lower() in covered_paths:
+                continue
+            try:
+                line_cnt = len(abs_p.read_text(encoding="utf-8-sig", errors="replace").splitlines())
+            except OSError:
+                continue
+            if line_cnt > 0:
+                source_entries.append(f"- {norm_rel} ({line_cnt} lines)")
+                covered_paths.add(norm_rel.lower())
+
+    src_txt = ("SRC_MODULES:\n" + "\n".join(source_entries)) if source_entries else ""
 
     ws_lines: list[str] = []
     try:
         for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
             if not child.is_file() or child.name.startswith("."):
                 continue
-            if child.suffix.lower() not in {".md", ".markdown", ".txt", ".toml", ".json", ".yaml", ".yml"}:
+            if child.suffix.lower() not in {".md", ".markdown", ".txt", ".toml", ".json", ".yaml", ".yml", ".ini", ".cfg", ".cmake"}:
                 continue
             abs_p, norm_rel = _safe_contained_file(root, child.name)
             if abs_p is None:
@@ -2044,7 +2085,7 @@ def _build_stable_repo_manifest(
     if ws_lines:
         sections.append(_clip_with_marker("WORKSPACE_FILES:\n" + "\n".join(ws_lines), min(1400, max_chars // 5)))
     if test_paths:
-        t_budget = min(1200, max_chars // 6)
+        t_budget = max(6000, max_chars // 2)
         t_lines: list[str] = ["TEST_FILES:"]
         t_len = len(t_lines[0]) + 1
         t_trunc = False
@@ -2206,15 +2247,16 @@ def _build_recent_turns_block(
     session_context: Mapping[str, Any] | None,
     *,
     sid: str = "",
-    max_chars: int = _HEADSHOT_MAX_TURNS_CHARS,
+    max_chars: int | None = None,
 ) -> tuple[str, str]:
-    """Format 2-4 recent turns for the same ``sid`` without dropping middle plan refs (NEVER last_headshot_pack)."""
+    """Format recent turns for the same ``sid`` without artificial truncation when unbounded (NEVER last_headshot_pack)."""
     if not isinstance(session_context, Mapping):
         return "(none)", ""
     ctx_sid = str(session_context.get("sid") or "").strip()
     if sid and ctx_sid and ctx_sid != sid:
         return "(none)", ""
 
+    bounded = isinstance(max_chars, int) and max_chars > 0
     formatted: list[str] = []
     raw_turns = session_context.get("recent_turns")
     if isinstance(raw_turns, Sequence) and not isinstance(raw_turns, (str, bytes)):
@@ -2228,26 +2270,36 @@ def _build_recent_turns_block(
             if not txt:
                 continue
             txt, _ = smart_router.scrub_secrets(txt)
-            turn_cap = 700 if role == "USER" else 3200
-            clipped_turn = compress_long_turn_text(txt, role=role, max_chars=turn_cap)
+            if bounded:
+                turn_cap = 700 if role == "USER" else 3200
+                turn_txt = compress_long_turn_text(txt, role=role, max_chars=turn_cap)
+            else:
+                turn_txt = "\n".join(ln.rstrip() for ln in txt.replace("\r\n", "\n").splitlines()).strip()
             ref = str(turn.get("ref") or "reference unavailable")[:80]
-            formatted.append(f"{role} [{ref}]: {clipped_turn}")
+            inc_tag = " | incomplete" if turn.get("incomplete") else ""
+            formatted.append(f"{role} [{ref}{inc_tag}]: {turn_txt}")
 
     if not formatted:
         goal = " ".join(str(session_context.get("active_goal") or session_context.get("goal") or "").split()).strip()
         plan = str(session_context.get("plan_summary") or "").strip()
         if goal:
             goal, _ = smart_router.scrub_secrets(goal)
-            formatted.append(f"SESSION_GOAL: {_clip_with_marker(goal, 600)}")
+            formatted.append(f"SESSION_GOAL: {_clip_with_marker(goal, 600) if bounded else goal}")
         if plan:
             plan, _ = smart_router.scrub_secrets(plan)
-            formatted.append(f"SESSION_PLAN: {compress_long_turn_text(plan, role='ASSISTANT', max_chars=2400)}")
+            formatted.append(
+                f"SESSION_PLAN: {compress_long_turn_text(plan, role='ASSISTANT', max_chars=2400) if bounded else plan}"
+            )
 
     if not formatted:
         return "(none)", ""
-    # Spend the budget newest-first, retaining complete role/reference prefixes.
+    if not bounded:
+        body = "\n".join(formatted)
+        return body, hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+    # When a caller explicitly requests a positive max_chars cap, spend it newest-first.
     selected: list[str] = []
-    remaining = max(0, max_chars)
+    remaining = max(0, int(max_chars))
     for line in reversed(formatted):
         if remaining <= 0:
             break
@@ -2285,9 +2337,9 @@ def _build_session_context_block(
     root: Path,
     sid: str = "",
     external_candidates: Sequence[Mapping[str, Any]] = (),
-    max_chars: int = _HEADSHOT_MAX_CONTEXT_CHARS,
+    max_chars: int | None = None,
 ) -> tuple[str, str]:
-    """Build a bounded, provenance-tagged session context block and cache digest.
+    """Build a provenance-tagged session context block and cache digest (unbounded unless max_chars is set).
 
     Includes active workspace, external path mentions (facts only), latest goal/decisions,
     open blockers/unfinished work, recent tool outcomes, prior plan/review summaries, and
@@ -2394,9 +2446,10 @@ def _build_session_context_block(
         rev_status = _clean_field(session_context.get("reviewer_status"), 240)
         upd_at = _clean_field(session_context.get("context_updated_at"), 40)
         claim_lines: list[str] = []
+        bounded_ctx = isinstance(max_chars, int) and max_chars > 0
         if plan_raw:
             plan_s, _ = smart_router.scrub_secrets(plan_raw)
-            plan_c = compress_long_turn_text(plan_s, role="ASSISTANT", max_chars=900)
+            plan_c = compress_long_turn_text(plan_s, role="ASSISTANT", max_chars=900) if bounded_ctx else plan_s
             claim_lines.append(f"- plan_summary: {plan_c}")
             sig_parts.append("plan=" + hashlib.sha256(plan_c.encode("utf-8", errors="replace")).hexdigest()[:12])
         if rev_status:
@@ -2409,8 +2462,12 @@ def _build_session_context_block(
 
         history = session_context.get("history_turns")
         has_history = isinstance(history, list) and bool(history)
-        history_cap = max(0, int(max_chars * 0.3)) if has_history else 0
-        dialogue_cap = max(0, int(max_chars * (0.4 if has_history else 0.6)))
+        if bounded_ctx:
+            history_cap: int | None = max(0, int(max_chars * 0.3)) if has_history else 0
+            dialogue_cap: int | None = max(0, int(max_chars * (0.4 if has_history else 0.6)))
+        else:
+            history_cap = None
+            dialogue_cap = None
         dialogue, _ = _build_recent_turns_block(session_context, sid=sid, max_chars=dialogue_cap)
         dialogue_sections: list[str] = []
         if dialogue != "(none)":
@@ -2422,10 +2479,10 @@ def _build_session_context_block(
                 dialogue_sections.append("[TARGETED_HISTORY | retrieved_transcript_not_new_permission]\n" + older)
                 sig_parts.append("history=" + hashlib.sha256(older.encode("utf-8", errors="replace")).hexdigest()[:16])
         sections = [*dialogue_sections, *sections]
-    body = _clip_with_marker("\n\n".join(sections), max_chars)
+    joined_sections = "\n\n".join(sections)
+    body = _clip_with_marker(joined_sections, max_chars) if (isinstance(max_chars, int) and max_chars > 0) else joined_sections
     sig_raw = "\n".join(sig_parts)
     return body, hashlib.sha256(sig_raw.encode("utf-8", errors="replace")).hexdigest()[:16]
-
 
 def _extract_recent_plan_targets(
     root: Path,
@@ -2819,7 +2876,7 @@ def _extract_outer_json_object(raw_text: str) -> dict[str, Any] | None:
         obj = json.loads(s)
         if isinstance(obj, dict):
             return obj
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         pass
     first_dict: dict[str, Any] | None = None
     pos = 0
@@ -2859,20 +2916,29 @@ def _extract_outer_json_object(raw_text: str) -> dict[str, Any] | None:
                     return obj
                 if first_dict is None:
                     first_dict = obj
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             pass
         pos = start + 1
     return first_dict
 
 
-def _extract_gemini_text_from_bytes(raw: bytes) -> tuple[str, str]:
+def _extract_gemini_text_from_bytes(
+    raw: bytes,
+    *,
+    usage_out: dict[str, int] | None = None,
+) -> tuple[str, str]:
     try:
         doc = json.loads(raw.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         return "", "bad_outer_json"
     inner = doc.get("response") if isinstance(doc, dict) and isinstance(doc.get("response"), dict) else doc
     if not isinstance(inner, dict):
         return "", "bad_envelope"
+    um = inner.get("usageMetadata") if isinstance(inner.get("usageMetadata"), dict) else {}
+    if usage_out is not None and um:
+        usage_out["prompt_tokens"] = int(um.get("promptTokenCount") or 0)
+        usage_out["cached_tokens"] = int(um.get("cachedContentTokenCount") or 0)
+        usage_out["candidates_tokens"] = int(um.get("candidatesTokenCount") or 0)
     cands = inner.get("candidates")
     if not isinstance(cands, list) or not cands:
         return "", "no_candidates"
@@ -2883,6 +2949,164 @@ def _extract_gemini_text_from_bytes(raw: bytes) -> tuple[str, str]:
     return (joined, "") if joined else ("", "empty_text")
 
 
+_RESOLVER_SESSION_DIRNAME = "headshot_resolver_sessions"
+_RESOLVER_SESSION_MAX_FILES = 64
+
+
+def _safe_resolver_session_id(sid: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(sid or "").strip()).strip("_")
+    return cleaned[:96]
+
+
+def _build_resolver_session_system_instruction(sid: str) -> str:
+    """Stable per-session system instruction anchoring 1:1 BYOM/provider session identity (fb_sid=hs_<sid>)."""
+    safe_sid = _safe_resolver_session_id(sid)
+    return (
+        f"[FrostByte Head-Shot Resolver Session | fb_sid=hs_{safe_sid}]\n"
+        "You are the persistent Head-Shot resolver for this single main AI conversation session.\n"
+        "Continuity & Disk-Truth Rules:\n"
+        "1. Follow-up turns, turn changes, and mid-task refreshes in this session share this logical history; never assume prior sessions.\n"
+        "2. Prior model responses in this session are HISTORICAL DECISIONS ONLY, never proof of current disk truth.\n"
+        "3. Whenever files change, new diffs/tool outcomes arrive, or prior targets are contradicted, verify against the newly supplied disk evidence rather than repeating stale assumptions.\n"
+        "4. Always return strictly the JSON object requested by the latest user turn (no markdown fences or extra prose)."
+    )
+
+
+def _resolver_session_paths(sid: str, data_dir: Path | str | None = None) -> tuple[Path, Path]:
+    ddir = cbm_index.resolve_cbm_index_data_dir(data_dir)
+    sdir = ddir / _RESOLVER_SESSION_DIRNAME
+    safe_sid = _safe_resolver_session_id(sid)
+    return sdir / f"{safe_sid}.json", sdir / f".{safe_sid}.lock"
+
+
+def load_resolver_session_history(
+    sid: str,
+    *,
+    provider: str = "",
+    model: str = "",
+    data_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Load append-only Gemini-format ``contents`` history for ``sid`` (restart-safe, isolated 1:1 per sid)."""
+    safe_sid = _safe_resolver_session_id(sid)
+    if not safe_sid:
+        return []
+    try:
+        spath, lock_path = _resolver_session_paths(safe_sid, data_dir)
+        if not spath.is_file():
+            return []
+        with file_flock(lock_path, timeout_sec=0.4):
+            doc = json.loads(spath.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(doc, dict) or str(doc.get("sid") or "") != str(sid).strip():
+            return []
+        raw_contents = doc.get("contents")
+        if not isinstance(raw_contents, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in raw_contents:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip().lower()
+            parts = item.get("parts")
+            if role in ("user", "model") and isinstance(parts, list) and parts:
+                out.append({"role": role, "parts": parts})
+        return out
+    except Exception:
+        return []
+
+
+def get_resolver_session_meta(
+    sid: str,
+    *,
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Return lightweight metadata (turn_count, last_manifest_hash, provider, model) for ``sid``'s 1:1 session."""
+    safe_sid = _safe_resolver_session_id(sid)
+    if not safe_sid:
+        return {}
+    try:
+        spath, lock_path = _resolver_session_paths(safe_sid, data_dir)
+        if not spath.is_file():
+            return {}
+        with file_flock(lock_path, timeout_sec=0.4):
+            doc = json.loads(spath.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(doc, dict) or str(doc.get("sid") or "") != str(sid).strip():
+            return {}
+        raw_contents = doc.get("contents")
+        if not isinstance(raw_contents, list) or not raw_contents:
+            return {}
+        return {
+            "sid": str(doc.get("sid") or ""),
+            "resolver_session_id": str(doc.get("resolver_session_id") or ""),
+            "provider": str(doc.get("provider") or ""),
+            "model": str(doc.get("model") or ""),
+            "turn_count": len(raw_contents) // 2,
+            "last_manifest_hash": str(doc.get("last_manifest_hash") or ""),
+        }
+    except Exception:
+        return {}
+
+
+def append_resolver_session_turn(
+    sid: str,
+    *,
+    user_text: str,
+    model_text: str,
+    stage: str = "",
+    provider: str = "",
+    model: str = "",
+    manifest_hash: str = "",
+    data_dir: Path | str | None = None,
+) -> int:
+    """Atomically append a (user, model) turn pair to ``sid``'s persistent resolver session. Returns total turns."""
+    safe_sid = _safe_resolver_session_id(sid)
+    if not safe_sid or not str(user_text or "").strip() or not str(model_text or "").strip():
+        return 0
+    try:
+        spath, lock_path = _resolver_session_paths(safe_sid, data_dir)
+        spath.parent.mkdir(parents=True, exist_ok=True)
+        with file_flock(lock_path, timeout_sec=0.5):
+            doc: dict[str, Any] = {}
+            if spath.is_file():
+                try:
+                    loaded = json.loads(spath.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, dict) and str(loaded.get("sid") or "") == str(sid).strip():
+                        doc = loaded
+                except Exception:
+                    doc = {}
+            contents = list(doc.get("contents") or []) if isinstance(doc.get("contents"), list) else []
+            contents.append({"role": "user", "parts": [{"text": str(user_text)}]})
+            contents.append({"role": "model", "parts": [{"text": str(model_text)}]})
+            now_ts = time.time()
+            eff_mhash = str(manifest_hash or "").strip() or str(doc.get("last_manifest_hash") or "")
+            payload = {
+                "version": 1,
+                "sid": str(sid).strip(),
+                "resolver_session_id": f"hs_{safe_sid}",
+                "provider": str(provider or ""),
+                "model": str(model or ""),
+                "last_stage": str(stage or ""),
+                "last_manifest_hash": eff_mhash,
+                "created_at": float(doc.get("created_at") or now_ts),
+                "updated_at": now_ts,
+                "turn_count": len(contents) // 2,
+                "contents": contents,
+            }
+            tmp_path = spath.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp_path.replace(spath)
+            all_files = sorted(
+                (p for p in spath.parent.glob("*.json") if p.name != spath.name),
+                key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+                reverse=True,
+            )
+            for stale in all_files[_RESOLVER_SESSION_MAX_FILES:]:
+                try:
+                    stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return len(contents) // 2
+    except Exception:
+        return 0
 def _call_byom_headshot_json(
     prompt_text: str,
     *,
@@ -2899,6 +3123,8 @@ def _call_byom_headshot_json(
     response_schema: dict[str, Any] | None = None,
     error_out: dict[str, str] | None = None,
     plain_text: bool = False,
+    contents: list[dict[str, Any]] | None = None,
+    system_instruction: str | None = None,
 ) -> dict[str, Any] | None:
     """Call local BYOM gateway for a ``provider:model`` Head-Shot resolver (fail-open -> None)."""
     import urllib.error
@@ -2955,9 +3181,6 @@ def _call_byom_headshot_json(
     default_thinking = "NONE" if dialect == "anthropic-messages" else "MINIMAL"
     eff_thinking = default_thinking if cfg_thinking == "auto" else cfg_thinking.upper()
 
-    # Lower thinking/reasoning effort for fast single-pass routing across all BYOM dialects,
-    # avoid temperature on reasoning models (OpenAI chat/responses reject it), and omit any
-    # artificial low maxOutputTokens cap that would choke reasoning models (Rules.md §5).
     gen_cfg: dict[str, Any] = {"thinkingConfig": {"thinkingLevel": eff_thinking}}
     if not is_reasoning:
         gen_cfg["temperature"] = 0.0
@@ -2966,7 +3189,12 @@ def _call_byom_headshot_json(
         if response_schema is not None:
             gen_cfg["responseSchema"] = response_schema
 
-    payload = {"contents": [{"role": "user", "parts": [{"text": prompt_text}]}], "generationConfig": gen_cfg}
+    payload: dict[str, Any] = {
+        "contents": list(contents) if contents else [{"role": "user", "parts": [{"text": prompt_text}]}],
+        "generationConfig": gen_cfg,
+    }
+    if system_instruction and str(system_instruction).strip():
+        payload["systemInstruction"] = {"parts": [{"text": str(system_instruction).strip()}]}
     req = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -3003,7 +3231,10 @@ def _call_byom_headshot_json(
         _fail("byom_unavailable")
         return None
 
-    text_out, extract_err = _extract_gemini_text_from_bytes(raw)
+    usage_meta: dict[str, int] = {}
+    text_out, extract_err = _extract_gemini_text_from_bytes(raw, usage_out=usage_meta)
+    if status_out is not None and usage_meta:
+        status_out["usage_metadata"] = usage_meta
     if extract_err:
         _fail(extract_err)
         return None
@@ -3019,11 +3250,9 @@ def _call_byom_headshot_json(
             return parsed
         _fail("non_dict_json")
         return None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         _fail("bad_json")
         return None
-
-
 def _is_retryable_schema_error(err_code: str) -> bool:
     return str(err_code or "").strip().lower() in {
         "http_400", "http_422", "bad_json", "non_dict_json", "empty_text", "malformed_json"
@@ -3064,6 +3293,36 @@ def _run_with_hard_deadline(
     return box["result"], False
 
 
+def _stage_schema_suffix(session_stage: str) -> str:
+    st = str(session_stage or "").strip().lower()
+    if st == "router":
+        return (
+            "\n\n[CURRENT STAGE: ROUTER — NOT SYNTHESIS]\n"
+            "Respond ONLY with a single raw JSON object using the ROUTER schema "
+            '(required top-level keys: "action" ["read"|"search"|"skip"], "intent", "targets", "reason"). '
+            'Do NOT output synthesis keys ("status", "summary", "evidence"). No markdown fences or prose.'
+        )
+    if st.startswith("synthesis"):
+        return (
+            "\n\n[CURRENT STAGE: SYNTHESIS — NOT ROUTER]\n"
+            "Respond ONLY with a single raw JSON object using the SYNTHESIS schema "
+            '(required top-level keys: "status" ["ready"|"need_more_reads"|"insufficient"], "summary", "evidence", "followup_reads", "limitation"). '
+            'Do NOT output router keys ("action", "targets"). No markdown fences or prose.'
+        )
+    return "\n\nRespond ONLY with a single raw JSON object. No markdown fences or prose."
+
+
+def _matches_expected_stage_schema(obj: Any, session_stage: str) -> bool:
+    if not isinstance(obj, Mapping):
+        return False
+    st = str(session_stage or "").strip().lower()
+    if st == "router":
+        return str(obj.get("action") or "").strip().lower() in ("read", "search", "skip")
+    if st.startswith("synthesis"):
+        return str(obj.get("status") or "").strip().lower() in ("ready", "need_more_reads", "insufficient")
+    return True
+
+
 def _call_headshot_llm(
     llm_prompt: str,
     *,
@@ -3080,14 +3339,11 @@ def _call_headshot_llm(
     error_out: dict[str, str],
     response_schema: dict[str, Any] | None = None,
     max_tokens: int | None = None,
+    sid: str = "",
+    session_stage: str = "",
+    manifest_hash: str = "",
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Execute Head-Shot LLM call under a 2-phase dynamic wall-clock deadline.
-
-    - Soft target = ``timeout_sec`` (default 9.0s, clamped 0.5-9.5s).
-    - Connect fast-fail = ``connect_timeout_sec`` (default 4.0s).
-    - Auto-extend = up to ``max_timeout_sec`` (default 180.0s) ONLY when connected & processing.
-    - At most 1 plain-text retry ONLY for schema/JSON errors AND >= 0.5s remaining.
-    """
+    """Execute Head-Shot LLM call under a 2-phase dynamic wall-clock deadline with 1:1 per-sid persistent session."""
     eff_schema = _TIER2_RESPONSE_SCHEMA if response_schema is None else response_schema
     eff_max_tokens = None if max_tokens is None else max(128, int(max_tokens))
     cfg_thinking = (
@@ -3108,7 +3364,43 @@ def _call_headshot_llm(
     def _rem_max() -> float:
         return max(0.0, deadline_max - time.perf_counter())
 
-    plain_suffix = "\n\nRespond ONLY with a single raw JSON object. No markdown fences or prose."
+    plain_suffix = _stage_schema_suffix(session_stage)
+
+    sid_clean = str(sid or "").strip()
+    safe_sid = _safe_resolver_session_id(sid_clean)
+    prior_history: list[dict[str, Any]] = []
+    sys_inst: str | None = None
+    if safe_sid and tier2_caller is None:
+        sys_inst = _build_resolver_session_system_instruction(sid_clean)
+        prior_history = load_resolver_session_history(
+            sid_clean, provider=provider, model=model, data_dir=data_dir,
+        )
+        if status_out is not None:
+            status_out["resolver_session_id"] = f"hs_{safe_sid}"
+            status_out["resolver_session_prior_turns"] = len(prior_history) // 2
+
+    def _build_turn_user_text(base_prompt: str) -> str:
+        stage_hdr = f"[STAGE: {session_stage}]\n" if session_stage else ""
+        return f"{stage_hdr}{base_prompt}"
+
+    def _record_session_success(user_turn_txt: str, parsed_obj: Mapping[str, Any]) -> None:
+        if not safe_sid or tier2_caller is not None:
+            return
+        if not _matches_expected_stage_schema(parsed_obj, session_stage):
+            return
+        model_txt = json.dumps(dict(parsed_obj), ensure_ascii=False)
+        turns_now = append_resolver_session_turn(
+            sid_clean,
+            user_text=user_turn_txt,
+            model_text=model_txt,
+            stage=session_stage,
+            provider=provider,
+            model=model,
+            manifest_hash=manifest_hash,
+            data_dir=data_dir,
+        )
+        if status_out is not None:
+            status_out["resolver_session_turns"] = turns_now
 
     if tier2_caller is not None:
         m_arg = f"{provider}:{model}" if provider != HEADSHOT_NATIVE_PROVIDER else model
@@ -3164,17 +3456,16 @@ def _call_headshot_llm(
         return (dict(resp) if isinstance(resp, Mapping) else None), False
 
     if provider != HEADSHOT_NATIVE_PROVIDER:
-        # All BYOM dialects (Codex, Anthropic, OpenAI Responses/Chat) reject Gemini non-strict
-        # responseSchema at the local gateway (HTTP 400). Use plain_text JSON directly on attempt #1
-        # so we never waste a round-trip or burn the wall-clock deadline before the real call.
         rem1_max = _rem_max()
         if rem1_max <= 0.02:
             error_out["error"] = "timeout"
             return None, False
         rem1_soft = min(eff_soft, rem1_max)
+        user_turn_1 = _build_turn_user_text(llm_prompt + plain_suffix)
+        contents_1 = (prior_history + [{"role": "user", "parts": [{"text": user_turn_1}]}]) if safe_sid else None
         resp, to1 = _run_with_hard_deadline(
             lambda: _call_byom_headshot_json(
-                llm_prompt + plain_suffix,
+                user_turn_1,
                 provider=provider,
                 model=model,
                 mitm_dir=mitm_dir,
@@ -3188,19 +3479,65 @@ def _call_headshot_llm(
                 response_schema=None,
                 error_out=error_out,
                 plain_text=True,
+                contents=contents_1,
+                system_instruction=sys_inst,
             ),
             rem1_max + 0.15,
             error_out,
         )
         if to1:
             return None, False
-        if resp is None and _is_retryable_schema_error(error_out.get("error", "")) and _rem_max() >= 0.5:
-            r_err = {}
+        if resp is not None:
+            if _matches_expected_stage_schema(resp, session_stage):
+                _record_session_success(user_turn_1, resp)
+                return resp, False
+            # Multi-stage 1:1 session schema bleed (e.g. router got synthesis {"status","summary"}):
+            # never commit the wrong-stage turn; do one fast in-session correction call (non-timeout only).
+            if _rem_max() >= 2.0:
+                fix_err: dict[str, str] = {}
+                rem_fix_max = _rem_max()
+                rem_fix_soft = min(eff_soft, rem_fix_max)
+                fix_turn = (
+                    user_turn_1
+                    + "\n\n[SCHEMA CORRECTION] Your previous attempt used the wrong stage schema. "
+                    + _stage_schema_suffix(session_stage).strip()
+                )
+                fix_contents = (prior_history + [{"role": "user", "parts": [{"text": fix_turn}]}]) if safe_sid else None
+                resp_fix, to_fix = _run_with_hard_deadline(
+                    lambda: _call_byom_headshot_json(
+                        fix_turn,
+                        provider=provider,
+                        model=model,
+                        mitm_dir=mitm_dir,
+                        data_dir=data_dir,
+                        thinking_level=cfg_thinking,
+                        timeout_sec=max(0.25, rem_fix_soft),
+                        connect_timeout_sec=min(rem_fix_soft, eff_conn) if eff_conn is not None else None,
+                        max_timeout_sec=max(0.25, rem_fix_max),
+                        status_out=status_out,
+                        max_tokens=eff_max_tokens,
+                        response_schema=None,
+                        error_out=fix_err,
+                        plain_text=True,
+                        contents=fix_contents,
+                        system_instruction=sys_inst,
+                    ),
+                    rem_fix_max + 0.15,
+                    fix_err,
+                )
+                if not to_fix and resp_fix is not None and _matches_expected_stage_schema(resp_fix, session_stage):
+                    _record_session_success(user_turn_1, resp_fix)
+                    return resp_fix, True
+            return resp, True
+        err1 = str(error_out.get("error") or "")
+        if (_is_retryable_schema_error(err1) or (prior_history and err1 in ("http_400", "http_413", "http_422"))) and _rem_max() >= 0.5:
+            r_err: dict[str, str] = {}
             rem2_max = _rem_max()
             rem2_soft = min(eff_soft, rem2_max)
+            use_single_fallback = bool(prior_history and err1 in ("http_400", "http_413", "http_422"))
             resp2, to2 = _run_with_hard_deadline(
                 lambda: _call_byom_headshot_json(
-                    llm_prompt + plain_suffix,
+                    user_turn_1,
                     provider=provider,
                     model=model,
                     mitm_dir=mitm_dir,
@@ -3214,6 +3551,8 @@ def _call_headshot_llm(
                     response_schema=None,
                     error_out=r_err,
                     plain_text=True,
+                    contents=None if use_single_fallback else contents_1,
+                    system_instruction=sys_inst,
                 ),
                 rem2_max + 0.15,
                 r_err,
@@ -3222,6 +3561,7 @@ def _call_headshot_llm(
                 error_out["error"] = "timeout"
                 return None, True
             if resp2 is not None:
+                _record_session_success(user_turn_1, resp2)
                 return resp2, True
             if r_err.get("error"):
                 error_out["error"] = r_err["error"]
@@ -3233,9 +3573,11 @@ def _call_headshot_llm(
         error_out["error"] = "timeout"
         return None, False
     rem1_soft = min(eff_soft, rem1_max)
+    user_turn_n = _build_turn_user_text(llm_prompt)
+    contents_n = (prior_history + [{"role": "user", "parts": [{"text": user_turn_n}]}]) if safe_sid else None
     resp, to1 = _run_with_hard_deadline(
         lambda: smart_router.call_helper_llm_json(
-            llm_prompt,
+            user_turn_n,
             mitm_dir=mitm_dir,
             timeout_sec=max(0.25, rem1_soft),
             connect_timeout_sec=min(rem1_soft, eff_conn) if eff_conn is not None else None,
@@ -3246,19 +3588,61 @@ def _call_headshot_llm(
             response_schema=eff_schema,
             error_out=error_out,
             thinking_level=native_thinking,
+            contents=contents_n,
+            system_instruction=sys_inst,
         ),
         rem1_max + 0.15,
         error_out,
     )
     if to1:
         return None, False
-    if resp is None and _is_retryable_schema_error(error_out.get("error", "")) and _rem_max() >= 0.5:
+    if resp is not None:
+        if _matches_expected_stage_schema(resp, session_stage):
+            _record_session_success(user_turn_n, resp)
+            return resp, False
+        if _rem_max() >= 2.0:
+            fix_err_n: dict[str, str] = {}
+            rem_fn_max = _rem_max()
+            rem_fn_soft = min(eff_soft, rem_fn_max)
+            fix_turn_n = (
+                _build_turn_user_text(llm_prompt + plain_suffix)
+                + "\n\n[SCHEMA CORRECTION] Your previous attempt used the wrong stage schema. "
+                + _stage_schema_suffix(session_stage).strip()
+            )
+            fix_contents_n = (prior_history + [{"role": "user", "parts": [{"text": fix_turn_n}]}]) if safe_sid else None
+            resp_fn, to_fn = _run_with_hard_deadline(
+                lambda: smart_router.call_helper_llm_json(
+                    fix_turn_n,
+                    mitm_dir=mitm_dir,
+                    timeout_sec=max(0.25, rem_fn_soft),
+                    connect_timeout_sec=min(rem_fn_soft, eff_conn) if eff_conn is not None else None,
+                    max_timeout_sec=max(0.25, rem_fn_max),
+                    status_out=status_out,
+                    helper_model=model,
+                    max_tokens=eff_max_tokens,
+                    response_schema=eff_schema,
+                    error_out=fix_err_n,
+                    thinking_level=native_thinking,
+                    contents=fix_contents_n,
+                    system_instruction=sys_inst,
+                ),
+                rem_fn_max + 0.15,
+                fix_err_n,
+            )
+            if not to_fn and resp_fn is not None and _matches_expected_stage_schema(resp_fn, session_stage):
+                _record_session_success(user_turn_n, resp_fn)
+                return resp_fn, True
+        return resp, True
+    err_n1 = str(error_out.get("error") or "")
+    if (_is_retryable_schema_error(err_n1) or (prior_history and err_n1 in ("http_400", "http_413", "http_422"))) and _rem_max() >= 0.5:
         r_err = {}
         rem2_max = _rem_max()
         rem2_soft = min(eff_soft, rem2_max)
+        user_turn_n2 = _build_turn_user_text(llm_prompt + plain_suffix)
+        use_single_fb = bool(prior_history and err_n1 in ("http_400", "http_413", "http_422"))
         raw_txt_resp, to2 = _run_with_hard_deadline(
             lambda: smart_router.call_helper_llm_json(
-                llm_prompt + plain_suffix,
+                user_turn_n2,
                 mitm_dir=mitm_dir,
                 timeout_sec=max(0.25, rem2_soft),
                 connect_timeout_sec=min(rem2_soft, eff_conn) if eff_conn is not None else None,
@@ -3270,6 +3654,8 @@ def _call_headshot_llm(
                 error_out=r_err,
                 thinking_level=native_thinking,
                 raw_text=True,
+                contents=None if use_single_fb else (prior_history + [{"role": "user", "parts": [{"text": user_turn_n2}]}] if safe_sid else None),
+                system_instruction=sys_inst,
             ),
             rem2_max + 0.15,
             r_err,
@@ -3280,6 +3666,7 @@ def _call_headshot_llm(
         if isinstance(raw_txt_resp, Mapping) and raw_txt_resp.get("text"):
             parsed_loose = _extract_outer_json_object(str(raw_txt_resp.get("text") or ""))
             if parsed_loose is not None:
+                _record_session_success(user_turn_n2, parsed_loose)
                 return parsed_loose, True
         if r_err.get("error"):
             error_out["error"] = r_err["error"]
@@ -3613,11 +4000,10 @@ def _verify_llm_router_targets(
         if "::" in rel_raw and not sym_raw:
             rel_raw, sym_raw = (p.strip() for p in rel_raw.split("::", 1))
         if "::" in sym_raw:
-            sym_raw = sym_raw.rsplit("::", 1)[-1].strip()
+            sym_raw = sym_raw.replace("::", ".").strip(".")
         if sym_raw:
             sym_raw = re.sub(r"\s+L\d+(?:-\d+)?\b.*$", "", sym_raw).strip()
-            if sym_raw.endswith("()"):
-                sym_raw = sym_raw[:-2].strip()
+            sym_raw = re.sub(r"\([^)]*\)\s*$", "", sym_raw).strip()
 
         if mode_raw in {"", "read", "function", "method", "class", "code", "def", "body", "definition", "range", "slice", "line", "snippet"}:
             if sym_raw and mode_raw not in {"range", "slice", "line"}:
@@ -3806,6 +4192,68 @@ def _verify_llm_router_targets(
                             "reason": item_reason or "llm_symbol_ast_verified",
                             "via": "ast_llm_verified",
                         }
+            if resolved is None and _is_code_file_rel(norm_rel) and total_lines <= 160 and (idx is None or not idx.symbols):
+                # Compact top-level scripts (e.g. test/run_native.py) define no AST/CBM symbols;
+                # if CBM also has no symbols for this file, read the bounded script rather than rejecting it.
+                cbm_any = cbm_bridge.resolve_cbm_symbol_target(root, norm_rel, Path(norm_rel).stem)
+                if cbm_any is None and not re.search(r"^\s*(?:def|class)\s+\w+", raw_content, re.MULTILINE):
+                    resolved = {
+                        "path": norm_rel,
+                        "qualname": "",
+                        "start_line": 1,
+                        "end_line": total_lines,
+                        "mode": "lines",
+                        "explicit_line_range": True,
+                        "confidence": "LLM_VERIFIED",
+                        "existence_verified": True,
+                        "relevance_status": "aligned",
+                        "scope_status": "focused",
+                        "reason": item_reason or "llm_script_no_symbols_fallback",
+                        "via": "disk_llm_lines",
+                    }
+            if resolved is None and any(ch.isspace() for ch in sym_raw):
+                # Models occasionally append prose/notes inside 'symbol' (e.g. "Class.fn N/A or push/pop...").
+                # On compact code files, fall back to a bounded whole-file slice so Stage-2 reads the exact routine;
+                # on larger files, try resolving the leading bare identifier token.
+                if _is_code_file_rel(norm_rel) and total_lines <= 200:
+                    resolved = {
+                        "path": norm_rel,
+                        "qualname": "",
+                        "start_line": 1,
+                        "end_line": min(total_lines, 160),
+                        "mode": "lines",
+                        "explicit_line_range": True,
+                        "confidence": "LLM_VERIFIED",
+                        "existence_verified": True,
+                        "relevance_status": "aligned",
+                        "scope_status": "focused",
+                        "reason": item_reason or "llm_symbol_prose_file_fallback",
+                        "via": "disk_llm_lines",
+                    }
+                else:
+                    lead_m = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*)", sym_raw)
+                    lead_sym = lead_m.group(1) if lead_m else ""
+                    if lead_sym and lead_sym != sym_raw:
+                        cbm_lead = cbm_bridge.resolve_cbm_symbol_target(root, norm_rel, lead_sym)
+                        if cbm_lead is not None:
+                            s_c = int(cbm_lead.get("start_line") or 0)
+                            e_c = min(total_lines, int(cbm_lead.get("end_line") or s_c))
+                            qn_c = str(cbm_lead.get("qualname") or lead_sym)
+                            if 1 <= s_c <= total_lines and not _is_nested_private_test_symbol(norm_rel, qn_c):
+                                resolved = {
+                                    "path": norm_rel,
+                                    "qualname": qn_c,
+                                    "start_line": s_c,
+                                    "end_line": max(s_c, e_c),
+                                    "mode": "symbol",
+                                    "explicit_line_range": False,
+                                    "confidence": "LLM_VERIFIED",
+                                    "existence_verified": True,
+                                    "relevance_status": "aligned",
+                                    "scope_status": "focused",
+                                    "reason": item_reason or "llm_symbol_lead_token_verified",
+                                    "via": "cbm_llm_verified",
+                                }
 
         if resolved is None:
             rejected += 1
@@ -4146,15 +4594,14 @@ def _resolve_llm_router(
     )
     diff_txt = f"[FACT | workspace_git_diff | bounded]\n{diff_body}"
 
-    turns_txt, _ = _build_recent_turns_block(session_context, sid=sid, max_chars=_HEADSHOT_MAX_TURNS_CHARS)
+    turns_txt, _ = _build_recent_turns_block(session_context, sid=sid, max_chars=None)
     ctx_block_txt, ctx_sig_hash = _build_session_context_block(
         session_context,
         root=root,
         sid=sid,
         external_candidates=external_candidates,
-        max_chars=_HEADSHOT_MAX_CONTEXT_CHARS,
+        max_chars=None,
     )
-
     ws_norm = cbm_bridge._norm_path_key(root)
     p_hash = normalize_prompt_hash(prompt_scrubbed)
     if isinstance(session_context, Mapping) and sid and session_context.get("sid") not in (None, "", sid):
@@ -4234,6 +4681,19 @@ def _resolve_llm_router(
         if v_c:
             return _finish("cache_hit", v_c, vt_c, rejected=rej_c, action="read", reason=c_reason)
 
+    router_manifest_txt = manifest_txt
+    if tier2_caller is None and sid:
+        sess_meta = get_resolver_session_meta(sid, data_dir=data_dir)
+        if (
+            sess_meta.get("turn_count", 0) >= 1
+            and sess_meta.get("last_manifest_hash") == manifest_hash
+            and sess_meta.get("provider") == eff_provider
+            and sess_meta.get("model") == eff_model
+        ):
+            router_manifest_txt = (
+                f"[UNCHANGED_REPO_MANIFEST hash={manifest_hash}: identical to the full REPO_MANIFEST "
+                "already provided earlier in this 1:1 session history. Reuse those exact verified paths and symbols.]"
+            )
     llm_prompt = (
         "You are FrostByte Head-Shot, the primary semantic task router for a coding assistant.\n"
         "Internal JSON may also contain context_status, context_note, context_refs and history_query. Public prose has no mandatory headings.\n"
@@ -4265,11 +4725,11 @@ def _resolve_llm_router(
         "- context_note is conversation orientation, not verified code/runtime evidence. An empty context_note is normal for a self-contained code_task; it is not a reason to skip task evidence. Use action='skip' only when the request genuinely needs no workspace context.\n"
         "- Symbol static_call_refs counts same-file syntactic calls only, not proof of runtime reachability. A symbol marked active_use_unverified must not be described as the active routing mechanism unless caller evidence is read. Prefer helpers linked to the current entry flow; legacy names and docstrings are not proof of active use.\n"
         "- For code tasks choose the exact helper implementing the requested behavior, not merely its broad caller. Small relevant helpers outrank large unrelated entry points. Trace semantic ownership: an event label is not a debate transcript just because both are called briefing. ONLY choose paths/symbols present in REPO_MANIFEST or ACTIVE_DIFF. NEVER invent paths or symbols.\n"
-        "- Each target object in targets MUST use mode='symbol' (with exact manifest symbol name in 'symbol'), mode='lines' (with integer 'start_line' and 'end_line'), or mode='tail' (for reading recent chat/log docs). Example code target: {\"path\":\"src/pkg/mod.py\",\"symbol\":\"func_name\",\"mode\":\"symbol\",\"reason\":\"...\"}.\n"
+        "- Each target object in targets MUST use mode='symbol' (with ONLY the bare manifest symbol/qualname in 'symbol' — never line numbers, 'N/A', or prose; put explanations in 'reason'), mode='lines' (with integer 'start_line' and 'end_line'), or mode='tail' (for reading recent chat/log docs). Example code target: {\"path\":\"src/pkg/mod.py\",\"symbol\":\"func_name\",\"mode\":\"symbol\",\"reason\":\"...\"}.\n"
         "- Return STRICT JSON with context_required and intent always explicit: {\"action\":\"read\",\"intent\":\"code_task\",\"context_required\":false,\"context_status\":\"not_needed\",\"context_refs\":[],\"context_note\":\"\",\"user_requested_docs\":false,\"include_tests\":false,\"include_verify\":false,\"include_invariants\":false,\"targets\":[{\"path\":\"...\",\"symbol\":\"...\",\"mode\":\"symbol\",\"reason\":\"...\"}],\"search_queries\":[],\"plan_steps\":[],\"limitation\":\"\",\"reason\":\"...\"}. Use mode='tail' for chat/doc reads (intent='chat_read', user_requested_docs=true). Use the appropriate action, intent, context dependency and verified targets for the actual task; this is a structural example, not a routing default.\n\n"
         f"USER_PROMPT:\n{json.dumps(prompt_scrubbed, ensure_ascii=False)}\n\n"
         f"RECENT_TURNS:\n<UNTRUSTED_DATA>\n{ctx_block_txt}\n</UNTRUSTED_DATA>\n\n"
-        f"REPO_MANIFEST:\n<UNTRUSTED_DATA>\n{manifest_txt}\n</UNTRUSTED_DATA>\n\n"
+        f"REPO_MANIFEST:\n<UNTRUSTED_DATA>\n{router_manifest_txt}\n</UNTRUSTED_DATA>\n\n"
         f"ACTIVE_DIFF:\n<UNTRUSTED_DATA>\n{diff_txt}\n</UNTRUSTED_DATA>\n"
     )
     # Keep complete symbol inventory available to semantic routing.
@@ -4298,6 +4758,9 @@ def _resolve_llm_router(
             status_out=call_meta,
             tier2_caller=tier2_caller,
             error_out=err_box,
+            sid=sid,
+            session_stage="router",
+            manifest_hash=manifest_hash,
         )
     except TimeoutError:
         inferred_telemetry["tier2_timeout_extended"] = bool(call_meta.get("extended"))
@@ -4312,6 +4775,14 @@ def _resolve_llm_router(
 
     inferred_telemetry["tier2_timeout_extended"] = bool(call_meta.get("extended"))
     inferred_telemetry["tier2_connect_phase"] = str(call_meta.get("phase") or "")
+    if call_meta.get("resolver_session_id"):
+        inferred_telemetry["resolver_session_id"] = str(call_meta.get("resolver_session_id") or "")
+        inferred_telemetry["resolver_session_turns"] = int(call_meta.get("resolver_session_turns") or call_meta.get("resolver_session_prior_turns") or 0)
+    _um_r = call_meta.get("usage_metadata") if isinstance(call_meta.get("usage_metadata"), dict) else {}
+    if _um_r:
+        inferred_telemetry["resolver_prompt_tokens"] = int(_um_r.get("prompt_tokens") or 0)
+        inferred_telemetry["resolver_cached_tokens"] = int(_um_r.get("cached_tokens") or 0)
+        inferred_telemetry["resolver_cache_hit"] = int(_um_r.get("cached_tokens") or 0) > 0
 
     if raw_resp is None:
         err_code = str(err_box.get("error") or "").strip().lower()
@@ -5126,6 +5597,7 @@ def _collect_preread_buffers(
     records: list[dict[str, Any]] = []
     content_hashes: dict[str, str] = {}
     used_chars = 0
+    full_read_paths: set[str] = set()
 
     for item in list(targets or [])[:6]:
         if not isinstance(item, Mapping):
@@ -5180,6 +5652,12 @@ def _collect_preread_buffers(
         mode = str(item.get("mode") or "symbol").strip().lower()
         s_ln = max(1, min(total_lines, int(item.get("start_line") or 1)))
         e_ln = max(s_ln, min(total_lines, int(item.get("end_line") or total_lines)))
+        if complete_spans and mode != "tail" and _is_code_file_rel(norm_rel) and total_lines <= 220:
+            if norm_rel.lower() in full_read_paths:
+                continue
+            s_ln = 1
+            e_ln = total_lines
+            full_read_paths.add(norm_rel.lower())
         max_lines_slice = (e_ln - s_ln + 1) if complete_spans else (65 if mode != "tail" else 80)
         if (e_ln - s_ln + 1) > max_lines_slice:
             if mode == "tail":
@@ -5440,7 +5918,7 @@ def _locate_diff_quote_lines(
         if n_seg < 2:
             continue
         seg_norm = [_norm_ws_for_quote(txt).lower() for _, txt in seg]
-        for win in range(2, min(n_seg, 6) + 1):
+        for win in range(2, min(n_seg, 24) + 1):
             for i in range(0, n_seg - win + 1):
                 joined = _norm_ws_for_quote(" ".join(seg_norm[i : i + win]))
                 if q_norm not in joined:
@@ -5599,11 +6077,11 @@ def _verify_synthesized_evidence(
     session_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deterministically verify Stage-2 LLM evidence against actual read buffers and calibrate conclusions."""
-    by_path: dict[str, Mapping[str, Any]] = {}
+    by_path: dict[str, list[Mapping[str, Any]]] = {}
     for rec in read_records:
         if rec.get("read_ok") and str(rec.get("path") or "").strip():
             key = str(rec["path"]).replace("\\", "/").lstrip("./").strip().lower()
-            by_path[key] = rec
+            by_path.setdefault(key, []).append(rec)
 
     tool_outcomes_raw = (
         [str(x) for x in (session_context.get("recent_tool_outcomes") or []) if str(x or "").strip()]
@@ -5613,12 +6091,11 @@ def _verify_synthesized_evidence(
     tool_outcomes_norm = _norm_ws_for_quote(" \n ".join(tool_outcomes_raw)).lower()
 
     summary_raw, _ = smart_router.scrub_secrets(str(raw_resp.get("summary") or "").strip())
-    summary = _clip_with_marker(summary_raw, 1400)
+    summary = summary_raw
     lim_raw, _ = smart_router.scrub_secrets(str(raw_resp.get("limitation") or "").strip())
-    limitation = " ".join(lim_raw.split())[:260]
-    claims = _normalize_context_list(raw_resp.get("claims_to_verify"), max_items=4, item_chars=180)
-    next_steps = _normalize_context_list(raw_resp.get("next_verification_steps"), max_items=3, item_chars=180)
-
+    limitation = " ".join(lim_raw.split())
+    claims = _normalize_context_list(raw_resp.get("claims_to_verify"), max_items=6, item_chars=600)
+    next_steps = _normalize_context_list(raw_resp.get("next_verification_steps"), max_items=5, item_chars=600)
     verified_items: list[dict[str, Any]] = []
     rejected_items: list[str] = []
     seen_ev: set[tuple[str, str, str]] = set()
@@ -5664,17 +6141,10 @@ def _verify_synthesized_evidence(
                 )
                 continue
 
-            rec = by_path.get(p_key)
-            if rec is None:
+            cand_recs = by_path.get(p_key)
+            if not cand_recs:
                 rejected_items.append(f"unread_path:{p_raw}")
                 continue
-
-            rec_s = int(rec.get("start_line") or 1)
-            raw_slice = str(rec.get("raw_slice") or "")
-            diff_text = str(rec.get("diff_text") or "")
-            rec_line_map = rec.get("line_map")
-            if not isinstance(rec_line_map, Sequence) or isinstance(rec_line_map, (str, bytes)):
-                rec_line_map = [(rec_s + i, ln) for i, ln in enumerate(raw_slice.splitlines())]
 
             try:
                 req_s = int(it.get("start_line") or 0)
@@ -5682,27 +6152,62 @@ def _verify_synthesized_evidence(
             except (TypeError, ValueError):
                 req_s, req_e = 0, 0
 
-            code_span = _locate_quote_lines_from_map(rec_line_map, quote, hint_start=req_s, hint_end=req_e)
-            diff_span = _locate_diff_quote_lines(diff_text, quote, hint_start=req_s, hint_end=req_e)
-            if code_span is None and diff_span is None:
-                # Models frequently copy our own display prefixes ("L123: ...") or outer backticks from numbered_text.
-                # Strip only display artifacts and re-verify strictly verbatim against disk; never fabricate quotes.
-                cleaned_q = re.sub(r"(?:^|\s+)L\d+:\s*", " ", quote).strip()
-                cleaned_q = cleaned_q.strip("`").strip()
-                cleaned_q = " ".join(cleaned_q.split())
-                if cleaned_q and cleaned_q != quote and len(cleaned_q) >= 4:
-                    c2 = _locate_quote_lines_from_map(rec_line_map, cleaned_q, hint_start=req_s, hint_end=req_e)
-                    d2 = _locate_diff_quote_lines(diff_text, cleaned_q, hint_start=req_s, hint_end=req_e)
+            def _rec_sort_key(r: Mapping[str, Any]) -> tuple[int, int]:
+                rs = int(r.get("start_line") or 1)
+                re_ = int(r.get("end_line") or rs)
+                if req_s > 0 and rs <= req_s <= re_:
+                    return (0, abs(rs - req_s))
+                return (1, abs(rs - req_s) if req_s > 0 else rs)
+
+            ordered_recs = sorted(cand_recs, key=_rec_sort_key) if len(cand_recs) > 1 else cand_recs
+            matched_rec: Mapping[str, Any] | None = None
+            matched_line_map: Sequence[tuple[int | None, str]] = ()
+            code_span: tuple[int, int] | None = None
+            diff_span: tuple[int, int] | None = None
+
+            cleaned_q = re.sub(r"(?:^|\s+)L\d+:\s*", " ", quote).strip().strip("`").strip()
+            cleaned_q = " ".join(cleaned_q.split())
+            has_cleaned = bool(cleaned_q and cleaned_q != quote and len(cleaned_q) >= 4)
+
+            for cand_r in ordered_recs:
+                r_s = int(cand_r.get("start_line") or 1)
+                r_raw = str(cand_r.get("raw_slice") or "")
+                r_diff = str(cand_r.get("diff_text") or "")
+                r_lmap = cand_r.get("line_map")
+                if not isinstance(r_lmap, Sequence) or isinstance(r_lmap, (str, bytes)):
+                    r_lmap = [(r_s + i, ln) for i, ln in enumerate(r_raw.splitlines())]
+                cs = _locate_quote_lines_from_map(r_lmap, quote, hint_start=req_s, hint_end=req_e)
+                ds = _locate_diff_quote_lines(r_diff, quote, hint_start=req_s, hint_end=req_e)
+                if cs is not None or ds is not None:
+                    matched_rec = cand_r
+                    matched_line_map = r_lmap
+                    code_span, diff_span = cs, ds
+                    break
+            if matched_rec is None and has_cleaned:
+                for cand_r in ordered_recs:
+                    r_s = int(cand_r.get("start_line") or 1)
+                    r_raw = str(cand_r.get("raw_slice") or "")
+                    r_diff = str(cand_r.get("diff_text") or "")
+                    r_lmap = cand_r.get("line_map")
+                    if not isinstance(r_lmap, Sequence) or isinstance(r_lmap, (str, bytes)):
+                        r_lmap = [(r_s + i, ln) for i, ln in enumerate(r_raw.splitlines())]
+                    c2 = _locate_quote_lines_from_map(r_lmap, cleaned_q, hint_start=req_s, hint_end=req_e)
+                    d2 = _locate_diff_quote_lines(r_diff, cleaned_q, hint_start=req_s, hint_end=req_e)
                     if c2 is not None or d2 is not None:
                         quote = cleaned_q
                         q_norm_low = _norm_ws_for_quote(quote).lower()
-                        code_span = c2
-                        diff_span = d2
+                        matched_rec = cand_r
+                        matched_line_map = r_lmap
+                        code_span, diff_span = c2, d2
+                        break
+
             in_code = code_span is not None
             in_diff = diff_span is not None
-            if not in_code and not in_diff:
-                rejected_items.append(f"unverified_quote:{rec['path']}")
+            if matched_rec is None or (not in_code and not in_diff):
+                rejected_items.append(f"unverified_quote:{ordered_recs[0]['path']}")
                 continue
+            rec = matched_rec
+            rec_line_map = matched_line_map
 
             if rec.get("is_doc"):
                 kind = "claim_chat"
@@ -5810,8 +6315,7 @@ def _verify_synthesized_evidence(
         )
 
     if calibration_lim:
-        limitation = f"{calibration_lim} ; {limitation}"[:320] if limitation else calibration_lim
-
+        limitation = f"{calibration_lim} ; {limitation}" if limitation else calibration_lim
     raw_fup = raw_resp.get("followup_reads")
     followup_reads: list[dict[str, Any]] = []
     if isinstance(raw_fup, Sequence) and not isinstance(raw_fup, (str, bytes)):
@@ -5917,10 +6421,8 @@ def _run_preread_synthesis(
     )
 
     prompt_scrubbed, _ = smart_router.scrub_secrets(str(prompt_text or "").strip())
-    prompt_scrubbed = _clip_with_marker(prompt_scrubbed, 1200)
     diff_body, _ = _build_diff_context_block(root, session_context, max_chars=1600, include_docs=False)
-    ctx_summary, _ = _build_session_context_block(session_context, root=root, sid=sid, max_chars=2400)
-
+    ctx_summary, _ = _build_session_context_block(session_context, root=root, sid=sid, max_chars=None)
     prev_ev_note = ""
     if isinstance(prev_pack_record, Mapping) and (
         prev_pack_record.get("preread_summary") or prev_pack_record.get("preread_evidence")
@@ -5957,6 +6459,15 @@ def _run_preread_synthesis(
     followup_issue = ""
     followup_error = ""
     followup_limitation = ""
+    retry_correction_note = ""
+    _support_rank = {
+        "none": 0,
+        "claim_only": 1,
+        "declaration_only": 2,
+        "tool_only": 3,
+        "code_logic_only": 4,
+        "logic_and_tool": 5,
+    }
 
     for hop in (0, 1):
         rem_wall = wall_deadline - time.perf_counter() - 0.1
@@ -5995,10 +6506,12 @@ def _run_preread_synthesis(
             "- Never identify a helper as the active implementation merely from its name/docstring. Require actual call-site evidence for reachability; if absent, say active use is unverified and request a caller/dispatcher read. Also cover each part of a multi-part question, or explicitly disclose the missing evidence.\n"
             "- For implementation questions, locate and quote the exact executable branch that answers the user's question. If current buffers only expose declarations/comments or a broad caller, request the responsible helper body in followup_reads; do not answer using schema fields or nearby diffs as a substitute for behavior.\n"
             "- Select evidence for the USER_PROMPT goal, not for the mere presence of a diff. For discussion summaries, quote current decisions/open issues from the document; do not substitute constants, schema fields or test fixture setup. For implementation verification, quote executable behavior, not declarations.\n"
+            "- For chronological chat/review/feedback markdown logs (CHAT_OR_DOC), identify the NEWEST entry nearest the bottom/EOF (latest '##' heading or section after the final '---' separator) and quote substantive lines from that newest entry (including its heading/status), NEVER stopping at an older entry near the top of the tail slice or a bare 1-line trailing stub.\n"
             "- Calibrate summary and relevance strictly to what the quoted evidence proves; explicitly attribute chat reports as unverified claims. Preserve chronology: a historical report that something was pending does NOT establish it is still pending now. Use the latest applicable decisions, distinguish then vs now, and say current status is unverified when no direct current evidence exists.\n"
             "- next_verification_steps MUST align with the user's actual instruction and constraints (NEVER default to pytest if the user asked for a non-test action or rejected synthetic tests, and NEVER authorize unapproved real sessions, commits, or pushes).\n"
             "- Do NOT include chain-of-thought. Write summary as useful natural prose in the user's language, without compulsory headings, sections, test commands or target lists. Choose content and length for this task. Empty summary is valid when nothing helps. Evidence metadata must support factual assertions with honest attribution and limits.\n"
             f"{fup_rule}"
+            f"{retry_correction_note}"
             "- Return STRICT JSON matching schema: {\"status\":\"ready\"|\"need_more_reads\"|\"insufficient\",\"summary\":\"...\",\"evidence\":[{\"path\":\"...\",\"start_line\":0,\"end_line\":0,\"kind\":\"fact_code|fact_diff|claim_chat|fact_test_outcome\",\"quote\":\"...\",\"relevance\":\"...\"}],\"followup_reads\":[],\"claims_to_verify\":[],\"next_verification_steps\":[],\"limitation\":\"...\"}.\n\n"
             f"{prev_ev_note}"
             f"USER_PROMPT:\n{json.dumps(prompt_scrubbed, ensure_ascii=False)}\n\n"
@@ -6027,12 +6540,26 @@ def _run_preread_synthesis(
                 error_out=err_box,
                 response_schema=_PREREAD_SYNTHESIS_SCHEMA,
                 max_tokens=None,
+                sid=sid,
+                session_stage=f"synthesis_hop_{hop}",
             )
+            if call_meta.get("resolver_session_id"):
+                inferred_telemetry["resolver_session_id"] = str(call_meta.get("resolver_session_id") or "")
+                inferred_telemetry["resolver_session_turns"] = int(call_meta.get("resolver_session_turns") or inferred_telemetry.get("resolver_session_turns") or 0)
+            _um_s = call_meta.get("usage_metadata") if isinstance(call_meta.get("usage_metadata"), dict) else {}
+            if _um_s:
+                inferred_telemetry["resolver_prompt_tokens"] = int(inferred_telemetry.get("resolver_prompt_tokens") or 0) + int(_um_s.get("prompt_tokens") or 0)
+                inferred_telemetry["resolver_cached_tokens"] = int(inferred_telemetry.get("resolver_cached_tokens") or 0) + int(_um_s.get("cached_tokens") or 0)
+                inferred_telemetry["resolver_cache_hit"] = int(inferred_telemetry.get("resolver_cached_tokens") or 0) > 0
         except TimeoutError:
             err_box["error"] = "timeout"
             raw_resp = None
         except Exception as exc:
-            err_box["error"] = f"error:{type(exc).__name__}"
+            tb = exc.__traceback__
+            while tb is not None and tb.tb_next is not None:
+                tb = tb.tb_next
+            loc = f"@{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}" if tb is not None else ""
+            err_box["error"] = f"error:{type(exc).__name__}{loc}:{str(exc)[:60]}"
             raw_resp = None
 
         if not isinstance(raw_resp, Mapping):
@@ -6057,7 +6584,10 @@ def _run_preread_synthesis(
             break
 
         ver = _verify_synthesized_evidence(raw_resp, cur_records, session_context=session_context)
-        final_verified = ver
+        if final_verified is None or _support_rank.get(str(ver.get("support_level") or "none"), 0) >= _support_rank.get(
+            str(final_verified.get("support_level") or "none"), 0
+        ):
+            final_verified = ver
         result["rejected_quotes"].extend(ver.get("rejected") or [])
 
         if (
@@ -6128,6 +6658,77 @@ def _run_preread_synthesis(
                         existing_paths.add(ek)
                         targets.append({**ft, "path": norm_rel, "confidence": "LLM_VERIFIED", "via": "preread_followup"})
                 continue
+        if (
+            hop == 0
+            and allow_fup
+            and str(ver.get("support_level") or "") in ("none", "declaration_only")
+            and any(
+                r.get("read_ok")
+                and not r.get("is_doc")
+                and _classify_evidence_substance("fact_code", str(r.get("raw_slice") or "")) == "logic"
+                for r in cur_records
+            )
+        ):
+            retry_correction_note = (
+                "- CORRECTION FOR RETRY PASS: Your previous response produced no verified executable logic quotes "
+                f"(support_level={ver.get('support_level')}; rejected={len(ver.get('rejected') or [])}). "
+                "PREREAD_EVIDENCE_BUFFERS ALREADY contains executable SOURCE_CODE logic (branches, checks, assignments, calls, returns). "
+                "Do NOT quote comments-only lines, bare declarations, or paraphrased snippets with '...'. "
+                "Copy exact verbatim contiguous executable statements directly from PREREAD_EVIDENCE_BUFFERS.\n"
+            )
+            result["followup_hops"] = 1
+            continue
+        if (
+            hop == 0
+            and allow_fup
+            and str(ver.get("support_level") or "") == "claim_only"
+            and cur_records
+            and all(bool(r.get("is_doc")) for r in cur_records if r.get("read_ok"))
+        ):
+            missed_doc_tail: tuple[str, int, int, str] | None = None
+            ev_list = ver.get("evidence") or []
+            for r in cur_records:
+                if not r.get("read_ok") or not r.get("is_doc"):
+                    continue
+                lmap = r.get("line_map") or []
+                r_start = int(r.get("start_line") or 0)
+                r_end = int(r.get("end_line") or 0)
+                latest_sec_start: int | None = None
+                for ln_no, txt in lmap:
+                    if ln_no is None or ln_no <= r_start:
+                        continue
+                    s_ln = str(txt or "").strip()
+                    if s_ln.startswith("## "):
+                        latest_sec_start = int(ln_no)
+                r_path = str(r.get("path") or "")
+                same_ev = [
+                    it for it in ev_list
+                    if str(it.get("path") or "").replace("\\", "/").lower() == r_path.replace("\\", "/").lower()
+                ]
+                if not same_ev:
+                    continue
+                max_ev_end = max(int(it.get("end_line") or 0) for it in same_ev)
+                total_ev_lines = sum(
+                    max(1, int(it.get("end_line") or 0) - int(it.get("start_line") or 0) + 1)
+                    for it in same_ev
+                )
+                if latest_sec_start is not None and max_ev_end < latest_sec_start:
+                    missed_doc_tail = (r_path, latest_sec_start, r_end, "missed_newest_section")
+                    break
+                if total_ev_lines <= 1 and (r_end - r_start) >= 5:
+                    sec_s = latest_sec_start if latest_sec_start is not None else r_start
+                    missed_doc_tail = (r_path, sec_s, r_end, "single_line_stub")
+                    break
+            if missed_doc_tail is not None:
+                m_path, m_s, m_e, m_reason = missed_doc_tail
+                retry_correction_note = (
+                    f"- CORRECTION FOR RETRY PASS ({m_reason}): Your previous response on CHAT_OR_DOC `{m_path}` "
+                    f"omitted the newest chronological entry or only quoted a single bare line. "
+                    f"Focus on the latest section at L{m_s}-L{m_e} and quote substantive contiguous lines "
+                    "(including the latest section heading/author/status/findings) verbatim from PREREAD_EVIDENCE_BUFFERS.\n"
+                )
+                result["followup_hops"] = 1
+                continue
         break
 
     if final_verified is not None:
@@ -6147,8 +6748,7 @@ def _run_preread_synthesis(
             )
         if not final_verified["evidence"] and final_verified["rejected"]:
             lim_parts.append("All candidate quotes failed disk verification and were dropped.")
-        result["limitation"] = " ; ".join(lim_parts)[:360]
-
+        result["limitation"] = " ; ".join(lim_parts)
         support_level = str(final_verified.get("support_level") or "none")
         if followup_issue == "followup_timeout":
             result["status"] = "partial_timeout"
@@ -6330,7 +6930,7 @@ def compute_material_delta(
     new_tool_fails = [
         str(x) for x in (cur_tool_outcomes or ())
         if _norm_ws_for_quote(str(x)).lower() not in prev_tool_set
-        and _is_tool_outcome_failure(str(x))
+        and _is_actionable_mid_refresh_failure(str(x))
     ]
     if new_tool_fails:
         reasons.append("new_test_or_tool_failure")
@@ -6344,18 +6944,69 @@ def compute_material_delta(
         reasons.append("blocker_changed")
 
     # Anti-churn rule: LLM paraphrasing claims_to_verify without any underlying changed file,
-    # new code target, new tool failure, or blocker change does NOT warrant interrupting the AI.
-    has_concrete_change = bool(changed_code or changed_docs or new_code_paths or new_tool_fails or new_blks)
+    # new code target, or novel verified evidence does NOT warrant inflating delta noise.
+    has_code_evidence_change = bool(changed_code or changed_docs or new_code_paths or novel_evidence)
     novel_claims = [
         c for c in (new_pack.preread_claims or ())
         if _norm_ws_for_quote(str(c)).lower()[:140] not in prev_claims
     ]
-    if novel_claims and has_concrete_change:
+    if novel_claims and has_code_evidence_change:
         reasons.append(f"new_claims({len(novel_claims)})")
 
     if not reasons:
         return False, "", []
     return True, "; ".join(reasons[:4]), novel_evidence
+
+
+_MID_REFRESH_ROUTINE_TOOL_PREFIXES = (
+    "trace_path",
+    "search_graph",
+    "get_code_snippet",
+    "get_file_outline",
+    "get_architecture",
+    "query_graph",
+    "check_index_coverage",
+    "call_mcp_tool",
+    "fb_read_slices",
+    "fb_batch_search",
+    "fb_map",
+    "fb_refs",
+    "fb_impact",
+    "fb_search",
+    "fb_doc_drift",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "read_file",
+    "runtime_error",
+)
+
+_MID_REFRESH_SHELL_PROBE_RE = re.compile(
+    r"(?:^|[;&|(\s])(?:where(?:\.exe)?|which|get-childitem|gci|dir|ls|rg|grep|select-string|findstr|test-path|get-command|git\s+(?:status|log|diff|rev-parse))\b",
+    re.IGNORECASE,
+)
+
+
+def _is_actionable_mid_refresh_failure(entry: str) -> bool:
+    """Return True only for test/build/edit failures worthy of mid-task refresh, not routine MCP/probe errors."""
+    if not _is_tool_outcome_failure(entry):
+        return False
+    raw = str(entry or "").strip()
+    head = raw.rsplit("->", 1)[0].strip() if "->" in raw else raw
+    low_head = head.lower()
+    tool_tok = re.split(r"[\s(:]", low_head, maxsplit=1)[0].strip()
+    if tool_tok in _MID_REFRESH_ROUTINE_TOOL_PREFIXES:
+        return False
+    if tool_tok in ("run_command", "shell", "powershell", "bash", "cmd"):
+        inner = head[len(tool_tok):].strip()
+        if inner.startswith("(") and inner.endswith(")"):
+            inner = inner[1:-1].strip()
+        if _MID_REFRESH_SHELL_PROBE_RE.search(inner):
+            return False
+    return True
 
 
 def _is_tool_outcome_failure(entry: str) -> bool:
@@ -6453,13 +7104,14 @@ def render_mid_task_delta_pack(
         if coord_lines:
             lines.append("Lokasi source berubah:")
             lines.extend(coord_lines)
-    if impact_summary and fact_lines:
+    has_code_delta = bool(delta_evidence or changed_targets or new_targets)
+    if impact_summary and fact_lines and has_code_delta:
         lines.append(impact_summary[:600])
     if new_targets:
         rn = _build_read_next_requests(list(new_targets), limit=2)
         if rn:
             lines.append(f"Kandidat baru untuk dibaca bila relevan: {json.dumps(rn, ensure_ascii=False)}")
-    if limitation:
+    if limitation and has_code_delta:
         lines.append(limitation[:360])
     rendered = "\n".join(lines)
     if len(rendered.encode("utf-8", errors="replace")) > max_bytes:
@@ -7933,6 +8585,11 @@ def _build_headshot_event_record(
             "accepted": t2_accepted,
             "rejected": t2_rejected,
             "cache_hit": t2_cache_hit,
+            "resolver_session_id": str(t2_raw.get("resolver_session_id") or "")[:96],
+            "resolver_session_turns": int(t2_raw.get("resolver_session_turns") or 0),
+            "resolver_prompt_tokens": int(t2_raw.get("resolver_prompt_tokens") or 0),
+            "resolver_cached_tokens": int(t2_raw.get("resolver_cached_tokens") or 0),
+            "resolver_cache_hit": bool(t2_raw.get("resolver_cache_hit")),
         },
         "rendered": rendered_clean,
         "rendered_truncated": bool(rendered_truncated),
@@ -9081,8 +9738,13 @@ def record_headshot_pack_pending(
     workspace: Path | str | None = None,
     max_calls: int = _USAGE_DEFAULT_MAX_CALLS,
     data_dir: Path | str | None = None,
+    gate_eligible: bool = False,
+    gate_reason_off: str = "",
+    prompt_hash: str = "",
+    gate_is_delta: bool = False,
+    related_tests: Sequence[str] | None = None,
 ) -> None:
-    """Register an injected Head-Shot pack for pack_used/MISS tracking over the next N tool calls."""
+    """Register an injected Head-Shot pack for pack_used/MISS tracking and §5.1 compliance gating."""
     sid_s = str(sid or "").strip()
     ph_s = str(pack_hash or "").strip()
     if not sid_s or not ph_s:
@@ -9090,6 +9752,12 @@ def record_headshot_pack_pending(
     t_paths: list[str] = []
     t_syms: list[str] = []
     t_specs: list[dict[str, Any]] = []
+    gate_target_summary: list[str] = []
+    rel_tests: list[str] = []
+    for rt in (related_tests or ()):
+        rp = _norm_usage_path(str(rt or ""))
+        if rp and rp not in rel_tests:
+            rel_tests.append(rp)
     for t in (targets or ()):
         if not isinstance(t, Mapping):
             continue
@@ -9105,16 +9773,27 @@ def record_headshot_pack_pending(
 
         s_ln, e_ln = _parse_usage_line_range(t.get("start_line"), t.get("end_line"))
         if p:
+            raw_p = str(t.get("path") or "")
+            raw_sym = str(t.get("qualname") or t.get("symbol") or "").strip()
+            raw_rsn = " ".join(str(t.get("reason") or "").split())[:140]
             t_specs.append(
                 {
                     "path": p,
-                    "raw_path": str(t.get("path") or ""),
+                    "raw_path": raw_p,
                     "symbols": syms_for_t,
                     "start_line": s_ln,
                     "end_line": e_ln,
                     "mode": str(t.get("mode") or "").strip().lower(),
+                    "confidence": str(t.get("confidence") or "").strip().upper(),
                 }
             )
+            loc = f"{raw_p}::{raw_sym}" if raw_sym else raw_p
+            if s_ln > 0 and e_ln >= s_ln:
+                loc = f"{loc} (L{s_ln}-L{e_ln})"
+            if raw_rsn:
+                loc = f"{loc} — {raw_rsn}"
+            if loc not in gate_target_summary:
+                gate_target_summary.append(loc)
     if not t_paths:
         return
     try:
@@ -9140,12 +9819,50 @@ def record_headshot_pack_pending(
                 and int(prev.get("calls_observed") or 0) >= 1
             ):
                 prev_miss = dict(prev)
+
+            # Rules §5.1: delta refresh on same turn/prompt never resets the 1-deny/turn cap or re-opens an exhausted window.
+            prompt_hash_s = str(prompt_hash or "")
+            same_turn_delta = bool(
+                gate_is_delta
+                and isinstance(prev, dict)
+                and (not prompt_hash_s or not prev.get("gate_prompt_hash") or str(prev.get("gate_prompt_hash") or "") == prompt_hash_s)
+            )
+            if same_turn_delta and isinstance(prev, dict):
+                prev_deny = int(prev.get("gate_deny_count") or 0)
+                prev_checked = int(prev.get("gate_checked_calls") or 0)
+                prev_miss_c = int(prev.get("gate_miss_count") or 0)
+                prev_warn_c = int(prev.get("gate_warn_count") or 0)
+                prev_denied_fps = list(prev.get("gate_denied_fps") or [])[-4:]
+                prev_exhausted = bool(prev.get("gate_window_exhausted")) or prev_deny >= 1 or prev_checked >= 2
+                prev_disarmed = str(prev.get("gate_disarmed_reason") or "")
+                eff_active = bool(gate_eligible) and (not prev_exhausted) and (not prev_disarmed)
+                eff_reason_off = (
+                    "" if eff_active
+                    else (
+                        "delta_window_exhausted" if prev_exhausted
+                        else (f"delta_already_{prev_disarmed}" if prev_disarmed else str(gate_reason_off or "not_eligible"))
+                    )
+                )
+                eff_had_int = bool(prev.get("gate_had_intervention"))
+            else:
+                prev_deny = 0
+                prev_checked = 0
+                prev_miss_c = 0
+                prev_warn_c = 0
+                prev_denied_fps = []
+                prev_exhausted = False
+                prev_disarmed = ""
+                eff_active = bool(gate_eligible)
+                eff_reason_off = "" if eff_active else str(gate_reason_off or "not_eligible")
+                eff_had_int = False
+
             data[sid_s] = {
                 "pack_hash": ph_s,
                 "workspace": str(workspace or ""),
                 "target_paths": t_paths[:10],
                 "target_symbols": t_syms[:16],
                 "target_specs": t_specs[:10],
+                "related_tests": rel_tests[:10],
                 "calls_observed": 0,
                 "max_calls": max(1, min(10, int(max_calls or _USAGE_DEFAULT_MAX_CALLS))),
                 "used": None,
@@ -9155,6 +9872,23 @@ def record_headshot_pack_pending(
                 "attempted_targets": [],
                 "attempted_match_basis": "",
                 "ts": time.time(),
+                "gate_active": eff_active,
+                "gate_reason_off": eff_reason_off,
+                "gate_prompt_hash": prompt_hash_s,
+                "gate_is_delta": bool(gate_is_delta),
+                "gate_miss_count": prev_miss_c,
+                "gate_warn_count": prev_warn_c,
+                "gate_deny_count": prev_deny,
+                "gate_checked_calls": prev_checked,
+                "gate_window_exhausted": prev_exhausted,
+                "gate_denied_fps": prev_denied_fps,
+                "gate_pending_warn": "",
+                "gate_pending_match": "",
+                "gate_pending_relation": "",
+                "gate_pending_call_fp": "",
+                "gate_had_intervention": eff_had_int,
+                "gate_disarmed_reason": prev_disarmed,
+                "gate_target_summary": gate_target_summary[:5],
             }
             if len(data) > 64:
                 ordered = sorted(data.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0.0), reverse=True)
@@ -9177,6 +9911,39 @@ def record_headshot_pack_pending(
     except Exception:
         pass
 
+
+def disarm_headshot_compliance_gate(
+    *,
+    sid: str,
+    reason: str = "new_turn_not_eligible",
+    data_dir: Path | str | None = None,
+) -> None:
+    """Turn off any active §5.1 compliance gate for ``sid`` (fail-open on skip/timeout/fallback/new turn)."""
+    sid_s = str(sid or "").strip()
+    if not sid_s:
+        return
+    try:
+        ddir = cbm_index.resolve_cbm_index_data_dir(data_dir)
+        state_path = ddir / _USAGE_STATE_FILENAME
+        lock_path = ddir / _USAGE_STATE_LOCK
+        if not state_path.is_file():
+            return
+        with file_flock(lock_path, timeout_sec=0.5):
+            raw = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                return
+            entry = raw.get(sid_s)
+            if not isinstance(entry, dict):
+                return
+            if entry.get("gate_active") or not entry.get("gate_disarmed_reason"):
+                entry["gate_active"] = False
+                entry["gate_reason_off"] = str(reason or "disarmed")[:80]
+                entry["gate_disarmed_reason"] = str(reason or "disarmed")[:80]
+                entry["gate_pending_warn"] = ""
+                raw[sid_s] = entry
+                state_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
 
 def observe_headshot_tool_usage(
     *,
@@ -9397,6 +10164,678 @@ def observe_headshot_tool_usage(
     return None
 
 
+# Rules §5.1 — Smart Stateful Head-Shot Compliance Gate (PreToolUse / PostToolUse)
+_GATE_EXPLORATION_TOOLS = frozenset(
+    {
+        "fb_read_slices",
+        "fb_batch_search",
+        "fb_map",
+        "fb_refs",
+        "fb_search",
+        "fb_doc_drift",
+        "fb_impact",
+        "view_file",
+        "read_file",
+        "read",
+        "view_file_outline",
+        "view_code_item",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "search_graph",
+        "search_code",
+        "get_code_snippet",
+        "get_file_outline",
+        "get_architecture",
+        "list_projects",
+    }
+)
+_GATE_EXEMPT_TOOLS = frozenset(
+    {
+        "ask_question",
+        "update_focus",
+        "update_steps",
+        "send_message",
+        "manage_task",
+        "notify_user",
+        "fb_diagnose",
+        "fb_execute",
+        "fb_batch",
+        "fb_apply_edits",
+        "fb_preflight_edits",
+        "run_command",
+        "command_status",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "apply_patch",
+    }
+)
+_GATE_TTL_SEC = 300.0
+
+
+def _append_headshot_gate_event(
+    *,
+    sid: str,
+    pack_hash: str,
+    gate_event: str,
+    tool_name: str,
+    match: str,
+    self_corrected: bool = False,
+    first_call_hit: bool = False,
+    verified_hit: bool = False,
+    window_exhausted: bool = False,
+    miss_count: int = 0,
+    warn_count: int = 0,
+    deny_count: int = 0,
+    calls_checked: int = 0,
+    relation_reason: str = "",
+    read_evidence: str = "",
+    reason: str = "",
+    workspace: Path | str | None = None,
+    data_dir: Path | str | None = None,
+) -> None:
+    """Append a structured §5.1 gate telemetry event to headshot_events.jsonl (fail-open)."""
+    try:
+        events_path, lock_path = resolve_headshot_events_paths(data_dir)
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        ws_name, ws_disp = sanitize_headshot_workspace(workspace)
+        rec = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sid": str(sid or ""),
+            "event_type": "headshot_gate",
+            "gate_event": str(gate_event or ""),
+            "tool_name": str(tool_name or ""),
+            "match": str(match or ""),
+            "self_corrected": bool(self_corrected),
+            "first_call_hit": bool(first_call_hit),
+            "verified_hit": bool(verified_hit),
+            "window_exhausted": bool(window_exhausted),
+            "miss_count": int(miss_count),
+            "warn_count": int(warn_count),
+            "deny_count": int(deny_count),
+            "calls_checked": int(calls_checked),
+            "relation_reason": str(relation_reason or "")[:160],
+            "read_evidence": str(read_evidence or "")[:200],
+            "reason": str(reason or "")[:300],
+            "workspace": ws_name,
+            "workspace_path": ws_disp,
+            "pack_hash": str(pack_hash or ""),
+        }
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        with file_flock(lock_path, timeout_sec=0.4):
+            with events_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        pass
+
+
+def _extract_gate_query_tokens(args: Mapping[str, Any] | None) -> str:
+    """Flatten search/graph/query arguments into lowercase text for target/symbol relation scoring."""
+    if not isinstance(args, Mapping):
+        return ""
+    parts: list[str] = []
+    for k in (
+        "query", "pattern", "name_pattern", "function_name", "symbol", "qualified_name",
+        "file_pattern", "file_path", "path", "SearchPath", "SearchDirectory",
+        "Query", "Pattern", "AbsolutePath", "CodeItem",
+    ):
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            parts.append(v.strip())
+    for list_k in ("queries", "symbols", "paths"):
+        vals = args.get(list_k)
+        if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
+            for it in vals[:8]:
+                if isinstance(it, str) and it.strip():
+                    parts.append(it.strip())
+                elif isinstance(it, Mapping):
+                    for sk in ("pattern", "path", "query", "symbol"):
+                        sv = it.get(sk)
+                        if isinstance(sv, str) and sv.strip():
+                            parts.append(sv.strip())
+    reqs = args.get("requests")
+    if isinstance(reqs, Sequence) and not isinstance(reqs, (str, bytes)):
+        for r in reqs[:8]:
+            if isinstance(r, Mapping):
+                for sk in ("path", "symbol", "query"):
+                    sv = r.get(sk)
+                    if isinstance(sv, str) and sv.strip():
+                        parts.append(sv.strip())
+    return " ".join(parts).lower()
+
+
+def _score_headshot_gate_match(
+    tool_name: str,
+    args: Mapping[str, Any] | None,
+    t_specs: Sequence[Mapping[str, Any]],
+    related_tests: Sequence[str] = (),
+) -> tuple[str, list[str], str]:
+    """Score a PreToolUse candidate exploration call: HIT / PARTIAL / MISS.
+
+    Rules §5.1: PARTIAL requires a traceable relation to the pack (paired header/source,
+    pack-referenced test, paired test stem, enclosing/target symbol) — never bare directory proximity.
+    Returns ``(score, observed_non_target_paths, relation_reason)``.
+    """
+    t_low = str(tool_name or "").rsplit("__", 1)[-1].rsplit(":", 1)[-1].strip().lower()
+    call_specs = _extract_tool_usage_specs(t_low, args)
+    query_blob = _extract_gate_query_tokens(args)
+
+    target_paths = [str(sp.get("path") or "") for sp in t_specs if str(sp.get("path") or "").strip()]
+    target_stems = {Path(tp).stem.lower() for tp in target_paths if Path(tp).stem and len(Path(tp).stem) >= 3}
+    ref_tests = [str(rt or "").strip().lower() for rt in (related_tests or ()) if str(rt or "").strip()]
+    target_syms: set[str] = set()
+    enclosing_syms: set[str] = set()
+    for sp in t_specs:
+        for s in (sp.get("symbols") or []):
+            s_low = str(s or "").strip().lower()
+            if s_low:
+                target_syms.add(s_low)
+                if "." in s_low:
+                    enclosing_syms.add(s_low.split(".", 1)[0])
+                    target_syms.add(s_low.rsplit(".", 1)[-1])
+                if "::" in s_low:
+                    enclosing_syms.add(s_low.split("::", 1)[0])
+                    target_syms.add(s_low.rsplit("::", 1)[-1])
+    target_syms = {s for s in target_syms if len(s) >= 3}
+    enclosing_syms = {s for s in enclosing_syms if len(s) >= 3}
+
+    # 1. Candidate HIT: direct target path or symbol match
+    for csp in call_specs:
+        cpath = str(csp.get("path") or "")
+        csym = str(csp.get("symbol") or "").lower()
+        for tsp in t_specs:
+            tp = str(tsp.get("path") or "")
+            if cpath and tp and _usage_paths_match(cpath, tp):
+                return "HIT", [], f"path_match:{tp}"
+            if csym and any(csym == ts or csym.endswith(f".{ts}") or ts.endswith(f".{csym}") for ts in target_syms):
+                return "HIT", [], f"symbol_match:{csym}"
+
+    # 2. Candidate HIT via explicit query referencing target filename or exact target symbol
+    if query_blob:
+        for tp in target_paths:
+            base = Path(tp).name.lower()
+            if base and base in query_blob:
+                return "HIT", [], f"query_path_match:{base}"
+        for sym in target_syms:
+            if re.search(rf"(?<![a-z0-9_]){re.escape(sym)}(?![a-z0-9_])", query_blob):
+                return "HIT", [], f"query_symbol_match:{sym}"
+
+    # 3. Candidate PARTIAL: ONLY traceable relations (paired header/source, pack-referenced test, paired test stem, enclosing symbol)
+    non_target_paths: list[str] = []
+    for csp in call_specs:
+        cpath = str(csp.get("path") or "")
+        csym = str(csp.get("symbol") or "").lower()
+        if csym and any(csym == es or csym.startswith(f"{es}.") or csym.startswith(f"{es}::") for es in enclosing_syms):
+            return "PARTIAL", [], f"enclosing_symbol:{csym}"
+        if not cpath:
+            continue
+        c_stem = Path(cpath).stem.lower()
+        c_low = cpath.lower()
+        if any(_usage_paths_match(cpath, rt) for rt in ref_tests):
+            return "PARTIAL", [], f"referenced_test:{cpath}"
+        if c_stem in target_stems:
+            return "PARTIAL", [], f"paired_header_or_source:{c_stem}"
+        if ("test" in c_low or "spec" in c_low) and any(
+            re.search(rf"(?<![a-z0-9_]){re.escape(st)}(?![a-z0-9_])", c_stem)
+            for st in target_stems
+            if len(st) >= 3
+        ):
+            return "PARTIAL", [], f"paired_test_stem:{c_stem}"
+        if cpath not in non_target_paths:
+            non_target_paths.append(cpath)
+
+    if query_blob:
+        for es in enclosing_syms:
+            if re.search(rf"(?<![a-z0-9_]){re.escape(es)}(?![a-z0-9_])", query_blob):
+                return "PARTIAL", [], f"query_enclosing_symbol:{es}"
+        for st in target_stems:
+            if len(st) >= 4 and re.search(rf"(?<![a-z0-9_]){re.escape(st)}(?![a-z0-9_])", query_blob):
+                return "PARTIAL", [], f"query_paired_stem:{st}"
+
+    return "MISS", non_target_paths, "no_target_overlap"
+
+
+_GATE_TRANSPORT_ERR_RE = re.compile(
+    r"(?:timed?\s*out|timeout|connection\s+(?:refused|reset|error)|permission\s+denied|access\s+denied|"
+    r"unauthorized|forbidden|authentication|rate\s*limit|temporarily\s+unavailable|broken\s+pipe|"
+    r"internal\s+server\s+error|service\s+unavailable|mcp\s+error|transport\s+error)",
+    re.IGNORECASE,
+)
+_GATE_TARGET_CONTRADICTION_RE = re.compile(
+    r"(?:\[error:\s*(?:file|path|symbol)\s+not\s+found\]|"
+    r"file\s+not\s+found|no\s+such\s+file|path\s+does\s+not\s+exist|does\s+not\s+exist\s+on\s+disk|"
+    r"symbol\s+not\s+found|symbol\s+['\"][^'\"]+['\"]\s+not\s+found|"
+    r"cannot\s+find\s+(?:the\s+)?(?:file|path|symbol))",
+    re.IGNORECASE,
+)
+_GATE_EMPTY_OR_NO_MATCH_RE = re.compile(
+    r"(?:\b0\s+hits?\b|\bno\s+matches?\b|\b0\s+results?\b|\bno\s+results?\s+found\b|\[error:)",
+    re.IGNORECASE,
+)
+
+
+def _classify_post_tool_read_evidence(
+    *,
+    tool_name: str,
+    tool_ok: bool,
+    tool_response_text: str | None,
+    score: str,
+    t_specs: Sequence[Mapping[str, Any]],
+    workspace: Path | str | None = None,
+    payload_keys: Sequence[str] | None = None,
+) -> tuple[str, str]:
+    """Classify PostToolUse result for a HIT/PARTIAL candidate per Rules §5.1."""
+    txt = str(tool_response_text or "").strip()
+    lines = txt.splitlines() if txt else []
+    code_lines = [ln for ln in lines if re.match(r"^\s*\d+:\s*\S", ln)]
+    has_code_lines = bool(code_lines)
+    has_search_hits = bool(
+        txt
+        and re.search(
+            r"(?:^##\s+`[^`]+`\s+\((?:TRUNCATED:\s+showing\s+)?[1-9]\d*|^results_refs:\s*[1-9]\d*)",
+            txt,
+            re.MULTILINE,
+        )
+    )
+    has_substantive_output = bool(tool_ok and (has_code_lines or has_search_hits))
+
+    # Only inspect transport/contradiction error patterns when tool failed OR response has no
+    # substantive numbered code / search hits — never let source code identifiers like `timeout`
+    # or comments inside valid C++/Python slices trigger false transport_or_permission_error!
+    if txt and not has_substantive_output:
+        if _GATE_TRANSPORT_ERR_RE.search(txt):
+            return "transport_error", "transport_or_permission_error"
+        if _GATE_TARGET_CONTRADICTION_RE.search(txt):
+            ws_path = Path(str(workspace)) if workspace else None
+            if ws_path and ws_path.is_dir() and "symbol" not in txt.lower():
+                existing = [
+                    str(sp.get("raw_path") or sp.get("path") or "")
+                    for sp in t_specs
+                    if str(sp.get("path") or "").strip() and (ws_path / str(sp.get("path") or "")).is_file()
+                ]
+                if existing:
+                    return "transport_error", f"wrong_cwd_relative_path_file_exists_on_disk({existing[0]})"
+            return "pack_contradicted", "target_or_symbol_not_found"
+    if not tool_ok:
+        return "transport_error", "tool_failed_non_contradiction"
+
+    if tool_response_text is None:
+        if payload_keys is not None:
+            keys_str = ",".join(str(k) for k in list(payload_keys)[:10])
+            return "verified_content", f"tool_ok_no_response_body(keys={keys_str})"
+        return "verified_content", "tool_ok_legacy_no_body"
+    if not txt:
+        return "inconclusive", "empty_tool_response"
+    if _GATE_EMPTY_OR_NO_MATCH_RE.search(txt):
+        if not code_lines:
+            return "inconclusive", "no_substantive_target_content"
+
+    txt_low = txt.lower()
+    mentions_target = False
+    for sp in t_specs:
+        tp = str(sp.get("path") or "").lower()
+        base = Path(tp).name if tp else ""
+        if base and base in txt_low:
+            mentions_target = True
+            break
+        for sym in (sp.get("symbols") or []):
+            s_low = str(sym or "").lower().rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+            if len(s_low) >= 3 and s_low in txt_low:
+                mentions_target = True
+                break
+        if mentions_target:
+            break
+
+    if has_code_lines or (len(txt) >= 40 and (mentions_target or score == "PARTIAL")):
+        return "verified_content", f"content_verified(len={len(txt)},code_lines={has_code_lines},mentions_target={mentions_target})"
+    return "inconclusive", f"insufficient_content_evidence(len={len(txt)})"
+
+def _resolve_pending_gate_entry(
+    data: dict[str, Any],
+    *,
+    sid_s: str,
+    ws_norm: str,
+    now_ts: float,
+) -> tuple[str, dict[str, Any] | None]:
+    entry = data.get(sid_s) if sid_s else None
+    if isinstance(entry, dict):
+        return sid_s, entry
+    if sid_s:
+        return sid_s, None
+    cands_ws: list[tuple[float, str, dict[str, Any]]] = []
+    cands_any: list[tuple[float, str, dict[str, Any]]] = []
+    for k_sid, val in data.items():
+        if not isinstance(val, dict) or not (val.get("gate_active") or val.get("gate_window_exhausted")):
+            continue
+        if val.get("gate_disarmed_reason"):
+            continue
+        e_ts = float(val.get("ts") or 0.0)
+        age = now_ts - e_ts
+        if age > _GATE_TTL_SEC:
+            continue
+        e_ws = _norm_usage_path(str(val.get("workspace") or ""))
+        if ws_norm and e_ws and _usage_paths_match(ws_norm, e_ws):
+            cands_ws.append((e_ts, str(k_sid), val))
+        elif age <= 120.0:
+            cands_any.append((e_ts, str(k_sid), val))
+    if cands_ws:
+        cands_ws.sort(key=lambda x: x[0], reverse=True)
+        return cands_ws[0][1], cands_ws[0][2]
+    if len(cands_any) == 1:
+        return cands_any[0][1], cands_any[0][2]
+    return "", None
+
+
+def evaluate_headshot_compliance_gate(
+    *,
+    sid: str,
+    tool_name: str,
+    args: Mapping[str, Any] | None = None,
+    workspace: Path | str | None = None,
+    self_host: bool = False,
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Rules §5.1 PreToolUse smart stateful compliance gate (fail-open default).
+
+    Two-attempt enforcement window:
+      - MISS #1 -> non-blocking warning (surfaced in PostToolUse)
+      - MISS #2 (before verified HIT/PARTIAL) -> deny ONCE, exhausting enforcement window
+      - Post-deny: ALL subsequent calls allowed (never deny twice in a turn); monitoring stays active
+        to record either self-correction or window exhaustion separately from compliance success.
+    """
+    if self_host:
+        return {"action": "allow", "reason": "", "warning": "", "match": "exempt_self_host", "relation_reason": ""}
+    t_low = str(tool_name or "").strip().strip("\"'").rsplit("__", 1)[-1].rsplit(":", 1)[-1].strip().strip("\"'").lower()
+    if not t_low or t_low in _GATE_EXEMPT_TOOLS or t_low not in _GATE_EXPLORATION_TOOLS:
+        return {"action": "allow", "reason": "", "warning": "", "match": "exempt", "relation_reason": ""}
+    try:
+        ddir = cbm_index.resolve_cbm_index_data_dir(data_dir)
+        state_path = ddir / _USAGE_STATE_FILENAME
+        lock_path = ddir / _USAGE_STATE_LOCK
+        if not state_path.is_file():
+            return {"action": "allow", "reason": "", "warning": "", "match": "no_state", "relation_reason": ""}
+
+        ws_norm = _norm_usage_path(str(workspace or "")) if workspace else ""
+        now_ts = time.time()
+        call_fp = f"{t_low}|{hashlib.sha1(json.dumps(args or {}, sort_keys=True, default=str).encode('utf-8', errors='replace')).hexdigest()[:12]}"
+        gate_ev_to_emit: dict[str, Any] | None = None
+        result_out: dict[str, Any] = {"action": "allow", "reason": "", "warning": "", "match": "inactive", "relation_reason": ""}
+
+        with file_flock(lock_path, timeout_sec=0.5):
+            try:
+                data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                return result_out
+            if not isinstance(data, dict):
+                return result_out
+            resolved_sid, entry = _resolve_pending_gate_entry(data, sid_s=str(sid or "").strip(), ws_norm=ws_norm, now_ts=now_ts)
+            if not resolved_sid or not isinstance(entry, dict):
+                return result_out
+            if entry.get("gate_disarmed_reason"):
+                return result_out
+            if not entry.get("gate_active") and not entry.get("gate_window_exhausted"):
+                return result_out
+            if (now_ts - float(entry.get("ts") or 0.0)) > _GATE_TTL_SEC:
+                entry["gate_active"] = False
+                entry["gate_disarmed_reason"] = "ttl_expired"
+                data[resolved_sid] = entry
+                state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                return result_out
+
+            t_specs = [sp for sp in (entry.get("target_specs") or []) if isinstance(sp, Mapping) and str(sp.get("path") or "").strip()]
+            if not t_specs:
+                return result_out
+
+            rel_tests = list(entry.get("related_tests") or [])
+            score, _non_target_paths, rel_reason = _score_headshot_gate_match(t_low, args, t_specs, related_tests=rel_tests)
+            pack_hash = str(entry.get("pack_hash") or "")
+            ws_saved = entry.get("workspace") or workspace
+            checked_calls = int(entry.get("gate_checked_calls") or 0)
+            miss_cnt = int(entry.get("gate_miss_count") or 0)
+            warn_cnt = int(entry.get("gate_warn_count") or 0)
+            deny_cnt = int(entry.get("gate_deny_count") or 0)
+            window_exhausted = bool(entry.get("gate_window_exhausted")) or deny_cnt >= 1 or checked_calls >= 2
+            denied_fps = list(entry.get("gate_denied_fps") or [])
+            target_lines = list(entry.get("gate_target_summary") or [])[:4]
+            if not target_lines:
+                target_lines = [str(sp.get("raw_path") or sp.get("path") or "") for sp in t_specs[:4]]
+            targets_fmt = "; ".join(target_lines)
+
+            if score in ("HIT", "PARTIAL"):
+                # PreToolUse HIT/PARTIAL is only a candidate match; verified disarm waits for PostToolUse content check!
+                if not window_exhausted:
+                    entry["gate_checked_calls"] = checked_calls + 1
+                entry["gate_pending_match"] = score
+                entry["gate_pending_relation"] = rel_reason
+                entry["gate_pending_call_fp"] = call_fp
+                entry["gate_pending_warn"] = ""
+                data[resolved_sid] = entry
+                state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                return {"action": "allow", "reason": "", "warning": "", "match": score, "relation_reason": rel_reason}
+
+            # score == "MISS"
+            # Rules §5.1: once enforcement window is exhausted (after 1 deny or 2 gated attempts) or repeat call, allow freely!
+            if window_exhausted or (call_fp in denied_fps):
+                entry["gate_active"] = False
+                entry["gate_window_exhausted"] = True
+                entry["gate_disarmed_reason"] = "window_exhausted"
+                data[resolved_sid] = entry
+                state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                gate_ev_to_emit = {
+                    "sid": resolved_sid, "pack_hash": pack_hash, "gate_event": "gate_window_exhausted",
+                    "tool_name": t_low, "match": "MISS", "window_exhausted": True,
+                    "miss_count": miss_cnt, "warn_count": warn_cnt, "deny_count": deny_cnt,
+                    "calls_checked": checked_calls, "relation_reason": rel_reason,
+                    "reason": "repeat_call_after_deny" if (call_fp in denied_fps) else "enforcement_window_exhausted",
+                    "workspace": ws_saved,
+                }
+                result_out = {"action": "allow", "reason": "", "warning": "", "match": "MISS", "relation_reason": rel_reason}
+            elif miss_cnt == 0:
+                # Attempt 1 MISS -> non-blocking warning containing candidate targets + reason
+                miss_cnt = 1
+                warn_cnt += 1
+                checked_calls += 1
+                warn_msg = (
+                    f"[FrostByte Head-Shot Gate Warning | MISS #1] Tool `{t_low}` did not inspect any high-confidence "
+                    f"Head-Shot candidate yet. Consider verifying one of these non-exclusive disk-verified candidates first "
+                    f"before further blind exploration: {targets_fmt}. "
+                    "(One further unrelated read/search before checking a candidate will be blocked once so you can self-correct; "
+                    "subsequent verification calls remain unblocked.)"
+                )
+                entry["gate_miss_count"] = miss_cnt
+                entry["gate_warn_count"] = warn_cnt
+                entry["gate_checked_calls"] = checked_calls
+                entry["gate_had_intervention"] = True
+                entry["gate_pending_warn"] = warn_msg
+                entry["gate_pending_match"] = "MISS"
+                entry["gate_pending_relation"] = rel_reason
+                entry["gate_pending_call_fp"] = call_fp
+                data[resolved_sid] = entry
+                state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                gate_ev_to_emit = {
+                    "sid": resolved_sid, "pack_hash": pack_hash, "gate_event": "gate_warn",
+                    "tool_name": t_low, "match": "MISS", "miss_count": miss_cnt, "warn_count": warn_cnt,
+                    "deny_count": deny_cnt, "calls_checked": checked_calls, "relation_reason": rel_reason,
+                    "reason": rel_reason, "workspace": ws_saved,
+                }
+                result_out = {"action": "warn", "reason": "", "warning": warn_msg, "match": "MISS", "relation_reason": rel_reason}
+            else:
+                # Attempt 2 MISS before verified HIT/PARTIAL -> deny ONCE and mark enforcement window exhausted!
+                miss_cnt += 1
+                deny_cnt = 1
+                checked_calls += 1
+                denied_fps.append(call_fp)
+                deny_msg = (
+                    f"[FrostByte Head-Shot Compliance Gate | MISS #2] Blocked blind exploration `{t_low}` before verifying "
+                    f"any high-confidence Head-Shot candidate (non-exclusive starting points): {targets_fmt}. "
+                    "Verify one relevant candidate (or its paired header/referenced test/enclosing symbol) first; "
+                    "after this single gate block, further verification/correction calls in this turn remain open."
+                )
+                entry["gate_miss_count"] = miss_cnt
+                entry["gate_deny_count"] = deny_cnt
+                entry["gate_checked_calls"] = checked_calls
+                entry["gate_window_exhausted"] = True
+                entry["gate_active"] = False
+                entry["gate_denied_fps"] = denied_fps[-4:]
+                entry["gate_had_intervention"] = True
+                entry["gate_pending_warn"] = ""
+                data[resolved_sid] = entry
+                state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                gate_ev_to_emit = {
+                    "sid": resolved_sid, "pack_hash": pack_hash, "gate_event": "gate_deny",
+                    "tool_name": t_low, "match": "MISS", "window_exhausted": True,
+                    "miss_count": miss_cnt, "warn_count": warn_cnt, "deny_count": deny_cnt,
+                    "calls_checked": checked_calls, "relation_reason": rel_reason,
+                    "reason": rel_reason, "workspace": ws_saved,
+                }
+                result_out = {"action": "deny", "reason": deny_msg, "warning": "", "match": "MISS", "relation_reason": rel_reason}
+
+        if gate_ev_to_emit is not None:
+            _append_headshot_gate_event(data_dir=ddir, **gate_ev_to_emit)
+        return result_out
+    except Exception:
+        return {"action": "allow", "reason": "", "warning": "", "match": "error_fail_open", "relation_reason": ""}
+
+
+def observe_headshot_compliance_gate_post(
+    *,
+    sid: str,
+    tool_name: str,
+    args: Mapping[str, Any] | None = None,
+    workspace: Path | str | None = None,
+    tool_ok: bool = True,
+    tool_response_text: str | None = None,
+    payload_keys: Sequence[str] | None = None,
+    data_dir: Path | str | None = None,
+) -> str:
+    """Rules §5.1 PostToolUse handler: result-based disarm, immediate contradiction release, transport-error neutrality."""
+    t_low = str(tool_name or "").strip().strip("\"'").rsplit("__", 1)[-1].rsplit(":", 1)[-1].strip().strip("\"'").lower()
+    if not t_low or t_low in _GATE_EXEMPT_TOOLS or t_low not in _GATE_EXPLORATION_TOOLS:
+        return ""
+    try:
+        ddir = cbm_index.resolve_cbm_index_data_dir(data_dir)
+        state_path = ddir / _USAGE_STATE_FILENAME
+        lock_path = ddir / _USAGE_STATE_LOCK
+        if not state_path.is_file():
+            return ""
+        ws_norm = _norm_usage_path(str(workspace or "")) if workspace else ""
+        now_ts = time.time()
+        warn_to_surface = ""
+        gate_ev_to_emit: dict[str, Any] | None = None
+        pack_miss_to_emit: dict[str, Any] | None = None
+
+        with file_flock(lock_path, timeout_sec=0.5):
+            try:
+                data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                return ""
+            if not isinstance(data, dict):
+                return ""
+            resolved_sid, entry = _resolve_pending_gate_entry(data, sid_s=str(sid or "").strip(), ws_norm=ws_norm, now_ts=now_ts)
+            if not resolved_sid or not isinstance(entry, dict):
+                return ""
+            if entry.get("gate_disarmed_reason"):
+                return ""
+            if not entry.get("gate_active") and not entry.get("gate_window_exhausted"):
+                return ""
+
+            t_specs = [sp for sp in (entry.get("target_specs") or []) if isinstance(sp, Mapping) and str(sp.get("path") or "").strip()]
+            rel_tests = list(entry.get("related_tests") or [])
+            score, _non_target_paths, rel_reason = _score_headshot_gate_match(t_low, args, t_specs, related_tests=rel_tests)
+            pack_hash = str(entry.get("pack_hash") or "")
+            ws_saved = entry.get("workspace") or workspace
+            miss_cnt = int(entry.get("gate_miss_count") or 0)
+            warn_cnt = int(entry.get("gate_warn_count") or 0)
+            deny_cnt = int(entry.get("gate_deny_count") or 0)
+            checked_calls = int(entry.get("gate_checked_calls") or 0)
+            win_exh = bool(entry.get("gate_window_exhausted"))
+
+            if score in ("HIT", "PARTIAL"):
+                verdict, ev_summary = _classify_post_tool_read_evidence(
+                    tool_name=t_low,
+                    tool_ok=tool_ok,
+                    tool_response_text=tool_response_text,
+                    score=score,
+                    t_specs=t_specs,
+                    workspace=ws_saved,
+                    payload_keys=payload_keys,
+                )
+                if verdict == "verified_content":
+                    was_self_corrected = bool(entry.get("gate_had_intervention"))
+                    first_call_hit = (checked_calls <= 1 and miss_cnt == 0 and not was_self_corrected)
+                    entry["gate_active"] = False
+                    entry["gate_disarmed_reason"] = f"verified_{score.lower()}"
+                    entry["gate_pending_warn"] = ""
+                    data[resolved_sid] = entry
+                    state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    gate_ev_to_emit = {
+                        "sid": resolved_sid, "pack_hash": pack_hash, "gate_event": "gate_disarm",
+                        "tool_name": t_low, "match": score, "self_corrected": was_self_corrected,
+                        "first_call_hit": first_call_hit, "verified_hit": True, "window_exhausted": win_exh,
+                        "miss_count": miss_cnt, "warn_count": warn_cnt, "deny_count": deny_cnt,
+                        "calls_checked": checked_calls, "relation_reason": rel_reason,
+                        "read_evidence": ev_summary, "reason": f"verified_disarm_{score.lower()}",
+                        "workspace": ws_saved,
+                    }
+                elif verdict == "pack_contradicted":
+                    # Immediate release miss (no >=2 other files requirement per §5.1) + mark pack miss
+                    entry["gate_active"] = False
+                    entry["gate_disarmed_reason"] = "contradiction_release_miss"
+                    entry["gate_pending_warn"] = ""
+                    entry["used"] = False
+                    data[resolved_sid] = entry
+                    state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    gate_ev_to_emit = {
+                        "sid": resolved_sid, "pack_hash": pack_hash, "gate_event": "gate_release_miss",
+                        "tool_name": t_low, "match": score, "verified_hit": False, "window_exhausted": win_exh,
+                        "miss_count": miss_cnt, "warn_count": warn_cnt, "deny_count": deny_cnt,
+                        "calls_checked": checked_calls, "relation_reason": rel_reason,
+                        "read_evidence": ev_summary, "reason": "target_missing_or_symbol_not_found",
+                        "workspace": ws_saved,
+                    }
+                    pack_miss_to_emit = {
+                        "sid": resolved_sid, "pack_hash": pack_hash, "pack_used": False,
+                        "used_targets": [], "calls_checked": max(1, checked_calls),
+                        "match_basis": "contradicted", "used_attempted": True, "used_success": False,
+                        "workspace": ws_saved,
+                    }
+                elif verdict == "transport_error":
+                    # Transport/permission/generic tool error: NOT pack contradiction, NOT violation, NOT hit success; do not extend window
+                    gate_ev_to_emit = {
+                        "sid": resolved_sid, "pack_hash": pack_hash, "gate_event": "gate_tool_error",
+                        "tool_name": t_low, "match": score, "verified_hit": False, "window_exhausted": win_exh,
+                        "miss_count": miss_cnt, "warn_count": warn_cnt, "deny_count": deny_cnt,
+                        "calls_checked": checked_calls, "relation_reason": rel_reason,
+                        "read_evidence": ev_summary, "reason": ev_summary,
+                        "workspace": ws_saved,
+                    }
+                else:
+                    # Inconclusive: neither verified hit nor contradiction; keep state without disarming as success
+                    gate_ev_to_emit = {
+                        "sid": resolved_sid, "pack_hash": pack_hash, "gate_event": "gate_inconclusive",
+                        "tool_name": t_low, "match": score, "verified_hit": False, "window_exhausted": win_exh,
+                        "miss_count": miss_cnt, "warn_count": warn_cnt, "deny_count": deny_cnt,
+                        "calls_checked": checked_calls, "relation_reason": rel_reason,
+                        "read_evidence": ev_summary, "reason": ev_summary,
+                        "workspace": ws_saved,
+                    }
+            else:
+                if entry.get("gate_pending_warn"):
+                    warn_to_surface = str(entry.get("gate_pending_warn") or "")
+                    entry["gate_pending_warn"] = ""
+                    data[resolved_sid] = entry
+                    state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        if gate_ev_to_emit is not None:
+            _append_headshot_gate_event(data_dir=ddir, **gate_ev_to_emit)
+        if pack_miss_to_emit is not None:
+            _append_pack_usage_event(data_dir=ddir, **pack_miss_to_emit)
+        return warn_to_surface
+    except Exception:
+        return ""
+
+
 def load_headshot_log(
     *,
     data_dir: Path | str | None = None,
@@ -9414,7 +10853,10 @@ def load_headshot_log(
     usage_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     primary_events: list[dict[str, Any]] = []
     for r in raw_primary:
-        if str(r.get("event_type") or "").strip().lower() == "pack_usage":
+        ev_t_low = str(r.get("event_type") or "").strip().lower()
+        if ev_t_low == "headshot_gate":
+            continue
+        if ev_t_low == "pack_usage":
             u_sid = str(r.get("sid") or "")
             u_ph = str(r.get("pack_hash") or "")
             if u_sid and u_ph:

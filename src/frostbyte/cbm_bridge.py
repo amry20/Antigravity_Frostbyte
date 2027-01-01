@@ -47,6 +47,8 @@ _SNIPPET_YAML_INLINE_SOURCE_RE = re.compile(r"^[ \t]*source\s*:\s*(.+?)\s*$")
 
 def _norm_path_key(p: Path | str) -> str:
     raw = str(p or "").strip().strip('"').strip("'").replace("\\", "/")
+    if not raw:
+        return ""
     try:
         raw = str(Path(raw).resolve()).replace("\\", "/")
     except (OSError, RuntimeError, ValueError):
@@ -156,6 +158,8 @@ def find_cbm_db(cwd: Path | str | None) -> tuple[Path, str] | None:
             finally:
                 con.close()
             for proj_name, root_path in rows:
+                if not root_path or not str(root_path).strip() or "::" in str(proj_name or ""):
+                    continue
                 rkey = _norm_path_key(root_path)
                 if not rkey:
                     continue
@@ -2302,7 +2306,7 @@ def build_cbm_tier2_manifest(
     finally:
         con.close()
 
-    by_file: dict[str, list[tuple[float, str, str]]] = {}
+    by_file: dict[str, list[tuple[float, str, str, int, int]]] = {}
     real_cache: dict[str, bool] = {}
     for fp, nm, qn, lbl, s_ln, e_ln, props_raw in rows:
         fp_s = str(fp or "").replace("\\", "/").strip()
@@ -2337,7 +2341,7 @@ def build_cbm_tier2_manifest(
                     is_entry = bool(pobj.get("is_entry_point"))
                     if "is_exported" in pobj:
                         is_pub = bool(pobj.get("is_exported"))
-                    doc = _clean_one_line_doc(pobj.get("docstring"), max_len=58)
+                    doc = _clean_one_line_doc(pobj.get("docstring"), max_len=160)
             except Exception:
                 pass
         lbl_s = str(lbl or "").strip()
@@ -2406,7 +2410,9 @@ def build_cbm_tier2_manifest(
                 + (3.5 * math.log1p(span))
                 - (9.0 if is_trivial_getter else 0.0)
             )
-        by_file.setdefault(fp_s, []).append((rank_sc, short_q, doc))
+        s_ln_i = int(s_ln or 0)
+        e_ln_i = int(e_ln or s_ln_i or 0)
+        by_file.setdefault(fp_s, []).append((rank_sc, short_q, doc, s_ln_i, e_ln_i))
 
     if not by_file:
         return "", ""
@@ -2421,11 +2427,11 @@ def build_cbm_tier2_manifest(
         if hp:
             hint_lines.append(f"- {hp}::{hq}" if hq else f"- {hp}")
 
-    file_entries: list[tuple[int, float, str, list[tuple[float, str, str]]]] = []
+    file_entries: list[tuple[int, float, str, list[tuple[float, str, str, int, int]]]] = []
     hint_set = set(hint_paths)
     for fp_s, syms in by_file.items():
         syms.sort(key=lambda item: (-item[0], item[1]))
-        dedup_syms: list[tuple[float, str, str]] = []
+        dedup_syms: list[tuple[float, str, str, int, int]] = []
         seen_q: set[str] = set()
         for item in syms:
             if item[1] in seen_q:
@@ -2456,15 +2462,17 @@ def build_cbm_tier2_manifest(
         tail_reserve = max(0, rem_mods - 1) * 34
 
         full_parts: list[str] = []
+        multi_doc = int(max_chars) >= 64000
         doc_attached = False
-        for _, sq, doc in syms:
-            if doc and not doc_attached:
-                full_parts.append(f"{sq} ({doc})")
+        for _, sq, doc, s_i, e_i in syms:
+            loc = f" L{s_i}-{e_i}" if (s_i > 0 and e_i >= s_i) else ""
+            if doc and (multi_doc or not doc_attached):
+                full_parts.append(f"{sq}{loc} ({doc})")
                 doc_attached = True
             else:
-                full_parts.append(sq)
+                full_parts.append(f"{sq}{loc}")
         full_ln = f"- {fp_s}: " + ", ".join(full_parts)
-        med_ln = f"- {fp_s}: " + ", ".join(sq for _, sq, _ in syms[:3]) if syms else f"- {fp_s}"
+        med_ln = f"- {fp_s}: " + ", ".join(sq for _, sq, _, _, _ in syms[:3]) if syms else f"- {fp_s}"
         compact_ln = f"- {fp_s}: {syms[0][1]}" if syms else f"- {fp_s}"
         path_ln = f"- {fp_s}"
 

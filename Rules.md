@@ -86,11 +86,12 @@ Aturan:
 
 ### 4.6 Pelaporan
 - Laporkan model aktual, CID, jumlah turn/tool call, wall time, status budget, stop terverifikasi, event Head-Shot (`target_count`, `latency_ms`, `outcome`, `rendered`), dan call #1 hit.
+- Laporkan juga kepatuhan gate (`§5.1`): kepatuhan first-call hit, jumlah `gate_warn`/`gate_deny`/`release_miss`, self-correction, dan false-block.
 
 ### 4.7 Metrik
-- **KPI utama:** pass-rate ON vs OFF; discovery round-trips sampai milestone; call-#1 hit rate.
-- **Sekunder:** jumlah turn, tool call, durasi, latensi Head-Shot.
-- **Guardrail:** kualitas jawaban/kerusakan file tidak boleh turun.
+- **KPI utama:** pass-rate ON vs OFF; discovery round-trips sampai milestone; call-#1 hit rate; **tingkat kepatuhan Head-Shot (first-call hit / verifikasi target sebelum eksplorasi buta)**.
+- **Sekunder:** jumlah turn, tool call, durasi, latensi Head-Shot, jumlah intervensi gate (`warn`/`deny`/`release`).
+- **Guardrail:** kualitas jawaban/kerusakan file tidak boleh turun; **false-block gate harus minimal** (tidak boleh memblokir eksplorasi/verifikasi yang benar).
 - Timeout dihitung **miss/kehilangan** (0 target), bukan netral.
 
 ### 4.8 Mekanisme Eksekusi & Stop Resmi (Antigravity `ConversationService`)
@@ -118,16 +119,30 @@ Aturan:
 - `git diff` hanya sinyal untuk niat edit/continuation aktif; tidak dipakai untuk prompt meta/diskusi.
 - Verifier wajib menegakkan larangan dokumen chat/koordinasi (`.md`) yang tidak diminta user — di semua mode, termasuk `tail`; `tail` hanya sah untuk niat chat-log.
 - Ranking kandidat search: **relevansi dominan**; ukuran fungsi/helper hanya tie-breaker atau pertimbangan biaya.
-- Framing pack harus jujur: "kandidat titik awal (non-eksklusif) + alasan"; jangan perintah "panggil persis READ_NEXT" untuk target inferred.
+- Framing pack harus jujur: "kandidat titik awal (non-eksklusif) + alasan"; jangan perintah "panggil persis READ_NEXT" untuk target inferred. Gate kepatuhan (`§5.1`) boleh menuntut model memverifikasi salah satu target berconfidence tinggi sebelum eksplorasi buta, tetapi tidak boleh memerintahkan "panggil persis READ_NEXT".
 - Telemetri: `pack_used` menghitung `fb_read_slices` **dan** `fb_apply_edits`; `USED` harus berarti range/symbol relevan dipakai, bukan sekadar path cocok.
 - **Observasi kontinu pada setiap prompt User (`§4.3`):** setiap prompt nyata dari User adalah bagian dari uji Head-Shot; kekurangan, bug, atau kelemahan output Head-Shot yang terlihat langsung pada sesi berjalan wajib dicatat sebagai temuan lapangan nyata untuk diperbaiki, bukan diabaikan hanya karena bukan bagian dari run pilot terpisah.
+
+### 5.1 Gate Kepatuhan Head-Shot (Wajib — Algoritma Pintar)
+- **Fakta yang wajib ditutup:** injeksi `systemMessage` hanya memastikan pack *tersedia* di konteks sebelum respons pertama; tanpa gate, model utama tetap bebas memanggil tool apa pun lebih dulu. Kepatuhan berbasis instruksi saja tidak cukup (temuan lapangan: sekitar ~50% saja) — karena itu Head-Shot **wajib punya gate kepatuhan** di `PreToolUse` yang stateful dan pintar, bukan sekadar teks imbauan dan bukan deny-but-blanket.
+- **Syarat aktif (fail-open default):** gate hanya aktif bila pack terkirim dan delivery terverifikasi (`_response_contains_headshot`), `tier2.accepted`, `target_count > 0`, confidence tinggi, dan turn/prompt masih sama. `skip`, timeout, fallback, `already_injected`, pack dari delta lama, atau self-host bypass → gate **off**.
+- **Klasifikasi tool (jangan "di luar target = block"):** read/search (mis. `fb_read_slices`, `fb_batch_search`, read file) kena gate; tool non-eksplorasi (komunikasi, task, git status, `fb_diagnose`, edit) **exempt**, dan edit tetap dijaga ReadTracker. Skor kecocokan memakai path/symbol/line-range target + relasi yang relevan dengan pertanyaan/pack (mis. file test pasangan yang dirujuk, enclosing symbol, evidence pack — bukan tetangga graf/path sembarangan): `HIT` (overlap langsung), `PARTIAL` (terkait relevan), `MISS` (tidak terkait).
+- **State machine per turn (desain normatif):** pada dua percobaan read/search pertama yang terkena gate, `MISS #1` → warning/context tegas berisi target (bukan deny); `MISS #2` sebelum ada pembacaan `HIT`/`PARTIAL` yang sukses → **deny satu call** dengan `permissionDecisionReason` berisi target + alasan. Setelah deny, jendela enforcement habis: read/search berikutnya diizinkan untuk verifikasi/koreksi, tanpa deny tambahan pada turn yang sama. Berakhirnya jendela bukan bukti kepatuhan atau keberhasilan pack. Pembacaan `HIT`/`PARTIAL` yang sukses → **disarm sukses**; bukti yang membantah pack → **release miss**, tandai pack `miss`, gate off, catat alasan. Delta mid-task hanya mengganti target aktif bila delivery dan syarat aktif terverifikasi; delta lama tidak boleh mengaktifkan gate kembali. Delta baru tidak mereset plafon satu deny per turn.
+- **Jalur koreksi pack & disarm berbasis hasil:** klasifikasi argumen `HIT`/`PARTIAL` di `PreToolUse` hanya kandidat kecocokan, bukan hit terverifikasi. **Disarm sukses dan hit terverifikasi baru dicatat setelah `PostToolUse` mengonfirmasi konten relevan benar-benar berhasil dibaca**, bukan sekadar path/symbol disebut, status tool sukses tanpa konten, atau hasil parsial yang tidak memuat target. Hasil belum konklusif tidak boleh dianggap sukses ataupun kontradiksi. Target tidak ada/symbol salah atau bukti valid yang membantah pack langsung memicu release miss, tanpa syarat membaca ≥2 file lain. Error transport/izin atau kegagalan tool umum bukan bukti pack salah; jangan dihitung sebagai pelanggaran maupun hit sukses, dan jalur verifikasi tetap terbuka tanpa memperpanjang jendela enforcement. Gate ini tidak mengubah kontrol akses/izin tool yang lain.
+- **Confidence & PARTIAL berbasis bukti:** confidence tinggi adalah syarat aktivasi, bukan jaminan kebenaran. `PARTIAL` perlu alasan relasi yang dapat ditelusuri ke pertanyaan/pack (test pair yang dirujuk, enclosing symbol, evidence pack); kedekatan graf/path saja tidak cukup. Simpan alasan relasi dan bukti hasil pembacaan agar verifikasi terkait yang sah diterima tanpa menghasilkan kepatuhan semu.
+- **Kepatuhan ≠ kegunaan:** laporkan first-call hit/gate compliance **terpisah** dari relevansi, kontribusi pack terhadap jawaban, kualitas hasil, dan biaya discovery tambahan. Percobaan cocok, hit terverifikasi, release miss, serta habisnya jendela enforcement harus dibedakan. Kepatuhan tinggi tidak boleh menutupi pack salah atau penurunan kualitas; bukti runtime tetap dari sesi real. Gate tidak menggantikan perbaikan refresh yang menutup bukti baru atau pemotongan konteks continuation; temuan tersebut tetap terbuka sampai perbaikannya diverifikasi tersendiri.
+- **Anti-bottleneck:** jendela enforcement hanya dua percobaan read/search yang terkena gate setelah injeksi; tool exempt tidak menghabiskan jendela. Maksimal 1 deny per turn, tidak pernah mengulang deny untuk call yang sama, dan delta tidak memperpanjang jendela yang sudah habis. Monitoring hasil/kegunaan boleh berlanjut tanpa enforcement tambahan.
+- **Telemetri & pengukuran:** catat `gate_warn`, `gate_deny`, `gate_release_miss`, `self_corrected`; ukur first-call hit rate, self-correction rate, dan false-block rate. Gate yang memblokir jalur verifikasi yang benar (false-block) adalah **FAIL**; kepatuhan hanya dinilai dari sesi real (`§2`, `§6`).
+- **Kelayakan PASS:** selama gate kepatuhan belum ada dan belum terbukti di sesi real mendekati target §4.4/§4.5.2 (≥95% kepatuhan & kegunaan, false-block minimal), status Head-Shot tetap **HOLD**.
+
 ---
 
 ## 6. Status PASS / FAIL / HOLD
 
 - **PASS / hijau — hanya lewat real test.** Verdict PASS hanya boleh diberikan bila ada bukti sesi Antigravity IDE real/otonom (bukti peringkat 1, bagian 4): model yang disyaratkan, prompt valid, goal + hard budget, hasil sesuai kriteria, kualitas tidak turun. Suite test deterministik, unit/integration, stub, mock, replay, offline check, atau pembacaan kode **bukan** dasar kelayakan PASS, walaupun seluruhnya lulus.
 - **HOLD** — status default selama belum ada bukti real test yang valid, termasuk bila semua suite test hijau. Juga selama: cacat logika terbuka; bukti kurang (suite/stub/mock/replay/satu run); syarat model/prompt/budget tidak dipenuhi; ada klaim belum diverifikasi reviewer.
-- **FAIL** — run real yang gagal pada output Head-Shot (`§4.5.1`: tidak sesuai, ngawur, tidak relevan, atau tidak membantu AI utama) maupun tidak memenuhi goal/budget/kualitas.
+- **FAIL** — run real yang gagal pada output Head-Shot (`§4.5.1`: tidak sesuai, ngawur, tidak relevan, atau tidak membantu AI utama) maupun tidak memenuhi goal/budget/kualitas; termasuk gate kepatuhan yang false-block terhadap verifikasi/jalur yang benar (`§5.1`).
+- **HOLD** tambahan selama gate kepatuhan Head-Shot (`§5.1`) belum ada/belum terbukti di sesi real atau kepatuhannya masih jauh di bawah target meskipun output pack benar.
 - Reviewer menuliskan verdict + alasan berbasis bukti di `Reviewer Chat.md`; executor tidak boleh mengubah verdict reviewer. Executor/Reviewer dilarang menulis "PASS mekanis", "PASS suite", atau sinonim hijau lain yang bersumber dari suite test/stub/mock/replay.
 
 ---

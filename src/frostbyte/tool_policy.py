@@ -145,7 +145,7 @@ def unwrap_tool_call(tool_name: str, args: dict[str, Any]) -> tuple[str, dict[st
     """Unwrap Antigravity ``call_mcp_tool`` envelopes into ``(inner_tool_name, inner_args, is_mcp)``."""
     if tool_name != "call_mcp_tool":
         return tool_name, args, False
-    inner_name = str(args.get("ToolName") or args.get("tool_name") or "").strip()
+    inner_name = str(args.get("ToolName") or args.get("tool_name") or "").strip().strip("\"'")
     if not inner_name:
         return tool_name, args, True
     raw_inner = args.get("Arguments") if args.get("Arguments") is not None else args.get("arguments")
