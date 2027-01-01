@@ -4932,6 +4932,8 @@ def _resolve_pre_invocation_headshot(
 
         if not headshot.headshot_enabled():
             if not mid_task_refresh:
+                if rid:
+                    headshot.disarm_headshot_compliance_gate(sid=rid, reason="disabled", data_dir=data_dir)
                 _emit_hs_event(injected=False, skipped_reason_val="disabled")
             return "", _empty_headshot_telemetry("disabled"), ""
         if not explicit_cwd:
@@ -5280,6 +5282,12 @@ def _resolve_pre_invocation_headshot(
                 return
             _committed[0] = True
             if not delivered:
+                if rid and not mid_task_refresh:
+                    headshot.disarm_headshot_compliance_gate(
+                        sid=rid,
+                        reason=f"aborted:{reason or 'delivery_aborted'}",
+                        data_dir=data_dir,
+                    )
                 _emit_hs_event(
                     injected=False,
                     reused=False,
@@ -6068,10 +6076,17 @@ def _handle_pre_invocation_core(
                        router_source=router_src, router_model=router_mdl,
                        helper_error=helper_err, router_ms=router_ms,
                        headshot_fields=_empty_headshot_telemetry("route_skip"))
-            if prompt and (not is_pytest or os.environ.get("FROSTBYTE_DATA_DIR")):
-                try:
-                    from . import headshot as _hs_skip_log
+            try:
+                from . import headshot as _hs_skip_log
 
+                _hs_ddir = config.data_dir if config is not None else None
+                if rid:
+                    _hs_skip_log.disarm_headshot_compliance_gate(
+                        sid=rid,
+                        reason=f"route_skip:{reason}" if reason else "route_skip",
+                        data_dir=_hs_ddir,
+                    )
+                if prompt and (not is_pytest or os.environ.get("FROSTBYTE_DATA_DIR")):
                     _hs_skip_log.append_headshot_event(
                         prompt=prompt,
                         workspace=ws_cwd,
@@ -6086,8 +6101,8 @@ def _handle_pre_invocation_core(
                         model=str(router_mdl or ""),
                         prompt_hash=_hs_skip_log.normalize_prompt_hash(prompt),
                     )
-                except Exception:
-                    pass
+            except Exception:
+                pass
             return {}
 
         if route == "helper_direct":
@@ -6097,10 +6112,17 @@ def _handle_pre_invocation_core(
                        router_model=router_mdl, helper_error=helper_err,
                        outcome="helper_direct", router_ms=router_ms,
                        headshot_fields=_empty_headshot_telemetry("route_helper_direct"))
-            if prompt and (not is_pytest or os.environ.get("FROSTBYTE_DATA_DIR")):
-                try:
-                    from . import headshot as _hs_hd_log
+            try:
+                from . import headshot as _hs_hd_log
 
+                _hs_ddir = config.data_dir if config is not None else None
+                if rid:
+                    _hs_hd_log.disarm_headshot_compliance_gate(
+                        sid=rid,
+                        reason="route_helper_direct",
+                        data_dir=_hs_ddir,
+                    )
+                if prompt and (not is_pytest or os.environ.get("FROSTBYTE_DATA_DIR")):
                     _hs_hd_log.append_headshot_event(
                         prompt=prompt,
                         workspace=ws_cwd,
@@ -6115,8 +6137,9 @@ def _handle_pre_invocation_core(
                         model=str(router_mdl or "gemini-3.5-flash-lite"),
                         prompt_hash=_hs_hd_log.normalize_prompt_hash(prompt),
                     )
-                except Exception:
-                    pass
+            except Exception:
+                pass
+            if prompt and (not is_pytest or os.environ.get("FROSTBYTE_DATA_DIR")):
                 return {
                     "injectSteps": [
                         {
@@ -7464,6 +7487,31 @@ def _infer_post_tool_success(payload: dict[str, Any]) -> bool:
     return True
 
 
+def _extract_post_tool_text(obj: Any, depth: int = 0) -> str:
+    """Recursively extract textual content from PostToolUse responses.
+
+    Returns empty string for status-only dicts (e.g. ``{"ok": True}`` or ``{"content": []}``)
+    instead of stringifying Python containers.
+    """
+    if obj is None or depth > 5:
+        return ""
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, list):
+        parts = [_extract_post_tool_text(item, depth + 1) for item in obj]
+        return "\n".join(p for p in parts if p)
+    if isinstance(obj, dict):
+        for key in ("output", "stdout", "text", "content", "result", "error"):
+            val = obj.get(key)
+            if val is None or isinstance(val, (bool, int, float)):
+                continue
+            extracted = _extract_post_tool_text(val, depth + 1)
+            if extracted:
+                return extracted
+        return ""
+    return ""
+
+
 def handle_post_tool_use(
     payload: dict[str, Any] | None = None,
     *,
@@ -7499,33 +7547,7 @@ def handle_post_tool_use(
                 if _tc_r.get(_rk) is not None:
                     raw_resp = _tc_r.get(_rk)
                     break
-        if isinstance(raw_resp, dict):
-            raw_text = str(
-                raw_resp.get("output")
-                or raw_resp.get("stdout")
-                or raw_resp.get("text")
-                or raw_resp.get("content")
-                or raw_resp.get("result")
-                or raw_resp.get("error")
-                or ""
-            )
-            if not raw_text and isinstance(raw_resp.get("content"), list):
-                raw_text = "\n".join(
-                    str(it.get("text") or it.get("content") or "")
-                    for it in raw_resp["content"]
-                    if isinstance(it, dict)
-                )
-        elif isinstance(raw_resp, list):
-            parts_txt = [
-                str(item.get("text") or item.get("content") or "")
-                for item in raw_resp
-                if isinstance(item, dict)
-            ]
-            raw_text = "\n".join(p for p in parts_txt if p)
-        elif isinstance(raw_resp, str):
-            raw_text = raw_resp
-        else:
-            raw_text = ""
+        raw_text = _extract_post_tool_text(raw_resp)
 
         if short_tool:
             try:
@@ -7544,6 +7566,7 @@ def handle_post_tool_use(
                     workspace=_ws_post,
                     hook_phase="post",
                     tool_ok=_post_tool_ok,
+                    tool_response_text=raw_text if raw_resp is not None else None,
                     data_dir=cfg.data_dir,
                 )
                 _gate_post_warn = _hs_post_usage.observe_headshot_compliance_gate_post(

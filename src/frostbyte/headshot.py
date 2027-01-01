@@ -1389,6 +1389,47 @@ def _build_optin_excerpts(
     return blocks
 
 
+def _resolve_verified_workspace_root(workspace_root: Path | str | None) -> Path | None:
+    """Return resolved existing workspace directory, or None when unknown/invalid (never guess)."""
+    if workspace_root is None:
+        return None
+    raw = str(workspace_root).strip()
+    if not raw:
+        return None
+    try:
+        cand = Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+    return cand if cand.is_dir() else None
+
+
+def _bind_read_next_requests_to_workspace(
+    read_next_requests: Sequence[Mapping[str, Any]],
+    workspace_root: Path | str | None,
+) -> list[dict[str, Any]]:
+    """Bind relative read request paths to containment-verified absolute paths under *workspace_root*.
+
+    Preserves relative paths without guessing when *workspace_root* is unknown/invalid, and drops
+    any request that fails workspace containment when *workspace_root* is verified.
+    """
+    ws_root = _resolve_verified_workspace_root(workspace_root)
+    bound: list[dict[str, Any]] = []
+    for req in read_next_requests or ():
+        if not isinstance(req, Mapping):
+            continue
+        item = dict(req)
+        raw_p = str(item.get("path") or "").strip()
+        if not raw_p or ws_root is None:
+            bound.append(item)
+            continue
+        abs_p, _norm_rel = _safe_contained_file(ws_root, raw_p)
+        if abs_p is None:
+            continue
+        item["path"] = abs_p.as_posix()
+        bound.append(item)
+    return bound
+
+
 def _render_pack(
     *,
     sid: str,
@@ -1408,6 +1449,7 @@ def _render_pack(
     preread_next_steps: Sequence[str] = (),
     preread_limitation: str = "",
     delta_header: str = "",
+    workspace_root: Path | str | None = None,
 ) -> tuple[str, bool]:
     """Render with per-section budgets so locked core sections remain intact.
 
@@ -1415,16 +1457,29 @@ def _render_pack(
     in ``READ_NEXT``; instead sheds optional sections first, then trims trailing
     tests/targets/requests cleanly until within ``max_bytes``.
     """
+    ws_root = _resolve_verified_workspace_root(workspace_root)
+    ws_root_str = ws_root.as_posix() if ws_root is not None else ""
+    ws_root_unknown = workspace_root is not None and ws_root is None
+    bound_read_next = _bind_read_next_requests_to_workspace(read_next_requests, ws_root)
+
     if preread_summary or preread_evidence or preread_limitation:
         # Internal evidence stays structured; the assistant-facing explanation does not.
         header = f"{HEADSHOT_MARKER} | fb_sid={sid}]"
+        if ws_root_str and (targets or preread_evidence or bound_read_next):
+            header = f"{header}\nWorkspace root: {ws_root_str}"
+        elif ws_root_unknown and (targets or preread_evidence or read_next_requests):
+            header = f"{header}\nWorkspace root: unknown (unverified; relative paths may not resolve if tool cwd differs)."
         limits = str(preread_limitation or "").strip()
         evidence = [e for e in preread_evidence if isinstance(e, Mapping)]
         if evidence and not any(e.get("kind") == "fact_test_outcome" for e in evidence):
             limits = " ".join(filter(None, [limits, "Source reads do not establish runtime/test results; chat reports remain unverified."]))
         if targets:
             locations = "; ".join(str(t.get("path") or "") + ("::" + str(t["qualname"]) if t.get("qualname") else "") for t in targets[:3])
-            limits = " ".join(filter(None, [limits, f"Candidate source locations (existence only): {locations}. This context does not credit Gate #1 (ReadTracker); read relevant source before editing."]))
+            read_hint = ""
+            if bound_read_next:
+                req_json = json.dumps(bound_read_next, ensure_ascii=False, separators=(",", ":"))
+                read_hint = f" Unambiguous read call: fb_read_slices(requests={req_json})."
+            limits = " ".join(filter(None, [limits, f"Candidate source locations (existence only): {locations}.{read_hint} This context does not credit Gate #1 (ReadTracker); read relevant source before editing."]))
         # Reserve honest limitations before spending the remaining bytes on prose/evidence.
         suffix = "\n\n" + limits if limits else ""
         remaining = max(0, max_bytes - len((header + "\n" + suffix).encode("utf-8")))
@@ -1513,6 +1568,7 @@ def _render_pack(
         cur_opt: list[str],
         *,
         max_label_chars: int | None = None,
+        include_ws_root: bool = True,
     ) -> str:
         count_lbl = (
             f"targets={len(cur_targets)}"
@@ -1521,6 +1577,10 @@ def _render_pack(
         )
         header = f"{HEADSHOT_MARKER}{sid_part} | source={source} | {count_lbl}]"
         secs: list[str] = [header]
+        if include_ws_root and ws_root_str:
+            secs.append(f"Workspace root: {ws_root_str}")
+        elif include_ws_root and ws_root_unknown and (cur_targets or cur_candidates or cur_read_next):
+            secs.append("Workspace root: unknown (unverified; relative paths may not resolve if tool cwd differs).")
         if delta_header:
             secs.append(f"DELTA_UPDATE: {delta_header}")
         if preread_summary or preread_evidence or preread_limitation:
@@ -1638,7 +1698,7 @@ def _render_pack(
 
     cur_targets = list(targets)
     cur_candidates = list(candidates)
-    cur_read_next = list(read_next_requests)
+    cur_read_next = list(bound_read_next)
     cur_tests = list(tests)
     cur_verify = str(verify_cmd or "")
     truncated = False
@@ -1681,7 +1741,22 @@ def _render_pack(
         cur_candidates.pop()
         final_text = _compose(cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, [])
 
-    # 3. Trim remaining READ_NEXT entries down to 1, then 0 if still over budget
+    # 3. Trim remaining READ_NEXT entries down to 1; under ultra-tight max_bytes caps,
+    # try keeping Workspace root + relative path, then bound_read_next without duplicate root line,
+    # then relative path without root line, before dropping READ_NEXT completely.
+    while _utf8_len(final_text) > max_bytes and len(cur_read_next) > 1:
+        cur_read_next.pop()
+        final_text = _compose(cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, [])
+    if _utf8_len(final_text) > max_bytes and cur_read_next and read_next_requests and ws_root_str:
+        rel_fallback = [dict(read_next_requests[0])]
+        for cand_rn, inc_ws in ((rel_fallback, True), (cur_read_next, False), (rel_fallback, False)):
+            cand_txt = _compose(
+                cur_targets, cur_candidates, cand_rn, cur_tests, cur_verify, [], include_ws_root=inc_ws
+            )
+            if _utf8_len(cand_txt) <= max_bytes:
+                cur_read_next = cand_rn
+                final_text = cand_txt
+                break
     while _utf8_len(final_text) > max_bytes and cur_read_next:
         cur_read_next.pop()
         final_text = _compose(cur_targets, cur_candidates, cur_read_next, cur_tests, cur_verify, [])
@@ -4705,8 +4780,9 @@ def _resolve_llm_router(
         "DECISION RULES:\n"
         "- Choose action='read' (1-5 verified active-workspace targets), action='briefing' or 'plan' or 'search' (concise orientation/plan/limitation when no code lookup is needed, evidence is weak, or task targets an external workspace), or action='skip' (pure conversation, greetings, opinions, or clear messages that need no injected context).\n"
         "- Set intent to one of: 'code_task', 'chat_read', 'process_coordination', 'continuation', 'external_workspace', 'hybrid', 'discussion'.\n"
-        "- Set user_requested_docs=true ONLY when the user genuinely asks to read, check, inspect, or review chat, reviewer replies, notes, or workspace docs (regardless of wording/synonyms like baca/cek/periksa/tinjau/lihat/balasan reviewer). Set user_requested_docs=false otherwise. NEVER select coordination/chat .md files unless the user requested them.\n"
-        "- Process, policy, workflow, or coordination instructions (e.g. changing test methodology, giving process rules/feedback, coordinating roles without asking to inspect/edit files) are NOT code-lookup tasks: choose intent='process_coordination' with action='skip' (if clear as-is) or action='briefing'/'plan' with targets=[] (or ONLY the specific coordination/rules doc if directly needed), and set include_tests=false, include_verify=false, include_invariants=false. HOWEVER, if the user asks to add, edit, or revise project rules/feedback documents (e.g. Rules.md, AGENTS.md, Head-shot Feedback.md), treat it as a document-edit task (intent='hybrid' or 'code_task', user_requested_docs=true, action='read') rather than skipping.\n"
+        "- Set user_requested_docs=true ONLY when the user genuinely asks to read, check, inspect, or review chat, reviewer replies, notes, or workspace docs, OR asks to respond/react/give feedback to another role's completed handoff report (regardless of wording/synonyms like baca/cek/periksa/tinjau/lihat/balasan reviewer/tanggapan/tanggapi/respon hasil eksekutor). Set user_requested_docs=false otherwise. NEVER select coordination/chat .md files unless the user requested them.\n"
+        "- Never answer a factual disk/status/coordination verification question from conversation memory with action='skip'. When the user asks whether something is written/updated in chat/coordination docs or asks for latest reviewer replies/feedback (e.g. 'sudah ditulis di chat koordinasi?', 'ada balasan reviewer?'), choose action='read' (mode='tail', intent='chat_read', user_requested_docs=true) on the relevant coordination doc to verify on disk. Similarly, when the user notifies that another role finished work and asks to respond/react/review (e.g. 'eksekutor selesai, beri tanggapan', 'reviewer sudah balas, tanggapi', 'executor done, respond') and a workspace coordination/chat log exists in REPO_MANIFEST (e.g. Reviewer Chat.md), do NOT skip as pure chat: read the coordination doc tail (action='read', mode='tail', intent='chat_read', user_requested_docs=true) so the assistant inspects the latest report on disk before responding (without adding code targets unless code verification was requested). When the user asks to inspect/check a component or its behavior/logs (even briefly, e.g. '(cek head shot dari prompt ini)'), route it as action='read' or action='search' rather than action='skip'.\n"
+        "- Process, policy, workflow, or coordination instructions (e.g. changing test methodology, giving process rules/feedback, coordinating roles without asking to inspect/edit files or respond to another role's completed handoff report) are NOT code-lookup tasks: choose intent='process_coordination' with action='skip' (if clear as-is) or action='briefing'/'plan' with targets=[] (or ONLY the specific coordination/rules doc if directly needed), and set include_tests=false, include_verify=false, include_invariants=false. HOWEVER, if the user asks to add, edit, or revise project rules/feedback documents (e.g. Rules.md, AGENTS.md, Head-shot Feedback.md), treat it as a document-edit task (intent='hybrid' or 'code_task', user_requested_docs=true, action='read') rather than skipping.\n"
         "- Read-only implementation inspection is a code_task, not a reason to skip. When the relevant implementation is uncertain or missing from the supplied inventory, choose action='search' with task-specific search_queries and explain the evidence gap; never action='skip' for a code_task merely because no target is verified yet. Do not invent targets.\n"
         "- Inspection-based planning, test strategy, audit, or roadmap requests against project code are NOT pure discussion: choose action='read' or action='search'/'plan' on relevant files even if the user says 'rencana', 'plan', or 'tulis di chat'.\n"
         "- If external_path_mentions appear in SESSION_CONTEXT: judge semantically whether the user is actually targeting that external project or only citing it as a quoted example/meta discussion.\n"
@@ -8090,6 +8166,7 @@ def build_headshot_pack(
         preread_next_steps=preread_next_steps,
         preread_limitation=preread_limitation,
         delta_header=delta_header,
+        workspace_root=root,
     )
     hybrid_context_note = ""
     if external_workspace_paths and (
@@ -9816,6 +9893,7 @@ def record_headshot_pack_pending(
                 isinstance(prev, dict)
                 and prev.get("pack_hash") != ph_s
                 and prev.get("used") is None
+                and not prev.get("usage_closed")
                 and int(prev.get("calls_observed") or 0) >= 1
             ):
                 prev_miss = dict(prev)
@@ -9866,6 +9944,8 @@ def record_headshot_pack_pending(
                 "calls_observed": 0,
                 "max_calls": max(1, min(10, int(max_calls or _USAGE_DEFAULT_MAX_CALLS))),
                 "used": None,
+                "usage_closed": False,
+                "usage_closed_reason": "",
                 "used_attempted": False,
                 "used_success": False,
                 "used_targets": [],
@@ -9916,9 +9996,15 @@ def disarm_headshot_compliance_gate(
     *,
     sid: str,
     reason: str = "new_turn_not_eligible",
+    close_usage: bool = True,
     data_dir: Path | str | None = None,
 ) -> None:
-    """Turn off any active §5.1 compliance gate for ``sid`` (fail-open on skip/timeout/fallback/new turn)."""
+    """Turn off any active §5.1 compliance gate for ``sid`` (fail-open on skip/timeout/fallback/new turn).
+
+    When ``close_usage`` is True (default for fresh-turn non-injection outcomes such as
+    skip/route_skip/disabled/error), also close pending ``pack_usage`` tracking for the
+    superseded turn so tool calls in the new turn cannot credit an older pack.
+    """
     sid_s = str(sid or "").strip()
     if not sid_s:
         return
@@ -9928,6 +10014,8 @@ def disarm_headshot_compliance_gate(
         lock_path = ddir / _USAGE_STATE_LOCK
         if not state_path.is_file():
             return
+        prev_miss: dict[str, Any] | None = None
+        rsn_s = str(reason or "disarmed")[:80]
         with file_flock(lock_path, timeout_sec=0.5):
             raw = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(raw, dict):
@@ -9935,15 +10023,202 @@ def disarm_headshot_compliance_gate(
             entry = raw.get(sid_s)
             if not isinstance(entry, dict):
                 return
+            changed = False
             if entry.get("gate_active") or not entry.get("gate_disarmed_reason"):
                 entry["gate_active"] = False
-                entry["gate_reason_off"] = str(reason or "disarmed")[:80]
-                entry["gate_disarmed_reason"] = str(reason or "disarmed")[:80]
+                entry["gate_reason_off"] = rsn_s
+                entry["gate_disarmed_reason"] = rsn_s
                 entry["gate_pending_warn"] = ""
+                changed = True
+            if close_usage and not entry.get("usage_closed"):
+                entry["usage_closed"] = True
+                entry["usage_closed_reason"] = rsn_s
+                if entry.get("used") is None and int(entry.get("calls_observed") or 0) >= 1:
+                    prev_miss = dict(entry)
+                    entry["used"] = False
+                    entry["used_success"] = False
+                    entry["used_targets"] = []
+                changed = True
+            if changed:
                 raw[sid_s] = entry
                 state_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        if prev_miss is not None:
+            prev_att = bool(prev_miss.get("used_attempted"))
+            _append_pack_usage_event(
+                sid=sid_s,
+                pack_hash=str(prev_miss.get("pack_hash") or ""),
+                pack_used=False,
+                used_targets=[],
+                calls_checked=int(prev_miss.get("calls_observed") or 0),
+                match_basis=str(prev_miss.get("attempted_match_basis") or "") if prev_att else "",
+                used_attempted=prev_att,
+                used_success=False,
+                workspace=prev_miss.get("workspace"),
+                data_dir=ddir,
+            )
     except Exception:
         pass
+
+_SLICE_HEADER_RE = re.compile(r"^###\s+(.+?)\s*$")
+_SLICE_BRACKET_ERR_RE = re.compile(r"^\s*\[error:[^\]]*\]\s*$", re.IGNORECASE)
+_SLICE_NAV_OR_META_ONLY_RE = re.compile(
+    r"^\s*\[(?:outline|signatures|skeleton|empty|0\s+lines?|no\s+content|partial\b)[^\]]*\]\s*$",
+    re.IGNORECASE,
+)
+_STATUS_ONLY_TEXT_RE = re.compile(
+    r"^(?:ok|okay|success|succeeded|done|true|null|none|\{\}|\[\]|\[empty\]|\[0\s+lines?\]|0\s+hits?|no\s+matches?|no\s+results?(?:\s+found)?)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_slice_header_path(header_text: str) -> str:
+    raw = str(header_text or "").strip()
+    if not raw or raw.lower().startswith(("source_id=", "symbol::")):
+        return ""
+    raw = re.sub(r"\s+\((?:of\s+\d+|query|skeleton|outline|signatures)\).*$", "", raw, flags=re.IGNORECASE).strip()
+    raw = re.sub(r"\s+\[[^\]]+\]\s*$", "", raw).strip()
+    if "::" in raw:
+        raw = raw.split("::", 1)[0].strip()
+    raw = re.sub(r":\d+(?:-\d+)?$", "", raw).strip()
+    return _norm_usage_path(raw)
+
+
+def _parse_slice_response_sections(txt: str) -> list[dict[str, Any]]:
+    """Parse ``### <path>...`` blocks from slice-style tool responses for per-target verification."""
+    sections: list[dict[str, Any]] = []
+    cur_header = ""
+    cur_lines: list[str] = []
+
+    def _flush() -> None:
+        if not cur_header:
+            return
+        body = list(cur_lines)
+        code_lines = [ln for ln in body if re.match(r"^\s*\d+:\s*\S", ln)]
+        has_code = bool(code_lines)
+        err_lines: list[str] = []
+        substantive_lines: list[str] = []
+        fence = ""
+        for ln in body:
+            st = ln.strip()
+            if not st:
+                continue
+            if st.startswith(("```", "~~~")):
+                marker = st[:3]
+                if not fence:
+                    fence = marker
+                elif fence == marker:
+                    fence = ""
+                substantive_lines.append(ln)
+                continue
+            if not fence and not has_code and _SLICE_BRACKET_ERR_RE.match(st):
+                err_lines.append(st)
+                continue
+            if not fence and _SLICE_NAV_OR_META_ONLY_RE.match(st):
+                continue
+            substantive_lines.append(ln)
+        has_error = bool(err_lines) and not has_code
+        has_content = bool(has_code or (not has_error and substantive_lines))
+        sections.append(
+            {
+                "header": cur_header,
+                "header_path": _extract_slice_header_path(cur_header),
+                "has_code_lines": has_code,
+                "has_error": has_error,
+                "error_text": "\n".join(err_lines),
+                "has_content": has_content,
+                "body_text": "\n".join(body).strip(),
+            }
+        )
+
+    for ln in str(txt or "").splitlines():
+        m = _SLICE_HEADER_RE.match(ln)
+        if m:
+            _flush()
+            cur_header = m.group(1).strip()
+            cur_lines = []
+        elif cur_header:
+            cur_lines.append(ln)
+    _flush()
+    return sections
+
+
+def _is_empty_or_status_only_response(txt: str) -> bool:
+    s = str(txt or "").strip()
+    if not s:
+        return True
+    if _STATUS_ONLY_TEXT_RE.match(s):
+        return True
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            parsed = json.loads(s)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            has_text_val = any(isinstance(v, str) and v.strip() and not _STATUS_ONLY_TEXT_RE.match(v.strip()) for v in parsed.values())
+            if not has_text_val:
+                return True
+    return False
+
+
+def _evaluate_usage_read_evidence(
+    *,
+    tool_ok: bool,
+    tool_response_text: str | None,
+    call_specs: Sequence[Mapping[str, Any]],
+    matched_pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any], list[str]]],
+    fallback_labels: Sequence[str],
+) -> tuple[bool, bool, list[str], str]:
+    """Separate transport_ok, read_ok, and per-target content_overlap for usage telemetry."""
+    if not tool_ok:
+        return False, False, [], "transport_failed"
+    if tool_response_text is None:
+        lbls = list(fallback_labels)
+        return True, bool(lbls), lbls, "legacy_no_body"
+    txt = str(tool_response_text).strip()
+    if _is_empty_or_status_only_response(txt):
+        return False, False, [], "empty_or_status_only"
+
+    sections = _parse_slice_response_sections(txt)
+    if sections:
+        ok_sections = [s for s in sections if s["has_content"] and not s["has_error"]]
+        if not ok_sections:
+            return False, False, [], "all_sections_failed_or_empty"
+        any_err = any(s["has_error"] for s in sections)
+        verified_labels: list[str] = []
+        if matched_pairs:
+            for cs, ts, labels in matched_pairs:
+                c_p = str(cs.get("path") or "")
+                t_p = str(ts.get("path") or "")
+                rel_secs = [
+                    s for s in sections
+                    if s["header_path"]
+                    and (
+                        (t_p and _usage_paths_match(s["header_path"], t_p))
+                        or (c_p and _usage_paths_match(s["header_path"], c_p))
+                    )
+                ]
+                if rel_secs:
+                    if any(s["has_content"] and not s["has_error"] for s in rel_secs):
+                        for lbl in labels:
+                            if lbl and lbl not in verified_labels:
+                                verified_labels.append(lbl)
+                elif len(call_specs) == 1 and len(sections) == 1 and not any_err:
+                    for lbl in labels:
+                        if lbl and lbl not in verified_labels:
+                            verified_labels.append(lbl)
+            return bool(verified_labels), bool(verified_labels), verified_labels, (
+                "section_content_verified" if verified_labels else "target_section_failed_or_missing"
+            )
+        lbls = list(fallback_labels)
+        return True, bool(lbls), lbls, "section_content_verified"
+
+    lines = txt.splitlines()
+    has_code = any(re.match(r"^\s*\d+:\s*\S", ln) for ln in lines)
+    if not has_code and any(_SLICE_BRACKET_ERR_RE.match(ln.strip()) for ln in lines if ln.strip()):
+        return False, False, [], "standalone_bracket_error"
+    lbls = list(fallback_labels)
+    return True, bool(lbls), lbls, "non_section_content"
+
 
 def observe_headshot_tool_usage(
     *,
@@ -9953,6 +10228,7 @@ def observe_headshot_tool_usage(
     workspace: Path | str | None = None,
     hook_phase: str = "",
     tool_ok: bool = True,
+    tool_response_text: str | None = None,
     data_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     """Observe a PreToolUse/PostToolUse call and determine whether the pending Head-Shot pack was USED or MISS.
@@ -10000,7 +10276,7 @@ def observe_headshot_tool_usage(
                 candidates_ws: list[tuple[float, str, dict[str, Any]]] = []
                 candidates_any: list[tuple[float, str, dict[str, Any]]] = []
                 for k_sid, val in data.items():
-                    if not isinstance(val, dict) or val.get("used") is not None:
+                    if not isinstance(val, dict) or val.get("used") is not None or val.get("usage_closed"):
                         continue
                     e_ts = float(val.get("ts") or 0.0)
                     age = now_ts - e_ts
@@ -10016,7 +10292,7 @@ def observe_headshot_tool_usage(
                     _, resolved_sid, entry = candidates_ws[0]
                 elif len(candidates_any) == 1:
                     _, resolved_sid, entry = candidates_any[0]
-            if not resolved_sid or not isinstance(entry, dict) or entry.get("used") is not None:
+            if not resolved_sid or not isinstance(entry, dict) or entry.get("used") is not None or entry.get("usage_closed"):
                 return None
             is_paired_post = (
                 phase == "post"
@@ -10047,10 +10323,16 @@ def observe_headshot_tool_usage(
             max_calls = max(1, int(entry.get("max_calls") or _USAGE_DEFAULT_MAX_CALLS))
 
             matched: list[str] = []
+            matched_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any], list[str]]] = []
             match_basis = ""
-            if (is_paired_post and entry.get("pre_match_version") == 2
-                    and str(entry.get("pre_match_fp") or "") == call_fp
-                    and isinstance(entry.get("pre_match_targets"), list)):
+            use_cached_pre = (
+                is_paired_post
+                and tool_response_text is None
+                and entry.get("pre_match_version") == 2
+                and str(entry.get("pre_match_fp") or "") == call_fp
+                and isinstance(entry.get("pre_match_targets"), list)
+            )
+            if use_cached_pre:
                 matched = [str(x) for x in (entry.get("pre_match_targets") or []) if str(x or "").strip()]
                 match_basis = str(entry.get("pre_match_basis") or "")
             else:
@@ -10063,6 +10345,7 @@ def observe_headshot_tool_usage(
                         if ok:
                             if not match_basis:
                                 match_basis = basis
+                            matched_pairs.append((cs, ts, list(labels)))
                             for lbl in labels:
                                 if lbl and lbl not in matched:
                                     matched.append(lbl)
@@ -10097,17 +10380,28 @@ def observe_headshot_tool_usage(
                     entry["used_attempted"] = True
                     entry["attempted_targets"] = matched[:5]
                     entry["attempted_match_basis"] = match_basis
-                    if tool_ok:
+                    read_ok, content_overlap, verified_matched, read_detail = _evaluate_usage_read_evidence(
+                        tool_ok=bool(tool_ok),
+                        tool_response_text=tool_response_text,
+                        call_specs=call_specs,
+                        matched_pairs=matched_pairs,
+                        fallback_labels=matched,
+                    )
+                    entry["transport_ok"] = bool(tool_ok)
+                    entry["read_ok"] = bool(read_ok)
+                    entry["content_overlap"] = bool(content_overlap)
+                    entry["read_evidence_detail"] = read_detail
+                    if tool_ok and read_ok and content_overlap and verified_matched:
                         entry["used"] = True
                         entry["used_success"] = True
-                        entry["used_targets"] = matched[:5]
+                        entry["used_targets"] = verified_matched[:5]
                         entry["match_basis"] = match_basis
                         emit_rec = {
                             "pack_hash": str(entry.get("pack_hash") or ""),
                             "pack_used": True,
                             "used_attempted": True,
                             "used_success": True,
-                            "used_targets": matched[:5],
+                            "used_targets": verified_matched[:5],
                             "match_basis": match_basis,
                             "calls_checked": calls,
                             "workspace": entry.get("workspace"),
@@ -10424,9 +10718,63 @@ def _classify_post_tool_read_evidence(
     t_specs: Sequence[Mapping[str, Any]],
     workspace: Path | str | None = None,
     payload_keys: Sequence[str] | None = None,
+    args: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Classify PostToolUse result for a HIT/PARTIAL candidate per Rules §5.1."""
     txt = str(tool_response_text or "").strip()
+
+    def _call_used_relative_path_for_target(target_path: str) -> bool:
+        if not args:
+            return True
+        call_specs_local = _extract_tool_usage_specs(tool_name, args)
+        raw_reqs = args.get("requests") if isinstance(args, Mapping) else None
+        raw_paths: list[str] = []
+        if isinstance(raw_reqs, list):
+            for it in raw_reqs:
+                if isinstance(it, Mapping) and str(it.get("path") or "").strip():
+                    raw_paths.append(str(it.get("path")).strip())
+        elif isinstance(args, Mapping):
+            for k in ("path", "file_path", "filePath", "TargetFile", "AbsolutePath"):
+                if str(args.get(k) or "").strip():
+                    raw_paths.append(str(args.get(k)).strip())
+        for rp in raw_paths:
+            if _usage_paths_match(_norm_usage_path(rp), target_path):
+                return not Path(rp).is_absolute()
+        return not any(Path(str(cs.get("path") or "")).is_absolute() for cs in call_specs_local if cs.get("path"))
+
+    sections = _parse_slice_response_sections(txt) if txt else []
+    if sections and score == "HIT":
+        target_paths = [str(sp.get("path") or "") for sp in t_specs if str(sp.get("path") or "").strip()]
+        matching_secs = [
+            s for s in sections
+            if s["header_path"] and any(_usage_paths_match(s["header_path"], tp) for tp in target_paths)
+        ]
+        if matching_secs:
+            ok_matching = [s for s in matching_secs if s["has_content"] and not s["has_error"]]
+            if tool_ok and ok_matching:
+                return "verified_content", f"target_section_verified(sections={len(ok_matching)})"
+            err_blob = "\n".join(s["error_text"] for s in matching_secs if s["error_text"]).strip()
+            if err_blob:
+                if _GATE_TRANSPORT_ERR_RE.search(err_blob):
+                    return "transport_error", "transport_or_permission_error"
+                if _GATE_TARGET_CONTRADICTION_RE.search(err_blob):
+                    ws_path = _resolve_verified_workspace_root(workspace)
+                    if "symbol" not in err_blob.lower():
+                        for sp in t_specs:
+                            tp = str(sp.get("path") or "").strip()
+                            if not tp:
+                                continue
+                            if any(_usage_paths_match(s["header_path"], tp) for s in matching_secs):
+                                if _call_used_relative_path_for_target(tp):
+                                    if ws_path is None or (ws_path / tp).is_file():
+                                        return "transport_error", f"wrong_cwd_relative_path_file_exists_on_disk({tp})"
+                    return "pack_contradicted", "target_or_symbol_not_found"
+            if not tool_ok:
+                return "transport_error", "tool_failed_non_contradiction"
+            return "inconclusive", "empty_target_section"
+        if len(sections) > 1 or any(s["has_error"] for s in sections):
+            return "inconclusive", "target_section_missing_in_response"
+
     lines = txt.splitlines() if txt else []
     code_lines = [ln for ln in lines if re.match(r"^\s*\d+:\s*\S", ln)]
     has_code_lines = bool(code_lines)
@@ -10447,12 +10795,14 @@ def _classify_post_tool_read_evidence(
         if _GATE_TRANSPORT_ERR_RE.search(txt):
             return "transport_error", "transport_or_permission_error"
         if _GATE_TARGET_CONTRADICTION_RE.search(txt):
-            ws_path = Path(str(workspace)) if workspace else None
-            if ws_path and ws_path.is_dir() and "symbol" not in txt.lower():
+            ws_path = _resolve_verified_workspace_root(workspace)
+            if "symbol" not in txt.lower():
                 existing = [
                     str(sp.get("raw_path") or sp.get("path") or "")
                     for sp in t_specs
-                    if str(sp.get("path") or "").strip() and (ws_path / str(sp.get("path") or "")).is_file()
+                    if str(sp.get("path") or "").strip()
+                    and _call_used_relative_path_for_target(str(sp.get("path") or ""))
+                    and (ws_path is None or (ws_path / str(sp.get("path") or "")).is_file())
                 ]
                 if existing:
                     return "transport_error", f"wrong_cwd_relative_path_file_exists_on_disk({existing[0]})"
@@ -10465,7 +10815,7 @@ def _classify_post_tool_read_evidence(
             keys_str = ",".join(str(k) for k in list(payload_keys)[:10])
             return "verified_content", f"tool_ok_no_response_body(keys={keys_str})"
         return "verified_content", "tool_ok_legacy_no_body"
-    if not txt:
+    if _is_empty_or_status_only_response(txt):
         return "inconclusive", "empty_tool_response"
     if _GATE_EMPTY_OR_NO_MATCH_RE.search(txt):
         if not code_lines:
@@ -10760,6 +11110,7 @@ def observe_headshot_compliance_gate_post(
                     t_specs=t_specs,
                     workspace=ws_saved,
                     payload_keys=payload_keys,
+                    args=args,
                 )
                 if verdict == "verified_content":
                     was_self_corrected = bool(entry.get("gate_had_intervention"))

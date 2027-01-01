@@ -1694,3 +1694,529 @@ def test_run30_mid_refresh_per_turn_cap_and_session_manifest_dedup(tmp_path):
     assert meta["last_manifest_hash"] == "mhash-abc"
     assert meta["provider"] == "chatgpt"
     assert meta["model"] == "gpt-6-luna"
+
+
+def test_disarm_closes_pending_pack_usage_across_skipped_turn(tmp_path):
+    """Cross-turn telemetry regression: a skipped/route_skip new turn must close old pending
+    pack_usage tracking so subsequent reads cannot falsely credit the superseded turn's pack.
+    """
+    import json
+    from frostbyte import headshot
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    doc = ws / "Reviewer Chat.md"
+    doc.write_text("line1\nline2\n", encoding="utf-8")
+
+    # Case 1: Turn 1 injected a pack, 0 tool calls followed, Turn 2 skipped -> Turn 2 read MUST NOT credit Turn 1 pack
+    sid0 = "cross-turn-zero-calls"
+    headshot.record_headshot_pack_pending(
+        sid=sid0,
+        pack_hash="pack-turn1-a",
+        targets=[{"path": "Reviewer Chat.md", "start_line": 1, "end_line": 2, "confidence": "LLM_VERIFIED"}],
+        workspace=ws,
+        data_dir=tmp_path,
+        gate_eligible=True,
+        prompt_hash="p-turn1",
+    )
+    headshot.disarm_headshot_compliance_gate(sid=sid0, reason="skip:llm_skip", data_dir=tmp_path)
+
+    res = headshot.observe_headshot_tool_usage(
+        sid=sid0,
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "Reviewer Chat.md", "start_line": 1, "end_line": 2}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=tmp_path,
+    )
+    assert res is None
+    ev_path = tmp_path / "headshot_events.jsonl"
+    assert not ev_path.exists() or "pack-turn1-a" not in ev_path.read_text(encoding="utf-8")
+
+    # Case 2: Turn 1 injected a pack, 1 non-matching call happened, Turn 2 skipped -> emits ONE miss event, no double emit on Turn 3
+    sid1 = "cross-turn-one-miss-call"
+    headshot.record_headshot_pack_pending(
+        sid=sid1,
+        pack_hash="pack-turn1-b",
+        targets=[{"path": "Reviewer Chat.md", "start_line": 1, "end_line": 2, "confidence": "LLM_VERIFIED"}],
+        workspace=ws,
+        data_dir=tmp_path,
+        gate_eligible=True,
+        prompt_hash="p-turn1",
+    )
+    headshot.observe_headshot_tool_usage(
+        sid=sid1,
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "other.py", "start_line": 1, "end_line": 10}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=tmp_path,
+    )
+    headshot.disarm_headshot_compliance_gate(sid=sid1, reason="route_skip", data_dir=tmp_path)
+
+    # Reading Turn 1 target during Turn 2 must NOT credit pack-turn1-b
+    res2 = headshot.observe_headshot_tool_usage(
+        sid=sid1,
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "Reviewer Chat.md", "start_line": 1, "end_line": 2}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        data_dir=tmp_path,
+    )
+    assert res2 is None
+
+    # Turn 3 registers a new pack -> must NOT double-emit a second miss event for pack-turn1-b
+    headshot.record_headshot_pack_pending(
+        sid=sid1,
+        pack_hash="pack-turn3-c",
+        targets=[{"path": "Reviewer Chat.md", "start_line": 1, "end_line": 2, "confidence": "LLM_VERIFIED"}],
+        workspace=ws,
+        data_dir=tmp_path,
+        gate_eligible=True,
+        prompt_hash="p-turn3",
+    )
+    events = [json.loads(l) for l in ev_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    b_events = [e for e in events if e.get("pack_hash") == "pack-turn1-b"]
+    assert len(b_events) == 1
+    assert b_events[0]["pack_used"] is False
+    assert b_events[0]["pack_calls_checked"] == 1
+
+
+def test_router_prompt_forbids_memory_skip_for_disk_verification(tmp_path):
+    """Router instructions must forbid answering disk/coordination verification prompts from memory via skip."""
+    from frostbyte import headshot
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "Reviewer Chat.md").write_text("## latest\n", encoding="utf-8")
+    captured: list[str] = []
+
+    def _fake_caller(prompt, **_kwargs):
+        captured.append(str(prompt))
+        return {
+            "action": "read",
+            "intent": "chat_read",
+            "context_required": False,
+            "context_status": "not_needed",
+            "user_requested_docs": True,
+            "targets": [{"path": "Reviewer Chat.md", "mode": "tail", "reason": "verify chat"}],
+            "reason": "verify disk",
+        }
+
+    telem: dict = {}
+    targets, _tests = headshot._resolve_llm_router(
+        ws,
+        "sudah ditulis di chat koordinasi ?",
+        norm_known=["Reviewer Chat.md"],
+        session_context=None,
+        sid="sid-verify-skip",
+        max_targets=5,
+        prompt_mentions_test=False,
+        inferred_telemetry=telem,
+        mitm_dir=tmp_path,
+        data_dir=tmp_path,
+        cache_data_dir=tmp_path,
+        tier2_caller=_fake_caller,
+    )
+    assert captured
+    assert "Never answer a factual disk/status/coordination verification question from conversation memory with action='skip'" in captured[0]
+    assert len(targets) == 1
+    assert targets[0]["path"] == "Reviewer Chat.md"
+
+
+def test_router_prompt_routes_implicit_role_handoff_to_coord_doc_read(tmp_path):
+    """Implicit role-handoff prompts like 'eksekutor selesai, beri tanggapan' must instruct
+    the router to read the workspace coordination doc tail rather than skipping as pure chat,
+    while preserving strict .md rejection when user_requested_docs=False.
+    """
+    from frostbyte import headshot
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "Reviewer Chat.md").write_text("## Report\nDone.\n", encoding="utf-8")
+    captured: list[str] = []
+
+    def _fake_handoff(prompt, **_kwargs):
+        captured.append(str(prompt))
+        return {
+            "action": "read",
+            "intent": "chat_read",
+            "context_required": False,
+            "context_status": "not_needed",
+            "user_requested_docs": True,
+            "targets": [{"path": "Reviewer Chat.md", "mode": "tail", "reason": "read executor handoff report"}],
+            "reason": "handoff response requires reading latest coordination report",
+        }
+
+    telem: dict = {}
+    targets, _ = headshot._resolve_llm_router(
+        ws,
+        "eksekutor selesai, beri tanggapan",
+        norm_known=["Reviewer Chat.md"],
+        session_context=None,
+        sid="sid-handoff-ok",
+        max_targets=5,
+        prompt_mentions_test=False,
+        inferred_telemetry=telem,
+        mitm_dir=tmp_path,
+        data_dir=tmp_path,
+        cache_data_dir=tmp_path,
+        tier2_caller=_fake_handoff,
+    )
+    assert captured
+    assert "do NOT skip as pure chat" in captured[0]
+    assert "another role finished work" in captured[0]
+    assert len(targets) == 1
+    assert targets[0]["path"] == "Reviewer Chat.md"
+
+    # Negative check: when LLM marks user_requested_docs=False, verifier still rejects .md
+    def _fake_reject_doc(_prompt, **_kwargs):
+        return {
+            "action": "read",
+            "intent": "discussion",
+            "context_required": False,
+            "context_status": "not_needed",
+            "user_requested_docs": False,
+            "targets": [{"path": "Reviewer Chat.md", "mode": "tail", "reason": "unrequested"}],
+            "reason": "casual talk",
+        }
+
+    telem_neg: dict = {}
+    targets_neg, _ = headshot._resolve_llm_router(
+        ws,
+        "eksekutor selesai ngobrol santai saja",
+        norm_known=["Reviewer Chat.md"],
+        session_context=None,
+        sid="sid-handoff-neg",
+        max_targets=5,
+        prompt_mentions_test=False,
+        inferred_telemetry=telem_neg,
+        mitm_dir=tmp_path,
+        data_dir=tmp_path,
+        cache_data_dir=tmp_path,
+        tier2_caller=_fake_reject_doc,
+    )
+    assert targets_neg == []
+
+
+@pytest.mark.parametrize(
+    "case_id,response",
+    [
+        ("slice_file_not_found", {"content": [{"type": "text", "text": "### platformio.ini\n[error: file not found]\n"}]}),
+        ("slice_nested_file_not_found", {"result": {"content": [{"type": "text", "text": "### platformio.ini\n[error: file not found]\n"}]}}),
+        ("empty_string", ""),
+        ("empty_output_dict", {"output": "   \n"}),
+        ("empty_content_list", {"isError": False, "content": []}),
+        ("status_only_ok", {"ok": True}),
+        ("nested_status_only_ok", {"result": {"ok": True, "status": "ok"}}),
+        ("header_only_no_content", {"output": "### platformio.ini:1-10\n"}),
+    ],
+)
+def test_usage_and_gate_reject_file_not_found_empty_and_status_only_responses(
+    tmp_path, monkeypatch, case_id, response
+):
+    """[error: file not found], empty output, and success-without-content must NEVER mark
+    pack_used/used_success=True or disarm Gate §5.1 as verified_hit.
+    """
+    import json
+    from frostbyte import headshot, hook
+    from frostbyte.config import Config
+
+    ddir = tmp_path / f"data_{case_id}"
+    ws = tmp_path / f"ws_{case_id}"
+    ws.mkdir()
+    (ws / "platformio.ini").write_text("[env:uno]\nplatform = atmelavr\n", encoding="utf-8")
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    cfg = Config.from_env()
+
+    sid = f"sid-{case_id}"
+    args = {"requests": [{"path": "platformio.ini", "start_line": 1, "end_line": 2}]}
+    headshot.record_headshot_pack_pending(
+        sid=sid,
+        pack_hash=f"ph-{case_id}",
+        targets=[{"path": "platformio.ini", "start_line": 1, "end_line": 2, "mode": "lines", "confidence": "LLM_VERIFIED"}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+        gate_eligible=True,
+        prompt_hash=f"p-{case_id}",
+    )
+    headshot.observe_headshot_tool_usage(
+        sid=sid, tool_name="fb_read_slices", args=args, workspace=ws, hook_phase="pre", data_dir=ddir
+    )
+    hook.handle_post_tool_use(
+        {
+            "conversationId": sid,
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": args},
+            "toolResponse": response,
+        },
+        config=cfg,
+    )
+    st = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))[sid]
+    assert st["used_attempted"] is True
+    assert st["used_success"] is False, f"{case_id} falsely marked used_success=True"
+    assert st["used"] is False, f"{case_id} falsely marked used=True"
+    assert st.get("read_ok") is False, f"{case_id} must record read_ok=False"
+    assert st.get("gate_disarmed_reason") != "verified_hit", f"{case_id} falsely disarmed gate as verified_hit"
+
+
+def test_usage_and_gate_evaluate_partial_multislice_per_target_and_preserve_error_code(tmp_path, monkeypatch):
+    """Partial multi-slice results must be judged per target; source code containing
+    'error'/'timeout'/'[error:' inside numbered code lines must still succeed.
+    """
+    import json
+    from frostbyte import headshot, hook
+    from frostbyte.config import Config
+
+    ddir = tmp_path / "data"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "other.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "target.py").write_text('err = "[error: file not found]"\ntimeout = 30\n', encoding="utf-8")
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    cfg = Config.from_env()
+
+    # Case A: non-target succeeded, target failed with [error: file not found] -> NOT used_success, NOT verified_hit
+    sid_a = "sid-partial-fail"
+    args_ab = {"requests": [{"path": "other.py", "start_line": 1, "end_line": 1}, {"path": "target.py", "start_line": 1, "end_line": 2}]}
+    headshot.record_headshot_pack_pending(
+        sid=sid_a,
+        pack_hash="ph-partial-fail",
+        targets=[{"path": "target.py", "start_line": 1, "end_line": 2, "mode": "lines", "confidence": "LLM_VERIFIED"}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+        gate_eligible=True,
+        prompt_hash="p-a",
+    )
+    headshot.observe_headshot_tool_usage(sid=sid_a, tool_name="fb_read_slices", args=args_ab, workspace=ws, hook_phase="pre", data_dir=ddir)
+    hook.handle_post_tool_use(
+        {
+            "conversationId": sid_a,
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": args_ab},
+            "toolResponse": {
+                "content": [{"type": "text", "text": "### other.py:1-1 (of 1)\n1: x = 1\n\n### target.py\n[error: file not found]\n"}]
+            },
+        },
+        config=cfg,
+    )
+    st_a = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))[sid_a]
+    assert st_a["used_success"] is False
+    assert st_a["used"] is False
+    assert st_a.get("gate_disarmed_reason") != "verified_hit"
+    # Relative path where file exists on disk -> transport_error, NOT contradiction_release_miss
+    assert st_a.get("gate_disarmed_reason") != "contradiction_release_miss"
+
+    # Case B: non-target failed, target succeeded with code containing 'error'/'timeout'/'[error:' -> used_success=True & verified_hit
+    sid_b = "sid-partial-ok"
+    headshot.record_headshot_pack_pending(
+        sid=sid_b,
+        pack_hash="ph-partial-ok",
+        targets=[{"path": "target.py", "start_line": 1, "end_line": 2, "mode": "lines", "confidence": "LLM_VERIFIED"}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+        gate_eligible=True,
+        prompt_hash="p-b",
+    )
+    headshot.observe_headshot_tool_usage(sid=sid_b, tool_name="fb_read_slices", args=args_ab, workspace=ws, hook_phase="pre", data_dir=ddir)
+    hook.handle_post_tool_use(
+        {
+            "conversationId": sid_b,
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": args_ab},
+            "toolResponse": {
+                "content": [{
+                    "type": "text",
+                    "text": '### other.py\n[error: file not found]\n\n### target.py:1-2 (of 2)\n1: err = "[error: file not found]"\n2: timeout = 30\n',
+                }]
+            },
+        },
+        config=cfg,
+    )
+    st_b = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))[sid_b]
+    assert st_b["used_success"] is True
+    assert st_b["used"] is True
+    assert st_b.get("read_ok") is True
+    assert st_b.get("content_overlap") is True
+    assert st_b.get("gate_disarmed_reason") == "verified_hit"
+
+
+def test_pack_binds_explicit_workspace_root_and_unambiguous_contained_read_args(tmp_path):
+    """Pack must keep relative paths for display, state explicit absolute workspace root,
+    provide containment-verified absolute read args, and declare uncertainty if root is unknown.
+    """
+    from frostbyte import headshot
+
+    ws = tmp_path / "ext_repo"
+    (ws / "src").mkdir(parents=True)
+    target_file = ws / "src" / "controller.py"
+    target_file.write_text("def update_loop(x):\n    return x + 1\n", encoding="utf-8")
+    outside_file = tmp_path / "secret.py"
+    outside_file.write_text("SECRET = 1\n", encoding="utf-8")
+
+    targets = [
+        {
+            "path": "src/controller.py",
+            "qualname": "update_loop",
+            "start_line": 1,
+            "end_line": 2,
+            "confidence": "LLM_VERIFIED",
+        }
+    ]
+    read_next = [{"path": "src/controller.py", "symbol": "update_loop"}, {"path": "../secret.py", "start_line": 1, "end_line": 1}]
+
+    # 1) Freeform/prose mode with verified workspace root
+    rendered_prose, _ = headshot._render_pack(
+        sid="s-ws-prose",
+        source="ast",
+        targets=targets,
+        candidates=[],
+        tests=[],
+        verify_cmd="",
+        read_next_requests=read_next,
+        graph_advisory={},
+        invariants=[],
+        excerpts=[],
+        max_bytes=4000,
+        preread_summary="Controller loop increments x.",
+        workspace_root=ws,
+    )
+    ws_posix = ws.resolve().as_posix()
+    abs_target_posix = target_file.resolve().as_posix()
+    assert f"Workspace root: {ws_posix}" in rendered_prose
+    assert "src/controller.py::update_loop" in rendered_prose
+    assert abs_target_posix in rendered_prose
+    assert "secret.py" not in rendered_prose
+
+    # 2) Structured (no-preread) mode with verified workspace root
+    rendered_struct, _ = headshot._render_pack(
+        sid="s-ws-struct",
+        source="ast",
+        targets=targets,
+        candidates=[],
+        tests=[],
+        verify_cmd="",
+        read_next_requests=read_next,
+        graph_advisory={},
+        invariants=[],
+        excerpts=[],
+        max_bytes=4000,
+        workspace_root=ws,
+    )
+    assert f"Workspace root: {ws_posix}" in rendered_struct
+    assert "- src/controller.py::update_loop" in rendered_struct
+    assert abs_target_posix in rendered_struct
+    assert "secret.py" not in rendered_struct
+
+    # 3) Unknown / non-existent workspace root -> honest uncertainty, no fabricated abs path
+    rendered_unknown, _ = headshot._render_pack(
+        sid="s-ws-unknown",
+        source="ast",
+        targets=targets,
+        candidates=[],
+        tests=[],
+        verify_cmd="",
+        read_next_requests=[{"path": "src/controller.py", "symbol": "update_loop"}],
+        graph_advisory={},
+        invariants=[],
+        excerpts=[],
+        max_bytes=4000,
+        workspace_root=tmp_path / "does_not_exist",
+    )
+    assert "Workspace root: unknown" in rendered_unknown
+    assert '"path":"src/controller.py"' in rendered_unknown
+    assert "does_not_exist" not in rendered_unknown
+
+    # 4) End-to-end cross-cwd read: unambiguous bound request works via composite_tools.read_slices
+    # even when MCP root/cwd points to an unrelated directory (no global cwd mutation!)
+    from frostbyte.composite_tools import read_slices
+    other_cwd = tmp_path / "unrelated_mcp_cwd"
+    other_cwd.mkdir()
+    bound_reqs = headshot._bind_read_next_requests_to_workspace(read_next, ws)
+    assert len(bound_reqs) == 1
+    assert bound_reqs[0]["path"] == abs_target_posix
+    rel_out = read_slices([{"path": "src/controller.py", "start_line": 1, "end_line": 2}], root=other_cwd)
+    assert "[error: file not found]" in rel_out
+    abs_out = read_slices(bound_reqs, root=other_cwd)
+    assert "[error:" not in abs_out
+    assert "def update_loop" in abs_out
+
+
+def test_gate_relative_path_cwd_failure_vs_true_missing_target(tmp_path, monkeypatch):
+    """Relative-path [error: file not found] when file exists under workspace is transport_error
+    (never contradiction/release_miss), whereas a truly absent target triggers release_miss.
+    """
+    import json
+    from frostbyte import headshot, hook
+    from frostbyte.config import Config
+
+    ddir = tmp_path / "data"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "exists.py").write_text("x = 42\n", encoding="utf-8")
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(ddir))
+    cfg = Config.from_env()
+
+    # 1) Relative path fails due to wrong cwd, but file exists in workspace -> transport_error, gate NOT contradiction_release_miss
+    sid1 = "sid-rel-cwd"
+    args1 = {"requests": [{"path": "exists.py", "start_line": 1, "end_line": 1}]}
+    headshot.record_headshot_pack_pending(
+        sid=sid1,
+        pack_hash="ph-rel-cwd",
+        targets=[{"path": "exists.py", "start_line": 1, "end_line": 1, "mode": "lines", "confidence": "LLM_VERIFIED"}],
+        workspace=ws,
+        max_calls=2,
+        data_dir=ddir,
+        gate_eligible=True,
+        prompt_hash="p-rel",
+    )
+    hook.handle_post_tool_use(
+        {
+            "conversationId": sid1,
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": args1},
+            "toolResponse": {"content": [{"type": "text", "text": "### exists.py\n[error: file not found]\n"}]},
+        },
+        config=cfg,
+    )
+    st1 = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))[sid1]
+    assert st1.get("gate_disarmed_reason") in ("", None)
+    assert st1.get("used_success") is False
+
+    # 2) Truly missing file on disk -> immediate contradiction_release_miss
+    sid2 = "sid-true-missing"
+    missing_abs = (ws / "missing.py").resolve().as_posix()
+    args2 = {"requests": [{"path": missing_abs, "start_line": 1, "end_line": 1}]}
+    headshot.record_headshot_pack_pending(
+        sid=sid2,
+        pack_hash="ph-true-missing",
+        targets=[{"path": "missing.py", "start_line": 1, "end_line": 1, "mode": "lines", "confidence": "LLM_VERIFIED"}],
+        workspace=ws,
+        max_calls=2,
+        data_dir=ddir,
+        gate_eligible=True,
+        prompt_hash="p-miss",
+    )
+    hook.handle_post_tool_use(
+        {
+            "conversationId": sid2,
+            "workspacePath": str(ws),
+            "toolName": "call_mcp_tool",
+            "toolInput": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": args2},
+            "toolResponse": {"content": [{"type": "text", "text": f"### {missing_abs}\n[error: file not found]\n"}]},
+        },
+        config=cfg,
+    )
+    st2 = json.loads((ddir / "headshot_usage_state.json").read_text(encoding="utf-8"))[sid2]
+    assert st2.get("gate_disarmed_reason") == "contradiction_release_miss"
+    assert st2.get("used_success") is False

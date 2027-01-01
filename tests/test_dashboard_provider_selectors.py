@@ -95,6 +95,14 @@ const catalogs = {
 assert.equal(prompt(catalogs), 'codex');
 catalogs.prompt_catalog.updated_at = '2026-12-25T05:00:00Z';
 assert.equal(prompt(catalogs), 'gemini');
+assert.equal(prompt({
+ prompt_catalog: {components:[{id:'tool:run_command',category:'builtin_tool'}],updated_at:'2026-12-25T03:00:00Z'},
+ codex_prompt_catalog: {components:[{id:'sys:untagged',category:'system_block'}],updated_at:'2026-12-25T09:00:00Z'},
+}), 'gemini');
+assert.equal(prompt({
+ prompt_catalog: {components:[{id:'sys:untagged',category:'system_block'}],updated_at:'2026-12-25T09:00:00Z'},
+ codex_prompt_catalog: {components:[{id:'tool:shell',category:'builtin_tool'}],updated_at:'2026-12-25T03:00:00Z'},
+}), 'codex');
 const oauth = {primary:{remaining_percent:0,reset_time_iso:'2026-12-26T00:00:00Z'},
  secondary:{remaining_percent:70}, plan_type:'plus', source:'wham/usage', fetched_at:200};
 ctx.renderChatGPTQuota(oauth, true);

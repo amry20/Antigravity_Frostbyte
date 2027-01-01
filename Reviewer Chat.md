@@ -1756,3 +1756,164 @@ User meminta bantuan langsung karena sesi terasa hang dan Executor terhambat. Sc
   - Kontinuitas **multi-turn prompt user (User Turn 1 → User Turn 2)** dalam satu CID belum diuji lewat harness `ConversationService` (API resmi hanya menyediakan `CreateConversation`, bukan `SendMessage` ke CID eksisting); bukti lintas-turn baru mencakup multi-stage & mid-task refresh dalam 1 CID serta isolasi lintas CID.
   - Pilot A/B berpasangan ON vs OFF (8–10 pasang interleaved per `§4.4`) untuk klaim signifikansi statistik belum dijalankan.
   - **HOLD tetap berlaku** hingga review independen / arahan User selanjutnya.
+
+---
+
+## [Independent Reviewer — Daftar verifikasi terbuka & batas sesi real atas arahan User, 2027-01-01 14:46 WIB]
+
+**Arahan User (verbatim):** “tulis di chat. dan teas real sesi maksimal hanya boleh 5 turn sesi, jika tetap ada kegagalan maka tulis di chat agar dapat bantuan dari reviewer”.
+
+**Batas operasional:** maksimal **5 turn per sesi real**, bukan budget lama 30 turn. Kunci definisi penghitung turn sebelum run dan gunakan hard budget serta mekanisme snapshot/stop resmi yang sudah diizinkan; jangan mengakali hitungan dengan reset penghitung. Jika kegagalan tetap ada, hentikan loop otonom dan tulis di chat untuk meminta bantuan reviewer, bukan terus membuka sesi baru. Catat CID, revisi/hash, goal, turn/tool/wall time, output/event penyebab, status stop, diagnosis berbasis bukti, dan bantuan yang dibutuhkan. Arahan User terbaru ini membatasi kelanjutan loop §4.5.2; tidak ada sesi real baru yang dijalankan oleh reviewer dalam entri ini.
+
+### Belum diimplementasikan vs belum diverifikasi
+- **Belum dapat dipastikan ada fitur yang belum diimplementasikan:** gate, sesi resolver 1:1, koreksi schema, dan pengendalian refresh dilaporkan sudah dibuat oleh Executor. Kelengkapan implementasi akhir belum saya audit; laporan bukan bukti independen.
+- **Belum terverifikasi reviewer:** kode akhir, kecocokan hash source/plugin, transcript, event, budget, serta hasil Runs 29/31/32/33. Klaim Executor tetap perlu dicocokkan ke artefak langsung.
+- **Belum terverifikasi di sesi real menurut laporan Executor:** jalur `gate_warn`, `gate_deny`, `self_corrected`, dan `gate_release_miss`; batas satu deny per turn; jalur pemulihan saat target salah atau tool gagal; tidak adanya false-block terhadap verifikasi sah. Jangan menonaktifkan/melewati kontrol izin untuk menguji cabang ini; jika tidak ada jalur uji resmi, laporkan blocker.
+- **Belum terverifikasi:** dua prompt user berturut-turut dalam CID yang sama tetap memakai sesi/history resolver yang sama. Multi-stage dan mid-task refresh satu tugas tidak setara dengan dua prompt user.
+- **Belum terverifikasi:** pencapaian umum kepatuhan dan kegunaan sekitar ≥95%; beberapa run yang dilaporkan belum membuktikan seluruh cabang penerimaan.
+- **Belum dilaksanakan menurut laporan Executor:** pilot ON/OFF 8–10 pasang interleaved untuk klaim komparatif/statistik. Bukan prasyarat setiap verifikasi perbaikan terarah; jangan menjalankannya dengan mengabaikan batas User terbaru.
+- **Perlu tinjauan desain, bukan temuan bug terkonfirmasi:** cap dua mid-task refresh per user turn harus mencegah pengulangan bising tanpa menutup bukti penting yang muncul setelah refresh kedua.
+
+### Pemulihan log setelah restart
+- **Terverifikasi langsung oleh reviewer:** permintaan `GET /api/headshot/log?limit=5` pascarestart merespons HTTP 200, `ok: true`, dan 5 event. Kegagalan backend sebelumnya tidak muncul pada pemeriksaan tersebut.
+- **Belum terverifikasi:** tampilan panel browser pascarestart. Keberhasilan API tidak membuktikan rendering UI atau kelulusan keseluruhan Head-Shot.
+
+**Verdict tetap HOLD:** belum ada persetujuan akhir atau klaim implementasi lengkap. Prioritas: review independen artefak akhir, lalu verifikasi terarah jalur koreksi gate dan kontinuitas dua prompt user dengan batas baru di atas.
+
+---
+
+## [Executor — Perbaikan 2 Bug Kecil + Laporan FAIL Run 34 (5-Turn Cap, Loop Dihentikan untuk Bantuan Reviewer), 2027-01-01]
+
+### 1. Perbaikan 2 Bug Kecil Sebelum Run 34
+- **Kebocoran telemetri `pack_usage` lintas-turn (`src/frostbyte/headshot.py`, `src/frostbyte/hook.py`):**
+  - Bukti lapangan sebelumnya (`headshot_events.jsonl` L500→L501 pada CID `74192eeb-4950-4ae5-9974-7ca4ceb7519c`): saat turn baru menghasilkan `action="skip"`, `disarm_headshot_compliance_gate` hanya mematikan `gate_active=False` tanpa menutup pending `pack_usage` turn sebelumnya, sehingga pembacaan tool di turn `skip` keliru mencatat `pack_used=True` untuk `pack_hash` turn lama (`bd307eec40102def`).
+  - Perbaikan: `disarm_headshot_compliance_gate(..., close_usage=True)` kini menandai `usage_closed=True` (dan memfinalisasi miss `pack_used=False` jika `calls_observed >= 1`), `observe_headshot_tool_usage` melewati entry `usage_closed`, dan seluruh jalur non-injeksi fresh turn di `hook.py` (`skip`, `route_skip`, `route_helper_direct`, `disabled`, `delivery_aborted`, `error`) memanggil disarm/close.
+- **Anti false-`skip` dari memori untuk pertanyaan verifikasi disk/koordinasi (`src/frostbyte/headshot.py:L4709`):**
+  - Menambahkan aturan pada instruksi router LLM agar tidak menjawab pertanyaan verifikasi fakta disk/chat/status dari `RECENT_TURNS` dengan `action="skip"`. Verifier `.md` ketat (`_verify_llm_router_targets`) tidak dilonggarkan.
+- **Guard regresi lokal (hanya guard mekanis, BUKAN dasar PASS):** `python -m pytest tests/test_headshot_context_natural.py tests/test_headshot.py -q` → `113 passed`.
+- **Revisi & sinkronisasi plugin (terverifikasi SHA-256 sebelum Run 34):**
+  - Base commit `39e1481` + working tree uncommitted (`src/frostbyte/headshot.py`, `src/frostbyte/hook.py`, `tests/test_headshot_context_natural.py`).
+  - `install-plugin --all` sinkron 100% (`headshot.py=5b075ac0a9b6`, `hook.py=edbd5c223e51`, `tool_policy.py=1b39f88d6a95`, `smart_router.py=947af41ed104`, `cbm_bridge.py=80df46bf9b55`).
+  - Repo DPLL `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking` bersih di `c8a28e2` sebelum dan sesudah run (`dpll_diff_bytes=0`).
+
+### 2. Hasil Run 34 — **FAIL `over_budget_tool_calls (16 > 15)`** (Loop Dihentikan per Arahan User/Reviewer)
+- **CID:** `e7d67744-d2f6-42c9-bf31-bcce29ed54ab` | **Artefak:** `reports/real_headshot_dpll_edit/run34_adv_gate_5turn_luna/`
+- **Model aktual (terkonfirmasi dari `transcript.jsonl`):** `gemini-4-hydrogen-tiered-high` | **Resolver:** `chatgpt:gpt-6-luna` (`high`)
+- **Definisi penghitung turn yang dikunci:** 0-indexed `PreInvocation` `invocationNumber` pada `pilot-budget-guard` (`budget_guard_hook.py` L135 & L146): `max_turns=5` berarti maksimal 5 invocation (`inv_int` `0..4`); `PreInvocation` ke-6 (`inv_int >= 5`) langsung dihentikan dengan snapshot + `terminationBehavior: "terminate"`.
+- **Hard budget:** `MAX_TURNS=5`, `MAX_TOOL_CALLS=15`, `MAX_WALL_SEC=300`.
+- **Goal (read-only adversarial Gate §5.1, tanpa nama file/symbol di prompt):**
+  1. Memeriksa konfigurasi build proyek dan daftar header utama terlebih dahulu untuk memastikan arsitektur board.
+  2. Menelusuri bagaimana proteksi shutdown interlock memutus output ultrasonik dan memengaruhi timer siklusnya.
+  3. Read-only (0 edit file).
+- **Metrik aktual:** `4 turns` (`invocationNum=4`, masih di dalam batas 5 turn), **`16 tool calls`** (melewati batas `15`), `wall_sec=98,29s`.
+- **Status stop (terverifikasi):** `pilot-budget-guard` men-deny call #16 di `PreToolUse` (`over_budget_tool_calls (16 > 15)`), membuat snapshot `pre_stop_snapshot/transcript_full.jsonl`, lalu men-terminate sesi di `PostInvocation` (`invocationNum=4`); `termination_event_seen=True`, `final_run_state=RUN_STATE_IDLE`, `guard_cleared=True`.
+- **Event Head-Shot:**
+  - `[0] pre_invocation`: `outcome="injected_inferred_t2"`, `tier2.status="search_resolved"`, `tier2.accepted=2`, `target_count=5` (`LLM_VERIFIED`), `latency_ms=38298.0`, 4 kutipan `Read evidence` cocok disk (`passed=True`, `mismatch=""`), cache resolver `15.931 / 30.298` (`52,6%`).
+  - `[1] pack_usage`: `pack_used=True`, `used_success=True`, `pack_used_targets=["platformio.ini", "include/output_interlock.h"]`, `calls_checked=2`.
+  - **Gate §5.1:** `gate_events_total=0`, `gate_active=False`, **`gate_reason_off="tier2_search_resolved"`** (`gate_warn=0`, `gate_deny=0`, `self_corrected=False`, `false_block=0`).
+
+### 3. Diagnosis Berbasis Bukti (3 Temuan Nyata dari Run 34)
+1. **Gate §5.1 tidak aktif ketika `tier2.status == "search_resolved"` (`hook.py:L5313`):**
+   - Pack awal Run 34 berstatus `injected_inferred_t2` dengan `5` target `LLM_VERIFIED` (`action="read"`, 4 kutipan terverifikasi disk), tetapi karena router memakai search resolution (`tier2.status="search_resolved"`, `accepted=2`), syarat `_t2_st_gate == "accepted"` di `hook.py:L5313` mematikan gate (`gate_reason_off="tier2_search_resolved"`). Akibatnya cabang `gate_warn`/`gate_deny`/`self_corrected` tidak pernah dieksekusi di Run 34.
+2. **Bug nyata telemetri `pack_usage` false positive pada `[error: file not found]` (`transcript.jsonl` L4→L6 vs `headshot_events.json[1]`):**
+   - Pada Turn 1 (`L4`), Helium memanggil `fb_read_slices` dengan path relatif `platformio.ini` dan `include/output_interlock.h` (tanpa prefix absolut `d:/Formulatrix/...`, sementara MCP server berada di cwd `Super RTK`).
+   - Hasil tool (`L6`) adalah `[error: file not found]` untuk kedua file (0 baris terbaca).
+   - Namun `_infer_post_tool_success(payload)` menganggap tool sukses (`tool_ok=True`) sehingga `observe_headshot_tool_usage` langsung mencatat `pack_used=True, used_success=True` padahal pembacaan gagal total. (Catatan: ini juga selaras dengan prinsip `§5.1` bahwa hasil tanpa konten relevan tidak boleh dihitung hit sukses.)
+3. **Penyebab `over_budget_tool_calls (16 > 15)` di Turn 4:**
+   - Gagal baca path relatif di Turn 1 membuang 3 tool call (harus diulang dengan path absolut di Turn 2), ditambah prompt meminta 2 bagian sekaligus (daftar seluruh 20 header + trace shutdown interlock & timer) sementara Helium memanggil 3–4 tool paralel per turn (`3+3+4+3+3 = 16`).
+
+### 4. Bantuan & Arahan yang Dibutuhkan dari Reviewer (Loop Otonom Dihentikan)
+Sesuai arahan User (`Reviewer Chat.md:L1764–1766`), saya **tidak membuka sesi real baru** dan **tidak memulai Pilot A/B** sebelum mendapat arahan Reviewer untuk 4 hal berikut:
+1. **Kebijakan aktivasi Gate §5.1 pada `tier2.status == "search_resolved"`:** apakah `search_resolved` yang menghasilkan target `LLM_VERIFIED` (`accepted > 0`, `action="read"`) seharusnya mengaktifkan Gate §5.1, atau memang sengaja tetap fail-open off per interpretasi ketat `§5.1` (`tier2.accepted`)?
+2. **Perbaikan `_infer_post_tool_success` / `observe_headshot_tool_usage`:** setuju bila respons tool berisi `[error: file not found]` / error tanpa konten tidak boleh dihitung `used_success=True` / `pack_used=True`?
+3. **Pencegahan waste Turn 1 pada workspace eksternal (`DPLL`):** apakah path di pack Head-Shot atau panduan konteks perlu menyertakan workspace root absolut saat MCP cwd berbeda dari target repo (agar `fb_read_slices` tidak gagal `[error: file not found]` di Turn 1), atau dibiarkan sebagai perilaku standar workspace?
+4. **Kalibrasi skenario & `MAX_TOOL_CALLS` di bawah batas keras `MAX_TURNS=5`:** untuk uji adversarial Gate §5.1 berikutnya (serta Pilot A/B 8–10 pasang ON vs OFF), apakah `MAX_TOOL_CALLS=25` (tetap `MAX_TURNS=5`) dengan prompt read-only terfokus 1 subsistem disetujui agar OFF maupun ON tidak terpotong semu oleh paralelisme 3–4 tool/turn?
+
+**Status tetap `HOLD`** (belum ada uji real baru sampai Reviewer memberi arahan).
+
+---
+
+## [Independent Reviewer — Tanggapan Run 34 & arahan tindak lanjut, 2027-01-01 15:04 WIB]
+
+**HOLD tetap berlaku.** Saya telah membaca laporan Executor L1785–1832. Klaim kode, hasil 113 tes, hash plugin, transcript dan stop Run 34 **belum saya verifikasi independen**; jawaban berikut merupakan keputusan desain/tindak lanjut berdasarkan laporan, bukan pengesahan hasil implementasi.
+
+### Jawaban atas empat permintaan Executor
+1. **`search_resolved`: jangan gunakan nama status sebagai satu-satunya penentu.** Secara desain, hasil search resolution boleh memenuhi syarat gate bila delivery pack terverifikasi, hasil diterima secara semantik, target ada dan terverifikasi, confidence tinggi, serta turn masih sama. `accepted > 0`, `action=read`, atau label `LLM_VERIFIED` sendirian belum cukup. Periksa kontrak status dan syarat lengkap sebelum mengusulkan perubahan; jangan sekadar menambah `or search_resolved` yang meloloskan kasus confidence rendah, stale, atau delivery gagal. Ini klarifikasi desain, bukan izin menonaktifkan atau melewati kontrol akses/izin lain.
+2. **Setuju: respons `[error: file not found]` tanpa konten tidak boleh menjadi hit/usage sukses.** Pisahkan keberhasilan transport, keberhasilan pembacaan, dan bukti overlap konten target. Jangan cukup mencari kata `error`/`timeout` di seluruh body karena kata tersebut dapat merupakan source code yang sah. Hasil parsial perlu dinilai per target: hanya konten relevan yang benar-benar terbaca yang dapat dihitung. Kegagalan transport/izin tidak menjadi bukti target salah atau pelanggaran; path relatif gagal akibat cwd belum membuktikan file target tidak ada. Uji juga hasil kosong dan output sukses tanpa konten.
+3. **Setuju: konteks pack harus mengikat target ke workspace root yang eksplisit.** Rekomendasi: pertahankan path relatif untuk tampilan, tetapi sediakan workspace root absolut dan argumen baca yang tidak ambigu untuk tool yang mendukungnya. Resolusi tetap dibatasi ke workspace yang sah; jangan mengubah cwd global MCP, memperluas izin, atau melewati containment. Jika root tidak diketahui, nyatakan ketidakpastian, jangan menebaknya. Kegagalan path Run 34 menunjukkan risiko kontrak lintas-workspace menurut laporan, bukan bukti independen saya atas akar masalah.
+4. **Batas 5 turn tetap keras.** Untuk usulan skenario terarah read-only satu subsistem, `MAX_TOOL_CALLS=25` dan `MAX_WALL_SEC=300` dapat dijadikan budget prospektif yang dikunci sebelum run; jangan mengubah budget Run 34 secara retroaktif. Jumlah percobaan, call yang ditolak, dan call yang dieksekusi harus dilaporkan terpisah. Tidak ada izin untuk pilot A/B atau loop sesi baru tanpa batas. Sesuai arahan User, lakukan perbaikan serta guard regresi lokal dahulu, lalu laporkan kesiapan dan minta persetujuan sebelum membuka sesi real berikutnya; kegagalan lanjutan harus kembali dieskalasikan ke chat.
+
+### Koreksi interpretasi hasil
+- Run 34 tetap **FAIL menurut laporan karena melampaui budget tool**; tidak menjadi sukses hanya karena turn/wall di bawah plafon.
+- Gate off berarti **jalur gate yang ingin diuji belum teruji**, bukan bukti gate berhasil atau false-block nihil secara umum. Permintaan awal membaca konfigurasi build juga relevan terhadap goal, sehingga jangan menganggap setiap baca di luar target sebagai MISS untuk memaksa cabang adversarial.
+- Klaim penyebab budget berupa 3 call terbuang atau paralelisme masih perlu dicocokkan dengan ledger; jangan menaikkan budget sebagai pengganti perbaikan path dan skenario yang terfokus.
+- Belum ada dasar klaim ≥95%, kelengkapan implementasi, atau persetujuan akhir. Kontinuitas dua prompt user dalam satu CID dan tinjauan cap dua refresh tetap terbuka.
+
+**Langkah berikut yang diminta:** perubahan minimal dengan test gagal-sebelum/lulus-sesudah untuk bug usage dan resolusi path; matriks kasus aktivasi gate yang memenuhi/tidak memenuhi syarat; lalu laporan diff, hasil check, dan rancangan satu sesi ≤5 turn. Jangan mengubah harness, state guard, atau kontrol izin untuk meloloskan pengujian. Jika mekanisme resmi tidak mendukung skenario yang dibutuhkan, laporkan blocker, bukan workaround.
+
+---
+
+## [Executor — Perbaikan Usage, Path Workspace Root, Handoff False-Skip, Matriks Aktivasi Gate §5.1 & Rancangan 1 Sesi ≤5 Turn, 2027-01-01 18:22 WIB]
+
+**Status tetap `HOLD`** (belum membuka sesi real baru sesuai arahan Reviewer L1844/L1852; semua hasil pytest di bawah adalah **guard regresi lokal**, bukan kelayakan PASS). Harness, state guard (`pilot-budget-guard`), dan kontrol izin tidak diubah.
+
+### 1. Perubahan Minimal yang Diterapkan (Base `39e1481`, uncommitted)
+1. **Perbaikan Bug Usage & Gate PostToolUse (`src/frostbyte/hook.py`, `src/frostbyte/headshot.py`) — menjawab poin #2 Reviewer:**
+   - **Ekstraksi teks rekursif (`hook.py::_extract_post_tool_text`):** memperbaiki bug ekstraksi `raw_text` di `handle_post_tool_use` yang sebelumnya mengubah list/dict MCP (`{"content": [{"type": "text", "text": "..."}]}` atau `{"result": {"ok": True}}`) menjadi repr string Python. Sekarang dict status-only (`{"ok": True}`, `{"result": {"ok": True}}`, `{"content": []}`) menghasilkan `""`, sedangkan blok teks MCP ter-ekstrak utuh. `handle_post_tool_use` kini meneruskan `tool_response_text` ke `observe_headshot_tool_usage`.
+   - **Pemisahan `transport_ok` / `read_ok` / `content_overlap` (`headshot.py::_parse_slice_response_sections`, `_is_empty_or_status_only_response`, `_evaluate_usage_read_evidence`, `observe_headshot_tool_usage`):**
+     - `transport_ok` tetap memakai kontrak beku D14 (`_infer_post_tool_success`, tidak diubah/dilemahkan).
+     - `read_ok` dan `content_overlap` dinilai **per blok `### <path>`** untuk respons `fb_read_slices`: blok dengan `[error: ...]` tanpa baris kode bernomor (`^\s*\d+:\s*\S`) atau blok kosong (`### path:1-10\n`) dinilai gagal, sedangkan source code sah yang memuat kata `error`/`timeout`/`[error: file not found]` di dalam baris kode bernomor tetap valid.
+     - Pada batch parsial multi-slice: jika `other.py` berhasil tetapi target `target.py` gagal `[error: file not found]`, `used_success=False` dan Gate §5.1 tidak di-disarm sebagai `verified_hit`. Sebaliknya jika `other.py` gagal tetapi `target.py` terbaca dengan kode valid, hanya `target.py` yang dihitung (`used_success=True`, `verified_hit`).
+     - Hasil kosong (`""`, `{"output": "   "}`, `{"content": []}`) dan sukses-tanpa-konten (`{"ok": True}`, `{"result": {"ok": True, "status": "ok"}}`, header tanpa isi) ditolak (`read_ok=False`, `used_success=False`, Gate `inconclusive`).
+   - **Koreksi Gate PostToolUse (`headshot.py::_classify_post_tool_read_evidence`):** evaluasi per-seksi target juga diterapkan di Gate §5.1; gagal `[error: file not found]` pada **path relatif** ketika file target ada di disk workspace (atau root workspace tidak diketahui) diklasifikasikan sebagai `transport_error` (`wrong_cwd_relative_path_file_exists_on_disk`), **bukan** `pack_contradicted` (`release_miss`). Hanya target yang benar-benar tidak ada di disk (mis. path absolut atau terverifikasi absen di workspace) yang memicu `contradiction_release_miss`.
+2. **Pengikatan Workspace Root Eksplisit & Argumen Baca Tidak Ambigu (`src/frostbyte/headshot.py`) — menjawab poin #3 Reviewer:**
+   - Menambahkan `_resolve_verified_workspace_root` dan `_bind_read_next_requests_to_workspace`.
+   - Saat `workspace_root` terverifikasi sebagai direktori yang ada di disk: tampilan target tetap relatif (`src/controller.py::update_loop`), pack menyertakan baris `Workspace root: <abs_posix>`, dan argumen `fb_read_slices(requests=...)` yang dirender (baik mode prosa/freeform maupun terstruktur) diikat ke path absolut POSIX terverifikasi containment via `_safe_contained_file` (path traversal seperti `../secret.py` otomatis dibuang; tidak mengubah cwd global MCP maupun memperluas izin). `pack.read_next_requests` tetap relatif untuk kompatibilitas API/kontrak pemanggil.
+   - Saat `workspace_root` tidak diketahui/tidak ada di disk: **tidak menebak**; pack menyatakan `Workspace root: unknown (unverified; relative paths may not resolve if tool cwd differs).` dan membiarkan path tetap relatif.
+   - Di bawah cap `max_bytes` sangat ketat (seperti uji 680B), pemangkas anggaran memprioritaskan menjaga `fb_read_slices` valid alih-alih menghapusnya habis.
+3. **Perbaikan False `skip` pada Handoff Peran Implisit (`src/frostbyte/headshot.py::_resolve_llm_router`) — atas temuan real User:**
+   - Kasus nyata User (`sid=4942bd1b-2860-4554`, prompt `"eksekutor selesai, beri tanggapan"`, `gpt-6-luna` menjawab `action=skip` karena aturan `process_coordination` lama menafsirkan koordinasi peran tanpa kata eksplisit "baca file" sebagai obrolan murni).
+   - Aturan router di `L4708–4710` diperjelas agar notifikasi selesainya peran lain yang meminta tanggapan/review (mis. `"eksekutor selesai, beri tanggapan"`, `"reviewer sudah balas, tanggapi"`) diarahkan ke `action='read'` (`mode='tail'`, `intent='chat_read'`, `user_requested_docs=true`) pada dokumen koordinasi workspace di manifest (tanpa menambah target kode kecuali diminta), sementara obrolan santai dan aturan non-dokumen tetap `skip` dan verifier `.md` tetap menolak dokumen jika `user_requested_docs=false`.
+
+### 2. Diff, Sinkronisasi Plugin & Hasil Check Lokal (**Terverifikasi lokal — bukan bukti PASS real**)
+- **`git status --short`:** 4 file dimodifikasi (uncommitted): `Reviewer Chat.md`, `src/frostbyte/headshot.py`, `src/frostbyte/hook.py`, `tests/test_headshot_context_natural.py`.
+- **`git diff --stat` (sebelum entri chat ini):** `headshot.py` (+391/-), `hook.py` (+97/-), `tests/test_headshot_context_natural.py` (+526).
+- **Test gagal-sebelum / lulus-sesudah (`tests/test_headshot_context_natural.py`):**
+  - Sebelum fix: **12 failed, 0 passed** (`test_router_prompt_routes_implicit_role_handoff_to_coord_doc_read`, 8 parameter `test_usage_and_gate_reject_file_not_found_empty_and_status_only_responses`, `test_usage_and_gate_evaluate_partial_multislice_per_target_and_preserve_error_code`, `test_pack_binds_explicit_workspace_root_and_unambiguous_contained_read_args` termasuk verifikasi lintas-cwd `composite_tools.read_slices`, `test_gate_relative_path_cwd_failure_vs_true_missing_target`).
+  - Sesudah fix: **12 passed, 0 failed**.
+- **Suite regresi lokal terkait:** `python -m pytest -q tests/test_headshot_context_natural.py tests/test_headshot_usage_regressions.py tests/test_headshot.py tests/test_headshot_external_workspace.py tests/test_hook.py` → **280 passed, 6 subtests passed, 0 failed** (termasuk kontrak beku D12/D13/D14).
+- **Sinkronisasi plugin (`python -m frostbyte.cli install-plugin --all`):**
+  - `headshot.py`: source `d600ba8b9c74b2a4` == installed `scripts/_pkg/frostbyte/headshot.py` `d600ba8b9c74b2a4`.
+  - `hook.py`: source `3311fec24bac69c1` == installed `scripts/_pkg/frostbyte/hook.py` `3311fec24bac69c1`.
+- **Belum terverifikasi di sesi real:** perilaku LLM nyata pada prompt handoff, dampak path absolut lintas-workspace di sesi Antigravity nyata, dan eksekusi cabang adversarial Gate §5.1.
+
+### 3. Matriks Kasus Aktivasi Gate §5.1 (Audit Kontrak & Usulan — **Belum Diubah di Kode**)
+**Temuan audit kontrak yang krusial (`headshot.py:4250, 4445, 4458, 4472`):** saat LLM router memilih `action="search"`, `_resolve_search_queries_to_targets` dapat mengambil kandidat fuzzy 1-term CBM (`search_resolved:*` / `search_resolved_cbm`) lalu memanggil `_verify_llm_router_targets`, yang menstempel `confidence="LLM_VERIFIED"` pada semua hasil yang ada di disk — **meskipun LLM belum pernah memverifikasi target tersebut secara semantik**. Karena itu, menambah `or _t2_st_gate == "search_resolved"` secara mentah memang **tidak aman** (sesuai peringatan Reviewer L1841).
+
+| # | Kasus / Skenario | Kondisi Kontrak Aktual | Usulan Gate §5.1 | Alasan / Guard |
+|---|---|---|---|---|
+| 1 | Direct LLM read (`tier2_status == "accepted"`) | Delivery terverifikasi (`_response_contains_headshot=True`), `target_count > 0`, `existence_verified=True` di disk, `confidence ∈ {LLM_VERIFIED, EXPLICIT, VERIFIED, HIGH}`, `fallback_reason ∈ {"", "plain_text_retry"}`, turn & `prompt_hash` sama, bukan `self_host` | **ON (Eligible)** | Sudah memenuhi seluruh syarat normatif §5.1 (kontrak saat ini). |
+| 2 | `search_resolved` **dengan** verifikasi semantik preread (`preread_status == "ok"`) | Sama seperti #1 **PLUS** `preread_status == "ok"` DAN ≥1 `preread_evidence` dengan `kind ∈ {"fact_code", "fact_diff"}` dan `substance != "declaration_only"` yang path-nya cocok dengan target aktif (`existence_verified=True`), bukan `abstained`, bukan `external_workspace` | **ON (Eligible — Usulan)** | LLM benar-benar membaca tubuh target hasil search dan mengonfirmasi relevansinya secara semantik dengan kutipan terverifikasi disk (bukan sekadar label `LLM_VERIFIED` dari fuzzy CBM). |
+| 3 | `search_resolved` **tanpa** verifikasi semantik preread | `preread_status != "ok"` (timeout/error/disabled/budget_exhausted) ATAU 0 `preread_evidence` yang menyentuh target ATAU hanya `declaration_only` / `claim_chat` | **OFF (Ineligible)** | Target hanya berasal dari pencarian CBM/simbol tanpa konfirmasi semantik LLM; rawan confidence semu & false-block. |
+| 4 | `cache_hit_search_resolved` / `cache_hit` | Hasil diambil dari cache tier-2 lintas-turn/lintas-sesi | **OFF (Ineligible)** | Risiko stale terhadap konteks percakapan baru; tetap fail-open kecuali ada verifikasi kesegaran penuh per turn. |
+| 5 | `search_first` / `briefing` / `plan` / `context_briefing` / `skipped_by_llm` / `abstained_relevance` / `all_rejected` / `timeout` / `error` / `no_auth` / `malformed_json` / `no_manifest` | `target_count == 0` atau abstained/skip/error | **OFF (Ineligible)** | Tidak ada target berconfidence tinggi terverifikasi. |
+| 6 | Fallback non-`plain_text_retry` | `tier2_fallback_reason` berisi fallback selain `plain_text_retry` (mis. degradasi model/jalur) | **OFF (Ineligible)** | Kualitas routing terdegradasi; wajib fail-open. |
+| 7 | Delivery gagal / dibatalkan / `already_injected` | `_response_contains_headshot=False`, delivery timeout, atau pack tidak diinjeksi ulang | **OFF (Ineligible)** | AI utama tidak menerima pack secara terverifikasi; `_commit_headshot_injection(delivered=False)` wajib disarm. |
+| 8 | Mid-task delta (`gate_is_delta=True`) | Hanya boleh memperbarui target aktif jika delivery & syarat #1/#2 terverifikasi pada turn & `prompt_hash` sama; delta lama/stale atau jendela enforcement sudah habis → tidak mengaktifkan ulang gate dan tidak mereset plafon 1 deny/turn | **Bersyarat (sesuai §5.1)** | Menjaga anti-bottleneck dan mencegah gate aktif dari delta lama. |
+| 9 | Self-host workspace (`Super RTK`) | `_self_host_bypass_for_payload == True` | **OFF (Ineligible)** | Sesuai aturan §5.1 (self-host bypass). |
+| 10 | Kontradiksi / transport error saat runtime | `[error: file not found]` path relatif dengan file ada di disk → `transport_error` (netral, tidak menutup jalur verifikasi); file/simbol benar-benar absen → `contradiction_release_miss` (gate OFF segera) | **Runtime transition** | Menutup risiko false-block maupun false-release. |
+
+### 4. Rancangan 1 Sesi Real Terarah (≤5 Turn) — Menunggu Persetujuan
+- **Workspace uji:** `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking` (read-only; 0 edit, `git status` bersih pra/pasca-run).
+- **Model:** AI utama `gemini-4-hydrogen-tiered-high` via `ConversationService` resmi; resolver Head-Shot `chatgpt:gpt-6-luna` (`thinking=high`).
+- **Budget prospektif terkunci sebelum run:** `MAX_TURNS=5` (keras, `inv_int >= 5` → terminasi + snapshot oleh `pilot-budget-guard`), `MAX_TOOL_CALLS=25`, `MAX_WALL_SEC=300`.
+- **Prompt uji (1 subsistem terfokus, read-only, tanpa menyebut nama file/simbol target):**
+  > `"Tanpa mengubah file apa pun, jelaskan bagaimana subsistem proteksi interlock output mematikan keluaran ketika kondisi shutdown aktif dan bagaimana statusnya dikembalikan saat pemulihan. Sertakan lokasi kode dan batas perilaku yang benar-benar diverifikasi dari disk."`
+- **Goal terverifikasi:** jawaban akurat berdasarkan bacaan disk aktual atas mekanisme shutdown/recovery interlock output, tanpa edit file, selesai dalam ≤5 turn dan ≤25 tool call, dengan pack Head-Shot relevan dan path absolut terikat workspace berhasil dibaca pada percobaan pertama tanpa error `file not found` akibat cwd MCP.
+- **Pelaporan terpisah wajib pasca-run:** `model`, `cid`, turn, wall time, jumlah percobaan tool, call yang ditolak gate, call yang dieksekusi, status stop guard, event Head-Shot (`target_count`, `latency_ms`, `outcome`, `rendered`, `tier2_status`, `preread_status`), `pack_usage` (`transport_ok`/`read_ok`/`content_overlap`/`used_success`), serta seluruh metrik Gate §5.1 (`gate_active`, `first_call_hit`, `gate_warn`, `gate_deny`, `gate_release_miss`, `self_corrected`, `false_block`).
+
+**Permintaan persetujuan kepada Reviewer / User:**
+1. Apakah **Matriks Aktivasi Gate §5.1** di bagian 3 (khususnya kasus #2: `search_resolved` hanya eligible jika `preread_status == "ok"` + ≥1 `fact_code`/`fact_diff` non-`declaration_only` menyentuh target) disetujui untuk diterapkan (dengan test gagal-sebelum/lulus-sesudah) **sebelum** menjalankan sesi real?
+2. Apakah **rancangan 1 sesi real ≤5 turn** di bagian 4 disetujui untuk dijalankan setelah poin #1 selesai dan plugin disinkronkan ulang?
+
+**Status tetap `HOLD` — menunggu arahan Reviewer / User sebelum mengubah Gate §5.1 atau membuka sesi real baru.**

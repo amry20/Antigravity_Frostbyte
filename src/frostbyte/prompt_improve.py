@@ -2468,7 +2468,7 @@ def call_prompt_slot_fill_helper(
         encoded_model = urllib.parse.quote(model_str, safe="")
         url = f"http://{host}:{port}/v1beta/models/{encoded_model}:generateContent"
         payload = dict(inner_req)
-        req_hdrs: dict[str, str] = {"Content-Type": "application/json"}
+        req_hdrs: dict[str, str] = {"Content-Type": "application/json", "X-FrostByte-Helper": "1"}
         eff_timeout = float(timeout_sec) if float(timeout_sec) != 10.0 else 18.0
     else:
         url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]

@@ -538,7 +538,12 @@ class BYOMRequestOptimizer:
                 eff_parts = hash_context_parts(wrapper)
                 res.sys_hash = str(eff_parts.get("sys_hash") or "")
                 res.tools_hash = str(eff_parts.get("tools_hash") or "")
-                if raw_catalog is not None and raw_catalog.get("components"):
+                if (
+                    not is_helper
+                    and res.turn_kind != "checkpoint"
+                    and raw_catalog is not None
+                    and raw_catalog.get("components")
+                ):
                     self.prompt_catalog.observe(
                         raw_catalog,
                         model=model_name,

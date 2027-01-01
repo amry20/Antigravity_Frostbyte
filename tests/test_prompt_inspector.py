@@ -771,6 +771,127 @@ sqz_read_file
         self.assertNotIn("Never probe localhost with curl.", out)
         self.assertLess(len(out), 400)
 
+    def test_prompt_catalog_store_preserves_rich_catalog_against_untagged_and_cross_instance_wipes(self) -> None:
+        from frostbyte.prompt_inspector import PromptCatalogStore, load_prompt_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp)
+            cat_path = mitm_dir / "prompt_catalog.json"
+            store_main = PromptCatalogStore(cat_path)
+            rich_wrapper = {
+                "tools": [{"functionDeclarations": [{"name": "run_command", "description": "Run shell command"}]}],
+                "systemInstruction": {"role": "user", "parts": [{"text": SAMPLE_SYSTEM_TEXT}]},
+            }
+            rich_cat = inspect_prompt_components(rich_wrapper, [])
+            self.assertGreater(len(rich_cat["components"]), 3)
+            store_main.observe(
+                rich_cat,
+                model="gemini-4-hydrogen-tiered-high",
+                raw_sys_hash="sys_rich",
+                raw_tools_hash="tools_rich",
+                eff_sys_hash="sys_rich",
+                eff_tools_hash="tools_rich",
+                chars_removed=0,
+                disabled_ids=[],
+            )
+            saved_before = load_prompt_catalog(mitm_dir)
+            orig_count = len(saved_before["components"])
+            self.assertGreater(orig_count, 3)
+
+            # Separate store instance (like BYOMRequestOptimizer vs MitmPipeline) observing a trivial
+            # untagged helper prompt ("You are a helpful coding assistant.") MUST NOT wipe rich catalog.
+            store_other = PromptCatalogStore(cat_path)
+            trivial_wrapper = {
+                "systemInstruction": {"role": "user", "parts": [{"text": "You are a helpful coding assistant."}]}
+            }
+            trivial_cat = inspect_prompt_components(trivial_wrapper, [])
+            self.assertEqual([c["id"] for c in trivial_cat["components"]], ["sys:untagged"])
+            store_other.observe(
+                trivial_cat,
+                model="byom/chatgpt/gpt-6-luna",
+                raw_sys_hash="sys_triv",
+                raw_tools_hash="tools_empty",
+                eff_sys_hash="sys_triv",
+                eff_tools_hash="tools_empty",
+                chars_removed=0,
+                disabled_ids=[],
+            )
+            # Also an empty catalog observation on the same store must not wipe it
+            store_main.observe(
+                inspect_prompt_components({}, []),
+                model="gemini-4-hydrogen-tiered-high",
+                raw_sys_hash="empty",
+                raw_tools_hash="empty",
+                eff_sys_hash="empty",
+                eff_tools_hash="empty",
+                chars_removed=0,
+                disabled_ids=[],
+            )
+            saved_after = load_prompt_catalog(mitm_dir)
+            self.assertEqual(len(saved_after["components"]), orig_count)
+            self.assertEqual(saved_after["model"], "gemini-4-hydrogen-tiered-high")
+            self.assertIn("tool:run_command", {c["id"] for c in saved_after["components"]})
+
+    def test_byom_optimizer_helper_turn_does_not_overwrite_prompt_catalog(self) -> None:
+        from frostbyte.byom.config import BYOMModelConfig, BYOMProviderConfig
+        from frostbyte.byom.optimizer import BYOMRequestOptimizer
+        from frostbyte.byom.router import ResolvedTarget
+        from frostbyte.prompt_inspector import PromptCatalogStore, load_prompt_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp)
+            cat_path = mitm_dir / "prompt_catalog.json"
+            # Pre-seed rich main IDE catalog (as written by MitmPipeline)
+            rich_wrapper = {
+                "tools": [{"functionDeclarations": [{"name": "fb_read_slices", "description": "Read slices"}]}],
+                "systemInstruction": {"role": "user", "parts": [{"text": SAMPLE_SYSTEM_TEXT}]},
+            }
+            PromptCatalogStore(cat_path).observe(
+                inspect_prompt_components(rich_wrapper, []),
+                model="gemini-4-hydrogen-tiered-high",
+                raw_sys_hash="sys_main",
+                raw_tools_hash="tools_main",
+                eff_sys_hash="sys_main",
+                eff_tools_hash="tools_main",
+                chars_removed=0,
+                disabled_ids=[],
+            )
+            before = load_prompt_catalog(mitm_dir)
+            self.assertIn("tool:fb_read_slices", {c["id"] for c in before["components"]})
+
+            opt = BYOMRequestOptimizer(mitm_dir=mitm_dir)
+            mdl = BYOMModelConfig(id="gpt-6-luna", reasoning=True, default_thinking_level="high")
+            prov = BYOMProviderConfig(
+                id="chatgpt",
+                name="ChatGPT",
+                dialect="openai-responses",
+                base_url="https://chatgpt.com/backend-api/codex",
+                auth_mode="chatgpt-codex",
+                models=[mdl],
+            )
+            target = ResolvedTarget(provider=prov, model=mdl, effort="high")
+
+            # Helper call (e.g. Head-Shot / Prompt Polish with X-FrostByte-Helper: 1) even with tags must NOT overwrite
+            helper_req = {
+                "systemInstruction": {"role": "user", "parts": [{"text": "<identity>Head-Shot router</identity>"}]},
+                "contents": [{"role": "user", "parts": [{"text": "route prompt"}]}],
+            }
+            opt.optimize(helper_req, target=target, is_helper=True)
+            after_helper = load_prompt_catalog(mitm_dir)
+            self.assertEqual(after_helper["model"], "gemini-4-hydrogen-tiered-high")
+            self.assertIn("tool:fb_read_slices", {c["id"] for c in after_helper["components"]})
+
+            # Non-helper main BYOM agentic turn with tools MUST update catalog
+            main_byom_req = {
+                "tools": [{"functionDeclarations": [{"name": "fb_apply_edits", "description": "Apply edits"}]}],
+                "systemInstruction": {"role": "user", "parts": [{"text": SAMPLE_SYSTEM_TEXT}]},
+                "contents": [{"role": "user", "parts": [{"text": "fix bug"}]}],
+            }
+            opt.optimize(main_byom_req, target=target, is_helper=False)
+            after_main = load_prompt_catalog(mitm_dir)
+            self.assertEqual(after_main["model"], "byom/chatgpt/gpt-6-luna")
+            self.assertIn("tool:fb_apply_edits", {c["id"] for c in after_main["components"]})
+
 
 if __name__ == "__main__":
     unittest.main()

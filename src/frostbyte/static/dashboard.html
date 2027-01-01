@@ -4909,6 +4909,10 @@ function _resolvePromptProvider(mitm) {
   const hasCodex = Array.isArray(codex.components) && codex.components.length > 0;
   if (!hasCodex) return 'gemini';
   if (!hasMain) return 'codex';
+  const _isTrivial = comps => comps.length > 0 && comps.every(c => c && c.id === 'sys:untagged' && c.category === 'system_block');
+  const mainTrivial = _isTrivial(main.components);
+  const codexTrivial = _isTrivial(codex.components);
+  if (mainTrivial !== codexTrivial) return mainTrivial ? 'codex' : 'gemini';
   // One inspector: show the latest real request, not a manually selected stale catalog.
   const mainTs = Date.parse(main.updated_at || '') || 0;
   const codexTs = Date.parse(codex.updated_at || '') || 0;

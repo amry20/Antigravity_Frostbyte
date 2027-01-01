@@ -1502,6 +1502,20 @@ def load_codex_prompt_catalog(mitm_dir: Path) -> dict[str, Any]:
     return load_prompt_catalog(mitm_dir, filename=CODEX_PROMPT_CATALOG_FILENAME)
 
 
+def catalog_has_structured_components(components: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None) -> bool:
+    """Return True when *components* has real agentic structure (tools, rules, skills, MCP,
+    subagents, or tagged system blocks) rather than being empty or only ``sys:untagged``.
+    """
+    for item in components or ():
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "")
+        cat = str(item.get("category") or "")
+        if cat != "system_block" or (cid and cid != "sys:untagged"):
+            return True
+    return False
+
+
 class PromptCatalogStore:
     """In-memory cached catalog & drift tracker persisted atomically to ``prompt_catalog.json``."""
 
@@ -1512,7 +1526,23 @@ class PromptCatalogStore:
         self._drift_counts: dict[str, int] = {}
         self._last_changed_ts: dict[str, str] = {}
         self._cache_diffs: list[dict[str, Any]] = []
+        self._has_structured_catalog: bool = False
         self._load_existing()
+
+    def _disk_catalog_state(self) -> tuple[bool, bool]:
+        """Inspect current on-disk catalog (for cross-instance safety): ``(has_any, has_structured)``."""
+        if not self.path.is_file():
+            return False, False
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False, False
+        if not isinstance(data, dict):
+            return False, False
+        comps = data.get("components")
+        if not isinstance(comps, list) or not comps:
+            return False, False
+        return True, catalog_has_structured_components(comps)
 
     def _load_existing(self) -> None:
         if not self.path.is_file():
@@ -1523,7 +1553,10 @@ class PromptCatalogStore:
             return
         if not isinstance(data, dict):
             return
-        for item in data.get("components") or []:
+        raw_comps = data.get("components") or []
+        if isinstance(raw_comps, list):
+            self._has_structured_catalog = catalog_has_structured_components(raw_comps)
+        for item in raw_comps:
             if not isinstance(item, dict):
                 continue
             cid = str(item.get("id") or "")
@@ -1555,6 +1588,14 @@ class PromptCatalogStore:
         now_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         drifted = False
         components = raw_catalog.get("components") or []
+        incoming_structured = catalog_has_structured_components(components)
+        disk_has_any, disk_structured = self._disk_catalog_state()
+        if not components and (disk_has_any or self._prev_hashes):
+            return
+        if not incoming_structured and (self._has_structured_catalog or disk_structured):
+            return
+        if incoming_structured:
+            self._has_structured_catalog = True
         for item in components:
             cid = item["id"]
             cur_hash = item["hash"]
