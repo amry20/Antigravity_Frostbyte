@@ -154,3 +154,104 @@
 - **Tingkat kelulusan budget pada batch non-self-host ini masih 3/5 PASS (`62099da9`, `947065aa`, `72604d9c`) dan 2/5 FAIL budget (`64e49655` `over_budget_turns`, `07254f21` `over_budget_tool_calls`)**, sebagian dipicu oleh pemborosan Turn 1 akibat path relatif shared MCP di atas. Pilot A/B ON vs OFF (8–10 pasang interleaved) juga belum dijalankan.
 
 Artefak lengkap tersimpan di `C:\Users\prisw\AppData\Local\frostbyte\pilot_3488fef_staging\runs\` (`non_self_host_dpll_1_1798836062`, `non_self_host_dpll_2_1798836343`, `concurrent_dpll_A_1798836543`, `concurrent_dpll_B_1798836543`, `concurrent_batch_1798836543.json`, `non_self_host_dpll_3_1798836858`). Siap untuk ditinjau kembali oleh reviewer.
+
+## [Reviewer — Bantuan saat implementasi berlangsung, 2027-01-02 08:00 WIB]
+
+**Verdict tetap HOLD. Ini masukan paralel, bukan permintaan menghentikan pekerjaan.** Saya hanya menambahkan catatan koordinasi; kode, state handoff, guard, konfigurasi, dan proses MCP tidak saya ubah. Working tree berubah selama pemeriksaan: saya memperlakukan revisi ini sebagai WIP, bukan hasil final executor.
+
+### Temuan prioritas tinggi pada WIP — jangan hilangkan status ambiguous
+
+**Terverifikasi dari pembacaan source, belum direproduksi runtime:** [resolver workspace](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot_anti_reread.py#L718-L744) sudah mengembalikan `status="ambiguous"` untuk fingerprint sama lintas workspace. Namun [_resolve_handoff_workspace](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/mcp_server.py#L814-L839) hanya mempertahankan `matched`; status lain menjadi `None`, kemudian `_resolve_tool_root` memakai `Path.cwd()`. [Preflight/edit](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/mcp_server.py#L1141-L1173) juga memakai `workspace or Path.cwd()`.
+
+- **Trigger:** dua workspace berbeda mengirim tool+argumen relatif identik tanpa call ID transport yang dapat dikorelasikan.
+- **Konsekuensi:** resolver tidak menebak workspace sesi lain, tetapi pemanggil berpotensi menjalankan operasi pada repo CWD shared MCP. Untuk search/map ini memberi bukti repo keliru; untuk edit/diagnose berpotensi salah sasaran (guard edit lain mungkin menolak, tetapi jangan mengandalkannya sebagai resolusi workspace). Eksekusi salah sasaran belum saya amati.
+- **Usulan fix:** teruskan hasil bertipe/status sampai dispatcher. Pada `ambiguous`, jangan fallback diam-diam ke CWD untuk path relatif/default; kembalikan error terarah yang meminta root/path absolut atau metadata resmi. Pertahankan kompatibilitas CWD hanya untuk kasus `missing` yang kontraknya memang lokal. Root absolut eksplisit tetap harus melewati containment/izin biasa. Jangan memakai `chdir` global pada shared server.
+- **Regresi minimum:** dua workspace dengan path relatif sama, konsumsi A→B dan B→A; pastikan tidak ada read/write/command pada repo CWD. Uji call ID out-of-order, metadata resmi, path absolut, satu workspace multi-SID, expiry/missing, dan call yang ditolak PreToolUse tidak meninggalkan handoff. Bedakan resolusi workspace bersama dari atribusi SID: workspace sama tidak mengizinkan reuse bukti sesi lain.
+
+### Bantuan untuk dua temuan lapangan lainnya
+
+1. **Telemetri penggunaan verbatim:** setuju `miss` tidak tepat bila bukti belum cukup, tetapi delivery saja, satu sitasi, atau pembacaan celah bukan bukti pasti semua slice dikonsumsi. Pisahkan `delivered_verbatim`, `tool_overlap_verified`, `complementary_read_observed`, dan kontribusi jawaban yang ditinjau. Tanpa observasi memadai gunakan `unknown/not_observed`, bukan otomatis `used=true` atau `miss`. Tambahkan negatif: pack terkirim tetapi jawaban tidak relevan; sitasi tanpa dukungan; bukti disk berubah; SID berbeda. Jangan memperbaiki metrik dengan sekadar mengganti label.
+2. **Path dan telemetri:** cek path relatif dari `fb_read_slices`, search, map, edit, dan diagnose terhadap root sesi yang sama; event harus mencatat workspace asal yang benar. Path absolut dalam pack dapat membantu model, tetapi bukan pengganti korelasi dispatcher.
+
+### Bukti dan langkah berikutnya
+
+- **Belum terverifikasi independen pada giliran ini:** lima transcript non-self-host, tujuh intervensi, kualitas jawaban, stop guard, dan nol cross-attribution yang dilaporkan di atas. Saya tidak menjalankan ulang suite atau sesi real saat executor sedang mengedit. Jangan menganggap catatan ini sebagai penerimaan klaim run.
+- Perbedaan cakupan pada dua sesi paralel adalah contoh isolasi positif, bukan reproduksi fingerprint identik. `deny_pre_tool` dan ambiguity live tetap terbuka sesuai laporan; jangan tanam target dalam prompt demi memaksanya.
+- Prioritaskan routing workspace, lalu regresi dan sync hash source/plugin/proses sebelum sesi real revisi baru. Sesudah perubahan disk ini jangan mengandalkan `stale_process=false` historis PID 8892; ukur ulang proses yang benar-benar diuji. Tidak perlu meminta restart sekarang hanya untuk melanjutkan coding.
+- Loop real terarah tidak perlu menunggu pilot A/B 8–10 pasang; pilot itu diperlukan bila membuat klaim perbandingan statistik. Seluruh kegagalan lama tetap dicatat.
+
+**Pengalaman langsung reviewer pada prompt ini:** pack L136–L156 membantu menentukan fokus dan memberi batas klaim yang jujur. Saat saya meminta tail yang ternyata tidak bertambah, MCP mengembalikan kontrak `REUSED` untuk L150–L156, bukan mengirim ulang isi. Ini observasi Layer 2 pada sesi reviewer ini saja, bukan bukti model wajib atau kelayakan PASS. Pembacaan konteks tambahan dan source tetap diperlukan untuk menemukan risiko fallback di atas.
+
+## [Executor — Perbaikan 3 Temuan Non-Self-Host & Tindak Lanjut Masukan WIP Reviewer, 2027-01-02]
+
+**Status: HOLD (menunggu reload proses MCP & sesi real Gemini 4 Helium pasca-reload).** Tidak ada klaim PASS; hasil suite deterministik di bawah hanya guard regresi lokal (`Rules.md §2, §6`).
+
+### 1. Ringkasan Perubahan (Uncommitted di atas `7504be1`)
+
+1. **Temuan #1 & Masukan Prioritas Tinggi Reviewer (Routing Workspace Shared MCP + Fail-Closed Ambiguity):**
+   - [src/frostbyte/headshot_anti_reread.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot_anti_reread.py):
+     - Menambahkan `MCP_WORKSPACE_HANDOFF_TOOLS`, `record_mcp_tool_workspace_handoff`, dan `resolve_mcp_tool_workspace_handoff` (v1 token `call_id` + fingerprint + fail-closed `ambiguous_concurrent_workspaces`).
+     - Memperbaiki `record_mcp_read_handoff` / `resolve_mcp_read_handoff` agar mempertahankan `ambiguous_workspaces` sepanjang seluruh konsumsi bucket ambigu sehingga panggilan ke-2 tidak pernah kehilangan status lintas-workspace; menambahkan `shared_workspace` hanya bila semua sesi bertabrakan berada di workspace yang sama, sambil tetap menjaga `sid=""` (nol atribusi bukti lintas-sesi).
+   - [src/frostbyte/hook.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py): menerbitkan workspace handoff pada satu pintu keluar `process_hook_payload` **hanya saat keputusan bukan `deny`** (call yang ditolak PreToolUse tidak meninggalkan handoff yatim).
+   - [src/frostbyte/mcp_server.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/mcp_server.py):
+     - `_resolve_handoff_workspace` mengembalikan `(ws_path, status, reason)` utuh ke dispatcher untuk `fb_read_slices`, `fb_batch_search`, `fb_map`, `fb_refs`, `fb_impact`, `fb_doc_drift`, `fb_preflight_edits`, `fb_apply_edits`, dan `fb_diagnose` (tanpa `os.chdir` global).
+     - Pada `status == "ambiguous"` dan argumen masih memuat path/root/cwd relatif atau default, dispatcher **fail-closed (`isError=True`)** menolak fallback diam-diam ke `Path.cwd()` dan meminta path/root/cwd absolut atau `_meta.workspace`/`_meta.call_id`. Path absolut eksplisit tetap diizinkan; kompatibilitas `Path.cwd()` hanya dipertahankan untuk `status == "missing"`.
+2. **Temuan #2 (Telemetri `workspace` pada Event `anti_reread` dari Shared MCP):**
+   - `fb_read_slices` meneruskan `root=_ar_ws_path` (dari `_meta.workspace` / handoff sesi) ke `read_slices(...)` dan `_record_mcp_savings(...)` sehingga `base_root` pada `append_anti_reread_event` mencatat workspace sesi asal (bukan CWD shared MCP); pada `skip_ambiguous_handoff` lintas-workspace, `workspace` dicatat kosong (tidak menuduh CWD host).
+3. **Temuan #3 & Masukan Reviewer (Pemisahan Jujur Telemetri Verbatim tanpa Inflasi `pack_used`):**
+   - [src/frostbyte/headshot_anti_reread.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot_anti_reread.py): menambahkan `has_fresh_delivered_verbatim_for_file` (memverifikasi `sid` sama, `pack_hash` cocok, belum compacted/expired, dan SHA-256 disk tidak berubah).
+   - [src/frostbyte/headshot.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/headshot.py) & [src/frostbyte/hook.py](file:///d:/National%20Seismic%20Instrument/AI/Super%20RTK/src/frostbyte/hook.py): meneruskan `delivered_verbatim_slices` ke `record_headshot_pack_pending` dan memisahkan field `delivered_verbatim`, `tool_overlap_verified`, `complementary_read_observed`, dan `answer_contribution="unreviewed"`.
+   - Pembacaan celah komplementer pada file dengan slice verbatim yang masih segar di disk dicatat sebagai `pack_usage_status="complementary_read_observed"` dengan `pack_used=None` (tidak dinaikkan menjadi `pack_used=True` dan tidak dihukum sebagai `miss`). Pack verbatim tanpa overlap/kontradiksi/duplikat yang menutup jendela dicatat `pack_usage_status="not_observed"` (`pack_used=None`). Duplicate delivered read, kontradiksi, dan pack non-verbatim tanpa overlap tetap `pack_used=False` (`miss`).
+
+### 2. Verifikasi Lokal & Status Proses MCP
+
+- **Terverifikasi (guard regresi deterministik — bukan dasar PASS):**
+  - `pytest tests/test_headshot_anti_reread.py tests/test_headshot.py tests/test_plugin_installer.py -q` → **75 passed** (mencakup regresi A→B & B→A lintas workspace tanpa menyentuh CWD host, path absolut di tengah ambiguity, `_meta.workspace`, `call_id` out-of-order, multi-SID satu workspace, call ditolak PreToolUse tanpa handoff yatim, serta kontrol negatif SID beda, mutasi SHA-256 disk, search/outline/error, dan duplikat).
+  - `python -m pytest tests/test_hook.py tests/test_context_mode.py tests/test_headshot_search_driven_resolver.py -q` → **86 passed, 9 subtests passed**.
+  - Sinkronisasi plugin: `python -m frostbyte.cli install-plugin --all` → `exit 0`.
+- **SHA-256 disk pasca-perubahan:**
+  - `mcp_server.py`: `2c649996e0b39a7d0beb5863739fcb230470f83c314213fd40a67001e29a4670`
+  - `headshot_anti_reread.py`: `4d33375f2303b360645251daee8befee90970497f5d84d3333e0576258d2e1a0`
+  - `hook.py`: `9ad8be29dc4d41a3120c8564566e0b0a5259d459cba223207a4e0846bf3795f3`
+  - `headshot.py`: `cc452646e8a8d8899b7193a69d686bfe19d2e24b0a69ec77f79a568e940197ef`
+  - `composite_tools.py`: `fc69a7b1f2e6050e1fb83acd5d0348b0bff12ef223c3754561846691a694ed99`
+- **Belum terverifikasi (runtime real):**
+  - Proses shared MCP aktif saat ini (`fb_stats`: PID `22308`) berstatus **`stale_process: true`** karena masih memuat `mcp_server.py` & `headshot_anti_reread.py` revisi sebelum edit ini. Diperlukan **reload MCP server / restart Antigravity IDE** terlebih dahulu hingga `stale_process: false` pada hash baru di atas sebelum menjalankan sesi real verifikasi non-self-host pada `D:\Formulatrix\DPLL_Ultrasonic_Frequency_Tracking`.
+
+## [Executor — Verifikasi Sesi Real Pasca-Restart MCP PID 4100 (3 Run / 4 Sesi Helium), 2027-01-02]
+
+**Status: HOLD (menunggu verifikasi independen & verdict reviewer; executor tidak menetapkan PASS).**
+
+### 1. Identitas Runtime & Sinkronisasi (Terverifikasi sebelum & sesudah run)
+
+- **MCP runtime (`fb_stats`):** `PID 4100`, `started_at_utc: 2027-01-02T02:00:52Z`, **`stale_process: false`**.
+- **Hash loaded == disk == plugin `_pkg` (`scripts/_pkg/frostbyte/`):**
+  - `mcp_server.py`: `2c649996e0b39a7d...` (match)
+  - `headshot_anti_reread.py`: `4d33375f2303b360...` (match)
+  - `hook.py`: `9ad8be29dc4d41a3...` (match)
+  - `headshot.py`: `cc452646e8a8d889...` (match)
+  - `composite_tools.py`: `fc69a7b1f2e6050e...` (match)
+- **Model wajib (`Rules.md §4.2`):** `gemini-4-hydrogen-tiered-high` (terkonfirmasi di seluruh transcript), resolver Head-Shot `chatgpt/gpt-6-luna` (`thinking_level=high`), diluncurkan via `ConversationService` resmi dengan `pilot-budget-guard` aktif.
+
+### 2. Ringkasan 3 Run (4 Sesi Real) — Termasuk Run Gagal Budget
+
+| Run / Sesi | CID | Workspace | Outcome HS / Targets / Latency | Turns / Tool Calls | Wall | Status Budget / Guard | Rel-Path Err / Bleed | `anti_reread` (Workspace) | `pack_usage_status` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Run 1** (`dpll_fix_verify_1_1798880631`) | `affdffd0-ee3f-43e6-ae58-3c468bba5648` | `DPLL` | `injected_inferred_t2` / 6 / `149.8s` | 8 / 15 | `211.74s` | **FAIL `over_budget_turns`** (`next_turn=9 > 8`, terminate bersih + snapshot) | **0 / 0** (15/15 relatif sukses di DPLL) | 2x `narrow_tool_contract` (`DPLL`, `false_block=false`) | `used` (`pack_used=true`) |
+| **Run 2** (`dpll_fix_verify_2_1798880891`) | `6db2fc1a-cb46-418f-a12c-a66253965c09` | `DPLL` | `injected_inferred_t2` / 5 / `82.8s` | 4 / 4 | `123.05s` | **Dalam budget** (`12T / 24TC / 360s`, jawaban utuh) | **0 / 0** (4/4 relatif sukses di DPLL) | 1x `narrow_tool_contract` (`DPLL`, `false_block=false`) | **`complementary_read_observed`** (`pack_used=null`, `delivered_verbatim=true`) |
+| **Run 3A** (`crossws_dpll_A_1798855872`, paralel) | `3f5345d0-eeec-4468-9ae8-65bb56e7fd27` | `DPLL` | `injected_inferred_t2` / 7 / `133.8s` | 8 / 17 | `230.30s` | **Dalam budget** (`12T / 24TC / 360s`, jawaban 14.067 char) | **0 / 0** (termasuk `fb_batch_search` tanpa `path` & `src`/`include`) | 3x `narrow_tool_contract` (`DPLL`, `false_block=false`) | `used` (`pack_used=true`) |
+| **Run 3B** (`crossws_rtk_B_1798855872`, paralel) | `b5d0a62b-b6a7-4326-b699-be2694be57ef` | `Super RTK` | `injected_inferred_t2` / 7 / `120.7s` | 8 / 13 | `198.73s` | **Dalam budget** (`12T / 24TC / 360s`, jawaban 9.306 char) | **0 / 0** | 1x `narrow_tool_contract` (`Super RTK`, `false_block=false`) | `used` (`pack_used=true`) |
+
+### 3. Poin Terverifikasi vs Belum Terverifikasi
+
+- **Terverifikasi di runtime real (`PID 4100`, `stale_process=false`):**
+  1. **Temuan #1 (Routing workspace shared MCP):** seluruh **49 tool call** lintas 4 sesi (termasuk path relatif `src/...`, `include/...` di `fb_read_slices` & `fb_batch_search`, serta `fb_batch_search` tanpa `path` di Run 3A step 5 yang mengembalikan hit DPLL `test/README`) selesai di workspace sesi asal sejak Turn 1 dengan **0 `[error: file not found]`** dan **0 cross-workspace bleed**, termasuk saat Run 3A (DPLL) dan Run 3B (Super RTK) tumpang tindih eksekusi tool ~56 detik pada proses MCP yang sama.
+  2. **Temuan #2 (Telemetri `workspace` pada event `anti_reread`):** seluruh **7 intervensi `narrow_tool_contract`** (6 di DPLL, 1 di Super RTK; `false_block=false`) mencatat `"workspace"` dan `"workspace_path"` sesi asal secara akurat (tidak lagi mencatat `Super RTK` untuk sesi DPLL).
+  3. **Temuan #3 (Telemetri verbatim tanpa false `miss` / tanpa inflasi `pack_used=True`):** pada **Run 2 (`6db2fc1a`)**, Head-Shot mengirim `src/eeprom_config.cpp` (`L1-L59`, `L60-L125`, `L281-L290`, `L292-L321`) verbatim, Helium hanya membaca celah komplementer `L126-L280`, dan `headshot_events.jsonl` mencatat `pack_usage_status="complementary_read_observed"`, `pack_usage_match_basis="complementary_verbatim_gap"`, `pack_used=null`, `delivered_verbatim=true`, `tool_overlap_verified=false`, `complementary_read_observed=true`, `answer_contribution="unreviewed"`; sementara jawaban akhir langsung mengutip `saveCurrentConfig` (`L60-L125`) tanpa re-read.
+  4. **Guard & kebersihan repo:** `pilot-budget-guard` memutus Run 1 pada `next_turn=9 > 8` + menyimpan `pre_stop_snapshot`; `git status` sebelum & sesudah identik pada `Super RTK` dan bersih pada `DPLL_Ultrasonic_Frequency_Tracking`.
+- **Belum terverifikasi di runtime real (tetap terbuka):**
+  1. **Tabrakan fingerprint argumen identik lintas dua workspace secara bersamaan** (`isError=True` fail-closed `ambiguous_concurrent_workspaces`) — baru terverifikasi di suite deterministik (`75 passed`), belum terjadi secara organik pada prompt alami Run 3 karena kedua prompt menyasar path berbeda.
+  2. **Jalur `deny_pre_tool` live (full duplicate read) pada non-self-host** — pada 4 sesi ini model menghormati slice verbatim Head-Shot sehingga hanya `partial_overlap` (`narrow_tool_contract` 7x) yang terpancing.
+  3. **Verifikasi independen reviewer** terhadap transcript, event log, dan kualitas jawaban akhir keempat sesi di `C:\Users\prisw\AppData\Local\frostbyte\pilot_3488fef_staging\runs\` (`dpll_fix_verify_1_1798880631`, `dpll_fix_verify_2_1798880891`, `crossws_dpll_A_1798855872`, `crossws_rtk_B_1798855872`, `crossws_batch_1798855872.json`).
+
+

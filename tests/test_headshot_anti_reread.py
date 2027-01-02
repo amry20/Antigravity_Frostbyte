@@ -824,3 +824,432 @@ def test_mcp_stats_exposes_runtime_process_identity_and_module_sha256(tmp_path: 
         assert len(str(rt["loaded_sha256"].get(mod_name) or "")) == 64
         assert rt["loaded_sha256"][mod_name] == rt["disk_sha256"][mod_name]
 
+
+def test_shared_mcp_relative_paths_and_anti_reread_workspace_telemetry_non_self_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from frostbyte import hook, mcp_server
+
+    mcp_cwd = tmp_path / "Super_RTK_Host"
+    ext_ws = tmp_path / "DPLL_External_Repo"
+    ext_ws_b = tmp_path / "Other_External_Repo"
+    ddir = tmp_path / "data"
+    (mcp_cwd / "host_only").mkdir(parents=True)
+    (mcp_cwd / "host_only" / "host.py").write_text("HOST_ONLY = True\n", encoding="utf-8")
+    (ext_ws / "src").mkdir(parents=True)
+    cpp_lines = [f"int line_{i} = {i}; // UNIQUE_DPLL_TOKEN" for i in range(1, 21)]
+    cpp_file = ext_ws / "src" / "main.cpp"
+    cpp_file.write_text("\n".join(cpp_lines) + "\n", encoding="utf-8")
+    (ext_ws_b / "src").mkdir(parents=True)
+    (ext_ws_b / "src" / "main.cpp").write_text("int other = 99; // UNIQUE_DPLL_TOKEN\n", encoding="utf-8")
+
+    # Shared MCP server runs with CWD = Super_RTK_Host, NOT ext_ws!
+    monkeypatch.chdir(mcp_cwd)
+    monkeypatch.delenv("FROSTBYTE_SESSION_ID", raising=False)
+    cfg = Config(data_dir=ddir)
+    sid = "sid-dpll-shared-mcp"
+
+    # Deliver verbatim slice L5-L10 for ext_ws/src/main.cpp
+    vs_cpp = _make_verbatim_slice(cpp_file, 5, 10)
+    recorded_cpp = headshot_anti_reread.record_delivered_headshot_evidence(
+        sid=sid,
+        pack_hash="pack-dpll-ws",
+        verified_render_slices=[vs_cpp],
+        verify_payload=vs_cpp["block"],
+        workspace=ext_ws,
+        data_dir=ddir,
+    )
+    assert len(recorded_cpp) == 1
+
+    # 1. PreToolUse + MCP fb_read_slices with RELATIVE path "src/main.cpp" L1-L15 (partial overlap):
+    #    Must resolve against ext_ws (NOT mcp_cwd), narrow L5-L10, AND record workspace=DPLL_External_Repo!
+    read_args = {"requests": [{"path": "src/main.cpp", "start_line": 1, "end_line": 15}]}
+    pre_read = hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": sid,
+            "workspacePath": str(ext_ws),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": read_args},
+            },
+        },
+        config=cfg,
+    )
+    assert pre_read["decision"] == "allow"
+
+    resp_read = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "tools/call",
+            "params": {"name": "fb_read_slices", "arguments": read_args},
+        },
+        cfg,
+    )
+    txt_read = resp_read["result"]["content"][0]["text"]
+    assert "[error: file not found]" not in txt_read
+    assert "[anti-re-read partial reuse:" in txt_read
+    assert "1: int line_1 = 1;" in txt_read
+    assert "11: int line_11 = 11;" in txt_read
+    assert "6: int line_6 = 6;" not in txt_read
+
+    narrow_evs = [
+        e for e in _read_anti_reread_events(ddir)
+        if e.get("sid") == sid and e.get("action") == "narrow_tool_contract"
+    ]
+    assert len(narrow_evs) == 1
+    assert narrow_evs[0]["workspace"] == ext_ws.name
+    assert ext_ws.name in str(narrow_evs[0].get("workspace_path") or "")
+    assert mcp_cwd.name not in str(narrow_evs[0].get("workspace") or "")
+
+    # 2. PreToolUse + MCP fb_batch_search with relative path="src/main.cpp" resolves against ext_ws!
+    search_args = {"queries": [{"pattern": "UNIQUE_DPLL_TOKEN", "path": "src/main.cpp"}]}
+    pre_search = hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": sid,
+            "workspacePath": str(ext_ws),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_batch_search", "Arguments": search_args},
+            },
+        },
+        config=cfg,
+    )
+    assert pre_search["decision"] == "allow"
+    resp_search = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "tools/call",
+            "params": {"name": "fb_batch_search", "arguments": search_args},
+        },
+        cfg,
+    )
+    txt_search = resp_search["result"]["content"][0]["text"]
+    assert "[path not found" not in txt_search
+    assert "UNIQUE_DPLL_TOKEN" in txt_search
+
+    # 3. PreToolUse + MCP fb_map with omitted root resolves against ext_ws (NOT mcp_cwd)!
+    map_args: dict[str, object] = {}
+    pre_map = hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": sid,
+            "workspacePath": str(ext_ws),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_map", "Arguments": map_args},
+            },
+        },
+        config=cfg,
+    )
+    assert pre_map["decision"] == "allow"
+    resp_map = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 403,
+            "method": "tools/call",
+            "params": {"name": "fb_map", "arguments": map_args},
+        },
+        cfg,
+    )
+    txt_map = resp_map["result"]["content"][0]["text"]
+    assert "main.cpp" in txt_map
+    assert "host.py" not in txt_map
+
+    # 4. Adversarial cross-workspace collision without call_id MUST fail closed (ambiguous, never guess)
+    coll_args = {"queries": ["UNIQUE_DPLL_TOKEN"]}
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=coll_args, sid="sid-ws-a", workspace=ext_ws, data_dir=ddir
+    )
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=coll_args, sid="sid-ws-b", workspace=ext_ws_b, data_dir=ddir
+    )
+    amb1 = headshot_anti_reread.resolve_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=coll_args, data_dir=ddir
+    )
+    amb2 = headshot_anti_reread.resolve_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=coll_args, data_dir=ddir
+    )
+    assert amb1["status"] == "ambiguous" and amb1["workspace"] == ""
+    assert amb2["status"] == "ambiguous" and amb2["workspace"] == ""
+
+    # 5. Same cross-workspace collision WITH call_id resolves exact out-of-order workspaces
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=coll_args, sid="sid-ws-a", workspace=ext_ws, call_id="cid-a", data_dir=ddir
+    )
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=coll_args, sid="sid-ws-b", workspace=ext_ws_b, call_id="cid-b", data_dir=ddir
+    )
+    res_b = headshot_anti_reread.resolve_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=coll_args, call_id="cid-b", data_dir=ddir
+    )
+    res_a = headshot_anti_reread.resolve_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=coll_args, call_id="cid-a", data_dir=ddir
+    )
+    assert res_b["status"] == "matched" and Path(res_b["workspace"]) == ext_ws_b
+    assert res_a["status"] == "matched" and Path(res_a["workspace"]) == ext_ws
+
+
+def test_shared_mcp_ambiguous_workspace_fails_closed_no_cwd_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ambiguous cross-workspace relative/default MCP calls MUST fail closed (never execute on MCP CWD)."""
+    from frostbyte import hook, mcp_server
+
+    mcp_cwd = tmp_path / "Super_RTK_Host"
+    ws_a = tmp_path / "Workspace_A"
+    ws_b = tmp_path / "Workspace_B"
+    ddir = tmp_path / "data"
+    for root_d, marker in ((mcp_cwd, "HOST_DECOY_SECRET"), (ws_a, "WS_A_TOKEN"), (ws_b, "WS_B_TOKEN")):
+        (root_d / "src").mkdir(parents=True)
+        (root_d / "src" / "main.cpp").write_text(f"int x = 1; // {marker}\n", encoding="utf-8")
+
+    monkeypatch.chdir(mcp_cwd)
+    monkeypatch.delenv("FROSTBYTE_SESSION_ID", raising=False)
+    cfg = Config(data_dir=ddir)
+    host_orig = (mcp_cwd / "src" / "main.cpp").read_text(encoding="utf-8")
+
+    # 1. Cross-workspace ambiguous fb_read_slices (relative path) in BOTH A->B and B->A orders:
+    #    MUST return isError=True and NEVER read HOST_DECOY_SECRET from mcp_cwd!
+    rel_read_args = {"requests": [{"path": "src/main.cpp", "start_line": 1, "end_line": 1}]}
+    for order in ((ws_a, ws_b), (ws_b, ws_a)):
+        headshot_anti_reread.record_mcp_read_handoff(args=rel_read_args, sid="sid-a", workspace=order[0], data_dir=ddir)
+        headshot_anti_reread.record_mcp_read_handoff(args=rel_read_args, sid="sid-b", workspace=order[1], data_dir=ddir)
+        for req_id in (501, 502):
+            resp = mcp_server.handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": "fb_read_slices", "arguments": rel_read_args},
+                },
+                cfg,
+            )
+            assert resp["result"].get("isError") is True
+            txt = resp["result"]["content"][0]["text"]
+            assert "ambiguous concurrent workspaces" in txt
+            assert "HOST_DECOY_SECRET" not in txt
+
+    # 2. Cross-workspace ambiguous fb_batch_search, fb_map, fb_apply_edits, fb_diagnose -> ALL fail closed!
+    #    Verify ZERO reads/writes/commands run against mcp_cwd.
+    search_args = {"queries": [{"pattern": "int x", "path": "src/main.cpp"}]}
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=search_args, sid="sid-a", workspace=ws_a, data_dir=ddir
+    )
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=search_args, sid="sid-b", workspace=ws_b, data_dir=ddir
+    )
+    for req_id in (503, 504):
+        r_s = mcp_server.handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": "fb_batch_search", "arguments": search_args},
+            },
+            cfg,
+        )
+        assert r_s["result"].get("isError") is True
+        assert "HOST_DECOY_SECRET" not in r_s["result"]["content"][0]["text"]
+
+    map_args: dict[str, object] = {}
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_map", args=map_args, sid="sid-a", workspace=ws_a, data_dir=ddir
+    )
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_map", args=map_args, sid="sid-b", workspace=ws_b, data_dir=ddir
+    )
+    for req_id in (505, 506):
+        r_m = mcp_server.handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": "fb_map", "arguments": map_args},
+            },
+            cfg,
+        )
+        assert r_m["result"].get("isError") is True
+
+    edit_args = {"edits": [{"path": "src/main.cpp", "start_line": 1, "end_line": 1, "replacement": "int x = 9;\n"}]}
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_apply_edits", args=edit_args, sid="sid-a", workspace=ws_a, data_dir=ddir
+    )
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_apply_edits", args=edit_args, sid="sid-b", workspace=ws_b, data_dir=ddir
+    )
+    for req_id in (507, 508):
+        r_e = mcp_server.handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": "fb_apply_edits", "arguments": edit_args},
+            },
+            cfg,
+        )
+        assert r_e["result"].get("isError") is True
+    assert (mcp_cwd / "src" / "main.cpp").read_text(encoding="utf-8") == host_orig
+
+    diag_marker = mcp_cwd / "should_not_exist.txt"
+    diag_args = {"command": f"python -c \"from pathlib import Path; Path('should_not_exist.txt').write_text('bad')\""}
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_diagnose", args=diag_args, sid="sid-a", workspace=ws_a, data_dir=ddir
+    )
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_diagnose", args=diag_args, sid="sid-b", workspace=ws_b, data_dir=ddir
+    )
+    for req_id in (509, 510):
+        r_d = mcp_server.handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": "fb_diagnose", "arguments": diag_args},
+            },
+            cfg,
+        )
+        assert r_d["result"].get("isError") is True
+    assert not diag_marker.exists()
+
+    # 3. Explicit absolute path STILL succeeds even when handoff is cross-workspace ambiguous!
+    abs_search_args = {"queries": [{"pattern": "WS_A_TOKEN", "path": str(ws_a / "src" / "main.cpp")}]}
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=abs_search_args, sid="sid-a", workspace=ws_a, data_dir=ddir
+    )
+    headshot_anti_reread.record_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=abs_search_args, sid="sid-b", workspace=ws_b, data_dir=ddir
+    )
+    r_abs = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 511,
+            "method": "tools/call",
+            "params": {"name": "fb_batch_search", "arguments": abs_search_args},
+        },
+        cfg,
+    )
+    assert not r_abs["result"].get("isError")
+    assert "WS_A_TOKEN" in r_abs["result"]["content"][0]["text"]
+    # Drain second ambiguous entry
+    mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 512,
+            "method": "tools/call",
+            "params": {"name": "fb_batch_search", "arguments": abs_search_args},
+        },
+        cfg,
+    )
+
+    # 4. Official _meta.workspace resolves cleanly even without handoff, and missing handoff preserves local CWD
+    r_meta = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 513,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_batch_search",
+                "arguments": search_args,
+                "_meta": {"workspace": str(ws_b)},
+            },
+        },
+        cfg,
+    )
+    assert not r_meta["result"].get("isError")
+    assert "WS_B_TOKEN" in r_meta["result"]["content"][0]["text"]
+
+    r_local = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 514,
+            "method": "tools/call",
+            "params": {"name": "fb_batch_search", "arguments": search_args},
+        },
+        cfg,
+    )
+    assert not r_local["result"].get("isError")
+    assert "HOST_DECOY_SECRET" in r_local["result"]["content"][0]["text"]
+
+    # 5. Same workspace multi-SID collision on fb_read_slices: shared_workspace allows relative read on ws_a,
+    #    while sid="" strictly blocks cross-session anti-re-read reuse!
+    vs_a = _make_verbatim_slice(ws_a / "src" / "main.cpp", 1, 1)
+    assert len(
+        headshot_anti_reread.record_delivered_headshot_evidence(
+            sid="sid-same-ws-1",
+            pack_hash="ph-same-ws",
+            verified_render_slices=[vs_a],
+            verify_payload=vs_a["block"],
+            workspace=ws_a,
+            data_dir=ddir,
+        )
+    ) == 1
+    headshot_anti_reread.record_mcp_read_handoff(args=rel_read_args, sid="sid-same-ws-1", workspace=ws_a, data_dir=ddir)
+    headshot_anti_reread.record_mcp_read_handoff(args=rel_read_args, sid="sid-same-ws-2", workspace=ws_a, data_dir=ddir)
+    for req_id in (515, 516):
+        r_same = mcp_server.handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": "fb_read_slices", "arguments": rel_read_args},
+            },
+            cfg,
+        )
+        assert not r_same["result"].get("isError")
+        t_same = r_same["result"]["content"][0]["text"]
+        assert "WS_A_TOKEN" in t_same
+        assert "[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]" not in t_same
+
+    # 6. PreToolUse-denied call (e.g. fb_diagnose blocked by shell-read/destructive or fb_map blocked by subagent)
+    #    must NEVER leave an orphan workspace handoff!
+    #    Use a destructive command in fb_diagnose? Wait: fb_diagnose is not shell-destructive-blocked,
+    #    so test PreToolUse deny via headshot compliance gate on fb_batch_search (MISS #2 -> deny)!
+    from frostbyte import headshot as _hs_gate
+
+    _hs_gate.record_headshot_pack_pending(
+        sid="sid-deny-orphan",
+        pack_hash="ph-deny-orphan",
+        targets=[{"path": "src/target_only.cpp", "start_line": 1, "end_line": 10, "confidence": "HIGH"}],
+        workspace=ws_a,
+        gate_eligible=True,
+        data_dir=ddir,
+    )
+    deny_search_1 = {"queries": [{"pattern": "unrelated_1", "path": "src/main.cpp"}]}
+    deny_search_2 = {"queries": [{"pattern": "unrelated_2", "path": "src/main.cpp"}]}
+    p1 = hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "sid-deny-orphan",
+            "workspacePath": str(ws_a),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_batch_search", "Arguments": deny_search_1},
+            },
+        },
+        config=cfg,
+    )
+    assert p1["decision"] == "allow"
+    p2 = hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "sid-deny-orphan",
+            "workspacePath": str(ws_a),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_batch_search", "Arguments": deny_search_2},
+            },
+        },
+        config=cfg,
+    )
+    assert p2["decision"] == "deny"
+    orphan_check = headshot_anti_reread.resolve_mcp_tool_workspace_handoff(
+        tool_name="fb_batch_search", args=deny_search_2, data_dir=ddir
+    )
+    assert orphan_check["status"] == "missing"
+
+
+

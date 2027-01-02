@@ -12113,6 +12113,8 @@ def summarize_headshot_events(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _summarize_pack_usage(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     used = 0
+    complementary_observed = 0
+    not_observed = 0
     miss = 0
     pending = 0
     for ev in events:
@@ -12120,15 +12122,22 @@ def _summarize_pack_usage(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         if outcome not in ("injected_extracted", "injected_inferred_t1", "injected_inferred_t2"):
             continue
         pu = ev.get("pack_used")
+        st = str(ev.get("pack_usage_status") or "").strip().lower()
         if pu is True:
             used += 1
         elif pu is False:
             miss += 1
+        elif st == "complementary_read_observed":
+            complementary_observed += 1
+        elif st == "not_observed":
+            not_observed += 1
         else:
             pending += 1
     checked = used + miss
     return {
         "used": used,
+        "complementary_read_observed": complementary_observed,
+        "not_observed": not_observed,
         "miss": miss,
         "pending": pending,
         "use_rate": round(used / checked, 4) if checked > 0 else 0.0,
@@ -12656,10 +12665,15 @@ def _append_pack_usage_event(
     *,
     sid: str,
     pack_hash: str,
-    pack_used: bool,
+    pack_used: bool | None,
     used_targets: Sequence[str],
     calls_checked: int,
     match_basis: str = "",
+    usage_status: str = "",
+    delivered_verbatim: bool = False,
+    tool_overlap_verified: bool | None = None,
+    complementary_read_observed: bool = False,
+    answer_contribution: str = "unreviewed",
     used_attempted: bool | None = None,
     used_success: bool | None = None,
     duplicate_read_attempts: int = 0,
@@ -12672,8 +12686,16 @@ def _append_pack_usage_event(
         events_path, lock_path = resolve_headshot_events_paths(ddir)
         events_path.parent.mkdir(parents=True, exist_ok=True)
         ws_name, ws_disp = sanitize_headshot_workspace(workspace)
-        eff_success = bool(pack_used) if used_success is None else bool(used_success)
+        eff_pack_used: bool | None = None if pack_used is None else bool(pack_used)
+        eff_tool_overlap = bool(eff_pack_used is True) if tool_overlap_verified is None else bool(tool_overlap_verified)
+        eff_success = bool(eff_pack_used is True) if used_success is None else bool(used_success)
         eff_attempted = eff_success if used_attempted is None else bool(used_attempted)
+        default_status = (
+            "used"
+            if eff_pack_used is True
+            else ("miss" if eff_pack_used is False else "not_observed")
+        )
+        eff_status = str(usage_status or "").strip()[:40] or default_status
         rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "sid": str(sid or "")[:80],
@@ -12681,10 +12703,14 @@ def _append_pack_usage_event(
             "pack_hash": str(pack_hash or "")[:32],
             "workspace": ws_name[:80],
             "workspace_path": ws_disp[:240],
-            "pack_used": bool(pack_used),
+            "pack_used": eff_pack_used,
+            "delivered_verbatim": bool(delivered_verbatim),
+            "tool_overlap_verified": eff_tool_overlap,
+            "complementary_read_observed": bool(complementary_read_observed),
+            "answer_contribution": str(answer_contribution or "unreviewed")[:32],
             "used_attempted": eff_attempted,
             "used_success": eff_success,
-            "pack_usage_status": "used" if pack_used else "miss",
+            "pack_usage_status": eff_status,
             "pack_usage_match_basis": str(match_basis or "")[:32],
             "pack_used_targets": [str(x)[:160] for x in list(used_targets or ())[:5]],
             "pack_calls_checked": max(0, int(calls_checked or 0)),
@@ -12703,6 +12729,7 @@ def record_headshot_pack_pending(
     sid: str,
     pack_hash: str,
     targets: Sequence[Mapping[str, Any]],
+    delivered_verbatim_slices: Sequence[Mapping[str, Any]] | None = None,
     workspace: Path | str | None = None,
     max_calls: int = _USAGE_DEFAULT_MAX_CALLS,
     data_dir: Path | str | None = None,
@@ -12720,8 +12747,26 @@ def record_headshot_pack_pending(
     t_paths: list[str] = []
     t_syms: list[str] = []
     t_specs: list[dict[str, Any]] = []
+    delivered_verbatim_specs: list[dict[str, Any]] = []
     gate_target_summary: list[str] = []
     rel_tests: list[str] = []
+    for vs in (delivered_verbatim_slices or ()):
+        if not isinstance(vs, Mapping):
+            continue
+        if vs.get("credit_eligible") is False:
+            continue
+        vp_raw = str(vs.get("path") or "").strip()
+        vp = _norm_usage_path(vp_raw)
+        vs_s, vs_e = _parse_usage_line_range(vs.get("start_line"), vs.get("end_line"))
+        if vp and vs_s > 0 and vs_e >= vs_s:
+            delivered_verbatim_specs.append(
+                {
+                    "path": vp,
+                    "raw_path": vp_raw,
+                    "start_line": vs_s,
+                    "end_line": vs_e,
+                }
+            )
     for rt in (related_tests or ()):
         rp = _norm_usage_path(str(rt or ""))
         if rp and rp not in rel_tests:
@@ -12831,6 +12876,7 @@ def record_headshot_pack_pending(
                 "target_paths": t_paths[:10],
                 "target_symbols": t_syms[:16],
                 "target_specs": t_specs[:10],
+                "delivered_verbatim_specs": delivered_verbatim_specs[:16],
                 "related_tests": rel_tests[:10],
                 "calls_observed": 0,
                 "max_calls": max(1, min(10, int(max_calls or _USAGE_DEFAULT_MAX_CALLS))),
@@ -12867,15 +12913,23 @@ def record_headshot_pack_pending(
             state_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         if prev_miss is not None:
             prev_att = bool(prev_miss.get("used_attempted"))
+            prev_has_dv = bool(prev_miss.get("delivered_verbatim_specs"))
+            prev_dup_c = int(prev_miss.get("duplicate_read_attempts") or 0)
+            prev_unobserved = prev_has_dv and prev_dup_c == 0
             _append_pack_usage_event(
                 sid=sid_s,
                 pack_hash=str(prev_miss.get("pack_hash") or ""),
-                pack_used=False,
+                pack_used=None if prev_unobserved else False,
                 used_targets=[],
                 calls_checked=int(prev_miss.get("calls_observed") or 0),
                 match_basis=str(prev_miss.get("attempted_match_basis") or "") if prev_att else "",
+                usage_status="not_observed" if prev_unobserved else "miss",
+                delivered_verbatim=prev_has_dv,
+                tool_overlap_verified=False,
+                complementary_read_observed=False,
                 used_attempted=prev_att,
                 used_success=False,
+                duplicate_read_attempts=prev_dup_c,
                 workspace=prev_miss.get("workspace"),
                 data_dir=ddir,
             )
@@ -12935,15 +12989,23 @@ def disarm_headshot_compliance_gate(
                 state_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
         if prev_miss is not None:
             prev_att = bool(prev_miss.get("used_attempted"))
+            prev_has_dv = bool(prev_miss.get("delivered_verbatim_specs"))
+            prev_dup_c = int(prev_miss.get("duplicate_read_attempts") or 0)
+            prev_unobserved = prev_has_dv and prev_dup_c == 0
             _append_pack_usage_event(
                 sid=sid_s,
                 pack_hash=str(prev_miss.get("pack_hash") or ""),
-                pack_used=False,
+                pack_used=None if prev_unobserved else False,
                 used_targets=[],
                 calls_checked=int(prev_miss.get("calls_observed") or 0),
                 match_basis=str(prev_miss.get("attempted_match_basis") or "") if prev_att else "",
+                usage_status="not_observed" if prev_unobserved else "miss",
+                delivered_verbatim=prev_has_dv,
+                tool_overlap_verified=False,
+                complementary_read_observed=False,
                 used_attempted=prev_att,
                 used_success=False,
+                duplicate_read_attempts=prev_dup_c,
                 workspace=prev_miss.get("workspace"),
                 data_dir=ddir,
             )
@@ -13111,6 +13173,63 @@ def _evaluate_usage_read_evidence(
     return True, bool(lbls), lbls, "non_section_content"
 
 
+def _match_complementary_verbatim_read(
+    call_specs: Sequence[Mapping[str, Any]],
+    delivered_verbatim_specs: Sequence[Mapping[str, Any]],
+) -> tuple[list[str], list[tuple[Mapping[str, Any], Mapping[str, Any], list[str]]]]:
+    """Match a raw read of uncovered complementary lines on a file with delivered verbatim slices.
+
+    Prevents false ``pack_usage_status='miss'`` when the assistant obeys anti-re-read by consuming
+    delivered verbatim slices directly and reading only the uncovered gap(s) in the same target file.
+    """
+    if not call_specs or not delivered_verbatim_specs:
+        return [], []
+    valid_vs = [
+        vs
+        for vs in delivered_verbatim_specs
+        if isinstance(vs, Mapping) and str(vs.get("path") or "").strip()
+    ]
+    if not valid_vs:
+        return [], []
+
+    labels_out: list[str] = []
+    pairs_out: list[tuple[Mapping[str, Any], Mapping[str, Any], list[str]]] = []
+    for cs in call_specs:
+        if not isinstance(cs, Mapping):
+            continue
+        kind = str(cs.get("kind") or "read").strip().lower()
+        if kind != "read":
+            continue
+        c_path = str(cs.get("path") or "").strip()
+        if not c_path:
+            continue
+        matching_vs = [vs for vs in valid_vs if _usage_paths_match(c_path, str(vs.get("path") or ""))]
+        if not matching_vs:
+            continue
+        vs_ranges = [
+            _parse_usage_line_range(vs.get("start_line"), vs.get("end_line"))
+            for vs in matching_vs
+        ]
+        vs_ranges = [(s, e) for s, e in vs_ranges if s > 0 and e >= s]
+        if not vs_ranges:
+            continue
+        c_s, c_e = _parse_usage_line_range(cs.get("start_line"), cs.get("end_line"))
+        c_sym = str(cs.get("symbol") or "").strip()
+        vs_path = str(matching_vs[0].get("path") or c_path)
+        if c_s > 0 and c_e >= c_s:
+            if all(c_e < vs_s or c_s > vs_e for vs_s, vs_e in vs_ranges):
+                lbl = f"{vs_path}:L{c_s}-L{c_e}"
+                if lbl not in labels_out:
+                    labels_out.append(lbl)
+                pairs_out.append((cs, {"path": vs_path, "start_line": c_s, "end_line": c_e}, [lbl]))
+        elif c_sym:
+            lbl = f"{vs_path}::{c_sym}"
+            if lbl not in labels_out:
+                labels_out.append(lbl)
+            pairs_out.append((cs, {"path": vs_path, "start_line": 0, "end_line": 0}, [lbl]))
+    return labels_out, pairs_out
+
+
 def observe_headshot_tool_usage(
     *,
     sid: str,
@@ -13265,6 +13384,58 @@ def observe_headshot_tool_usage(
                     except Exception:
                         is_dup_delivered_read = False
 
+            raw_dv = entry.get("delivered_verbatim_specs")
+            has_delivered_verbatim = bool(isinstance(raw_dv, list) and raw_dv)
+            if (
+                not matched
+                and not is_dup_delivered_read
+                and has_delivered_verbatim
+                and int(entry.get("duplicate_read_attempts") or 0) == 0
+            ):
+                comp_labels, comp_pairs = _match_complementary_verbatim_read(call_specs, raw_dv)
+                if comp_labels:
+                    comp_is_dup = False
+                    comp_fresh_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any], list[str]]] = []
+                    comp_fresh_labels: list[str] = []
+                    try:
+                        from . import headshot_anti_reread as _hs_ar_comp
+
+                        _c_dup, _ = _hs_ar_comp.is_duplicate_delivered_read_call(
+                            sid=resolved_sid,
+                            tool_name=t_low,
+                            args=args,
+                            workspace=entry.get("workspace") or workspace,
+                            data_dir=ddir,
+                        )
+                        comp_is_dup = bool(_c_dup)
+                        if not comp_is_dup:
+                            for _cs_c, _ts_c, _lbls_c in comp_pairs:
+                                _fresh_ok, _ = _hs_ar_comp.has_fresh_delivered_verbatim_for_file(
+                                    sid=resolved_sid,
+                                    path=str(_ts_c.get("path") or _cs_c.get("path") or ""),
+                                    pack_hash=str(entry.get("pack_hash") or ""),
+                                    workspace=entry.get("workspace") or workspace,
+                                    data_dir=ddir,
+                                )
+                                if _fresh_ok:
+                                    comp_fresh_pairs.append((_cs_c, _ts_c, _lbls_c))
+                                    for _l in _lbls_c:
+                                        if _l and _l not in comp_fresh_labels:
+                                            comp_fresh_labels.append(_l)
+                    except Exception:
+                        comp_is_dup = False
+                    if comp_is_dup:
+                        is_dup_delivered_read = True
+                    elif comp_fresh_labels:
+                        matched = comp_fresh_labels[:5]
+                        matched_pairs = comp_fresh_pairs
+                        match_basis = "complementary_verbatim_gap"
+                        if phase == "pre":
+                            entry["pre_match_version"] = 2
+                            entry["pre_match_fp"] = call_fp
+                            entry["pre_match_targets"] = matched[:5]
+                            entry["pre_match_basis"] = match_basis
+
             if is_dup_delivered_read:
                 if not is_paired_post:
                     entry["duplicate_read_attempts"] = int(entry.get("duplicate_read_attempts") or 0) + 1
@@ -13292,12 +13463,22 @@ def observe_headshot_tool_usage(
                     entry["attempted_match_basis"] = match_basis
                 elif calls >= max_calls:
                     used_att = bool(entry.get("used_attempted"))
-                    entry["used"] = False
+                    unobs = has_delivered_verbatim and int(entry.get("duplicate_read_attempts") or 0) == 0
+                    if unobs:
+                        entry["usage_closed"] = True
+                        entry["usage_closed_reason"] = "not_observed"
+                    else:
+                        entry["used"] = False
                     entry["used_success"] = False
                     entry["used_targets"] = []
                     emit_rec = {
                         "pack_hash": str(entry.get("pack_hash") or ""),
-                        "pack_used": False,
+                        "pack_used": None if unobs else False,
+                        "pack_usage_status": "not_observed" if unobs else "miss",
+                        "delivered_verbatim": has_delivered_verbatim,
+                        "tool_overlap_verified": False,
+                        "complementary_read_observed": False,
+                        "answer_contribution": "unreviewed",
                         "used_attempted": used_att,
                         "used_success": False,
                         "used_targets": [],
@@ -13323,29 +13504,74 @@ def observe_headshot_tool_usage(
                     entry["content_overlap"] = bool(content_overlap)
                     entry["read_evidence_detail"] = read_detail
                     if tool_ok and read_ok and content_overlap and verified_matched:
-                        entry["used"] = True
-                        entry["used_success"] = True
-                        entry["used_targets"] = verified_matched[:5]
-                        entry["match_basis"] = match_basis
-                        emit_rec = {
-                            "pack_hash": str(entry.get("pack_hash") or ""),
-                            "pack_used": True,
-                            "used_attempted": True,
-                            "used_success": True,
-                            "used_targets": verified_matched[:5],
-                            "match_basis": match_basis,
-                            "calls_checked": calls,
-                            "duplicate_read_attempts": int(entry.get("duplicate_read_attempts") or 0),
-                            "workspace": entry.get("workspace"),
-                        }
+                        is_complementary = (
+                            match_basis == "complementary_verbatim_gap"
+                            and int(entry.get("duplicate_read_attempts") or 0) == 0
+                        )
+                        if is_complementary:
+                            # Honest separation: complementary gap read on an unchanged delivered-verbatim file
+                            # is NOT a full tool-overlap proof (pack_used stays None) and NOT a false miss.
+                            entry["usage_closed"] = True
+                            entry["usage_closed_reason"] = "complementary_read_observed"
+                            entry["used_targets"] = verified_matched[:5]
+                            entry["match_basis"] = match_basis
+                            entry["usage_status"] = "complementary_read_observed"
+                            emit_rec = {
+                                "pack_hash": str(entry.get("pack_hash") or ""),
+                                "pack_used": None,
+                                "pack_usage_status": "complementary_read_observed",
+                                "delivered_verbatim": True,
+                                "tool_overlap_verified": False,
+                                "complementary_read_observed": True,
+                                "answer_contribution": "unreviewed",
+                                "used_attempted": True,
+                                "used_success": False,
+                                "used_targets": verified_matched[:5],
+                                "match_basis": match_basis,
+                                "calls_checked": calls,
+                                "duplicate_read_attempts": int(entry.get("duplicate_read_attempts") or 0),
+                                "workspace": entry.get("workspace"),
+                            }
+                        else:
+                            entry["used"] = True
+                            entry["used_success"] = True
+                            entry["used_targets"] = verified_matched[:5]
+                            entry["match_basis"] = match_basis
+                            entry["usage_status"] = "used"
+                            emit_rec = {
+                                "pack_hash": str(entry.get("pack_hash") or ""),
+                                "pack_used": True,
+                                "pack_usage_status": "used",
+                                "delivered_verbatim": has_delivered_verbatim,
+                                "tool_overlap_verified": True,
+                                "complementary_read_observed": False,
+                                "answer_contribution": "unreviewed",
+                                "used_attempted": True,
+                                "used_success": True,
+                                "used_targets": verified_matched[:5],
+                                "match_basis": match_basis,
+                                "calls_checked": calls,
+                                "duplicate_read_attempts": int(entry.get("duplicate_read_attempts") or 0),
+                                "workspace": entry.get("workspace"),
+                            }
                     else:
                         entry["used_success"] = False
                         if calls >= max_calls:
-                            entry["used"] = False
+                            unobs = has_delivered_verbatim and int(entry.get("duplicate_read_attempts") or 0) == 0
+                            if unobs:
+                                entry["usage_closed"] = True
+                                entry["usage_closed_reason"] = "not_observed"
+                            else:
+                                entry["used"] = False
                             entry["used_targets"] = []
                             emit_rec = {
                                 "pack_hash": str(entry.get("pack_hash") or ""),
-                                "pack_used": False,
+                                "pack_used": None if unobs else False,
+                                "pack_usage_status": "not_observed" if unobs else "miss",
+                                "delivered_verbatim": has_delivered_verbatim,
+                                "tool_overlap_verified": False,
+                                "complementary_read_observed": False,
+                                "answer_contribution": "unreviewed",
                                 "used_attempted": True,
                                 "used_success": False,
                                 "used_targets": [],
@@ -13356,12 +13582,22 @@ def observe_headshot_tool_usage(
                             }
                 elif calls >= max_calls:
                     used_att = bool(entry.get("used_attempted"))
-                    entry["used"] = False
+                    unobs = has_delivered_verbatim and int(entry.get("duplicate_read_attempts") or 0) == 0
+                    if unobs:
+                        entry["usage_closed"] = True
+                        entry["usage_closed_reason"] = "not_observed"
+                    else:
+                        entry["used"] = False
                     entry["used_success"] = False
                     entry["used_targets"] = []
                     emit_rec = {
                         "pack_hash": str(entry.get("pack_hash") or ""),
-                        "pack_used": False,
+                        "pack_used": None if unobs else False,
+                        "pack_usage_status": "not_observed" if unobs else "miss",
+                        "delivered_verbatim": has_delivered_verbatim,
+                        "tool_overlap_verified": False,
+                        "complementary_read_observed": False,
+                        "answer_contribution": "unreviewed",
                         "used_attempted": used_att,
                         "used_success": False,
                         "used_targets": [],
@@ -13381,6 +13617,11 @@ def observe_headshot_tool_usage(
                 used_targets=emit_rec["used_targets"],
                 calls_checked=emit_rec["calls_checked"],
                 match_basis=str(emit_rec.get("match_basis") or ""),
+                usage_status=str(emit_rec.get("pack_usage_status") or ""),
+                delivered_verbatim=bool(emit_rec.get("delivered_verbatim")),
+                tool_overlap_verified=emit_rec.get("tool_overlap_verified"),
+                complementary_read_observed=bool(emit_rec.get("complementary_read_observed")),
+                answer_contribution=str(emit_rec.get("answer_contribution") or "unreviewed"),
                 used_attempted=bool(emit_rec.get("used_attempted")),
                 used_success=bool(emit_rec.get("used_success")),
                 duplicate_read_attempts=int(emit_rec.get("duplicate_read_attempts") or 0),
@@ -14149,12 +14390,23 @@ def load_headshot_log(
                 key = (u_sid, u_ph)
                 prev_u = usage_by_key.get(key)
                 if prev_u is None or (prev_u.get("pack_used") is not True):
-                    p_used = bool(r.get("pack_used"))
+                    raw_pu = r.get("pack_used")
+                    p_used: bool | None = None if raw_pu is None else bool(raw_pu)
+                    raw_status = str(r.get("pack_usage_status") or "").strip()
+                    default_st = "used" if p_used is True else ("miss" if p_used is False else "not_observed")
                     usage_by_key[key] = {
                         "pack_used": p_used,
-                        "used_attempted": bool(r.get("used_attempted")) if "used_attempted" in r else p_used,
-                        "used_success": bool(r.get("used_success")) if "used_success" in r else p_used,
-                        "pack_usage_status": "used" if p_used else "miss",
+                        "delivered_verbatim": bool(r.get("delivered_verbatim")),
+                        "tool_overlap_verified": (
+                            bool(r.get("tool_overlap_verified"))
+                            if "tool_overlap_verified" in r
+                            else bool(p_used is True)
+                        ),
+                        "complementary_read_observed": bool(r.get("complementary_read_observed")),
+                        "answer_contribution": str(r.get("answer_contribution") or "unreviewed")[:32],
+                        "used_attempted": bool(r.get("used_attempted")) if "used_attempted" in r else bool(p_used is True),
+                        "used_success": bool(r.get("used_success")) if "used_success" in r else bool(p_used is True),
+                        "pack_usage_status": raw_status or default_st,
                         "pack_usage_match_basis": str(r.get("pack_usage_match_basis") or "")[:32],
                         "pack_used_targets": list(r.get("pack_used_targets") or [])[:5],
                         "pack_calls_checked": int(r.get("pack_calls_checked") or 0),

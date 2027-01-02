@@ -5661,6 +5661,7 @@ def _resolve_pre_invocation_headshot(
                 sid=rid,
                 pack_hash=pack_hash,
                 targets=list(_unread_high_conf_targets if _gate_eligible else (list(ev_targets or []) + list(ev_cands or []))),
+                delivered_verbatim_slices=list(_delivered_verbatim or []),
                 workspace=ws_cwd,
                 data_dir=data_dir,
                 gate_eligible=_gate_eligible,
@@ -8172,14 +8173,67 @@ def process_hook_payload(
 ) -> dict[str, Any]:
     """PreToolUse entry: suppress FrostByte-origin denies while working on FrostByte itself."""
     resp = _process_hook_payload_impl(payload, config=config, runner_prefix=runner_prefix)
-    if not isinstance(resp, dict) or not _self_host_bypass_for_payload(payload):
-        return resp
-    codex = _is_codex_hook_payload(payload)
-    if resp.get("decision") == "deny":
-        return {} if codex else {"decision": "allow"}
-    hso = resp.get("hookSpecificOutput")
-    if isinstance(hso, dict) and str(hso.get("permissionDecision") or "").strip().lower() == "deny":
-        if codex:
-            return {}
-        return {**resp, "hookSpecificOutput": {**hso, "permissionDecision": "allow"}}
+    if isinstance(resp, dict) and _self_host_bypass_for_payload(payload):
+        codex = _is_codex_hook_payload(payload)
+        if resp.get("decision") == "deny":
+            resp = {} if codex else {"decision": "allow"}
+        else:
+            hso = resp.get("hookSpecificOutput")
+            if isinstance(hso, dict) and str(hso.get("permissionDecision") or "").strip().lower() == "deny":
+                if codex:
+                    resp = {}
+                else:
+                    resp = {**resp, "hookSpecificOutput": {**hso, "permissionDecision": "allow"}}
+
+    # Publish allowed MCP workspace handoff (only when PreToolUse actually allows the call through to MCP).
+    try:
+        is_denied = isinstance(resp, dict) and (
+            resp.get("decision") == "deny"
+            or (
+                isinstance(resp.get("hookSpecificOutput"), dict)
+                and str(resp["hookSpecificOutput"].get("permissionDecision") or "").strip().lower() == "deny"
+            )
+        )
+        if not is_denied and not _is_codex_hook_payload(payload):
+            ev_name = payload.get("hookEventName")
+            tool_call = payload.get("toolCall")
+            if (not ev_name or ev_name == "PreToolUse") and isinstance(tool_call, dict):
+                raw_tname = str(tool_call.get("name", ""))
+                raw_targs = tool_call.get("args")
+                if isinstance(raw_targs, dict):
+                    t_name, t_args, _ = _unwrap_tool_call(raw_tname, raw_targs)
+                    from . import headshot_anti_reread as _hs_ar_ws
+
+                    if t_name in _hs_ar_ws.MCP_WORKSPACE_HANDOFF_TOOLS:
+                        ws_handoff = _extract_workspace_cwd(payload)
+                        if ws_handoff:
+                            cfg_ws = config or Config.from_env()
+                            call_id_ws = next(
+                                (
+                                    str(v).strip()
+                                    for v in (
+                                        payload.get("toolUseId"),
+                                        payload.get("tool_use_id"),
+                                        payload.get("toolCallId"),
+                                        payload.get("call_id"),
+                                        payload.get("callId"),
+                                        tool_call.get("id"),
+                                        tool_call.get("call_id"),
+                                        tool_call.get("toolUseId"),
+                                        tool_call.get("toolCallId"),
+                                    )
+                                    if str(v or "").strip()
+                                ),
+                                "",
+                            )
+                            _hs_ar_ws.record_mcp_tool_workspace_handoff(
+                                tool_name=t_name,
+                                args=t_args,
+                                sid=_valid_session_id(payload),
+                                workspace=ws_handoff,
+                                call_id=call_id_ws,
+                                data_dir=cfg_ws.data_dir,
+                            )
+    except Exception:
+        pass
     return resp

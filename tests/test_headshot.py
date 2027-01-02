@@ -5477,3 +5477,282 @@ def test_d11_text_targeted_edit_requires_proven_overlap_with_target_not_same_fil
     )
     assert obs_range is not None and obs_range["pack_used"] is True
     assert obs_range["match_basis"] == "range"
+
+
+def test_pack_usage_complementary_verbatim_gap_no_false_miss(tmp_path: Path) -> None:
+    from frostbyte import headshot_anti_reread
+
+    ws = tmp_path / "dpll_ws"
+    ddir = tmp_path / "data"
+    (ws / "src").mkdir(parents=True)
+    main_cpp = ws / "src" / "main.cpp"
+    lines = [f"int v{i} = {i};" for i in range(1, 101)]
+    main_cpp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _deliver_verbatim(sid_v: str, ph_v: str) -> None:
+        from frostbyte import edit_guards
+
+        sig = edit_guards._file_sig(main_cpp)
+        blk1 = "\n".join(f"{i}: {lines[i-1]}" for i in range(20, 41))
+        blk2 = "\n".join(f"{i}: {lines[i-1]}" for i in range(60, 81))
+        rec = headshot_anti_reread.record_delivered_headshot_evidence(
+            sid=sid_v,
+            pack_hash=ph_v,
+            verified_render_slices=[
+                {
+                    "path": "src/main.cpp",
+                    "abs_path": str(main_cpp.resolve()),
+                    "start_line": 20,
+                    "end_line": 40,
+                    "total_lines": len(lines),
+                    "read_sig": sig,
+                    "credit_eligible": True,
+                    "block": blk1,
+                },
+                {
+                    "path": "src/main.cpp",
+                    "abs_path": str(main_cpp.resolve()),
+                    "start_line": 60,
+                    "end_line": 80,
+                    "total_lines": len(lines),
+                    "read_sig": sig,
+                    "credit_eligible": True,
+                    "block": blk2,
+                },
+            ],
+            verify_payload=blk1 + "\n\n" + blk2,
+            workspace=ws,
+            data_dir=ddir,
+        )
+        assert len(rec) == 2
+
+    # 1. Positive: unchanged delivered verbatim L20-L40 & L60-L80; model reads uncovered gap L41-L59
+    #    -> honestly classified as complementary_read_observed (pack_used=None, NOT inflated to used=True, NOT miss!)
+    _deliver_verbatim("sid-comp-ok", "hash-comp-ok")
+    headshot.append_headshot_event(
+        prompt="Jelaskan sweep pada main.cpp",
+        workspace=ws,
+        sid="sid-comp-ok",
+        event_type="pre_invocation",
+        injected=True,
+        pack_hash="hash-comp-ok",
+        source="inferred_t2",
+        inferred_mode="llm_search_resolver",
+        target_count=2,
+        verbatim_slice_count=2,
+        credited_slices_count=2,
+        data_dir=ddir,
+    )
+    headshot.record_headshot_pack_pending(
+        sid="sid-comp-ok",
+        pack_hash="hash-comp-ok",
+        targets=[
+            {"path": "src/main.cpp", "start_line": 20, "end_line": 40, "mode": "range"},
+            {"path": "src/main.cpp", "start_line": 60, "end_line": 80, "mode": "range"},
+        ],
+        delivered_verbatim_slices=[
+            {"path": "src/main.cpp", "start_line": 20, "end_line": 40, "credit_eligible": True},
+            {"path": "src/main.cpp", "start_line": 60, "end_line": 80, "credit_eligible": True},
+        ],
+        workspace=ws,
+        max_calls=2,
+        data_dir=ddir,
+    )
+    gap_args = {"requests": [{"path": "src/main.cpp", "start_line": 41, "end_line": 59}]}
+    assert headshot.observe_headshot_tool_usage(
+        sid="sid-comp-ok",
+        tool_name="fb_read_slices",
+        args=gap_args,
+        workspace=ws,
+        hook_phase="pre",
+        data_dir=ddir,
+    ) is None
+    post_obs = headshot.observe_headshot_tool_usage(
+        sid="sid-comp-ok",
+        tool_name="fb_read_slices",
+        args=gap_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="### src/main.cpp:41-59 (of 100)\n41: int v41 = 41;\n42: int v42 = 42;\n",
+        data_dir=ddir,
+    )
+    assert post_obs is not None
+    assert post_obs["pack_used"] is None
+    assert post_obs["pack_usage_status"] == "complementary_read_observed"
+    assert post_obs["delivered_verbatim"] is True
+    assert post_obs["tool_overlap_verified"] is False
+    assert post_obs["complementary_read_observed"] is True
+    assert post_obs["answer_contribution"] == "unreviewed"
+    assert post_obs["match_basis"] == "complementary_verbatim_gap"
+
+    loaded = headshot.load_headshot_log(data_dir=ddir, limit=20)
+    ev_ok = next(e for e in loaded["events"] if e.get("sid") == "sid-comp-ok")
+    assert ev_ok["pack_used"] is None
+    assert ev_ok["pack_usage_status"] == "complementary_read_observed"
+    assert ev_ok["delivered_verbatim"] is True
+    assert ev_ok["tool_overlap_verified"] is False
+    assert ev_ok["complementary_read_observed"] is True
+    assert ev_ok["answer_contribution"] == "unreviewed"
+    assert loaded["summary"]["usage"]["used"] == 0
+    assert loaded["summary"]["usage"]["complementary_read_observed"] == 1
+    assert loaded["summary"]["usage"]["miss"] == 0
+
+    # 2. Negative (different SID): evidence delivered to sid-other must NOT credit sid-diff
+    _deliver_verbatim("sid-other-owner", "hash-other-owner")
+    headshot.record_headshot_pack_pending(
+        sid="sid-diff",
+        pack_hash="hash-diff",
+        targets=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "mode": "range"}],
+        delivered_verbatim_slices=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "credit_eligible": True}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    diff_obs = headshot.observe_headshot_tool_usage(
+        sid="sid-diff",
+        tool_name="fb_read_slices",
+        args=gap_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="### src/main.cpp:41-59 (of 100)\n41: int v41 = 41;\n",
+        data_dir=ddir,
+    )
+    assert diff_obs is not None
+    assert diff_obs["pack_used"] is None
+    assert diff_obs["pack_usage_status"] == "not_observed"
+    assert diff_obs["complementary_read_observed"] is False
+
+    # 3. Negative (disk content mutated after delivery): must NOT count as complementary_read_observed
+    _deliver_verbatim("sid-mutated", "hash-mutated")
+    headshot.record_headshot_pack_pending(
+        sid="sid-mutated",
+        pack_hash="hash-mutated",
+        targets=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "mode": "range"}],
+        delivered_verbatim_slices=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "credit_eligible": True}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    main_cpp.write_text("\n".join(f"int v{i} = {i + 1};" for i in range(1, 101)) + "\n", encoding="utf-8")
+    mut_obs = headshot.observe_headshot_tool_usage(
+        sid="sid-mutated",
+        tool_name="fb_read_slices",
+        args=gap_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="### src/main.cpp:41-59 (of 100)\n41: int v41 = 42;\n",
+        data_dir=ddir,
+    )
+    assert mut_obs is not None
+    assert mut_obs["pack_used"] is None
+    assert mut_obs["pack_usage_status"] == "not_observed"
+    assert mut_obs["complementary_read_observed"] is False
+    # Restore original content for subsequent checks
+    main_cpp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 4. Negative: error response / search / outline / unrelated file -> not_observed (NOT used=True, NOT complementary!)
+    _deliver_verbatim("sid-comp-neg", "hash-comp-neg")
+    headshot.record_headshot_pack_pending(
+        sid="sid-comp-neg",
+        pack_hash="hash-comp-neg",
+        targets=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "mode": "range"}],
+        delivered_verbatim_slices=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "credit_eligible": True}],
+        workspace=ws,
+        max_calls=4,
+        data_dir=ddir,
+    )
+    assert headshot.observe_headshot_tool_usage(
+        sid="sid-comp-neg",
+        tool_name="fb_read_slices",
+        args=gap_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="### src/main.cpp\n[error: file not found]\n",
+        data_dir=ddir,
+    ) is None
+    assert headshot.observe_headshot_tool_usage(
+        sid="sid-comp-neg",
+        tool_name="fb_batch_search",
+        args={"queries": [{"path": "src/main.cpp", "pattern": "v41"}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="src/main.cpp:41:int v41 = 41;\n",
+        data_dir=ddir,
+    ) is None
+    assert headshot.observe_headshot_tool_usage(
+        sid="sid-comp-neg",
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "src/main.cpp", "outline": True}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="### src/main.cpp (outline)\n[OUTLINE — NAVIGATION ONLY]\n",
+        data_dir=ddir,
+    ) is None
+    unobs_end = headshot.observe_headshot_tool_usage(
+        sid="sid-comp-neg",
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "src/other.cpp", "start_line": 1, "end_line": 20}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="### src/other.cpp:1-20 (of 20)\n1: int z = 0;\n",
+        data_dir=ddir,
+    )
+    assert unobs_end is not None
+    assert unobs_end["pack_used"] is None
+    assert unobs_end["pack_usage_status"] == "not_observed"
+    assert unobs_end["complementary_read_observed"] is False
+    assert unobs_end["tool_overlap_verified"] is False
+
+    # 5. Negative: duplicate delivered read on verbatim pack STILL marks miss (duplicate_delivered_read)
+    _deliver_verbatim("sid-dup-verb", "hash-dup-verb")
+    headshot.record_headshot_pack_pending(
+        sid="sid-dup-verb",
+        pack_hash="hash-dup-verb",
+        targets=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "mode": "range"}],
+        delivered_verbatim_slices=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "credit_eligible": True}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    dup_obs = headshot.observe_headshot_tool_usage(
+        sid="sid-dup-verb",
+        tool_name="fb_read_slices",
+        args={"requests": [{"path": "src/main.cpp", "start_line": 20, "end_line": 40}]},
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]",
+        data_dir=ddir,
+    )
+    assert dup_obs is not None and dup_obs["pack_used"] is False
+    assert dup_obs["match_basis"] == "duplicate_delivered_read"
+
+    # 6. Negative: WITHOUT delivered_verbatim_slices, non-overlapping gap read remains miss (D8 preserved)
+    headshot.record_headshot_pack_pending(
+        sid="sid-no-verbatim",
+        pack_hash="hash-no-verbatim",
+        targets=[{"path": "src/main.cpp", "start_line": 20, "end_line": 40, "mode": "range"}],
+        workspace=ws,
+        max_calls=1,
+        data_dir=ddir,
+    )
+    no_verb_obs = headshot.observe_headshot_tool_usage(
+        sid="sid-no-verbatim",
+        tool_name="fb_read_slices",
+        args=gap_args,
+        workspace=ws,
+        hook_phase="post",
+        tool_ok=True,
+        tool_response_text="### src/main.cpp:41-59 (of 100)\n41: int v41 = 41;\n",
+        data_dir=ddir,
+    )
+    assert no_verb_obs is not None and no_verb_obs["pack_used"] is False
+    assert no_verb_obs.get("pack_usage_status") == "miss"
+

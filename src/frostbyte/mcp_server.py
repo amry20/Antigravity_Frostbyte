@@ -784,6 +784,82 @@ def handle_mcp_request(
                 "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
             }
         args = raw_args or {}
+        _req_meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        _meta_call_id = next(
+            (
+                str(_req_meta.get(k) or "").strip()
+                for k in ("call_id", "tool_use_id", "toolCallId", "handoff_token")
+                if str(_req_meta.get(k) or "").strip()
+            ),
+            "",
+        )
+        _meta_ws = next(
+            (
+                str(_req_meta.get(k) or "").strip()
+                for k in ("workspace", "workspacePath", "workspace_path", "cwd", "root")
+                if str(_req_meta.get(k) or "").strip()
+            ),
+            "",
+        )
+
+        def _valid_dir_path(raw_dir: str) -> Path | None:
+            if not raw_dir:
+                return None
+            try:
+                p = Path(raw_dir).expanduser().resolve()
+                return p if p.is_dir() else None
+            except OSError:
+                return None
+
+        def _resolve_handoff_workspace(tool_name_arg: str, tool_args: dict[str, Any]) -> tuple[Path | None, str, str]:
+            meta_p = _valid_dir_path(_meta_ws)
+            if meta_p is not None:
+                return meta_p, "matched", "meta_workspace"
+            try:
+                from . import headshot_anti_reread as _hs_ar_ws_mcp
+
+                h_res = _hs_ar_ws_mcp.resolve_mcp_tool_workspace_handoff(
+                    tool_name=tool_name_arg,
+                    args=tool_args,
+                    call_id=_meta_call_id,
+                    data_dir=cfg.data_dir,
+                )
+                st = str(h_res.get("status") or "missing")
+                rsn = str(h_res.get("reason") or "")
+                if st == "matched":
+                    ws_p = _valid_dir_path(str(h_res.get("workspace") or "").strip())
+                    if ws_p is not None:
+                        return ws_p, "matched", rsn or "matched_handoff"
+                if st == "ambiguous":
+                    return None, "ambiguous", rsn or "ambiguous_concurrent_workspaces"
+            except Exception:
+                pass
+            return None, "missing", "handoff_missing"
+
+        def _is_abs_path_str(raw_p: Any) -> bool:
+            s = str(raw_p or "").strip()
+            if not s:
+                return False
+            try:
+                return Path(s).expanduser().is_absolute()
+            except OSError:
+                return False
+
+        def _ambiguous_ws_error(tool_name_arg: str) -> dict[str, Any]:
+            msg = (
+                f"[frostbyte: ambiguous concurrent workspaces for relative/default path in {tool_name_arg} — "
+                "refusing silent fallback to shared MCP CWD. Pass an explicit absolute path/root/cwd or "
+                "request metadata (_meta.workspace / _meta.call_id).]"
+            )
+            return {**_tool_text(msg, max_bytes=1200), "isError": True}
+
+        def _resolve_tool_root(raw_root: Any, ws_root: Path | None) -> Path:
+            base = ws_root if ws_root is not None else Path.cwd()
+            raw_s = str(raw_root or "").strip()
+            if not raw_s or raw_s == ".":
+                return base.resolve()
+            p = Path(raw_s).expanduser()
+            return p.resolve() if p.is_absolute() else (base / p).resolve()
 
         def _get_store() -> ContextStore:
             nonlocal store
@@ -987,7 +1063,8 @@ def handle_mcp_request(
                     eff_max_bytes = max(256, min(SAFE_NO_SPILL_MAX_BYTES, default_slice_bytes))
                 slice_telemetry: dict[str, int] = {}
                 _ar_sid = ""
-                _req_meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                _ar_ws = _meta_ws
+                _ar_ws_ambiguous = False
                 _meta_sid = next(
                     (
                         str(_req_meta.get(k) or "").strip()
@@ -996,17 +1073,9 @@ def handle_mcp_request(
                     ),
                     "",
                 )
-                _meta_call_id = next(
-                    (
-                        str(_req_meta.get(k) or "").strip()
-                        for k in ("call_id", "tool_use_id", "toolCallId", "handoff_token")
-                        if str(_req_meta.get(k) or "").strip()
-                    ),
-                    "",
-                )
                 if _meta_sid:
                     _ar_sid = _meta_sid
-                else:
+                if (not _ar_sid) or (not _ar_ws):
                     try:
                         from . import headshot_anti_reread as _hs_ar_mcp
 
@@ -1018,86 +1087,117 @@ def handle_mcp_request(
                         )
                         _h_status = str(_handoff.get("status") or "")
                         if _h_status == "matched":
-                            _ar_sid = str(_handoff.get("sid") or "").strip()
+                            if not _ar_sid:
+                                _ar_sid = str(_handoff.get("sid") or "").strip()
+                            if not _ar_ws:
+                                _ar_ws = str(_handoff.get("workspace") or "").strip()
                         elif _h_status == "ambiguous":
                             # Ambiguous concurrent sessions: NEVER attribute another session's evidence
                             # and NEVER fall back to FROSTBYTE_SESSION_ID; emit auditable skip event.
-                            _ar_sid = ""
-                            slice_telemetry["anti_reread_ambiguous_handoff"] = 1
-                            _first_p = next(
-                                (
-                                    str(r.get("path") or r.get("symbol") or "").strip()
-                                    for r in (raw_reqs or [])
-                                    if isinstance(r, dict) and (r.get("path") or r.get("symbol"))
-                                ),
-                                "",
-                            )
-                            _hs_ar_mcp.append_anti_reread_event(
-                                sid="ambiguous",
-                                tool_name="fb_read_slices",
-                                attempted_duplicate=False,
-                                intervened=False,
-                                action="skip_ambiguous_handoff",
-                                path=_first_p,
-                                legitimate_reread_reason=str(
-                                    _handoff.get("reason") or "ambiguous_concurrent_sessions"
-                                ),
-                                workspace=Path.cwd(),
-                                data_dir=cfg.data_dir,
-                            )
-                        else:
+                            _amb_ws = str(_handoff.get("shared_workspace") or "").strip()
+                            if not _ar_ws and _amb_ws:
+                                _ar_ws = _amb_ws
+                            elif not _ar_ws:
+                                _ar_ws_ambiguous = True
+                            if not _ar_sid:
+                                _ar_sid = ""
+                                slice_telemetry["anti_reread_ambiguous_handoff"] = 1
+                                _first_p = next(
+                                    (
+                                        str(r.get("path") or r.get("symbol") or "").strip()
+                                        for r in (raw_reqs or [])
+                                        if isinstance(r, dict) and (r.get("path") or r.get("symbol"))
+                                    ),
+                                    "",
+                                )
+                                _amb_ws_path = _valid_dir_path(_amb_ws)
+                                _hs_ar_mcp.append_anti_reread_event(
+                                    sid="ambiguous",
+                                    tool_name="fb_read_slices",
+                                    attempted_duplicate=False,
+                                    intervened=False,
+                                    action="skip_ambiguous_handoff",
+                                    path=_first_p,
+                                    legitimate_reread_reason=str(
+                                        _handoff.get("reason") or "ambiguous_concurrent_sessions"
+                                    ),
+                                    workspace=_amb_ws_path if _amb_ws_path is not None else "",
+                                    data_dir=cfg.data_dir,
+                                )
+                        elif not _ar_sid:
                             _ar_sid = (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
                     except Exception:
-                        _ar_sid = (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
-                text = read_slices(
-                    list(raw_reqs or []),
-                    max_bytes=eff_max_bytes,
-                    hard_max_bytes=SAFE_NO_SPILL_MAX_BYTES,
-                    requested_max_bytes=requested_max_bytes,
-                    context_store=_get_store() if needs_store else None,
-                    index_dir=cfg.data_dir / "symbol_index",
-                    telemetry=slice_telemetry,
-                    session_id=_ar_sid or None,
-                    data_dir=cfg.data_dir,
+                        if not _ar_sid:
+                            _ar_sid = (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
+                _ar_ws_path = _valid_dir_path(_ar_ws)
+                _has_rel_read_req = any(
+                    isinstance(r, dict)
+                    and r.get("source_id") is None
+                    and bool(str(r.get("path") or "").strip())
+                    and not _is_abs_path_str(r.get("path"))
+                    for r in (raw_reqs or [])
                 )
-                if needs_store:
-                    for _req_item in raw_reqs or []:
-                        if isinstance(_req_item, dict) and _req_item.get("source_id") is not None:
-                            try:
-                                _get_store().record_ref_expand(int(_req_item["source_id"]), via="fb_read_slices")
-                            except Exception:
-                                pass
-                out_bytes = len(text.encode("utf-8", errors="replace"))
-                _record_mcp_savings(
-                    cfg,
-                    cmd=f"fb_read_slices ({len(raw_reqs or [])} reqs)",
-                    cwd=str(Path.cwd()),
-                    raw_bytes=slice_telemetry.get("raw_bytes", 0),
-                    out_bytes=out_bytes,
-                    strategy="mcp_read_slices",
-                    cached=bool(slice_telemetry.get("cache_hits")),
-                )
-                result = _tool_text(text, max_bytes=SAFE_NO_SPILL_MAX_BYTES)
+                if _ar_ws_ambiguous and _ar_ws_path is None and _has_rel_read_req:
+                    result = _ambiguous_ws_error("fb_read_slices")
+                else:
+                    text = read_slices(
+                        list(raw_reqs or []),
+                        root=_ar_ws_path,
+                        max_bytes=eff_max_bytes,
+                        hard_max_bytes=SAFE_NO_SPILL_MAX_BYTES,
+                        requested_max_bytes=requested_max_bytes,
+                        context_store=_get_store() if needs_store else None,
+                        index_dir=cfg.data_dir / "symbol_index",
+                        telemetry=slice_telemetry,
+                        session_id=_ar_sid or None,
+                        data_dir=cfg.data_dir,
+                    )
+                    if needs_store:
+                        for _req_item in raw_reqs or []:
+                            if isinstance(_req_item, dict) and _req_item.get("source_id") is not None:
+                                try:
+                                    _get_store().record_ref_expand(int(_req_item["source_id"]), via="fb_read_slices")
+                                except Exception:
+                                    pass
+                    out_bytes = len(text.encode("utf-8", errors="replace"))
+                    _record_mcp_savings(
+                        cfg,
+                        cmd=f"fb_read_slices ({len(raw_reqs or [])} reqs)",
+                        cwd=str(_ar_ws_path or Path.cwd()),
+                        raw_bytes=slice_telemetry.get("raw_bytes", 0),
+                        out_bytes=out_bytes,
+                        strategy="mcp_read_slices",
+                        cached=bool(slice_telemetry.get("cache_hits")),
+                    )
+                    result = _tool_text(text, max_bytes=SAFE_NO_SPILL_MAX_BYTES)
             elif name == "fb_preflight_edits":
                 raw_edits = args.get("edits")
                 if raw_edits is not None and not isinstance(raw_edits, list):
                     raise ValueError("edits must be a list")
-                pf = preflight_edits(list(raw_edits or []), root=Path.cwd(), require_raw_read=True)
-                pf_lines: list[str] = [
-                    f"PREFLIGHT {'OK' if pf.get('ok') else 'NEEDS_FIX'}: {pf.get('summary') or ''}"
-                ]
-                for ent in pf.get("edits") or []:
-                    span = ent.get("span")
-                    span_txt = f" L{span[0]}-L{span[1]}" if isinstance(span, list) and len(span) == 2 else ""
-                    status = "OK" if ent.get("ok") else str(ent.get("status") or "invalid").upper()
-                    pf_line = f"- Edit #{ent.get('index')} {ent.get('path')}{span_txt}: {status}"
-                    reason = str(ent.get("reason") or "").strip()
-                    if reason:
-                        pf_line += f" — {reason}"
-                    pf_lines.append(pf_line)
-                result = _tool_text("\n".join(pf_lines), max_bytes=6000)
-                if not pf.get("ok"):
-                    result["isError"] = True
+                _pf_ws, _pf_ws_st, _ = _resolve_handoff_workspace("fb_preflight_edits", args)
+                _pf_needs_ws = any(
+                    isinstance(e, dict) and not _is_abs_path_str(e.get("path"))
+                    for e in (raw_edits or [])
+                )
+                if _pf_ws_st == "ambiguous" and _pf_needs_ws:
+                    result = _ambiguous_ws_error("fb_preflight_edits")
+                else:
+                    pf = preflight_edits(list(raw_edits or []), root=_pf_ws or Path.cwd(), require_raw_read=True)
+                    pf_lines: list[str] = [
+                        f"PREFLIGHT {'OK' if pf.get('ok') else 'NEEDS_FIX'}: {pf.get('summary') or ''}"
+                    ]
+                    for ent in pf.get("edits") or []:
+                        span = ent.get("span")
+                        span_txt = f" L{span[0]}-L{span[1]}" if isinstance(span, list) and len(span) == 2 else ""
+                        status = "OK" if ent.get("ok") else str(ent.get("status") or "invalid").upper()
+                        pf_line = f"- Edit #{ent.get('index')} {ent.get('path')}{span_txt}: {status}"
+                        reason = str(ent.get("reason") or "").strip()
+                        if reason:
+                            pf_line += f" — {reason}"
+                        pf_lines.append(pf_line)
+                    result = _tool_text("\n".join(pf_lines), max_bytes=6000)
+                    if not pf.get("ok"):
+                        result["isError"] = True
             elif name == "fb_apply_edits":
                 raw_edits = args.get("edits")
                 raw_batch_replace = args.get("batch_replace")
@@ -1111,7 +1211,20 @@ def handle_mcp_request(
                 has_verify = isinstance(verify_cmd, str) and bool(verify_cmd.strip())
                 verify_timeout_ms = _opt_int(args, "verify_timeout_ms", 60_000, minimum=1000, maximum=300_000)
                 ctx_lines = _opt_int(args, "context_lines", 8, minimum=1, maximum=20)
-                edit_cwd = str(Path.cwd())
+                _edit_ws, _edit_ws_st, _ = _resolve_handoff_workspace("fb_apply_edits", args)
+                _edit_needs_ws = (
+                    (not _is_abs_path_str(raw_batch_replace.get("path")))
+                    if raw_batch_replace is not None
+                    else any(
+                        isinstance(e, dict) and not _is_abs_path_str(e.get("path"))
+                        for e in (raw_edits or [])
+                    )
+                )
+                if _edit_ws_st == "ambiguous" and _edit_needs_ws:
+                    result = _ambiguous_ws_error("fb_apply_edits")
+                    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+                edit_root = _edit_ws or Path.cwd()
+                edit_cwd = str(edit_root)
                 edit_sid = _resolve_mcp_session_id(cfg, edit_cwd)
                 edit_targets = (
                     [str(raw_batch_replace.get("path") or ".")]
@@ -1152,7 +1265,7 @@ def handle_mcp_request(
                         str(raw_batch_replace.get("needle") or ""),
                         str(raw_batch_replace.get("repl") if raw_batch_replace.get("repl") is not None else ""),
                         mode=str(raw_batch_replace.get("mode") or "literal"),
-                        root=Path.cwd(),
+                        root=edit_root,
                         relative_path=str(raw_batch_replace.get("path") or ""),
                         include_glob=str(raw_batch_replace.get("include_glob") or ""),
                         exclude_glob=str(raw_batch_replace.get("exclude_glob") or ""),
@@ -1194,6 +1307,7 @@ def handle_mcp_request(
                 else:
                     res = apply_edits(
                         list(raw_edits or []),
+                        root=edit_root,
                         verify=verify_cmd,
                         verify_timeout=max(1, int(round(verify_timeout_ms / 1000.0))),
                         dry_run=bool(args.get("dry_run", False)),
@@ -1302,32 +1416,46 @@ def handle_mcp_request(
                 default_search_bytes = 5120
                 req_max_bytes = _opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=24576)
                 search_telemetry: dict[str, int] = {}
-                text = batch_search(
-                    list(raw_qs or []),
-                    max_results_per_query=_opt_int(args, "max_results_per_query", 20, minimum=1, maximum=100),
-                    context_lines=ctx_lines,
-                    strict_context=bool(args.get("strict_context", False)),
-                    max_bytes=req_max_bytes,
-                    telemetry=search_telemetry,
+                _search_ws, _search_ws_st, _ = _resolve_handoff_workspace("fb_batch_search", args)
+                _search_needs_ws = any(
+                    (not isinstance(q, dict)) or (not _is_abs_path_str(q.get("path")))
+                    for q in (raw_qs or [])
                 )
-                search_out_b = search_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace")))
-                _record_mcp_savings(
-                    cfg,
-                    cmd=f"fb_batch_search ({len(raw_qs or [])} qs)",
-                    cwd=str(Path.cwd()),
-                    raw_bytes=search_telemetry.get("raw_bytes", search_out_b),
-                    out_bytes=search_out_b,
-                    strategy="mcp_batch_search",
-                )
-                result = _tool_text(text, max_bytes=req_max_bytes)
+                if _search_ws_st == "ambiguous" and _search_needs_ws:
+                    result = _ambiguous_ws_error("fb_batch_search")
+                else:
+                    text = batch_search(
+                        list(raw_qs or []),
+                        root=_search_ws,
+                        max_results_per_query=_opt_int(args, "max_results_per_query", 20, minimum=1, maximum=100),
+                        context_lines=ctx_lines,
+                        strict_context=bool(args.get("strict_context", False)),
+                        max_bytes=req_max_bytes,
+                        telemetry=search_telemetry,
+                    )
+                    search_out_b = search_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace")))
+                    _record_mcp_savings(
+                        cfg,
+                        cmd=f"fb_batch_search ({len(raw_qs or [])} qs)",
+                        cwd=str(_search_ws or Path.cwd()),
+                        raw_bytes=search_telemetry.get("raw_bytes", search_out_b),
+                        out_bytes=search_out_b,
+                        strategy="mcp_batch_search",
+                    )
+                    result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_diagnose":
                 req_max_bytes = _opt_int(args, "max_bytes", 10000, minimum=512, maximum=24576)
-                diag_cwd = str(Path(str(args["cwd"])).resolve()) if args.get("cwd") else str(Path.cwd())
+                _diag_ws, _diag_ws_st, _ = _resolve_handoff_workspace("fb_diagnose", args)
+                if _diag_ws_st == "ambiguous" and not _is_abs_path_str(args.get("cwd")):
+                    result = _ambiguous_ws_error("fb_diagnose")
+                    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+                diag_root = _resolve_tool_root(args.get("cwd"), _diag_ws)
+                diag_cwd = str(diag_root)
                 diag_sid = _resolve_mcp_session_id(cfg, diag_cwd)
                 diag_telemetry: dict[str, Any] = {}
                 text = diagnose_command(
                     str(args["command"]),
-                    cwd=str(args["cwd"]) if args.get("cwd") else None,
+                    cwd=diag_cwd if (args.get("cwd") or _diag_ws is not None) else None,
                     context_lines=_opt_int(args, "context_lines", 8, minimum=1, maximum=20),
                     head_lines=_opt_int(args, "head_lines", 0, minimum=0, maximum=100),
                     tail_lines=_opt_int(args, "tail_lines", 12, minimum=1, maximum=200),
@@ -1385,10 +1513,14 @@ def handle_mcp_request(
             elif name == "fb_impact":
                 raw_syms = args.get("symbols")
                 req_max_bytes = _opt_int(args, "max_bytes", 8000, minimum=512, maximum=24576)
-                impact_root = Path(str(args.get("root") or ".")).resolve()
+                _impact_ws, _impact_ws_st, _ = _resolve_handoff_workspace("fb_impact", args)
+                if _impact_ws_st == "ambiguous" and not _is_abs_path_str(args.get("root")):
+                    result = _ambiguous_ws_error("fb_impact")
+                    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+                impact_root = _resolve_tool_root(args.get("root"), _impact_ws)
                 impact_telemetry: dict[str, int] = {}
                 text = analyze_impact(
-                    root=str(args.get("root") or "."),
+                    root=str(impact_root),
                     symbols=[str(s) for s in raw_syms] if isinstance(raw_syms, list) else None,
                     include_tests=bool(args.get("include_tests", True)),
                     depth=_opt_int(args, "depth", 2, minimum=1, maximum=3),
@@ -1408,9 +1540,13 @@ def handle_mcp_request(
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_doc_drift":
                 req_max_bytes = _opt_int(args, "max_bytes", 8000, minimum=512, maximum=24576)
-                drift_root = Path(str(args.get("root") or ".")).resolve()
+                _drift_ws, _drift_ws_st, _ = _resolve_handoff_workspace("fb_doc_drift", args)
+                if _drift_ws_st == "ambiguous" and not _is_abs_path_str(args.get("root")):
+                    result = _ambiguous_ws_error("fb_doc_drift")
+                    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+                drift_root = _resolve_tool_root(args.get("root"), _drift_ws)
                 rep = detect_doc_drift(
-                    root=str(args.get("root") or "."),
+                    root=str(drift_root),
                     include_vendored=bool(args.get("include_vendored", False)),
                     max_bytes=req_max_bytes,
                 )
@@ -1427,7 +1563,11 @@ def handle_mcp_request(
                 )
                 result = _tool_text(rendered_drift, max_bytes=req_max_bytes)
             elif name == "fb_refs":
-                root_p = Path(str(args.get("root") or ".")).resolve()
+                _refs_ws, _refs_ws_st, _ = _resolve_handoff_workspace("fb_refs", args)
+                if _refs_ws_st == "ambiguous" and not _is_abs_path_str(args.get("root")):
+                    result = _ambiguous_ws_error("fb_refs")
+                    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+                root_p = _resolve_tool_root(args.get("root"), _refs_ws)
                 req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)
                 ref_rc, ref_out, ref_raw_b, ref_out_b, _ = find_references(
                     str(args["symbol"]),
@@ -1449,7 +1589,11 @@ def handle_mcp_request(
                     )
                 result = _tool_text(ref_out, max_bytes=req_max_bytes)
             elif name == "fb_map":
-                root_p = Path(str(args.get("root") or ".")).resolve()
+                _map_ws, _map_ws_st, _ = _resolve_handoff_workspace("fb_map", args)
+                if _map_ws_st == "ambiguous" and not _is_abs_path_str(args.get("root")):
+                    result = _ambiguous_ws_error("fb_map")
+                    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+                root_p = _resolve_tool_root(args.get("root"), _map_ws)
                 map_p = default_map_path(cfg.data_dir / "repo_maps", root_p)
                 is_pack = bool(args.get("pack", False))
                 map_telemetry: dict[str, Any] = {}
