@@ -2752,6 +2752,16 @@ def _process_codex_pre_tool_use(
         "cwd": cwd_val if is_shell else payload.get("cwd"),
         "toolCall": {"name": mapped_name, "args": mapped_args},
     }
+    _codex_call_id = next(
+        (
+            str(payload.get(k) or "").strip()
+            for k in ("tool_use_id", "toolUseId", "toolCallId", "call_id", "callId")
+            if str(payload.get(k) or "").strip()
+        ),
+        "",
+    )
+    if _codex_call_id:
+        inner_payload["toolUseId"] = _codex_call_id
     res = process_hook_payload(inner_payload, config=config, runner_prefix=runner_prefix)
     decision = res.get("decision")
     if decision == "deny":
@@ -2921,12 +2931,31 @@ def _process_hook_payload_impl(
                 hook_phase="pre",
                 data_dir=cfg.data_dir,
             )
+            _pre_call_id = next(
+                (
+                    str(v).strip()
+                    for v in (
+                        payload.get("toolUseId"),
+                        payload.get("tool_use_id"),
+                        payload.get("toolCallId"),
+                        payload.get("call_id"),
+                        payload.get("callId"),
+                        tool_call.get("id"),
+                        tool_call.get("call_id"),
+                        tool_call.get("toolUseId"),
+                        tool_call.get("toolCallId"),
+                    )
+                    if str(v or "").strip()
+                ),
+                "",
+            )
             _ar_res = _hs_ar.evaluate_pre_tool_anti_reread(
                 sid=sid,
                 tool_name=tool_name,
                 args=args,
                 workspace=_ws_pre,
                 self_host=_is_self_host_pre,
+                call_id=_pre_call_id,
                 data_dir=cfg.data_dir,
             )
             if isinstance(_ar_res, dict):

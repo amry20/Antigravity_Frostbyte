@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import time
 from typing import Any, Mapping, Sequence
 
@@ -142,15 +143,91 @@ def _canonical_read_slices_fp(args: Mapping[str, Any] | None) -> str:
     return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
+def _normalize_handoff_state(raw: Any, now: float) -> dict[str, Any]:
+    """Return pruned v2 handoff state ``{"v": 2, "by_token": ..., "by_fp": ...}``."""
+    by_token: dict[str, dict[str, Any]] = {}
+    by_fp: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw, dict):
+        return {"v": 2, "by_token": by_token, "by_fp": by_fp}
+
+    if raw.get("v") == 2 and isinstance(raw.get("by_fp"), dict):
+        raw_tokens = raw.get("by_token") if isinstance(raw.get("by_token"), dict) else {}
+        for tok, rec in raw_tokens.items():
+            if not isinstance(rec, dict):
+                continue
+            ts = float(rec.get("ts") or 0.0)
+            if (now - ts) <= _HANDOFF_TTL_SEC and str(rec.get("sid") or "").strip():
+                by_token[str(tok)] = {
+                    "sid": str(rec.get("sid") or "").strip(),
+                    "workspace": str(rec.get("workspace") or "").strip(),
+                    "fp": str(rec.get("fp") or "").strip(),
+                    "ts": ts,
+                }
+        for fp, bucket in raw["by_fp"].items():
+            if not isinstance(bucket, dict):
+                continue
+            entries: list[dict[str, Any]] = []
+            for ent in bucket.get("entries") or []:
+                if not isinstance(ent, dict):
+                    continue
+                ts = float(ent.get("ts") or 0.0)
+                sid_v = str(ent.get("sid") or "").strip()
+                if sid_v and (now - ts) <= _HANDOFF_TTL_SEC:
+                    entries.append(
+                        {
+                            "id": str(ent.get("id") or ""),
+                            "sid": sid_v,
+                            "workspace": str(ent.get("workspace") or "").strip(),
+                            "ts": ts,
+                        }
+                    )
+            amb_ts = float(bucket.get("ambiguous_ts") or 0.0)
+            amb_rem = max(0, int(bucket.get("ambiguous_remaining") or 0))
+            amb_active = bool(bucket.get("ambiguous")) and amb_rem > 0 and (now - amb_ts) <= _HANDOFF_TTL_SEC
+            amb_sids = (
+                sorted({str(s).strip() for s in (bucket.get("ambiguous_sids") or []) if str(s).strip()})
+                if amb_active
+                else []
+            )
+            if entries or amb_active:
+                by_fp[str(fp)] = {
+                    "entries": entries[-32:],
+                    "ambiguous": amb_active,
+                    "ambiguous_sids": amb_sids,
+                    "ambiguous_remaining": amb_rem if amb_active else 0,
+                    "ambiguous_ts": amb_ts if amb_active else 0.0,
+                }
+        return {"v": 2, "by_token": by_token, "by_fp": by_fp}
+
+    # Legacy v1 flat {fp: {sid, workspace, ts}} migration
+    for fp, rec in raw.items():
+        if not isinstance(rec, dict):
+            continue
+        ts = float(rec.get("ts") or 0.0)
+        sid_v = str(rec.get("sid") or "").strip()
+        if sid_v and (now - ts) <= _HANDOFF_TTL_SEC:
+            by_fp[str(fp)] = {
+                "entries": [{"id": "", "sid": sid_v, "workspace": str(rec.get("workspace") or "").strip(), "ts": ts}],
+                "ambiguous": False,
+                "ambiguous_sids": [],
+                "ambiguous_remaining": 0,
+                "ambiguous_ts": 0.0,
+            }
+    return {"v": 2, "by_token": by_token, "by_fp": by_fp}
+
+
 def record_mcp_read_handoff(
     *,
     args: Mapping[str, Any] | None,
     sid: str,
     workspace: Path | str | None = None,
+    call_id: str = "",
     data_dir: Path | str | None = None,
 ) -> str:
-    """Bind an exact ``fb_read_slices`` call fingerprint to ``sid`` for 15s so MCP never guesses across concurrent sessions."""
+    """Bind an in-flight ``fb_read_slices`` call to ``sid`` (with call_id correlation and cross-session ambiguity detection)."""
     sid_s = str(sid or "").strip()
+    ws_s = str(workspace or "").strip()
+    call_id_s = str(call_id or "").strip()
     fp = _canonical_read_slices_fp(args)
     if not sid_s or not fp:
         return ""
@@ -160,56 +237,225 @@ def record_mcp_read_handoff(
         lock = ddir / _HANDOFF_LOCK
         now = time.time()
         with file_flock(lock, timeout_sec=0.5):
-            data = _load_json_dict(path)
-            cleaned = {
-                k: v
-                for k, v in data.items()
-                if isinstance(v, dict) and (now - float(v.get("ts") or 0.0)) <= _HANDOFF_TTL_SEC
+            state = _normalize_handoff_state(_load_json_dict(path), now)
+            by_token: dict[str, dict[str, Any]] = state["by_token"]
+            by_fp: dict[str, dict[str, Any]] = state["by_fp"]
+            if call_id_s:
+                by_token[call_id_s] = {
+                    "sid": sid_s,
+                    "workspace": ws_s,
+                    "fp": fp,
+                    "ts": now,
+                }
+            bucket = by_fp.get(fp) or {
+                "entries": [],
+                "ambiguous": False,
+                "ambiguous_sids": [],
+                "ambiguous_remaining": 0,
+                "ambiguous_ts": 0.0,
             }
-            cleaned[fp] = {
-                "sid": sid_s,
-                "workspace": str(workspace or ""),
-                "ts": now,
-            }
-            _save_json_dict(path, cleaned)
+            entries: list[dict[str, Any]] = list(bucket.get("entries") or [])
+            still_amb = bool(bucket.get("ambiguous")) and int(bucket.get("ambiguous_remaining") or 0) > 0
+            prev_rem = int(bucket.get("ambiguous_remaining") or 0) if still_amb else len(entries)
+            prev_sids = set(bucket.get("ambiguous_sids") or ()) if still_amb else set()
+            entries.append(
+                {
+                    "id": call_id_s or secrets.token_hex(8),
+                    "sid": sid_s,
+                    "workspace": ws_s,
+                    "ts": now,
+                }
+            )
+            entries = entries[-32:]
+            distinct_sids = sorted({str(e.get("sid") or "").strip() for e in entries if e.get("sid")} | prev_sids)
+            if len(distinct_sids) > 1 or still_amb:
+                bucket = {
+                    "entries": entries,
+                    "ambiguous": True,
+                    "ambiguous_sids": distinct_sids,
+                    "ambiguous_remaining": max(len(entries), prev_rem + 1),
+                    "ambiguous_ts": now,
+                }
+            else:
+                bucket = {
+                    "entries": entries,
+                    "ambiguous": False,
+                    "ambiguous_sids": [],
+                    "ambiguous_remaining": 0,
+                    "ambiguous_ts": 0.0,
+                }
+            by_fp[fp] = bucket
+            _save_json_dict(path, state)
         return fp
     except Exception:
         return ""
+
+
+def resolve_mcp_read_handoff(
+    *,
+    requests: Sequence[Mapping[str, Any]],
+    max_bytes: Any = None,
+    call_id: str = "",
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Resolve handoff identity for an in-flight ``fb_read_slices`` call without cross-session attribution.
+
+    Returns a structured dict with ``status`` in ``{"matched", "ambiguous", "missing"}``.
+    When multiple distinct sessions have overlapping identical fingerprints and no exact ``call_id``
+    was supplied, returns ``status="ambiguous"`` and ``sid=""`` for every colliding call regardless of
+    consumption order.
+    """
+    args_probe: dict[str, Any] = {"requests": list(requests or ())}
+    if max_bytes is not None:
+        args_probe["max_bytes"] = max_bytes
+    fp = _canonical_read_slices_fp(args_probe)
+    call_id_s = str(call_id or "").strip()
+    missing_res = {
+        "status": "missing",
+        "sid": "",
+        "workspace": "",
+        "correlation": "none",
+        "ambiguous": False,
+        "reason": "handoff_missing",
+        "distinct_sid_count": 0,
+    }
+    if not fp:
+        return missing_res
+    try:
+        ddir = _resolve_data_dir(data_dir)
+        path = ddir / _HANDOFF_FILENAME
+        lock = ddir / _HANDOFF_LOCK
+        if not path.is_file():
+            return missing_res
+        now = time.time()
+        with file_flock(lock, timeout_sec=0.5):
+            state = _normalize_handoff_state(_load_json_dict(path), now)
+            by_token: dict[str, dict[str, Any]] = state["by_token"]
+            by_fp: dict[str, dict[str, Any]] = state["by_fp"]
+
+            # 1. Exact call-bound correlation when transport provides call_id / tool_use_id
+            if call_id_s:
+                tok = by_token.pop(call_id_s, None)
+                if isinstance(tok, dict) and str(tok.get("fp") or "") == fp:
+                    bucket = by_fp.get(fp)
+                    if isinstance(bucket, dict):
+                        rem_entries = [e for e in (bucket.get("entries") or []) if str(e.get("id") or "") != call_id_s]
+                        if bucket.get("ambiguous"):
+                            rem_cnt = max(0, int(bucket.get("ambiguous_remaining") or 0) - 1)
+                            if rem_cnt > 0:
+                                bucket["entries"] = rem_entries
+                                bucket["ambiguous_remaining"] = rem_cnt
+                                by_fp[fp] = bucket
+                            elif rem_entries:
+                                rem_sids = {str(e.get("sid") or "") for e in rem_entries if e.get("sid")}
+                                by_fp[fp] = {
+                                    "entries": rem_entries,
+                                    "ambiguous": len(rem_sids) > 1,
+                                    "ambiguous_sids": sorted(rem_sids) if len(rem_sids) > 1 else [],
+                                    "ambiguous_remaining": len(rem_entries) if len(rem_sids) > 1 else 0,
+                                    "ambiguous_ts": now if len(rem_sids) > 1 else 0.0,
+                                }
+                            else:
+                                by_fp.pop(fp, None)
+                        elif rem_entries:
+                            bucket["entries"] = rem_entries
+                            by_fp[fp] = bucket
+                        else:
+                            by_fp.pop(fp, None)
+                    _save_json_dict(path, state)
+                    return {
+                        "status": "matched",
+                        "sid": str(tok.get("sid") or "").strip(),
+                        "workspace": str(tok.get("workspace") or "").strip(),
+                        "correlation": "call_id",
+                        "ambiguous": False,
+                        "reason": "matched_call_id",
+                        "distinct_sid_count": 1,
+                    }
+                _save_json_dict(path, state)
+                return {
+                    **missing_res,
+                    "reason": "call_id_not_found",
+                }
+
+            # 2. Fingerprint-only correlation (shared MCP without request-bound call_id)
+            bucket = by_fp.get(fp)
+            if not isinstance(bucket, dict):
+                _save_json_dict(path, state)
+                return missing_res
+            entries: list[dict[str, Any]] = list(bucket.get("entries") or [])
+            still_amb = bool(bucket.get("ambiguous")) and int(bucket.get("ambiguous_remaining") or 0) > 0
+            distinct_sids = sorted(
+                {str(e.get("sid") or "").strip() for e in entries if e.get("sid")}
+                | (set(bucket.get("ambiguous_sids") or ()) if still_amb else set())
+            )
+            if still_amb or len(distinct_sids) > 1:
+                rem_before = max(len(entries), int(bucket.get("ambiguous_remaining") or 0))
+                rem_after = max(0, rem_before - 1)
+                if entries:
+                    entries.pop(0)
+                if rem_after > 0:
+                    by_fp[fp] = {
+                        "entries": entries,
+                        "ambiguous": True,
+                        "ambiguous_sids": distinct_sids,
+                        "ambiguous_remaining": rem_after,
+                        "ambiguous_ts": float(bucket.get("ambiguous_ts") or now),
+                    }
+                else:
+                    by_fp.pop(fp, None)
+                _save_json_dict(path, state)
+                return {
+                    "status": "ambiguous",
+                    "sid": "",
+                    "workspace": "",
+                    "correlation": "none",
+                    "ambiguous": True,
+                    "reason": "ambiguous_concurrent_sessions",
+                    "distinct_sid_count": max(2, len(distinct_sids)),
+                }
+
+            if entries and len(distinct_sids) == 1:
+                hit = entries.pop(0)
+                if entries:
+                    bucket["entries"] = entries
+                    by_fp[fp] = bucket
+                else:
+                    by_fp.pop(fp, None)
+                _save_json_dict(path, state)
+                return {
+                    "status": "matched",
+                    "sid": str(hit.get("sid") or "").strip(),
+                    "workspace": str(hit.get("workspace") or "").strip(),
+                    "correlation": "unique_fp",
+                    "ambiguous": False,
+                    "reason": "matched_unique_session",
+                    "distinct_sid_count": 1,
+                }
+
+            by_fp.pop(fp, None)
+            _save_json_dict(path, state)
+    except Exception:
+        pass
+    return missing_res
 
 
 def consume_mcp_read_handoff(
     *,
     requests: Sequence[Mapping[str, Any]],
     max_bytes: Any = None,
+    call_id: str = "",
     data_dir: Path | str | None = None,
 ) -> tuple[str, str]:
-    """Resolve ``(sid, workspace)`` for an exact in-flight ``fb_read_slices`` call, or ``("", "")``."""
-    args_probe: dict[str, Any] = {"requests": list(requests or ())}
-    if max_bytes is not None:
-        args_probe["max_bytes"] = max_bytes
-    fp = _canonical_read_slices_fp(args_probe)
-    if not fp:
-        return "", ""
-    try:
-        ddir = _resolve_data_dir(data_dir)
-        path = ddir / _HANDOFF_FILENAME
-        lock = ddir / _HANDOFF_LOCK
-        if not path.is_file():
-            return "", ""
-        now = time.time()
-        with file_flock(lock, timeout_sec=0.5):
-            data = _load_json_dict(path)
-            hit = data.pop(fp, None)
-            cleaned = {
-                k: v
-                for k, v in data.items()
-                if isinstance(v, dict) and (now - float(v.get("ts") or 0.0)) <= _HANDOFF_TTL_SEC
-            }
-            _save_json_dict(path, cleaned)
-            if isinstance(hit, dict) and (now - float(hit.get("ts") or 0.0)) <= _HANDOFF_TTL_SEC:
-                return str(hit.get("sid") or "").strip(), str(hit.get("workspace") or "").strip()
-    except Exception:
-        pass
+    """Resolve ``(sid, workspace)`` for an in-flight ``fb_read_slices`` call, or ``("", "")`` when missing/ambiguous."""
+    res = resolve_mcp_read_handoff(
+        requests=requests,
+        max_bytes=max_bytes,
+        call_id=call_id,
+        data_dir=data_dir,
+    )
+    if res.get("status") == "matched":
+        return str(res.get("sid") or "").strip(), str(res.get("workspace") or "").strip()
     return "", ""
 
 
@@ -757,6 +1003,7 @@ def evaluate_pre_tool_anti_reread(
     args: Mapping[str, Any] | None,
     workspace: Path | str | None = None,
     self_host: bool = False,
+    call_id: str = "",
     data_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """PreToolUse anti-re-read evaluator covering ``fb_read_slices``, native read tools, and symbol snippet tools."""
@@ -768,12 +1015,13 @@ def evaluate_pre_tool_anti_reread(
     ddir = _resolve_data_dir(data_dir)
 
     if t_low in _SLICE_READ_TOOLS:
-        # Always publish exact-fingerprint handoff so fb_read_slices knows the exact calling sid!
-        if sid_s:
-            record_mcp_read_handoff(args=args, sid=sid_s, workspace=workspace, data_dir=ddir)
         if self_host or not sid_s:
             # On self-host, process_hook_payload suppresses PreToolUse denies; Layer 2 inside fb_read_slices
             # handles reuse/narrowing directly via the handoff contract without emitting phantom denies.
+            if sid_s:
+                record_mcp_read_handoff(
+                    args=args, sid=sid_s, workspace=workspace, call_id=call_id, data_dir=ddir
+                )
             return {"action": "allow", "delegated_to_tool_contract": bool(self_host and sid_s)}
 
         reqs = args.get("requests")
@@ -863,6 +1111,12 @@ def evaluate_pre_tool_anti_reread(
                     workspace=workspace,
                     data_dir=ddir,
                 )
+        # Only publish handoff when PreToolUse actually allows the call to proceed to MCP
+        # (never leave orphan handoff entries for denied calls that never reach MCP).
+        if sid_s:
+            record_mcp_read_handoff(
+                args=args, sid=sid_s, workspace=workspace, call_id=call_id, data_dir=ddir
+            )
         return {"action": "allow"}
 
     # Native read tools (view_file, read_file, open_file, sqz_read_file) and symbol tools (get_code_snippet, view_code_item)

@@ -135,7 +135,25 @@ def test_whitespace_edit_fail_then_duplicate_reread_intercepted_and_repeat_stays
     res2 = hook.process_hook_payload(pre_payload, config=cfg)
     assert res2["decision"] == "deny"
 
-    # 4. Tool-contract Layer 2 (e.g. self-host where PreToolUse delegates via handoff) MUST reuse without disk dump
+    # 4. Denied non-self-host PreToolUse MUST NOT leave an orphan handoff entry behind;
+    #    self-host delegation (where PreToolUse allows through to MCP) publishes the handoff for Layer 2.
+    assert headshot_anti_reread.consume_mcp_read_handoff(
+        requests=[{"path": "Reviewer Chat.md", "start_line": 8, "max_lines": 18}],
+        max_bytes=2400,
+        data_dir=ddir,
+    ) == ("", "")
+    sh_res = headshot_anti_reread.evaluate_pre_tool_anti_reread(
+        sid=sid,
+        tool_name="fb_read_slices",
+        args={
+            "max_bytes": 2400,
+            "requests": [{"path": "Reviewer Chat.md", "start_line": 8, "max_lines": 18}],
+        },
+        workspace=ws,
+        self_host=True,
+        data_dir=ddir,
+    )
+    assert sh_res["action"] == "allow" and sh_res.get("delegated_to_tool_contract") is True
     hs_handoff_sid, _ = headshot_anti_reread.consume_mcp_read_handoff(
         requests=[{"path": "Reviewer Chat.md", "start_line": 8, "max_lines": 18}],
         max_bytes=2400,
@@ -593,4 +611,216 @@ def test_mixed_batch_codex_wrapper_and_get_code_snippet_paths(tmp_path: Path) ->
     )
     assert cbm_res["decision"] == "deny"
     assert "Anti-Re-Read" in cbm_res["reason"]
+
+
+def test_concurrent_two_sessions_identical_args_no_cross_attribution_any_order(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Two sessions with identical fb_read_slices args must never cross-attribute under any consumption order."""
+    from frostbyte import mcp_server
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    shared = ws / "shared.py"
+    shared.write_text("alpha = 1\nbeta = 2\ngamma = 3\ndelta = 4\nepsilon = 5\n", encoding="utf-8")
+    ddir = tmp_path / "data"
+    sid_a = "session-A-with-evidence"
+    sid_b = "session-B-no-evidence"
+
+    # Only session-A has active Head-Shot verbatim evidence for shared.py:L1-L5
+    vs_a = _make_verbatim_slice(shared, 1, 5)
+    recorded = headshot_anti_reread.record_delivered_headshot_evidence(
+        sid=sid_a,
+        pack_hash="pack-sess-a",
+        verified_render_slices=[vs_a],
+        verify_payload=vs_a["block"],
+        workspace=ws,
+        data_dir=ddir,
+    )
+    assert len(recorded) == 1
+
+    reqs = [{"path": "shared.py", "start_line": 1, "end_line": 5}]
+    args = {"requests": reqs}
+    cfg = Config(data_dir=ddir)
+    monkeypatch.chdir(ws)
+    # Deliberately set FROSTBYTE_SESSION_ID to session-A to prove ambiguous handoff NEVER falls back to env!
+    monkeypatch.setenv("FROSTBYTE_SESSION_ID", sid_a)
+
+    # 1. Direct reproduction of reviewer scenario: A registers, B registers, consume twice without call_id.
+    #    Neither consumption may return session-A or session-B!
+    headshot_anti_reread.record_mcp_read_handoff(args=args, sid=sid_a, workspace=ws, data_dir=ddir)
+    headshot_anti_reread.record_mcp_read_handoff(args=args, sid=sid_b, workspace=ws, data_dir=ddir)
+    r1 = headshot_anti_reread.resolve_mcp_read_handoff(requests=reqs, data_dir=ddir)
+    r2 = headshot_anti_reread.resolve_mcp_read_handoff(requests=reqs, data_dir=ddir)
+    assert r1["status"] == "ambiguous" and r1["ambiguous"] is True and r1["sid"] == ""
+    assert r2["status"] == "ambiguous" and r2["ambiguous"] is True and r2["sid"] == ""
+
+    # 2. End-to-end through MCP handle_mcp_request under collision (no call_id):
+    #    Even with FROSTBYTE_SESSION_ID=session-A, NEITHER call may silently reuse session-A's evidence,
+    #    and BOTH collisions must emit auditable skip_ambiguous_handoff telemetry.
+    headshot_anti_reread.record_mcp_read_handoff(args=args, sid=sid_a, workspace=ws, data_dir=ddir)
+    headshot_anti_reread.record_mcp_read_handoff(args=args, sid=sid_b, workspace=ws, data_dir=ddir)
+    mcp_req = {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {"name": "fb_read_slices", "arguments": args},
+    }
+    resp_first = mcp_server.handle_mcp_request(mcp_req, cfg)
+    resp_second = mcp_server.handle_mcp_request({**mcp_req, "id": 102}, cfg)
+    txt_first = resp_first["result"]["content"][0]["text"]
+    txt_second = resp_second["result"]["content"][0]["text"]
+    assert "[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]" not in txt_first
+    assert "[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]" not in txt_second
+    assert "1: alpha = 1" in txt_first
+    assert "1: alpha = 1" in txt_second
+    amb_events = [e for e in _read_anti_reread_events(ddir) if e.get("action") == "skip_ambiguous_handoff"]
+    assert len(amb_events) >= 2
+    assert all(e.get("legitimate_reread_reason") == "ambiguous_concurrent_sessions" for e in amb_events)
+
+    # 3. Official call_id correlation with OUT-OF-ORDER consumption:
+    #    A registers call-A, B registers call-B; B is consumed FIRST, then A is consumed SECOND.
+    #    B MUST read from disk (no cross-attribution), and A MUST STILL be protected (reuse_tool_contract)!
+    headshot_anti_reread.record_mcp_read_handoff(
+        args=args, sid=sid_a, workspace=ws, call_id="call-A-ooo", data_dir=ddir
+    )
+    headshot_anti_reread.record_mcp_read_handoff(
+        args=args, sid=sid_b, workspace=ws, call_id="call-B-ooo", data_dir=ddir
+    )
+    resp_b_first = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_read_slices",
+                "arguments": args,
+                "_meta": {"call_id": "call-B-ooo"},
+            },
+        },
+        cfg,
+    )
+    resp_a_second = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_read_slices",
+                "arguments": args,
+                "_meta": {"call_id": "call-A-ooo"},
+            },
+        },
+        cfg,
+    )
+    txt_b = resp_b_first["result"]["content"][0]["text"]
+    txt_a = resp_a_second["result"]["content"][0]["text"]
+    assert "[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]" not in txt_b
+    assert "1: alpha = 1" in txt_b
+    assert "[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]" in txt_a
+    assert "1: alpha = 1" not in txt_a
+
+    # 4. Same session issuing two parallel identical calls MUST remain matched (no false ambiguity)
+    headshot_anti_reread.record_mcp_read_handoff(args=args, sid=sid_a, workspace=ws, data_dir=ddir)
+    headshot_anti_reread.record_mcp_read_handoff(args=args, sid=sid_a, workspace=ws, data_dir=ddir)
+    same1 = headshot_anti_reread.resolve_mcp_read_handoff(requests=reqs, data_dir=ddir)
+    same2 = headshot_anti_reread.resolve_mcp_read_handoff(requests=reqs, data_dir=ddir)
+    assert same1["status"] == "matched" and same1["sid"] == sid_a
+    assert same2["status"] == "matched" and same2["sid"] == sid_a
+
+    # 5. PreToolUse deny on non-self-host MUST NOT leave an orphan handoff poisoning another session
+    deny_res = hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": sid_a,
+            "workspacePath": str(ws),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": args},
+            },
+        },
+        config=cfg,
+    )
+    assert deny_res["decision"] == "deny"
+    # Now session-B issues the same call (allowed) -> must match cleanly as session-B, NOT ambiguous!
+    allow_b = hook.process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": sid_b,
+            "workspacePath": str(ws),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": args},
+            },
+        },
+        config=cfg,
+    )
+    assert allow_b["decision"] == "allow"
+    b_handoff = headshot_anti_reread.resolve_mcp_read_handoff(requests=reqs, data_dir=ddir)
+    assert b_handoff["status"] == "matched" and b_handoff["sid"] == sid_b
+
+    # 6. Direct consume_mcp_read_handoff() compatibility check on reviewer reproduction:
+    #    session-A registers, session-B registers, consume twice -> BOTH return ("", ""), NEVER ("session-B", ws)
+    headshot_anti_reread.record_mcp_read_handoff(args=args, sid=sid_a, workspace=ws, data_dir=ddir)
+    headshot_anti_reread.record_mcp_read_handoff(args=args, sid=sid_b, workspace=ws, data_dir=ddir)
+    c1 = headshot_anti_reread.consume_mcp_read_handoff(requests=reqs, data_dir=ddir)
+    c2 = headshot_anti_reread.consume_mcp_read_handoff(requests=reqs, data_dir=ddir)
+    assert c1 == ("", "")
+    assert c2 == ("", "")
+
+    # 7. Official MCP _meta.session_id directly isolates out-of-order concurrent sessions without handoff file
+    resp_meta_b = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_read_slices",
+                "arguments": args,
+                "_meta": {"session_id": sid_b},
+            },
+        },
+        cfg,
+    )
+    resp_meta_a = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_read_slices",
+                "arguments": args,
+                "_meta": {"session_id": sid_a},
+            },
+        },
+        cfg,
+    )
+    assert "1: alpha = 1" in resp_meta_b["result"]["content"][0]["text"]
+    assert "[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]" not in resp_meta_b["result"]["content"][0]["text"]
+    assert "[REUSED — ALREADY IN ACTIVE HEAD-SHOT CONTEXT]" in resp_meta_a["result"]["content"][0]["text"]
+
+
+def test_mcp_stats_exposes_runtime_process_identity_and_module_sha256(tmp_path: Path) -> None:
+    import json as _json
+    from frostbyte import mcp_server
+
+    cfg = Config(data_dir=tmp_path / "data")
+    resp = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {"name": "fb_stats", "arguments": {}},
+        },
+        cfg,
+    )
+    payload = _json.loads(resp["result"]["content"][0]["text"])
+    rt = payload.get("mcp_runtime")
+    assert isinstance(rt, dict)
+    assert int(rt["pid"]) > 0
+    assert rt["started_at_utc"]
+    assert rt["stale_process"] is False
+    for mod_name in ("mcp_server.py", "headshot_anti_reread.py", "composite_tools.py"):
+        assert len(str(rt["loaded_sha256"].get(mod_name) or "")) == 64
+        assert rt["loaded_sha256"][mod_name] == rt["disk_sha256"][mod_name]
 

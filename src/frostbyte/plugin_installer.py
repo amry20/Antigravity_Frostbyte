@@ -59,6 +59,25 @@ def install_antigravity_pre_invocation_hook(
             }
         ]
     }
+    data["frostbyte-pre-tool-use"] = {
+        "PreToolUse": [
+            {
+                "matcher": (
+                    "run_command|call_mcp_tool|view_file|read_file|open_file|sqz_read_file|"
+                    "read_url_content|write_file|write_to_file|edit_file|replace_file_content|"
+                    "multi_replace_file_content|grep_search|find_by_name|list_dir|search_code|"
+                    "sqz_grep|sqz_list_dir|invoke_subagent|define_subagent"
+                ),
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{py_q} {entry_q}",
+                        "timeout": 10,
+                    }
+                ],
+            }
+        ]
+    }
     data["frostbyte-post-tool-use"] = {
         "PostToolUse": [
             {

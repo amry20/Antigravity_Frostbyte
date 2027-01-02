@@ -113,6 +113,11 @@ def test_install_antigravity_pre_invocation_hook_merges_existing(tmp_path: Path)
     cmd = parsed["frostbyte-pre-invocation"]["PreInvocation"][0]["command"]
     assert "--pre-invocation" in cmd
     assert "hook_entry.py" in cmd
+    assert "frostbyte-pre-tool-use" in parsed
+    pre_entry = parsed["frostbyte-pre-tool-use"]["PreToolUse"][0]
+    assert "call_mcp_tool" in pre_entry["matcher"]
+    assert "view_file" in pre_entry["matcher"]
+    assert "hook_entry.py" in pre_entry["hooks"][0]["command"]
     assert "frostbyte-post-tool-use" in parsed
     ptu_entry = parsed["frostbyte-post-tool-use"]["PostToolUse"][0]
     assert "call_mcp_tool" in ptu_entry["matcher"]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import json
 import os
 import sys
@@ -38,6 +40,48 @@ from frostbyte.thrash_guard import append_nudge_within_budget, check_thrash, rec
 _TURN_SLICE_BUDGET_LOCK = threading.Lock()
 _TURN_SLICE_BUDGET_WINDOW_SEC = 4.0
 _TURN_SLICE_BUDGET_STATE: dict[str, dict[str, float | int]] = {}
+
+_RUNTIME_PID = os.getpid()
+_RUNTIME_STARTED_AT_UTC = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+_RUNTIME_TRACKED_MODULES = (
+    "mcp_server.py",
+    "headshot_anti_reread.py",
+    "composite_tools.py",
+    "edit_guards.py",
+)
+
+
+def _file_sha256_hex(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _snapshot_module_sha256() -> dict[str, str]:
+    pkg_dir = Path(__file__).resolve().parent
+    return {name: _file_sha256_hex(pkg_dir / name) for name in _RUNTIME_TRACKED_MODULES}
+
+
+_RUNTIME_LOADED_SHA256: dict[str, str] = _snapshot_module_sha256()
+
+
+def _mcp_runtime_info() -> dict[str, Any]:
+    """Return auditable MCP process identity and loaded vs. disk SHA-256 digests."""
+    disk_sha = _snapshot_module_sha256()
+    stale = any(
+        _RUNTIME_LOADED_SHA256.get(k) != disk_sha.get(k)
+        for k in _RUNTIME_TRACKED_MODULES
+    )
+    return {
+        "pid": _RUNTIME_PID,
+        "started_at_utc": _RUNTIME_STARTED_AT_UTC,
+        "version": __version__,
+        "module_dir": str(Path(__file__).resolve().parent),
+        "loaded_sha256": dict(_RUNTIME_LOADED_SHA256),
+        "disk_sha256": disk_sha,
+        "stale_process": stale,
+    }
 
 
 def _reset_turn_slice_budget(scope_key: str | None = None) -> None:
@@ -873,7 +917,9 @@ def handle_mcp_request(
                 )
                 result = _tool_text(rendered_search)
             elif name == "fb_stats":
-                result = _tool_text(json.dumps(_get_store().stats(), indent=2))
+                stats_payload = dict(_get_store().stats())
+                stats_payload["mcp_runtime"] = _mcp_runtime_info()
+                result = _tool_text(json.dumps(stats_payload, indent=2))
             elif name == "fb_fetch":
                 res = fetch_and_index(
                     str(args.get("url") or ""),
@@ -941,17 +987,68 @@ def handle_mcp_request(
                     eff_max_bytes = max(256, min(SAFE_NO_SPILL_MAX_BYTES, default_slice_bytes))
                 slice_telemetry: dict[str, int] = {}
                 _ar_sid = ""
-                try:
-                    from . import headshot_anti_reread as _hs_ar_mcp
+                _req_meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                _meta_sid = next(
+                    (
+                        str(_req_meta.get(k) or "").strip()
+                        for k in ("session_id", "sessionId", "conversationId", "conversation_id")
+                        if str(_req_meta.get(k) or "").strip()
+                    ),
+                    "",
+                )
+                _meta_call_id = next(
+                    (
+                        str(_req_meta.get(k) or "").strip()
+                        for k in ("call_id", "tool_use_id", "toolCallId", "handoff_token")
+                        if str(_req_meta.get(k) or "").strip()
+                    ),
+                    "",
+                )
+                if _meta_sid:
+                    _ar_sid = _meta_sid
+                else:
+                    try:
+                        from . import headshot_anti_reread as _hs_ar_mcp
 
-                    _handoff_sid, _ = _hs_ar_mcp.consume_mcp_read_handoff(
-                        requests=list(raw_reqs or []),
-                        max_bytes=raw_max_arg,
-                        data_dir=cfg.data_dir,
-                    )
-                    _ar_sid = _handoff_sid or (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
-                except Exception:
-                    _ar_sid = (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
+                        _handoff = _hs_ar_mcp.resolve_mcp_read_handoff(
+                            requests=list(raw_reqs or []),
+                            max_bytes=raw_max_arg,
+                            call_id=_meta_call_id,
+                            data_dir=cfg.data_dir,
+                        )
+                        _h_status = str(_handoff.get("status") or "")
+                        if _h_status == "matched":
+                            _ar_sid = str(_handoff.get("sid") or "").strip()
+                        elif _h_status == "ambiguous":
+                            # Ambiguous concurrent sessions: NEVER attribute another session's evidence
+                            # and NEVER fall back to FROSTBYTE_SESSION_ID; emit auditable skip event.
+                            _ar_sid = ""
+                            slice_telemetry["anti_reread_ambiguous_handoff"] = 1
+                            _first_p = next(
+                                (
+                                    str(r.get("path") or r.get("symbol") or "").strip()
+                                    for r in (raw_reqs or [])
+                                    if isinstance(r, dict) and (r.get("path") or r.get("symbol"))
+                                ),
+                                "",
+                            )
+                            _hs_ar_mcp.append_anti_reread_event(
+                                sid="ambiguous",
+                                tool_name="fb_read_slices",
+                                attempted_duplicate=False,
+                                intervened=False,
+                                action="skip_ambiguous_handoff",
+                                path=_first_p,
+                                legitimate_reread_reason=str(
+                                    _handoff.get("reason") or "ambiguous_concurrent_sessions"
+                                ),
+                                workspace=Path.cwd(),
+                                data_dir=cfg.data_dir,
+                            )
+                        else:
+                            _ar_sid = (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
+                    except Exception:
+                        _ar_sid = (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
                 text = read_slices(
                     list(raw_reqs or []),
                     max_bytes=eff_max_bytes,
